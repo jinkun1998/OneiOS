@@ -26,7 +26,7 @@ pub const TARGET: &str = "arm64e-ios";
 /// The stubs' target: arm64e-ios for an arm64e cache (iOS 27), arm64-ios for an arm64 one (iOS 16.5 of the iPhone X,
 /// the Galaxy A56's image: `--cache out/ios16-cache --out out/ios16-tbd`, docs/a56-gpu.md).
 pub fn target_of(main_name: &str) -> &'static str {
-    if main_name.ends_with("arm64e") {
+    if main_name.ends_with("arm64e") || main_name.contains("_arm64e_") {
         TARGET
     } else {
         "arm64-ios"
@@ -345,6 +345,7 @@ mod tests {
     #[test]
     fn the_target_follows_the_cache() {
         assert_eq!(target_of("dyld_shared_cache_arm64e"), "arm64e-ios");
+        assert_eq!(target_of("dyld_shared_cache_arm64e_x1"), "arm64e-ios");
         assert_eq!(target_of("dyld_shared_cache_arm64"), "arm64-ios");
         let dir = std::env::temp_dir().join(format!("tbds-target-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

@@ -638,3 +638,7 @@
 # argument nothing changes (the S24 Ultra's boot arguments do not carry it). `oneios-cpufreq:` line. README.md,
 # "0115". Not booted.
 0115-cpufreq-classes.patch
+# 0116 (2026-12-02): allow arm64e binaries in ml_grade_binary/grade_arm64e_binary when hosted_arm64e_slices_on() is
+# true, even if hostsubtype is CPU_SUBTYPE_ARM64_V8 (39-bit user VA) or execfeatures lacks CPU_SUBTYPE_PTRAUTH_ABI.
+# Fixes EBADARCH (86) on /sbin/newfs_apfs in iOS 27.2.1 (24B91034) on Galaxy Z Fold4. Not booted yet.
+0116-arm64e-grade-hosted.patch

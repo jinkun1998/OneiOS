@@ -1,0 +1,30 @@
+0116 (2026-12-02): allow arm64e binaries when hosted_arm64e_slices_on() is true, even if
+hostsubtype is CPU_SUBTYPE_ARM64_V8 (39-bit user VA without user PAC) or execfeatures
+lacks CPU_SUBTYPE_PTRAUTH_ABI. Fixes EBADARCH (86) on /sbin/newfs_apfs in iOS 27.2.1
+(24B91034, iPhone19,4) on Galaxy Z Fold4.
+
+--- a/bsd/dev/arm/kern_machdep.c
++++ b/bsd/dev/arm/kern_machdep.c
+@@ -98,7 +98,11 @@
+ 	 * ABI compatible with this release.
+ 	 */
+ 	if ((execfeatures & CPU_SUBTYPE_PTRAUTH_ABI) == 0) {
++#if XNU_HOSTED
++		return 11;
++#else
+ 		return 0;
++#endif
+ 	}
+ #endif /* XNU_TARGET_OS_IOS || XNU_TARGET_OS_XR */
+ 
+@@ -138,6 +142,10 @@
+ 		switch (hostsubtype) {
+ 		case CPU_SUBTYPE_ARM64_V8:
+ 			switch (execsubtype) {
++#if XNU_HOSTED
++			case CPU_SUBTYPE_ARM64E:
++				return hosted_arm64e_slices_on() ? 11 : 0;
++#endif
+ 			case CPU_SUBTYPE_ARM64_V8:
+ 				return 10;
+ 			case CPU_SUBTYPE_ARM64_ALL:

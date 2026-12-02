@@ -147,6 +147,8 @@ pub struct Source<S> {
     pub drops: u32,
     /// the tracking id the guest was last sent per slot
     pub sent_id: [i32; SLOTS],
+    /// a second panel's coordinates onto the guest's axis range (the Fold4's cover panel); None: sent as read
+    pub remap: Option<Remap>,
     merged_at: u64,
     pub timing: Timing,
 }
@@ -221,6 +223,45 @@ pub fn exclusive_touch_allowed(name: Option<&str>, direct: bool, have_touch: boo
     direct && !have_touch && name == Some("sec_touchscreen")
 }
 
+/// The Galaxy Z Fold4's cover panel: a second direct touchscreen ("sec_touchscreen2") beside the inner one. Read only
+/// (never grabbed), and only while the native sec_touchscreen is there too; its coordinates are scaled to the inner
+/// panel's range, which is what the guest was told ([`Remap`]).
+pub fn accept_cover_touch(name: Option<&str>, direct: bool, native_present: bool) -> bool {
+    direct && native_present && name == Some("sec_touchscreen2")
+}
+
+/// The foldable's hinge switch: the "flip" device whose EV_SW bits include SW_LID (1 = folded). Read only.
+pub fn is_lid_device(name: Option<&str>, has_sw_lid: bool) -> bool {
+    has_sw_lid && name == Some("flip")
+}
+
+/// A touch panel's coordinates onto the range the guest was given for the primary panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Remap {
+    /// (min, max) of the source panel, then of the guest's axis
+    pub x: ((i32, i32), (i32, i32)),
+    pub y: ((i32, i32), (i32, i32)),
+}
+
+fn scale_axis(v: i32, from: (i32, i32), to: (i32, i32)) -> i32 {
+    if from.1 <= from.0 || to.1 < to.0 {
+        return v;
+    }
+    let v = v.clamp(from.0, from.1) as i64;
+    let scaled = to.0 as i64 + (v - from.0 as i64) * (to.1 as i64 - to.0 as i64) / (from.1 as i64 - from.0 as i64);
+    scaled as i32
+}
+
+impl Remap {
+    pub fn apply(&self, code: u16, value: i32) -> i32 {
+        match code {
+            ABS_MT_POSITION_X => scale_axis(value, self.x.0, self.x.1),
+            ABS_MT_POSITION_Y => scale_axis(value, self.y.0, self.y.1),
+            _ => value,
+        }
+    }
+}
+
 /// The frame's scan time as the guest's counter: the counter now, less the time since the scan.
 fn scan_ticks(scan_ns: i64, now_ns: i64, now_counter: u64, hz: u64) -> u32 {
     let ago = if now_ns > scan_ns { (now_ns - scan_ns) as u64 } else { 0 };
@@ -262,12 +303,17 @@ impl<S: EventSink> Source<S> {
             frame_began: 0,
             drops: 0,
             sent_id: [-1; SLOTS],
+            remap: None,
             merged_at: 0,
             timing: Timing::default(),
         }
     }
 
     fn send(&mut self, kind: u16, code: u16, value: i32) {
+        let value = match (kind, self.remap) {
+            (EV_ABS, Some(r)) => r.apply(code, value),
+            _ => value,
+        };
         if kind == EV_ABS && code == ABS_MT_SLOT {
             self.slot = if (0..SLOTS as i32).contains(&value) { value as u32 } else { SLOTS as u32 };
         } else if kind == EV_ABS && code == ABS_MT_TRACKING_ID && (self.slot as usize) < SLOTS {
@@ -447,6 +493,24 @@ impl<S: EventSink> Source<S> {
         );
     }
 
+    /// The panel went out of use (the foldable's hinge moved): every finger the guest was told is down is lifted, in
+    /// a frame of its own, so no contact stays down in iOS on a panel that no longer reports. True: something was sent.
+    pub fn lift_all(&mut self, now_ns: i64, now_counter: u64, hz: u64) -> bool {
+        if !self.touch || self.contacts() == 0 {
+            return false;
+        }
+        for i in 0..SLOTS {
+            if self.sent_id[i] < 0 {
+                continue;
+            }
+            self.send(EV_ABS, ABS_MT_SLOT, i as i32);
+            self.send(EV_ABS, ABS_MT_TRACKING_ID, -1);
+        }
+        self.send(EV_KEY, BTN_TOUCH, 0);
+        self.end_frame(now_ns, now_ns, now_counter, hz);
+        true
+    }
+
     /// Events read at `now_ns` (CLOCK_MONOTONIC) = `now_counter` (CNTVCT, `hz` ticks a second), to the guest.
     pub fn feed(&mut self, events: &[Event], now_ns: i64, now_counter: u64, hz: u64) {
         for v in events {
@@ -520,6 +584,9 @@ const MAX_DEVICES: usize = 8;
 struct Devices {
     sources: Vec<Source<InputDev>>,
     pen: Option<pen::Source<InputDev>>,
+    /// the foldable's hinge switch (read only, never grabbed) and whether it said folded at the last look
+    lid: Option<std::os::fd::OwnedFd>,
+    lid_closed: bool,
 }
 
 impl Drop for Devices {
@@ -616,9 +683,11 @@ fn reader_main(mut devices: Devices, running: std::sync::Arc<AtomicBool>) {
         .iter()
         .map(|s| s.fd.as_ref().map_or(-1, |f| f.as_raw_fd()))
         .chain(devices.pen.as_ref().map(|p| p.device.fd.as_ref().map_or(-1, |f| f.as_raw_fd())))
+        .chain(devices.lid.as_ref().map(|f| f.as_raw_fd()))
         .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
         .collect();
     let pen_index = devices.pen.as_ref().map(|_| devices.sources.len());
+    let lid_index = devices.lid.as_ref().map(|_| devices.sources.len() + usize::from(devices.pen.is_some()));
     let mut raw = [evdev::InputEvent::default(); 64];
     let mut batch = [Event::default(); 64];
     let hz = crate::cpu::guest_timebase_hz(crate::hostcalls::info().timebase_hz);
@@ -651,6 +720,25 @@ fn reader_main(mut devices: Devices, running: std::sync::Arc<AtomicBool>) {
                 if let Some(pen) = devices.pen.as_mut() {
                     pen.feed(&batch[..count], now_ns);
                 }
+            } else if Some(i) == lid_index {
+                // The hinge moved: a finger on the panel that goes dark is lifted for the guest, so none stays down.
+                let closed =
+                    batch[..count].iter().rev().find(|e| e.kind == EV_SW && e.code == SW_LID).map(|e| e.value != 0);
+                if let Some(closed) = closed.filter(|&c| c != devices.lid_closed) {
+                    devices.lid_closed = closed;
+                    let lifted = devices
+                        .sources
+                        .iter_mut()
+                        .filter(|s| s.touch)
+                        .map(|s| s.lift_all(now_ns, now_counter, hz))
+                        .filter(|&l| l)
+                        .count();
+                    logi!(
+                        "input: hinge: {}; {} touch source(s) lifted",
+                        if closed { "folded" } else { "unfolded" },
+                        lifted
+                    );
+                }
             } else {
                 devices.sources[i].feed(&batch[..count], now_ns, now_counter, hz);
             }
@@ -672,8 +760,11 @@ pub fn start(
     touch_exclusive: bool,
     read_keys: bool,
 ) -> Result<(), Failed> {
-    let mut devices = Devices { sources: Vec::new(), pen: None };
+    let mut devices = Devices { sources: Vec::new(), pen: None, lid: None, lid_closed: false };
     let mut have_touch = false;
+    // The Z Fold4's cover panel (read only) and the guest's axis range of the primary panel it is scaled to.
+    let mut cover: Option<(String, std::os::fd::OwnedFd, evdev::AbsInfo, evdev::AbsInfo)> = None;
+    let mut guest_xy: Option<((i32, i32), (i32, i32))> = None;
     let native_touch = native_touch_present();
     for i in 0..32 {
         if devices.sources.len() >= MAX_DEVICES - 1 {
@@ -686,6 +777,35 @@ pub fn start(
         evdev::bits(raw, EV_KEY, &mut key);
         let name = evdev::name(raw, 63).unwrap_or_default();
         let mut touch = evdev::bit(&abs, ABS_MT_POSITION_X as usize) && evdev::bit(&abs, ABS_MT_POSITION_Y as usize);
+        // The foldable's hinge switch: read, never grabbed (every mode).
+        if !touch && devices.lid.is_none() {
+            let mut sw = [0u8; 4];
+            let has_lid = evdev::bits(raw, EV_SW, &mut sw) && evdev::bit(&sw, SW_LID as usize);
+            if is_lid_device(Some(&name), has_lid) {
+                let mut state = [0u8; 4];
+                devices.lid_closed = evdev::switches(raw, &mut state) && evdev::bit(&state, SW_LID as usize);
+                logi!(
+                    "input: {} \"{}\" hinge switch ({}), read only",
+                    path,
+                    name,
+                    if devices.lid_closed { "folded" } else { "unfolded" }
+                );
+                devices.lid = Some(fd);
+                continue;
+            }
+        }
+        // The Fold4's cover panel: kept aside until the primary panel's range is known (event numbers vary, the cover
+        // panel's came first), never with the exclusive grab (that takes the primary panel only).
+        if touch && !touch_exclusive && cover.is_none() {
+            let mut props = [0u8; 8];
+            let direct = evdev::props(raw, &mut props) && evdev::bit(&props, ev::INPUT_PROP_DIRECT as usize);
+            if accept_cover_touch(Some(&name), direct, native_touch) {
+                if let (Some(x), Some(y)) = (evdev::abs(raw, ABS_MT_POSITION_X), evdev::abs(raw, ABS_MT_POSITION_Y)) {
+                    cover = Some((path.to_string(), fd, x, y));
+                    continue;
+                }
+            }
+        }
         // Keep physical side keys on Android during the interactive bench preview (read_keys false). Skipping all
         // key-only nodes also reserves the reader's limited slots for sec_touchscreen even if it was assigned a late
         // eventN number.
@@ -753,6 +873,7 @@ pub fn start(
                 got[a] = info;
             }
             let [slots, _, x, y, pressure, major] = got;
+            guest_xy = Some(((x.minimum, x.maximum), (y.minimum, y.maximum)));
             ranges = format!(
                 " (x {}..{}, y {}..{}, {} slots, major 0..{}, pressure 0..{}{})",
                 x.minimum,
@@ -776,6 +897,28 @@ pub fn start(
         let mut s = Source::new(dev.clone(), if touch { "touch" } else { &name }, touch);
         s.fd = Some(fd);
         s.read_state = Some(read_state);
+        devices.sources.push(s);
+    }
+    // The cover panel, once the primary panel's range is known: its coordinates onto that range; read only.
+    if let (Some((path, fd, x, y)), Some((gx, gy)), true) = (cover, guest_xy, devices.sources.len() < MAX_DEVICES - 1) {
+        let monotonic = evdev::clock_monotonic(fd.as_raw_fd());
+        logi!(
+            "input: {} \"sec_touchscreen2\" touch (cover panel x {}..{}, y {}..{} scaled onto x {}..{}, y {}..{}), read only{}",
+            path,
+            x.minimum,
+            x.maximum,
+            y.minimum,
+            y.maximum,
+            gx.0,
+            gx.1,
+            gy.0,
+            gy.1,
+            if monotonic { "" } else { "; event times not on CLOCK_MONOTONIC" }
+        );
+        let mut s = Source::new(dev.clone(), "touch", true);
+        s.fd = Some(fd);
+        s.read_state = Some(read_state);
+        s.remap = Some(Remap { x: ((x.minimum, x.maximum), gx), y: ((y.minimum, y.maximum), gy) });
         devices.sources.push(s);
     }
     if touch_exclusive && !have_touch {

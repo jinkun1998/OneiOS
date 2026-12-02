@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::gen::{self, fail};
-use crate::layout::{self, Args, Cache, BRK_1, BTI_C, PACIBSP};
+use crate::layout::{self, is_pacibsp, Args, Cache, BRK_1, BTI_C};
 use anyhow::Result;
 use oneios_common::json::Value;
 
@@ -32,7 +32,7 @@ pub fn main(args: Args) -> Result<()> {
     let parent_constructor = cache.branch(constructor + 16, true)?;
     let parent_destructor = cache.branch(destructor + 4, false)?;
     let Some(parent_constructor) = parent_constructor.filter(|_| cache.word(constructor).is_ok_and(|w| w == BTI_C)
-                                                             && cache.word(constructor + 4).is_ok_and(|w| w == PACIBSP)) else {
+                                                             && cache.word(constructor + 4).is_ok_and(is_pacibsp)) else {
         fail!("hid layout: the function at {constructor:#x} is not `bti c; pacibsp; stp; mov; bl <parent constructor>`");
     };
     let Some(parent_destructor) = parent_destructor.filter(|_| cache.word(destructor).is_ok_and(|w| w == BTI_C)

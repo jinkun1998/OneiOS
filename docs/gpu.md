@@ -2113,6 +2113,16 @@ Built and checked on the build laptop 2026-11-25 (the Turnip and plug-in checks 
 | the constant CFString of that query | `0x1e9025680` | `0x1e2280290` |
 | `CA::ScalerUtil::get_io_service` (`once`; `scaler_service`) | `0x1e7020ae0`; `0x1e7020ae8` | `0x1edf39ea0`; `0x1edf39ea8` |
 
+**iOS 27.2.1 (24B91034, `iPhone19,4` / `v68ap`)** adds `userland/metal/hooks/iPhone19,4-24B91034.json` (cache
+`dyld_shared_cache_arm64e_x1`, UUID `FC6D6D51-3913-3C87-9F9D-AFF2AFE3E936`, extracted 2026-12-02 from `24B91034`'s
+`SystemOS` `141-28400-104.dmg` with `oneios-sym`, which now includes `dyld_shared_cache_arm64e_x1` in `MAIN_NAMES`):
+`_CARenderServerStart` `0x184552d20`, `framebuffer_pixel_format` `0x1842d7f64` (`tbnz w8, #0` at `0x1842d8054`,
+`0x37000608`), `debug_values[21]` `0x1ee113034`, `debug_values[81]` `0x1ee113124`, `_ca_debug_options` `0x1ee11318c`
+(+129 force FP16, +159 EDR mirroring), `is_virtualized` `0x1ee10dc81`, `once` `0x1ee10f4c8`, constant CFString /
+`IsVirtualDevice` `0x1e2264ed0`, and `CA::ScalerUtil::get_io_service` `0x1ee10ea60` / `0x1ee10ea68`. Verified by
+`oneios-ios` unit test `metal::tests::both_hooks_files_fit_the_pinned_plugin` (**not yet built into a guest image or
+phone-booted**).
+
 QuartzCore's code is at the same addresses in both caches; its `__DATA_DIRTY` and the CFString are 0x4000 higher in
 the iPhone's. Placed as upstream builds it, the plug-in would have written the headroom, the threshold, the option
 byte and the once token 16 KiB below their places in backboardd. How they were found (with blacktop's `ipsw`

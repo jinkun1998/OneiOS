@@ -56,10 +56,14 @@ Output in `OUT` (the hook puts it in the image set's `overlay/userland/`):
 The build is not root, so owners are recorded, not set; the hook writes them to `$ONEIOS_OWNERS`.
 A second run over the same trees changes nothing. A preference file that is not a property list stops the
 run instead of being written over. A root of a build the device profile lists in `[builds]` (`userland/config/device-iphone18,2.toml`:
-`"24A446" = "27.0.1"`, `"24B156" = "27.2.1"`, 2026-11-25) with that ProductVersion is taken as the profile's ("kept",
-a line that says which); [device] version stays the first one's. Its IPSW device tree for v54ap differs from 24A446's
-in four values none of which this profile states [F: `xnuloader-inspect adt` of both]; no 24B156 root has been read
-here (its OS volume was not fetched) [U]. Any other root that is not iOS 27.0.1 is refused (`--any-version`), except iOS 16.5
+`"24A446" = "27.0.1"`, `"24B156" = "27.2.1"`, 2026-11-25; `userland/config/device-iphone19,4.toml`:
+`"24B91034" = "27.2.1"`, 2026-12-02) with that ProductVersion is taken as the profile's ("kept",
+a line that says which); `--device` selects a profile explicitly, and `24B91034` (or `SystemVersion.plist` matching it)
+automatically selects `device-iphone19,4.toml` (`iPhone19,4` / `V68AP`, verified live against `24B91034`'s
+`devicetree.bin` with `xnuloader-inspect adt`: `artwork-device-subtype = 0x7f2` (`2034`), `home-button-type = 0x2`,
+`artwork-scale-factor = 0x3`), leaving `device-iphone18,2.toml` (`iPhone18,2`) as the default for all other builds.
+24B156's IPSW device tree for v54ap differs from 24A446's in four values none of which `device-iphone18,2.toml` states
+[F: `xnuloader-inspect adt` of both]; no 24B156 root has been read here (its OS volume was not fetched) [U]. Any other root that is not iOS 27.0.1 is refused (`--any-version`), except iOS 16.5
 (20F66), the Galaxy A56's userland (docs/a56.md, 2026-11-23): its tweaks apply with a line that says so, and its
 `xnuhost.conf` carries the 16.5 boot arguments (the 16.5 shims, `oneios-gpu-metal=0`, and since 2026-11-23
 `oneios-mac-exec-skip=mediaserverd,TVRemoteConnectionService`, kernel 0073), the keybagd fixup (only for 20F66's own
@@ -427,8 +431,10 @@ target, CDHashes, SDK). The same stack passes MetalCheck 41/41 on an SM8650 / Ad
 the plug-in writes QuartzCore's options at fixed addresses of the iPad17,3 24A446 shared cache, taken
 relative to `CARenderServerStart` (0x1846dce88), with no check of which cache is loaded. In the iPhone's
 cache the same writes land on other memory of backboardd. So `roottweak` places a bundle only if it holds a
-file `oneios-target` with `iPhone18,2 24A446`, which whoever re-finds the addresses for the iPhone cache adds
-(`userland/metal/build.sh` does, after rewriting the addresses from `userland/metal/hooks/iPhone18,2-24A446.json`;
+file `oneios-target` matching the image's `<device> <build>` (`iPhone18,2 24A446`, `iPhone18,2 24B156`, or
+`iPhone19,4 24B91034`), which whoever re-finds the addresses for the cache adds (`userland/metal/build.sh` does, after
+rewriting the addresses from `userland/metal/hooks/iPhone18,2-24A446.json`, `userland/metal/hooks/iPhone18,2-24B156.json`,
+or `userland/metal/hooks/iPhone19,4-24B91034.json`, with `oneios-sym` reading `dyld_shared_cache_arm64e_x1` too;
 `docs/gpu.md` section 7 has the table and how each was found); otherwise the line is `off` and the guest renders on the CPU (`--metal-plugin-unchecked`
 overrides). Also read there: `<Name>.publish` and `<Name>.primelist` are looked up beside the bundle, which
 is where they are placed; `<Name>.clients` is read by the kernel's GPU driver, not the plug-in; and the

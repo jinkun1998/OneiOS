@@ -1264,6 +1264,12 @@ mod machine {
                 handled = crate::arm64_emu::emulate_kernel(&mut regs, insn);
                 check_irq = false;
             }
+            if !handled {
+                handled = xnuhost_abi::stub::emulate_v95(&mut regs.x, &mut regs.sp, &mut regs.pc, insn);
+                if handled {
+                    check_irq = false;
+                }
+            }
             v.cpu.in_host.store(0, Relaxed);
         }
         let mc = &mut uc.uc_mcontext;

@@ -596,6 +596,27 @@ How the 24B156 files were made, and how to make them for a next build:
   prelink build` from the fork's `assets/kb-24B156/` alone (`oneios-tool app kb 24B156`), gives the same `kernel.kc`
   byte for byte. Not booted.
 
+**iOS 27.2.1 (24B91034, iPhone19,4 / v68ap, 2026-12-02):**
+- `oneios-prelink`: `hosted::lower_pauth_lr` lowers `FEAT_PAuth_LR` instructions 1:1 to ARMv8.3 PAC equivalents
+  (`213516` rewrites in `24B91034`), `emit.rs` verifies original `__fips_hmacs` against the unmodified `original` image
+  before resealing modified `__text`, and `port.rs` normalizes `FEAT_PAuth_LR` in function shapes and adds
+  `--seed-classes FROM.json=TO.json`.
+- `oneios-kernel`: `layout::is_pacibsp` accepts `PACIBSPPC` (`0xdac1a7fe`) alongside `PACIBSP` (`0xd503237f`) in
+  `hid_layout.rs` and `net_layout.rs`, and `build_oneios_display.rs` checks `24B91034` alongside `24A446` and `24B156`.
+- `kernel/unixnu/profiles/os/ios-27.2.1-24B91034/profile.toml` pins
+  `kernelcache_sha256 = "76c97588efa58617be1efcd4281ee207255fbd4ad8e3cf4354b21d07a9e2fef4"`, and the committed `24B91034`
+  JSON records live under `kernel/prelink/` (`pairs-24B91034.json`, `stubs-24B91034.json`, `classes-24B91034-v54.json`,
+  `reviewed-24B91034-v54.json`, `lead/reviewed-lead-24B91034-v54.json`, `user/reviewed-user-24B91034-v54.json`) and
+  `kernel/patches/oneios-hosted/` (`aes/IOAESAccelerator-24B91034-v54.json`,
+  `display/legacy-display-24B91034-v54.json`, `gpu/IOAcceleratorES-24B91034-v54.json`,
+  `hid/IOHIDDevice-24B91034-v54.json`, `net/IONetworking-24B91034-v54.json`).
+- `pairs-24B91034.json` and `stubs-24B91034.json` resolve all 27 initial audit gaps (`_rootdev` `0xfffffe000b83384c` beside
+  `_rootvp`, 10 function and 7 other data pairs, 7 function stubs, and 2 data stubs including `IOSerialFamily`
+  `0xfffffe000b7abe14`). `BUILD=24B91034 KERNEL=out/kernel/current-hosted-ios272-duo/xnu.macho bash kernel/prelink/build.sh`
+  produces `out/kernel/24B91034/kernel.kc` (`97,599,488` bytes, `sha256 297028e405d37f0c...`,
+  `collection_slide: 0x1f000000000`, `pauth_lr_rewrites: 213516`): audit **0 failures** (`2719 paired, 88 functions on
+  the stub, 11 data unpaired`), `oneios-tool prelink stubs-check` **666 good, 0 bad**. **Not booted.**
+
 ## What is not done
 
 - **The pairing is incomplete.** A kext call to an original kernel function with no pair goes to

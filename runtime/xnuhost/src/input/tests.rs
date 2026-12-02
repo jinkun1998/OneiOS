@@ -92,6 +92,52 @@ fn which_touchscreen() {
 }
 
 #[test]
+fn fold4_cover_panel_and_hinge() {
+    // The cover panel is taken only beside the native panel, read only; the S24 Ultra rules above are unchanged.
+    assert!(accept_cover_touch(Some("sec_touchscreen2"), true, true));
+    assert!(!accept_cover_touch(Some("sec_touchscreen2"), true, false));
+    assert!(!accept_cover_touch(Some("sec_touchscreen2"), false, true));
+    assert!(!accept_cover_touch(Some("sec_touchscreen"), true, true));
+    assert!(!accept_cover_touch(Some("HUAWEI Band 11-F88"), true, true));
+    assert!(!accept_cover_touch(None, true, true));
+    assert!(!accept_touch(Some("sec_touchscreen2"), true, false, true)); // as before: not the primary panel
+    assert!(is_lid_device(Some("flip"), true));
+    assert!(!is_lid_device(Some("flip"), false));
+    assert!(!is_lid_device(Some("gpio-keys"), true));
+    // The cover panel's range onto the inner panel's: ends, middle, clamped, and a bad range left as read.
+    let r = Remap { x: ((0, 903), (0, 1811)), y: ((0, 2315), (0, 2175)) };
+    assert_eq!((r.apply(ABS_MT_POSITION_X, 0), r.apply(ABS_MT_POSITION_X, 903)), (0, 1811));
+    assert_eq!(r.apply(ABS_MT_POSITION_Y, 2315), 2175);
+    assert_eq!(r.apply(ABS_MT_POSITION_X, 5000), 1811);
+    assert_eq!(r.apply(ABS_MT_POSITION_X, -4), 0);
+    assert_eq!(r.apply(ABS_MT_TRACKING_ID, 7), 7);
+    assert_eq!(Remap { x: ((5, 5), (0, 9)), y: ((0, 1), (0, 1)) }.apply(ABS_MT_POSITION_X, 5), 5);
+    // A source with a remap scales what it sends; one finger down and a hinge move lifts it, once.
+    let mut g = Guest::new(47);
+    let (hz, counter, now) = (19_200_000u64, 1_000_000_000u64, 100_000_000_000i64);
+    let mut s = Source::new(g.dev.clone(), "touch", true);
+    s.read_state = Some(fake_read_state);
+    s.remap = Some(Remap { x: ((0, 100), (0, 1000)), y: ((0, 100), (0, 2000)) });
+    let t = now - 1_000_000;
+    s.feed(
+        &[ev(t, 3, 0x39, 3), ev(t, 3, 0x35, 50), ev(t, 3, 0x36, 10), ev(t, 1, 0x14a, 1), ev(t, 0, 0, 0)],
+        now,
+        counter,
+        hz,
+    );
+    let got = g.take();
+    assert!(got[1].1 == 0x35 && got[1].2 == 500 && got[2].1 == 0x36 && got[2].2 == 200, "{got:?}");
+    assert!(s.lift_all(now, counter, hz));
+    let got = g.take();
+    assert!(
+        got[0] == (3, 0x2f, 0) && got[1] == (3, 0x39, -1) && got[2] == (1, 0x14a, 0) && got.last() == Some(&(0, 0, 0)),
+        "{got:?}"
+    );
+    assert_eq!(s.sent_id[0], -1);
+    assert!(!s.lift_all(now, counter, hz)); // nothing down: nothing sent
+}
+
+#[test]
 fn the_grab_lines_and_one_release() {
     assert_eq!(
         grabbed_line(false),
@@ -105,7 +151,7 @@ fn the_grab_lines_and_one_release() {
     // (the release fails and says so), then nothing more; a stop with no reader changes nothing.
     let (a, _b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET).expect("a socket pair");
     EXCLUSIVE.store(a.as_raw_fd(), Ordering::Release);
-    drop(Devices { sources: Vec::new(), pen: None });
+    drop(Devices { sources: Vec::new(), pen: None, lid: None, lid_closed: false });
     assert_eq!(EXCLUSIVE.load(Ordering::Acquire), -1);
     release_exclusive();
     stop();

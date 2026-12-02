@@ -43,8 +43,8 @@ osenvironment = "main"
 [adt.product]
 "artwork-device-idiom" = "phone"
 "artwork-scale-factor" = 2
-"artwork-device-subtype" = 2034        # [F] v68ap DeviceTree /product artwork-device-subtype (0x07f2)
-"artwork-display-gamut" = "sRGB"
+"artwork-device-subtype" = 2034        # [F] verified 2026-12-02 on 24B91034 devicetree.bin via xnuloader-inspect adt: 0x7f2; home-button-type 2; model iPhone19,4; unique-model V68AP; DT artwork-scale-factor is 3, the profile uses 2 (Fold4 panel)
+"artwork-display-gamut" = "sRGB"         # [I] 24B91034 devicetree.bin says P3; sRGB as the S24 Ultra profile (the display helper tags frames sRGB)
 
 [adt.buttons]
 "button-names" = ["volup", "voldown", "hold"]

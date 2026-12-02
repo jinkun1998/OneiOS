@@ -21,6 +21,7 @@ pub mod codes {
     pub const SYN_REPORT: u16 = 0;
     pub const SYN_DROPPED: u16 = 3;
     pub const MSC_TIMESTAMP: u16 = 5;
+    pub const SW_LID: u16 = 0x00;
     pub const SW_PEN_INSERTED: u16 = 0x0f;
     pub const KEY_MUTE: u16 = 113;
     pub const KEY_VOLUMEDOWN: u16 = 114;

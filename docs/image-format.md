@@ -163,8 +163,11 @@ phone boot of 24B156 passes.
 
 iOS 27.2.1 (`24B91034`), `iPhone19,4` (iPhone Duo, `v68ap`, `profiles/ios-27.2.1-iPhone19,4.toml`, added 2026-12-02):
 13 members (`11978537096` bytes / `11.16 GiB` of `13445557143`), verified against Apple's IPSW with
-`oneios-tool image check-ipsw`, not yet fetched, built, or phone-booted (`kernelcache.release.v6x-pandia` `24016072` B,
-`DeviceTree.v68ap.im4p` `74522` B).
+`oneios-tool image check-ipsw`. Its `SystemOS` (`141-28400-104.dmg`, `6222249984` bytes) has been fetched/decrypted
+(cache `dyld_shared_cache_arm64e_x1` indexed for `userland/metal/hooks/iPhone19,4-24B91034.json`), `kernelcache.release.v6x-pandia`
+prelinked to `out/kernel/24B91034/kernel.kc` (`97599488` bytes, `0` audit failures), `DeviceTree.v68ap.im4p` decoded and
+verified live against `userland/config/device-iphone19,4.toml` via `xnuloader-inspect adt`, and `device-iphone19,4.toml`
+wired into `oneios-tweaks` (`cargo test -p oneios-tweaks` and `oneios-ios` pass); **not yet built into a full phone image or phone-booted**.
 
 ## 3. `manifest.json`
 

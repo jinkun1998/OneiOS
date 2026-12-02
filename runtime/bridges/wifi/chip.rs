@@ -19,9 +19,12 @@
 //! C: wifi/chip.h, wifi/chip.c.
 
 use crate::hal::aidl::{self, CallError, Connection, Parcel, Reader};
-use crate::hal::binder::strerror;
+use crate::hal::binder::{strerror, Binder, NoObjects};
+use crate::hal::hidl::{HidlParcel, HidlReader};
 use crate::{br_error, br_info};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::ffi::CStr;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const WIFI_SERVICE: &str = "android.hardware.wifi.IWifi/default";
@@ -41,6 +44,26 @@ pub const WIFI_STOP: u32 = 6; // IWifi.stop()
 pub const CHIP_CREATE_STA_IFACE: u32 = 7; // IWifiChip.createStaIface()
 pub const CHIP_GET_STA_IFACE_NAMES: u32 = 24; // IWifiChip.getStaIfaceNames()
 
+// HIDL 1.0..1.5 constants (android.hardware.wifi@1.x on /dev/hwbinder, Android 12 vendor HAL).
+const HIDL_MANAGER: &CStr = c"android.hidl.manager@1.0::IServiceManager";
+const HIDL_IWIFI: &CStr = c"android.hardware.wifi@1.0::IWifi";
+const HIDL_ICHIP: &CStr = c"android.hardware.wifi@1.0::IWifiChip";
+const HIDL_WIFI_VERSIONS: [(u8, &CStr); 6] = [
+    (5, c"android.hardware.wifi@1.5::IWifi"),
+    (4, c"android.hardware.wifi@1.4::IWifi"),
+    (3, c"android.hardware.wifi@1.3::IWifi"),
+    (2, c"android.hardware.wifi@1.2::IWifi"),
+    (1, c"android.hardware.wifi@1.1::IWifi"),
+    (0, c"android.hardware.wifi@1.0::IWifi"),
+];
+const HIDL_WIFI_IS_STARTED: u32 = 2;
+const HIDL_WIFI_START: u32 = 3;
+const HIDL_WIFI_STOP: u32 = 4;
+const HIDL_WIFI_GET_CHIP_IDS: u32 = 5;
+const HIDL_WIFI_GET_CHIP: u32 = 6;
+const HIDL_CHIP_CREATE_STA_IFACE: u32 = 22;
+const HIDL_CHIP_GET_STA_IFACE_NAMES: u32 = 23;
+
 /// How often the wait looks again: the netdev appears well within this of the driver's load.
 const POLL_MS: u64 = 200;
 /// A whole start's budget: the driver's load and the firmware's download on the phone.
@@ -48,9 +71,14 @@ pub const START_MS: u32 = 8000;
 /// After createStaIface: the netdev's registration, the same order of time.
 const CREATE_MS: u32 = 3000;
 
+enum Transport {
+    Aidl(Connection),
+    Hidl { binder: Arc<Binder>, minor: u8 },
+}
+
 /// The chip this session started (or adopted): the stop uses the same service and knows whose it was.
 struct Chip {
-    conn: Connection,
+    transport: Transport,
     service: u32,
     started: bool, // this session started it: the stop stops it again
 }
@@ -110,45 +138,268 @@ fn sta_names(r: &mut Reader<'_>) -> Result<Vec<String>, i32> {
     Ok(names)
 }
 
-/// The service, with a lazy start's wait: init starts the HAL on the first lookup, so ENOENT is retried.
-fn find(conn: &Connection, wait_ms: u32) -> Result<u32, CallError> {
-    let mut waited = 0;
-    loop {
-        let rc =
-            conn.call(0, SM_GET_SERVICE, &parcel_string(WIFI_MANAGER, WIFI_SERVICE), |r| aidl::take_handle(conn, r));
-        match rc {
-            Err(e) if e.rc == -libc::ENOENT && waited < wait_ms => {}
-            other => return other,
-        }
-        std::thread::sleep(Duration::from_millis(POLL_MS));
-        waited += POLL_MS as u32;
-    }
-}
-
 /// The chip's state and station interfaces, without changing anything: `wifictl chip` beside One UI and the log.
 pub struct Status {
     pub version: i32,
+    pub hidl_minor: Option<u8>,
     pub started: bool,
     pub interfaces: Vec<String>,
 }
 
 impl Status {
     pub fn text(&self) -> String {
+        let head = match self.hidl_minor {
+            Some(minor) => format!("IWifi HIDL 1.{minor}"),
+            None => format!("IWifi v{}", self.version),
+        };
         format!(
-            "IWifi v{}: {}, station interface(s): {}",
-            self.version,
+            "{head}: {}, station interface(s): {}",
             if self.started { "started" } else { "stopped" },
             if self.interfaces.is_empty() { "none".to_owned() } else { self.interfaces.join(", ") }
         )
     }
 }
 
-/// One connection to the HAL and its service, released by the caller.
-fn attach(wait_ms: u32) -> Result<(Connection, u32), String> {
-    let conn = Connection::open(None, None, None).map_err(|e| format!("the binder device: {}", strerror(e.errno())))?;
-    let service =
-        find(&conn, wait_ms).map_err(|e| format!("no {WIFI_SERVICE} from the service manager: {}", why(e)))?;
-    Ok((conn, service))
+fn hidl_parcel(token: &CStr) -> HidlParcel<'static> {
+    let mut p = HidlParcel::new();
+    p.put_token(token);
+    p
+}
+
+fn hidl_call<T>(
+    binder: &Binder,
+    handle: u32,
+    code: u32,
+    p: &HidlParcel<'_>,
+    on_reply: impl FnOnce(&mut HidlReader<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    let reply = binder.transact(handle, code, p, &NoObjects).map_err(strerror)?;
+    if let Some(st) = reply.status_code() {
+        return Err(format!("status code {st}"));
+    }
+    let (data, offsets) = reply.parts();
+    // SAFETY: the reply the driver delivered stays mapped until `reply` is dropped at function end.
+    let mut r = unsafe { HidlReader::new(data, offsets) };
+    let exception = r.i32();
+    if r.is_bad() || exception != 0 {
+        return Err(format!("exception {exception}"));
+    }
+    on_reply(&mut r)
+}
+
+fn hidl_status(r: &mut HidlReader<'_>) -> Result<(), String> {
+    let (code, desc) = r.status_struct().ok_or_else(|| "malformed WifiStatus".to_owned())?;
+    if code == 0 {
+        Ok(())
+    } else if desc.is_empty() {
+        Err(format!("WifiStatus {code}"))
+    } else {
+        Err(format!("WifiStatus {code} ({desc})"))
+    }
+}
+
+fn hidl_take_handle(binder: &Binder, r: &mut HidlReader<'_>) -> Result<u32, String> {
+    let h = r.handle().ok_or_else(|| "no binder handle returned".to_owned())?;
+    binder.acquire(h).map_err(strerror)?;
+    Ok(h)
+}
+
+/// Try opening HIDL android.hardware.wifi@1.x::IWifi/default over /dev/hwbinder (only reached after AIDL ENOENT).
+fn attach_hidl() -> Result<(Transport, u32), (i32, String)> {
+    let path = Binder::path_from_env("ONEIOS_HWBINDER", "/dev/hwbinder");
+    let binder = match Binder::open(Path::new(&path)) {
+        Ok(b) => Arc::new(b),
+        Err(e) => return Err((-libc::ENODEV, format!("{path}: {e:?}"))),
+    };
+    let mut p = HidlParcel::new();
+    for (minor, fq) in HIDL_WIFI_VERSIONS {
+        p.clear();
+        p.put_token(HIDL_MANAGER);
+        p.put_string(fq);
+        p.put_string(c"default");
+        let found = {
+            let reply =
+                binder.transact(0, 1 /* IServiceManager::get */, &p, &NoObjects).map_err(|rc| (rc, strerror(rc)))?;
+            if let Some(st) = reply.status_code() {
+                return Err((st, format!("status code {st}")));
+            }
+            let (data, offsets) = reply.parts();
+            // SAFETY: `reply` owns the mapped buffer until dropped after handle acquire.
+            let mut r = unsafe { HidlReader::new(data, offsets) };
+            let exception = r.i32();
+            if r.is_bad() || exception != 0 {
+                None
+            } else if let Some(handle) = r.handle() {
+                binder.acquire(handle).map_err(|rc| (rc, strerror(rc)))?;
+                Some(handle)
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = found {
+            return Ok((Transport::Hidl { binder, minor }, handle));
+        }
+    }
+    Err((-libc::ENOENT, "not registered in hwservicemanager".to_owned()))
+}
+
+/// One connection to the HAL and its service: AIDL first, falling back to HIDL on -ENOENT.
+fn attach(wait_ms: u32) -> Result<(Transport, u32), String> {
+    let conn = match Connection::open(None, None, None) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            if let Ok(found) = attach_hidl() {
+                return Ok(found);
+            }
+            return Err(format!("the binder device: {}", strerror(e.errno())));
+        }
+    };
+    let conn = conn.expect("opened above");
+    let parcel = parcel_string(WIFI_MANAGER, WIFI_SERVICE);
+    let mut waited = 0;
+    loop {
+        match conn.call(0, SM_GET_SERVICE, &parcel, |r| aidl::take_handle(&conn, r)) {
+            Ok(service) => return Ok((Transport::Aidl(conn), service)),
+            Err(e) if e.rc == -libc::ENOENT => {
+                if waited == 0 {
+                    if let Ok(found) = attach_hidl() {
+                        return Ok(found);
+                    }
+                }
+                if waited >= wait_ms {
+                    return Err(format!("no {WIFI_SERVICE} from the service manager: {}", why(e)));
+                }
+            }
+            Err(e) => return Err(format!("no {WIFI_SERVICE} from the service manager: {}", why(e))),
+        }
+        std::thread::sleep(Duration::from_millis(POLL_MS));
+        waited += POLL_MS as u32;
+    }
+}
+
+fn hidl_chip_id(binder: &Binder, service: u32) -> u32 {
+    let p = hidl_parcel(HIDL_IWIFI);
+    hidl_call(binder, service, HIDL_WIFI_GET_CHIP_IDS, &p, |r| {
+        hidl_status(r)?;
+        Ok(r.u32s(16).and_then(|v| v.into_iter().next()).unwrap_or(0))
+    })
+    .unwrap_or(0)
+}
+
+fn hidl_get_chip(binder: &Binder, service: u32) -> Result<u32, String> {
+    let chip_id = hidl_chip_id(binder, service);
+    let mut p = hidl_parcel(HIDL_IWIFI);
+    p.put_u32(chip_id);
+    hidl_call(binder, service, HIDL_WIFI_GET_CHIP, &p, |r| {
+        hidl_status(r)?;
+        hidl_take_handle(binder, r)
+    })
+}
+
+fn release_service(transport: &Transport, service: u32) {
+    match transport {
+        Transport::Aidl(conn) => conn.release(service),
+        Transport::Hidl { binder, .. } => binder.release(service),
+    }
+}
+
+fn hal_is_started(transport: &Transport, service: u32) -> Result<bool, String> {
+    match transport {
+        Transport::Aidl(conn) => is_started(conn, service),
+        Transport::Hidl { binder, .. } => {
+            hidl_call(binder, service, HIDL_WIFI_IS_STARTED, &hidl_parcel(HIDL_IWIFI), |r| {
+                let b = r.bool();
+                if r.is_bad() {
+                    Err("malformed isStarted reply".to_owned())
+                } else {
+                    Ok(b)
+                }
+            })
+            .map_err(|e| format!("IWifi.isStarted: {e}"))
+        }
+    }
+}
+
+fn hal_start(transport: &Transport, service: u32) -> Result<(), String> {
+    match transport {
+        Transport::Aidl(conn) => conn
+            .call_void(service, WIFI_START, &parcel_empty(WIFI_IWIFI))
+            .map_err(|e| format!("IWifi.start: {}", why(e))),
+        Transport::Hidl { binder, .. } => {
+            hidl_call(binder, service, HIDL_WIFI_START, &hidl_parcel(HIDL_IWIFI), hidl_status)
+                .map_err(|e| format!("IWifi.start: {e}"))
+        }
+    }
+}
+
+fn hal_stop(transport: &Transport, service: u32) -> Result<(), String> {
+    match transport {
+        Transport::Aidl(conn) => {
+            conn.call_void(service, WIFI_STOP, &parcel_empty(WIFI_IWIFI)).map_err(|e| format!("IWifi.stop: {}", why(e)))
+        }
+        Transport::Hidl { binder, .. } => {
+            hidl_call(binder, service, HIDL_WIFI_STOP, &hidl_parcel(HIDL_IWIFI), hidl_status)
+                .map_err(|e| format!("IWifi.stop: {e}"))
+        }
+    }
+}
+
+fn hal_interfaces(transport: &Transport, service: u32) -> Vec<String> {
+    match transport {
+        Transport::Aidl(conn) => interfaces(conn, service),
+        Transport::Hidl { binder, .. } => {
+            let chip = match hidl_get_chip(binder, service) {
+                Ok(c) => c,
+                Err(e) => {
+                    br_error!("wifi: the Wi-Fi HAL: IWifi.getChip: {e}");
+                    return Vec::new();
+                }
+            };
+            let names = hidl_call(binder, chip, HIDL_CHIP_GET_STA_IFACE_NAMES, &hidl_parcel(HIDL_ICHIP), |r| {
+                hidl_status(r)?;
+                r.string_vec(16).ok_or_else(|| "malformed getStaIfaceNames".to_owned())
+            });
+            binder.release(chip);
+            match names {
+                Ok(n) => n,
+                Err(e) => {
+                    br_error!("wifi: the Wi-Fi HAL: IWifiChip.getStaIfaceNames: {e}");
+                    Vec::new()
+                }
+            }
+        }
+    }
+}
+
+fn hal_create_sta(transport: &Transport, service: u32) -> bool {
+    match transport {
+        Transport::Aidl(conn) => create_sta(conn, service),
+        Transport::Hidl { binder, .. } => {
+            let chip = match hidl_get_chip(binder, service) {
+                Ok(c) => c,
+                Err(e) => {
+                    br_error!("wifi: the Wi-Fi HAL: IWifi.getChip: {e}");
+                    return false;
+                }
+            };
+            let made = hidl_call(binder, chip, HIDL_CHIP_CREATE_STA_IFACE, &hidl_parcel(HIDL_ICHIP), |r| {
+                hidl_status(r)?;
+                hidl_take_handle(binder, r)
+            });
+            binder.release(chip);
+            match made {
+                Ok(iface) => {
+                    binder.release(iface);
+                    br_info!("wifi: the chip had no station interface: created one");
+                    true
+                }
+                Err(e) => {
+                    br_error!("wifi: the Wi-Fi HAL: IWifiChip.createStaIface: {e}");
+                    false
+                }
+            }
+        }
+    }
 }
 
 fn version(conn: &Connection, service: u32) -> Result<i32, String> {
@@ -194,7 +445,7 @@ fn interfaces(conn: &Connection, service: u32) -> Vec<String> {
 /// Looks, changes nothing: the HAL's version, whether the chip runs, its station interfaces. None with the reason
 /// logged.
 pub fn status(wait_ms: u32) -> Option<Status> {
-    let (conn, service) = match attach(wait_ms) {
+    let (transport, service) = match attach(wait_ms) {
         Ok(v) => v,
         Err(e) => {
             br_error!("wifi: {e}");
@@ -202,11 +453,14 @@ pub fn status(wait_ms: u32) -> Option<Status> {
         }
     };
     let looked: Result<Status, String> = (|| {
-        let version = version(&conn, service)?;
-        let started = is_started(&conn, service)?;
-        Ok(Status { version, started, interfaces: interfaces(&conn, service) })
+        let (ver, hidl_minor) = match &transport {
+            Transport::Aidl(conn) => (version(conn, service)?, None),
+            Transport::Hidl { minor, .. } => (1, Some(*minor)),
+        };
+        let started = hal_is_started(&transport, service)?;
+        Ok(Status { version: ver, hidl_minor, started, interfaces: hal_interfaces(&transport, service) })
     })();
-    conn.release(service);
+    release_service(&transport, service);
     match looked {
         Ok(status) => Some(status),
         Err(e) => {
@@ -224,18 +478,25 @@ pub fn ensure(name: &str, wait_ms: u32, present: impl Fn() -> bool) -> bool {
         // A second look in the same session: the chip is already this session's.
         return chip.started || present();
     }
-    let (conn, service) = match attach(wait_ms.min(START_MS)) {
+    let (transport, service) = match attach(wait_ms.min(START_MS)) {
         Ok(v) => v,
         Err(e) => {
             br_error!("wifi: no {name}: {e}");
             return false;
         }
     };
-    let started = match (version(&conn, service), is_started(&conn, service)) {
-        (Ok(_), Ok(started)) => started,
-        (Err(e), _) | (_, Err(e)) => {
+    if let Transport::Aidl(conn) = &transport {
+        if let Err(e) = version(conn, service) {
             br_error!("wifi: no {name}: {e}");
-            conn.release(service);
+            release_service(&transport, service);
+            return false;
+        }
+    }
+    let started = match hal_is_started(&transport, service) {
+        Ok(started) => started,
+        Err(e) => {
+            br_error!("wifi: no {name}: {e}");
+            release_service(&transport, service);
             return false;
         }
     };
@@ -244,11 +505,11 @@ pub fn ensure(name: &str, wait_ms: u32, present: impl Fn() -> bool) -> bool {
         br_info!(
             "wifi: no {name}: the Wi-Fi HAL is not started (One UI's Wi-Fi was off at the switch?): starting the chip"
         );
-        match conn.call_void(service, WIFI_START, &parcel_empty(WIFI_IWIFI)) {
+        match hal_start(&transport, service) {
             Ok(()) => ours = true,
             Err(e) => {
-                br_error!("wifi: no {name}: IWifi.start: {}", why(e));
-                conn.release(service);
+                br_error!("wifi: no {name}: {e}");
+                release_service(&transport, service);
                 return false;
             }
         }
@@ -259,9 +520,9 @@ pub fn ensure(name: &str, wait_ms: u32, present: impl Fn() -> bool) -> bool {
     let mut there = wait_present(&present, wait_ms);
     if !there {
         // Started, but no netdev: the chip may have no station interface at all (one is created, as wificond does).
-        let names = interfaces(&conn, service);
+        let names = hal_interfaces(&transport, service);
         if names.is_empty() {
-            if create_sta(&conn, service) {
+            if hal_create_sta(&transport, service) {
                 there = wait_present(&present, if ours { CREATE_MS } else { wait_ms });
             }
         } else {
@@ -274,9 +535,9 @@ pub fn ensure(name: &str, wait_ms: u32, present: impl Fn() -> bool) -> bool {
     if !there {
         br_error!("wifi: the chip: still no {name} after {:.1} s: iOS gets no Wi-Fi", at.elapsed().as_secs_f64());
         if ours {
-            let _ = conn.call_void(service, WIFI_STOP, &parcel_empty(WIFI_IWIFI));
+            let _ = hal_stop(&transport, service);
         }
-        conn.release(service);
+        release_service(&transport, service);
         return false;
     }
     br_info!(
@@ -284,7 +545,7 @@ pub fn ensure(name: &str, wait_ms: u32, present: impl Fn() -> bool) -> bool {
         if ours { "started " } else { "adopted " },
         at.elapsed().as_secs_f64()
     );
-    *slot = Some(Chip { conn, service, started: ours });
+    *slot = Some(Chip { transport, service, started: ours });
     true
 }
 
@@ -337,24 +598,26 @@ pub fn give_back() {
         }
     };
     if chip.started {
-        match chip.conn.call_void(chip.service, WIFI_STOP, &parcel_empty(WIFI_IWIFI)) {
+        match hal_stop(&chip.transport, chip.service) {
             Ok(()) => br_info!("wifi: the chip was started for the session (One UI's Wi-Fi was off): stopped again"),
-            Err(e) => br_error!("wifi: IWifi.stop: {} (the chip stays started; One UI's switch turns it off)", why(e)),
+            Err(e) => br_error!("wifi: {e} (the chip stays started; One UI's switch turns it off)"),
         }
     }
-    chip.conn.release(chip.service);
+    release_service(&chip.transport, chip.service);
 }
 
 /// `wifictl chip stop`: the chip stopped through its HAL, whoever started it (for a session that was killed: the
 /// normal return does this itself). The state after it is One UI's Wi-Fi off, its driver unloaded.
 pub fn stop(wait_ms: u32) -> Result<(), String> {
-    let (conn, service) = attach(wait_ms)?;
-    version(&conn, service)?;
-    let started = is_started(&conn, service)?;
-    if started {
-        conn.call_void(service, WIFI_STOP, &parcel_empty(WIFI_IWIFI)).map_err(|e| format!("IWifi.stop: {}", why(e)))?;
+    let (transport, service) = attach(wait_ms)?;
+    if let Transport::Aidl(conn) = &transport {
+        version(conn, service)?;
     }
-    conn.release(service);
+    let started = hal_is_started(&transport, service)?;
+    if started {
+        hal_stop(&transport, service)?;
+    }
+    release_service(&transport, service);
     Ok(())
 }
 
@@ -418,5 +681,22 @@ mod tests {
         p.put_i32(17);
         let mut r = Reader::new(p.bytes(), &[]);
         assert_eq!(sta_names(&mut r), Err(-libc::EPROTO));
+    }
+
+    #[test]
+    fn hidl_chip_parcels_and_status() {
+        let mut p = hidl_parcel(HIDL_IWIFI);
+        p.put_u32(0);
+        let mut r = p.reader();
+        assert_eq!(r.token(), Some(HIDL_IWIFI));
+        assert_eq!(r.u32(), 0);
+        assert!(!r.is_bad());
+
+        let st = Status { version: 1, hidl_minor: Some(5), started: true, interfaces: vec!["wlan0".to_owned()] };
+        assert_eq!(st.text(), "IWifi HIDL 1.5: started, station interface(s): wlan0");
+        assert_eq!(
+            Status { version: 1, hidl_minor: None, started: false, interfaces: vec![] }.text(),
+            "IWifi v1: stopped, station interface(s): none"
+        );
     }
 }

@@ -203,6 +203,9 @@ pub fn run_hook(h: &Hook) -> Result<HookDone> {
         None => argv.extend(["--root".into(), path_text(&h.os_root)]),
     }
     argv.extend(["--data".into(), path_text(&h.data), "--out".into(), path_text(&out)]);
+    if let Some(d) = h.device.as_deref().filter(|d| crate::config::has_device_profile(d)) {
+        argv.extend(["--device".into(), d.to_string()]);
+    }
     if let Some(b) = &h.build {
         argv.extend(["--build".into(), b.clone()]);
     }

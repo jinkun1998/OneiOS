@@ -11,9 +11,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 const DEVICE: &str = include_str!("../../../../../userland/config/device-iphone18,2.toml");
+const DEVICE_IPHONE19_4: &str = include_str!("../../../../../userland/config/device-iphone19,4.toml");
 const DAEMONS: &str = include_str!("../../../../../userland/config/daemons.toml");
 const PREFS: &str = include_str!("../../../../../userland/config/prefs.toml");
 pub const DEVICE_NAME: &str = "device-iphone18,2.toml";
+pub const DEVICE_IPHONE19_4_NAME: &str = "device-iphone19,4.toml";
 pub const SCALES: [i64; 2] = [2, 3];
 
 fn text(name: &str, dir: Option<&Path>, built_in: &str) -> Result<String> {
@@ -55,10 +57,36 @@ pub fn to_plist(v: &toml::Value) -> Result<P> {
     })
 }
 
-/// The device profile. `scale` (2 or 3) replaces the profile's UI scale in every place that states it.
+/// True if `selector` names a built-in device profile (`iPhone18,2` or `iPhone19,4`).
+pub fn has_device_profile(selector: &str) -> bool {
+    matches!(selector, "iPhone18,2" | "device-iphone18,2.toml" | "iPhone19,4" | "device-iphone19,4.toml" | "24B91034")
+}
+
+/// Map a build ID to its non-default device profile selector, when the build uniquely targets one.
+pub fn device_for_build(build: &str) -> Option<&'static str> {
+    match build {
+        "24B91034" => Some("iPhone19,4"),
+        _ => None,
+    }
+}
+
+fn device_profile(selector: Option<&str>) -> Result<(&'static str, &'static str)> {
+    match selector {
+        None | Some("iPhone18,2") | Some("device-iphone18,2.toml") => Ok((DEVICE_NAME, DEVICE)),
+        Some("iPhone19,4") | Some("device-iphone19,4.toml") | Some("24B91034") => Ok((DEVICE_IPHONE19_4_NAME, DEVICE_IPHONE19_4)),
+        Some(other) => bail!(Refused(format!("unknown device profile {other:?}; expected iPhone18,2 or iPhone19,4"))),
+    }
+}
+
+/// The default device profile (`iPhone18,2`). `scale` (2 or 3) replaces the profile's UI scale in every place that states it.
 pub fn device(dir: Option<&Path>, scale: Option<i64>) -> Result<Value> {
-    let name = DEVICE_NAME;
-    let mut d = to_value(&toml::Value::Table(table(name, dir, DEVICE)?))?;
+    device_for(dir, None, scale)
+}
+
+/// Resolve a device profile by model, file name, or build selector (`None` defaults to `iPhone18,2`).
+pub fn device_for(dir: Option<&Path>, selector: Option<&str>, scale: Option<i64>) -> Result<Value> {
+    let (name, built_in) = device_profile(selector)?;
+    let mut d = to_value(&toml::Value::Table(table(name, dir, built_in)?))?;
     for t in ["device", "display", "adt", "mobilegestalt"] {
         if d.get(t).is_none() {
             bail!(Refused(format!("{name}: no [{t}]")));

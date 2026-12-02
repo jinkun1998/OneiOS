@@ -376,6 +376,7 @@ type Counts = BTreeMap<String, BTreeMap<u64, i128>>;
 struct Emit<'a> {
     data: Vec<u8>,
     cache: &'a Image<'a>,
+    original: &'a Image<'a>,
     native: &'a Image<'a>,
     pairs: HashMap<u64, u64>,
     closure: Option<&'a HashSet<String>>,
@@ -745,7 +746,14 @@ impl Emit<'_> {
                 bail!("{name}: unexpected FIPS HMAC layout");
             }
             let (code_at, seal_at, size) = (self.cache.offset_of(code[0].va, code[0].size)?, self.cache.offset_of(seals[0].va, 32)?, code[0].size as usize);
-            if hmac_zero(&self.cache.data[code_at..code_at + size]) != self.cache.data[seal_at..seal_at + 32] {
+            let orig_sections = self.original.entry(name)?.sections;
+            let orig_seals: Vec<_> = orig_sections.iter().filter(|s| s.name == "__fips_hmacs").collect();
+            let orig_code: Vec<_> = orig_sections.iter().filter(|s| s.segment == "__TEXT_EXEC" && s.name == "__text").collect();
+            if orig_seals.len() != 1 || orig_seals[0].size != 32 || orig_code.len() != 1 || orig_code[0].size != code[0].size {
+                bail!("{name}: unexpected original FIPS HMAC layout");
+            }
+            let (orig_code_at, orig_seal_at) = (self.original.offset_of(orig_code[0].va, orig_code[0].size)?, self.original.offset_of(orig_seals[0].va, 32)?);
+            if hmac_zero(&self.original.data[orig_code_at..orig_code_at + size]) != self.original.data[orig_seal_at..orig_seal_at + 32] {
                 bail!("{name}: original FIPS HMAC does not cover its __text");
             }
             let digest = hmac_zero(&self.data[code_at..code_at + size]);
@@ -1205,6 +1213,7 @@ pub fn run(args: Args) -> Result<()> {
     let mut emit = Emit {
         data: rebased.clone(),
         cache: &cache,
+        original: &original,
         native: &native,
         pairs,
         closure: closure.as_ref(),

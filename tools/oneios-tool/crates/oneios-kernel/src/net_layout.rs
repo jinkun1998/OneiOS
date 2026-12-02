@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::gen::{self, fail};
-use crate::layout::{self, Args, Cache, BTI_C, PACIBSP};
+use crate::layout::{self, is_pacibsp, Args, Cache, BTI_C};
 use anyhow::Result;
 use oneios_common::json::Value;
 
@@ -35,7 +35,7 @@ pub fn main(args: Args) -> Result<()> {
         let constructor = stores[0];
         let getter = gen::key_hex(cls, "get_meta_class")?;
         let Some(parent_constructor) = cache.branch(constructor + 16, true)?.filter(|_| cache.word(constructor).is_ok_and(|w| w == BTI_C)
-                                                                                   && cache.word(constructor + 4).is_ok_and(|w| w == PACIBSP)) else {
+                                                                                   && cache.word(constructor + 4).is_ok_and(is_pacibsp)) else {
             fail!("net layout: {name}: the function at {constructor:#x} is not `bti c; pacibsp; stp; mov; bl <parent constructor>`");
         };
         // the first `bti c; b <the family's code>` after the last constructor that is before getMetaClass

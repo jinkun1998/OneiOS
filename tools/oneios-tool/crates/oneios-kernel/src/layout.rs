@@ -40,7 +40,13 @@ use std::path::{Path, PathBuf};
 
 pub const BTI_C: u32 = 0xd503245f;
 pub const PACIBSP: u32 = 0xd503237f;
+pub const PACIBSPPC: u32 = 0xdac1a7fe;
 pub const BRK_1: u32 = 0xd4200020;
+
+/// True for either `pacibsp` (ARMv8.3) or `pacibsppc` (FEAT_PAuth_LR, A20/iPhone19,4+).
+pub fn is_pacibsp(word: u32) -> bool {
+    word == PACIBSP || word == PACIBSPPC
+}
 
 #[derive(clap::Args)]
 pub struct Args {

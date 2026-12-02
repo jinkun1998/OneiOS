@@ -155,6 +155,10 @@ series replaces those headers with public ones.
 kernel) shares the Xcode setup but **has not run** on the Mac. Nobody has compared a Mac kernel with a Linux one.
 The GNU-only commands of the kernel scripts (`sed -i`, `stat -c`, `nproc`, `sha256sum`) go through `lib/host.sh`;
 `kernel/tests/host.sh` checks those helpers on both (Mac, and Linux in an arm64 `python:3.13-slim` container).
+`kernel/build-hosted.sh` strips macOS `wc -l` whitespace when checking symbol counts (`tr -d ' '`), and builds
+`ONEIOS_OS_PROFILE=ios-27.2.1-24B91034` (`v68ap`, `HOSTED_OUT=ios272-duo ONEIOS_CRYPTO=original`: `xnu.macho`
+`25595000` bytes, `sha256 26bdc65801bd3627c81690b80abbd690df3e6ff71d7d6bf2d539f81cf2fc22ed`, `0` of `1152` source
+corecrypto symbols, `releasable`; **built, not yet phone-booted**).
 
 ## What the booter gets (kernel -> booter)
 

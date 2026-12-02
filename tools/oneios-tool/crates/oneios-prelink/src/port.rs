@@ -93,6 +93,9 @@ pub struct Args {
     /// With --fields: take the most voted offset when TO's code uses several
     #[arg(long = "fields-loose")]
     fields_loose: bool,
+    /// FROM_CLASSES.json=TO_CLASSES.json: seed vtable and metaclass data pairs for matching classes (repeatable)
+    #[arg(long = "seed-classes")]
+    seed_classes: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -178,14 +181,15 @@ impl<'a> Side<'a> {
             .filter_map(|&(entry, start, end)| {
                 let code = image.read(start, end - start)?;
                 let scanned = scan(code, start);
+                let shape: Vec<u32> = scanned.shape.into_iter().map(|w| crate::hosted::lower_pauth_lr(w).unwrap_or(w)).collect();
                 let mut hasher = Sha256::new();
                 hasher.update((entry as u64).to_le_bytes());
-                for word in &scanned.shape {
+                for word in &shape {
                     hasher.update(word.to_le_bytes());
                 }
                 let calls = scanned.calls.iter().filter(|c| c.1 < start || c.1 >= end).map(|c| c.1).collect();
                 let refs = scanned.refs.iter().map(|r| r.target).collect();
-                Some(Function { start, end, entry, key: hasher.finalize().into(), shape: scanned.shape, calls, refs })
+                Some(Function { start, end, entry, key: hasher.finalize().into(), shape, calls, refs })
             })
             .collect();
         let by_start = functions.iter().enumerate().map(|(i, f)| (f.start, i)).collect();
@@ -768,6 +772,39 @@ fn port_record(porter: &Porter, input: &str, output: &str, fields: &[String], lo
     Ok(summary)
 }
 
+fn seed_classes(map: &mut Map, from_sha: &str, to_sha: &str, from_val: &Value, to_val: &Value) -> Result<u64> {
+    let want_from = from_val.get("kernelcache_sha256").and_then(Value::as_str).ok_or_else(|| anyhow!("--seed-classes: FROM classes JSON missing kernelcache_sha256"))?;
+    let want_to = to_val.get("kernelcache_sha256").and_then(Value::as_str).ok_or_else(|| anyhow!("--seed-classes: TO classes JSON missing kernelcache_sha256"))?;
+    if want_from != from_sha {
+        bail!("--seed-classes: FROM classes kernelcache_sha256 ({want_from}) does not match --from ({from_sha})");
+    }
+    if want_to != to_sha {
+        bail!("--seed-classes: TO classes kernelcache_sha256 ({want_to}) does not match --to ({to_sha})");
+    }
+    let Some(Value::Dict(from_classes)) = from_val.get("classes") else { return Ok(0) };
+    let Some(to_classes) = to_val.get("classes") else { return Ok(0) };
+    let mut seeded = 0u64;
+    for (name, fc) in from_classes {
+        let Some(tc) = to_classes.get(name) else { continue };
+        let (Some(fb), Some(tb)) = (fc.get("bundle").and_then(Value::as_str), tc.get("bundle").and_then(Value::as_str)) else { continue };
+        let (Some(fs), Some(ts)) = (fc.get("slots").and_then(Value::as_int), tc.get("slots").and_then(Value::as_int)) else { continue };
+        if fb != tb || fs != ts {
+            continue;
+        }
+        for key in ["vtable", "meta_class"] {
+            if let (Some(fa), Some(ta)) = (fc.get(key).and_then(Value::as_str), tc.get(key).and_then(Value::as_str)) {
+                let (a, b) = (unhex(fa)?, unhex(ta)?);
+                let entry = map.data_votes.entry(a).or_default();
+                if entry.is_empty() || (entry.len() == 1 && entry.contains_key(&b)) {
+                    *entry.entry(b).or_insert(0) += 1;
+                    seeded += 1;
+                }
+            }
+        }
+    }
+    Ok(seeded)
+}
+
 pub fn run(args: Args) -> Result<()> {
     let (raw_a, raw_b) = (oneios_common::Map::open(&args.from)?, oneios_common::Map::open(&args.to)?);
     let (ia, ib) = (Image::new(&raw_a, 0)?, Image::new(&raw_b, 0)?);
@@ -800,6 +837,11 @@ pub fn run(args: Args) -> Result<()> {
         if added == 0 {
             break;
         }
+    }
+    for spec in &args.seed_classes {
+        let (fc_path, tc_path) = spec.split_once('=').ok_or_else(|| anyhow!("--seed-classes FROM.json=TO.json, not {spec}"))?;
+        let (fc_val, tc_val) = (json::load(fc_path)?, json::load(tc_path)?);
+        seed_classes(&mut map, &from.sha256, &to.sha256, &fc_val, &tc_val)?;
     }
     let porter = Porter { from, to, map };
     let mut how_counts: BTreeMap<&str, u64> = BTreeMap::new();
@@ -882,4 +924,27 @@ fn cstr<'a>(image: &Image<'a>, va: u64) -> Option<&'a [u8]> {
     let end = bytes.iter().position(|&b| b == 0)?;
     let name = &bytes[..end];
     (name.len() >= 4 && name.iter().all(|b| b.is_ascii_graphic() || *b == b' ')).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_classes_votes_matching_vtable_and_metaclass_and_checks_sha() {
+        let from_val = json::parse(
+            r#"{"kernelcache_sha256":"aaa","classes":{"IOMobileFramebufferLegacy":{"bundle":"com.apple.iokit.IOMobileGraphicsFamily","slots":379,"vtable":"0xfffffe000834a780","meta_class":"0xfffffe000b9d9ac8"},"Changed":{"bundle":"com.apple.x","slots":10,"vtable":"0xfffffe0008000010"}}}"#,
+        ).unwrap();
+        let to_val = json::parse(
+            r#"{"kernelcache_sha256":"bbb","classes":{"IOMobileFramebufferLegacy":{"bundle":"com.apple.iokit.IOMobileGraphicsFamily","slots":379,"vtable":"0xfffffe00083b06d8","meta_class":"0xfffffe000b9feb10"},"Changed":{"bundle":"com.apple.x","slots":11,"vtable":"0xfffffe0008000020"}}}"#,
+        ).unwrap();
+        let mut map = Map { function: HashMap::new(), taken: HashMap::new(), data_votes: HashMap::new(), conflicts: 0 };
+        let seeded = seed_classes(&mut map, "aaa", "bbb", &from_val, &to_val).unwrap();
+        assert_eq!(seeded, 2);
+        assert_eq!(map.data(0xfffffe000834a780), Some(0xfffffe00083b06d8));
+        assert_eq!(map.data(0xfffffe000b9d9ac8), Some(0xfffffe000b9feb10));
+        assert_eq!(map.data(0xfffffe0008000010), None);
+        assert!(seed_classes(&mut map, "wrong", "bbb", &from_val, &to_val).is_err());
+        assert!(seed_classes(&mut map, "aaa", "wrong", &from_val, &to_val).is_err());
+    }
 }

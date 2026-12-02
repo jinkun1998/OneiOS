@@ -1740,7 +1740,7 @@ mod tests {
             eprintln!("skipped: no {} (scripts/setup/get-references.sh NativeMetal)", upstream.display());
             return;
         };
-        for target in ["iPhone18,2 24A446", "iPhone18,2 24B156"] {
+        for target in ["iPhone18,2 24A446", "iPhone18,2 24B156", "iPhone19,4 24B91034"] {
             let hooks = hooks_file(target);
             let (mut t, _) = hook_options(&text, &hooks).unwrap();
             let mut items = vec![hooks["anchor"].clone()];
@@ -1751,11 +1751,12 @@ mod tests {
                 t = new;
             }
             assert!(t.contains(&format!("{} + slide", hooks["branch"]["address"].as_str().unwrap())), "{target}");
-            if target.ends_with("24B156") {
+            if target.ends_with("24B156") || target.ends_with("24B91034") {
                 for gone in ["0x1846dce88", "0x184461928", "0x184461838", "0x1e7021014", "0x1e7021104", "0x1e702116c", "0x1e701bdd9", "0x1e7020780", "0x1e9021680"] {
                     assert!(!t.contains(gone), "{target}: {gone} is still there");
                 }
-                assert!(t.contains("0x1edf3e5cc + 159 + slide") && t.contains("0x1edf3e5cc + 129 + gSlide"));
+                let opts = hooks["replace"].as_array().unwrap().iter().find(|i| i["upstream"].as_str() == Some("0x1e702116c")).unwrap()["value"].as_str().unwrap();
+                assert!(t.contains(&format!("{opts} + 159 + slide")) && t.contains(&format!("{opts} + 129 + gSlide")), "{target}");
             }
         }
     }

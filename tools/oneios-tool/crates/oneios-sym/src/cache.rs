@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 /// The name of the main cache file in the cache's folder.
 pub const MAIN_NAME: &str = "dyld_shared_cache_arm64e";
-/// The main file's names: arm64e (iOS 27 of the iPhone18,2) first, then arm64 (iOS 16.5 of the iPhone X: the Galaxy A56's
-/// image, docs/a56-gpu.md).
-pub const MAIN_NAMES: [&str; 2] = [MAIN_NAME, "dyld_shared_cache_arm64"];
+/// The main file's names: arm64e (iPhone18,2), arm64e_x1 (iPhone19,4), then arm64 (iOS 16.5 of the iPhone X: the
+/// Galaxy A56's image, docs/a56-gpu.md).
+pub const MAIN_NAMES: [&str; 3] = [MAIN_NAME, "dyld_shared_cache_arm64e_x1", "dyld_shared_cache_arm64"];
 
 /// The main file's name in `dir`: the first of MAIN_NAMES that is there (MAIN_NAME when none is).
 pub fn main_name(dir: &Path) -> &'static str {
@@ -78,7 +78,7 @@ pub struct TextRange {
 
 pub struct Cache {
     pub dir: PathBuf,
-    /// MAIN_NAMES[0] or [1]: which the folder has.
+    /// One of [`MAIN_NAMES`]: which the folder has.
     pub main_name: &'static str,
     /// File 0 is the main file; the subcaches follow in the header's order.
     pub files: Vec<Map>,

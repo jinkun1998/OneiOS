@@ -1,0 +1,37 @@
+{
+  "target": "iPhone19,4 24B91034",
+  "cache_uuid": "FC6D6D51-3913-3C87-9F9D-AFF2AFE3E936",
+  "source": "external/NativeMetal b0d6a07 NativeAdrenoMetalPlugin.mm, whose constants are the iPad17,3 24A446 cache's",
+  "how": "iOS 27.2.1 (24B91034) iPhone19,4 SystemOS cryptex (profiles/ios-27.2.1-iPhone19,4.toml), dyld_shared_cache_arm64e_x1 copied out with `oneios-tool image apfs-copy`: `oneios-tool sym find` (code), `sym find --no-index` (data symbols), `sym cstr`/`ptrs`, `sym dis` of QuartzCore functions, and `sym refs` for scaler_service",
+  "anchor": {"symbol": "_CARenderServerStart", "upstream": "0x1846dce88", "value": "0x184552d20"},
+  "branch": {"address": "0x1842d8054", "word": "0x37000608", "what": "tbnz w8, #0 in CA::WindowServer::IOMFBDisplay::framebuffer_pixel_format (0x1842d7f64), after ldrb of is_virtualized"},
+  "replace": [
+    {"upstream": "0x1e7021014", "value": "0x1ee113034", "what": "debug_values[21], CA_DISPLAY_EDR_HEADROOM (float); debug_values is 0x1ee112fe0; read by Display::edr_headroom at 0x184296d2c"},
+    {"upstream": "0x1e7021104", "value": "0x1ee113124", "what": "debug_values[81], CA_FP16_MIN_HEADROOM (float); read by framebuffer_pixel_format at 0x1842d7fb4"},
+    {"upstream": "0x1e702116c", "value": "0x1ee11318c", "what": "_ca_debug_options; +129 CA_FORCE_FP16_FRAMEBUFFER (read at 0x1842d7ff0), +159 CA_ALLOW_EDR_MIRRORING (read at 0x1842d7ffc): the options' numbers below"},
+    {"upstream": "0x1e701bdd9", "value": "0x1ee10dc81", "what": "CADeviceIsVirtualized::is_virtualized (byte); stored by the block at 0x1843b773c, read at 0x1842d8050"},
+    {"upstream": "0x1e7020780", "value": "0x1ee10f4c8", "what": "CADeviceIsVirtualized::once (dispatch_once token); read at 0x1842d8040"},
+    {"upstream": "0x1e9021680", "value": "0x1e2264ed0", "what": "the constant CFString the block at 0x1843b773c passes to MobileGestalt, IsVirtualDevice (a diagnostic note reads its text)"},
+    {"upstream": "0x184461838", "value": "0x1842d7f64", "what": "framebuffer_pixel_format (named in comments)"},
+    {"upstream": "0x184461928", "value": "0x1842d8054", "what": "framebuffer_pixel_format's branch (only patched with the boot argument sheng-fb-bgra=1); the same word, 0xc0 bytes before its target as in 24A446 and 24B156"}
+  ],
+  "options": {"base": "0x1e702116c", "what": "QuartzCore's bool debug options: init_debug stores option N at _ca_debug_options + N; options 129 and 159 match 24B156 (+1 and +3 vs 24A446)", "bool": [
+    {"name": "CA_FORCE_FP16_FRAMEBUFFER", "upstream": 128, "value": 129, "what": "read by framebuffer_pixel_format at 0x1842d7ff0 (0x1ee11320d)"},
+    {"name": "CA_ALLOW_EDR_MIRRORING", "upstream": 156, "value": 159, "what": "read by framebuffer_pixel_format at 0x1842d7ffc (0x1ee11322b)"}
+  ]},
+  "scaler": {
+    "what": "CA::ScalerUtil::get_io_service() dispatch_once token, io_service_t, and the three QuartzCore adrp+ldr/str pairs checked by ScreenRecord.inc before opening the scaler gate (oneios-screenrec=1); resolved from out/ios272-cache-24B91034",
+    "token": "0x1ee10ea60",
+    "value": "0x1ee10ea68",
+    "checks": [
+      {"address": "0x1843be0e0", "word": "0x9034ea94"},
+      {"address": "0x1843be0e4", "word": "0xb90a6a80"},
+      {"address": "0x18443dc60", "word": "0xb034e688"},
+      {"address": "0x18443dc64", "word": "0xb94a6908"},
+      {"address": "0x18462a734", "word": "0x9034d728"},
+      {"address": "0x18462a738", "word": "0xb94a6908"}
+    ]
+  },
+  "same": [],
+  "no_address": "RenderBox, WebGPU and ANGLE are told a GPU family by the caller's image path (dladdr), no address. The CADeviceIsVirtualized block is at 0x1843b773c here (named in comments only). RenderBox, WebGPU and libANGLE-shared.dylib are in this cache as in 24A446 and 24B156."
+}

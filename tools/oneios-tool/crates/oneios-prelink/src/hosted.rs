@@ -202,6 +202,28 @@ fn rewrite(kext: &str, segment: &str, address: u64, old: u32, new: u32, instruct
     v
 }
 
+/// Map a FEAT_PAuth_LR instruction (used by Apple A20/v6x-pandia kexts) 1:1 to its ARMv8.3 PAC equivalent so kexts
+/// run natively on ARMv8.3/ARMv9.0 hosts (like SM8475 / Galaxy Z Fold4) without trapping.
+pub(crate) fn lower_pauth_lr(word: u32) -> Option<u32> {
+    match word {
+        0xdac1_a7fe | 0xdac1_87fe => Some(0xd503_237f), // pacibsppc / pacnbibsppc -> pacibsp
+        0xdac1_a3fe | 0xdac1_83fe => Some(0xd503_233f), // paciasppc / pacnbiasppc -> paciasp
+        0xdac1_8ffe => Some(0xd503_215f),               // pacib171615 -> pacib1716
+        0xdac1_8bfe => Some(0xd503_211f),               // pacia171615 -> pacia1716
+        0xdac1_bffe => Some(0xd503_21df),               // autib171615 -> autib1716
+        0xdac1_bbfe => Some(0xd503_219f),               // autia171615 -> autia1716
+        _ if (word & 0xffe0_001f) == 0x5520_001f => Some(0xd65f_0fff), // retabsppc #imm -> retab
+        _ if (word & 0xffe0_001f) == 0x5500_001f => Some(0xd65f_0bff), // retaasppc #imm -> retaa
+        _ if (word & 0xffff_ffe0) == 0xd65f_0fe0 && (word & 31) != 31 => Some(0xd65f_0fff), // retabsppcr Xm -> retab
+        _ if (word & 0xffff_ffe0) == 0xd65f_0be0 && (word & 31) != 31 => Some(0xd65f_0bff), // retaasppcr Xm -> retaa
+        _ if (word & 0xffe0_001f) == 0xf3a0_001f => Some(0xd503_23ff), // autibsppc #imm -> autibsp
+        _ if (word & 0xffe0_001f) == 0xf380_001f => Some(0xd503_23bf), // autiasppc #imm -> autiasp
+        _ if (word & 0xffff_fc1f) == 0xdac1_941e => Some(0xd503_23ff), // autibsppcr Xm -> autibsp
+        _ if (word & 0xffff_fc1f) == 0xdac1_901e => Some(0xd503_23bf), // autiasppcr Xm -> autiasp
+        _ => None,
+    }
+}
+
 /// What the scan of a kext's code found.
 #[derive(Default)]
 struct Found {
@@ -211,6 +233,7 @@ struct Found {
     rewrites: Vec<Value>,
     mpidr: Vec<Value>,
     pointers: Vec<Value>,
+    pauth_lr: u64,
     counts: Counter,
 }
 
@@ -223,6 +246,12 @@ fn scan_segment(read: &[u8], name: &str, in_scope: bool, (segment, va, fileoff, 
     while offset + 3 < fileoff + filesize {
         let word = u32_at(read, offset);
         let address = va + (offset - fileoff) as u64;
+        if let Some(new) = lower_pauth_lr(word) {
+            found.patches.push((offset, new));
+            found.pauth_lr += 1;
+            offset += 4;
+            continue;
+        }
         if in_scope {
             if word & 0xfffff0df == 0xd50340df {
                 // msr DAIFSet / DAIFClr, #imm
@@ -274,7 +303,7 @@ pub fn run(args: Args) -> Result<()> {
             Some(list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
         }
     };
-    let (mut rewrites, mut mpidr, mut pointers) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut rewrites, mut mpidr, mut pointers, mut pauth_lr) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
     // privileged[kext] in the order the kexts were first seen, each a Counter
     let mut privileged: Vec<(String, Counter)> = Vec::new();
     let mut x18: Vec<(String, Value)> = Vec::new();
@@ -293,6 +322,7 @@ pub fn run(args: Args) -> Result<()> {
         rewrites.extend(found.rewrites);
         mpidr.extend(found.mpidr);
         pointers.extend(found.pointers);
+        pauth_lr += found.pauth_lr;
         if found.counts.keys.is_empty() {
             return;
         }
@@ -384,6 +414,9 @@ pub fn run(args: Args) -> Result<()> {
     report.set("tpidr_el1_rewrites", Value::List(rewrites));
     report.set("mpidr_el1_rewrites", Value::List(mpidr));
     report.set("kernel_pointer_rewrites", Value::List(pointers));
+    if pauth_lr > 0 {
+        report.set("pauth_lr_rewrites", Value::from(pauth_lr));
+    }
     report.set("privileged_instructions_scope", if closure.is_some() { "closure" } else { "every kext entry" });
     let total: u64 = total_items.iter().map(|(_, n)| n).sum();
     report.set("privileged_instructions_total", counts_value(total_items));
@@ -394,7 +427,7 @@ pub fn run(args: Args) -> Result<()> {
                 .iter()
                 .map(|(name, counts)| {
                     let mut items: Vec<(&str, u64)> = counts.items().collect();
-                    items.sort_by(|a, b| a.0.cmp(b.0));
+                    items.sort_by(|a, b| a.0.cmp(&b.0));
                     (name.clone(), counts_value(items))
                 })
                 .collect(),
@@ -404,11 +437,45 @@ pub fn run(args: Args) -> Result<()> {
     let x18_kexts = x18.len();
     report.set("x18_instructions_by_kext", Value::Dict(x18));
     std::fs::write(&args.report, json::dumps(&report, Some(1), false)).with_context(|| args.report.clone())?;
+    let pauth_note = if pauth_lr > 0 { format!(", {pauth_lr} PAuth_LR") } else { String::new() };
     println!(
-        "hosted: {n_rewrites} TPIDR_EL1, {n_mpidr} MPIDR_EL1 and {n_pointers} kernel pointer rewrite(s) in {scanned} bytes of kext code; \
+        "hosted: {n_rewrites} TPIDR_EL1, {n_mpidr} MPIDR_EL1 and {n_pointers} kernel pointer rewrite(s){pauth_note} in {scanned} bytes of kext code; \
          {total} other privileged system-register instruction(s) in {} kext(s){}",
         privileged.len(),
         if args.x18 { format!("; x18 named in {x18_kexts} kext(s)") } else { String::new() }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lower_pauth_lr;
+
+    #[test]
+    fn lowers_all_pauth_lr_forms_and_ignores_native() {
+        let cases = [
+            (0xdac1_a7fe, 0xd503_237f), // pacibsppc -> pacibsp
+            (0xdac1_87fe, 0xd503_237f), // pacnbibsppc -> pacibsp
+            (0xdac1_a3fe, 0xd503_233f), // paciasppc -> paciasp
+            (0xdac1_83fe, 0xd503_233f), // pacnbiasppc -> paciasp
+            (0xdac1_8ffe, 0xd503_215f), // pacib171615 -> pacib1716
+            (0xdac1_8bfe, 0xd503_211f), // pacia171615 -> pacia1716
+            (0xdac1_bffe, 0xd503_21df), // autib171615 -> autib1716
+            (0xdac1_bbfe, 0xd503_219f), // autia171615 -> autia1716
+            (0x5520_019f, 0xd65f_0fff), // retabsppc #-48 -> retab
+            (0x5500_019f, 0xd65f_0bff), // retaasppc #-48 -> retaa
+            (0xd65f_0ff0, 0xd65f_0fff), // retabsppcr x16 -> retab
+            (0xd65f_0bf0, 0xd65f_0bff), // retaasppcr x16 -> retaa
+            (0xf3a0_019f, 0xd503_23ff), // autibsppc #-48 -> autibsp
+            (0xf380_019f, 0xd503_23bf), // autiasppc #-48 -> autiasp
+            (0xdac1_941e, 0xd503_23ff), // autibsppcr x0 -> autibsp
+            (0xdac1_901e, 0xd503_23bf), // autiasppcr x0 -> autiasp
+        ];
+        for (src, dst) in cases {
+            assert_eq!(lower_pauth_lr(src), Some(dst), "{src:#x}");
+        }
+        for keep in [0xd503_237f, 0xd503_233f, 0xd65f_0fff, 0xd65f_0bff, 0x5400_0040, 0xd503_245f] {
+            assert_eq!(lower_pauth_lr(keep), None, "{keep:#x}");
+        }
+    }
 }

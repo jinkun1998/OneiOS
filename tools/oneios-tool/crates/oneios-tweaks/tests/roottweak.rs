@@ -447,6 +447,80 @@ fn policy_every_preference_names_its_source() {
     assert_eq!(groups.into_iter().collect::<Vec<_>>(), ["awake", "coreanimation", "dictation", "migration", "setup", "visuals", "watchdogs"]);
 }
 
+#[test]
+fn policy_device_for_selects_iphone19_4_and_keeps_iphone18_2_default() {
+    assert_eq!(str_of(config::device_for(None, None, None).unwrap().get("device").unwrap(), "product"), "iPhone18,2");
+    for sel in ["iPhone19,4", "device-iphone19,4.toml", "24B91034"] {
+        let d = config::device_for(None, Some(sel), None).unwrap();
+        assert_eq!(str_of(d.get("device").unwrap(), "product"), "iPhone19,4");
+        let disp = d.get("display").unwrap();
+        assert_eq!((int_of(disp, "width"), int_of(disp, "height"), int_of(disp, "scale")), (1812, 2176, 2));
+        assert_eq!(disp.get("points").cloned().unwrap(), Value::List(vec![Value::Int(906), Value::Int(1088)]));
+        let adt = d.get("adt").unwrap();
+        assert_eq!(int_of(adt.get("product").unwrap(), "artwork-device-subtype"), 2034);
+    }
+    assert!(config::device_for(None, Some("iPhone99,9"), None).is_err());
+}
+
+#[test]
+fn apply_auto_selects_iphone19_4_for_24b91034_build() {
+    let mut c = Case::new("auto-iphone19-4");
+    put(&c.root.join("System/Library/CoreServices/SystemVersion.plist"), &version_plist("24B91034", "27.2.1"));
+    assert_eq!(c.apply_in("sealed", &[]), 0, "{}", c.log);
+    let contract = json::load(c.out.join("boot-contract.json")).unwrap();
+    assert_eq!(str_of(contract.get("device").unwrap(), "product"), "iPhone19,4");
+    assert_eq!(int_of(contract.get("display").unwrap(), "width"), 1812);
+    assert_eq!(int_of(contract.get("display").unwrap(), "scale"), 2);
+    let conf = fs::read_to_string(c.out.join("xnuhost.conf")).unwrap();
+    assert!(conf.contains("scale=2\n"), "{conf}");
+}
+
+#[test]
+fn hook_uses_default_profile_for_unknown_oneios_device_and_selects_iphone19_4() {
+    let c = Case::new("hook-device");
+    let none = c.top.join("none").to_string_lossy().into_owned();
+    let overlay_a56 = c.top.join("overlay-a56");
+    fs::create_dir(&overlay_a56).unwrap();
+    let env_a56: HashMap<&str, String> = [
+        ("ONEIOS_HOOK_API", "1".to_string()),
+        ("ONEIOS_OS_ROOT", c.root.to_string_lossy().into_owned()),
+        ("ONEIOS_DATA", c.data.to_string_lossy().into_owned()),
+        ("ONEIOS_OVERLAY", overlay_a56.to_string_lossy().into_owned()),
+        ("ONEIOS_BUILD", BUILD.to_string()),
+        ("ONEIOS_DEVICE", "iPhone10,3".to_string()),
+        ("ONEIOS_HELPERS", none.clone()),
+        ("ONEIOS_METAL_PLUGIN", none.clone()),
+        ("ONEIOS_CAMERA_PLUGIN", none.clone()),
+    ]
+    .into_iter()
+    .collect();
+    hook::run_hook(&hook::Hook::from_env(&env_of(&env_a56), None).unwrap()).unwrap();
+    let contract_a56 = json::load(overlay_a56.join("userland/boot-contract.json")).unwrap();
+    assert_eq!(str_of(contract_a56.get("device").unwrap(), "product"), "iPhone18,2");
+
+    let c2 = Case::new("hook-iphone19-4");
+    put(&c2.root.join("System/Library/CoreServices/SystemVersion.plist"), &version_plist("24B91034", "27.2.1"));
+    let none2 = c2.top.join("none").to_string_lossy().into_owned();
+    let overlay_19_4 = c2.top.join("overlay-19-4");
+    fs::create_dir(&overlay_19_4).unwrap();
+    let env_19_4: HashMap<&str, String> = [
+        ("ONEIOS_HOOK_API", "1".to_string()),
+        ("ONEIOS_OS_ROOT", c2.root.to_string_lossy().into_owned()),
+        ("ONEIOS_DATA", c2.data.to_string_lossy().into_owned()),
+        ("ONEIOS_OVERLAY", overlay_19_4.to_string_lossy().into_owned()),
+        ("ONEIOS_BUILD", "24B91034".to_string()),
+        ("ONEIOS_DEVICE", "iPhone19,4".to_string()),
+        ("ONEIOS_HELPERS", none2.clone()),
+        ("ONEIOS_METAL_PLUGIN", none2.clone()),
+        ("ONEIOS_CAMERA_PLUGIN", none2),
+    ]
+    .into_iter()
+    .collect();
+    hook::run_hook(&hook::Hook::from_env(&env_of(&env_19_4), None).unwrap()).unwrap();
+    let contract_19_4 = json::load(overlay_19_4.join("userland/boot-contract.json")).unwrap();
+    assert_eq!(str_of(contract_19_4.get("device").unwrap(), "product"), "iPhone19,4");
+}
+
 // ---------------------------------------------------------------- Sealed
 
 #[test]

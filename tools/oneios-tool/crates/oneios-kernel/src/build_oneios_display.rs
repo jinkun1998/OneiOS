@@ -470,7 +470,7 @@ mod committed_records {
     #[test]
     fn every_build_agrees_with_its_class_record() {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-        for build in ["24A446", "24B156"] {
+        for build in ["24A446", "24B156", "24B91034"] {
             let load = |path: String| oneios_common::json::load(repo.join(path)).unwrap();
             let record = load(format!("kernel/patches/oneios-hosted/display/legacy-display-{build}-v54.json"));
             let classes = load(format!("kernel/prelink/classes-{build}-v54.json"));

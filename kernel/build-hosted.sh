@@ -195,7 +195,7 @@ if [ "$CRYPTO" = original ]; then
   NM=$(command -v llvm-nm || true)
   if [ -n "$NM" ] && [ -f "$CC_ARCHIVE" ]; then
     CC_IN=$(comm -12 <("$NM" -g --defined-only "$CC_ARCHIVE" 2>/dev/null | awk 'NF==3{print $3}' | sort -u) \
-                     <("$NM" -g "$SEALED" 2>/dev/null | awk '{print $NF}' | sort -u) | wc -l)
+                     <("$NM" -g "$SEALED" 2>/dev/null | awk '{print $NF}' | sort -u) | wc -l | tr -d ' ')
     [ "$CC_IN" = 0 ] || { echo "build-hosted: the original-corecrypto kernel holds $CC_IN symbols of the source corecrypto" >&2; exit 1; }
     echo "build-hosted: no symbol of the source corecrypto archive in the kernel"
   else

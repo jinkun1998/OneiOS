@@ -921,9 +921,11 @@ and traps. The header stays C (the kernel's machine layer includes it unchanged)
 `runtime/abi/src/hostcall.rs` (crate `xnuhost-abi`, no_std, `XhCpu`, `XhVector`, `XhInfo`, ...), which
 `runtime/abi/tests/headers.rs` checks against the header: every constant, every struct's size and every field's offset.
 The task stub's ABI (`stub_abi.h` in the C, the trap page, the deferred queue, the fault rules) has no C header any more:
-it is `runtime/abi/src/stub.rs`, shared by the stub and xnuhost. On `SIGILL` in a booted task, `runtime/xnuhost/stub/src/main.rs`
-also calls `emulate_v95` (`runtime/abi/src/stub.rs`) to emulate unsupported ARMv9.4/9.5 instructions (`FEAT_PAuth_LR`,
-`FEAT_CPA`, `FEAT_CSSC`) in-process without panicking (host unit-tested and stub-built; not yet phone-booted).
+it is `runtime/abi/src/stub.rs`, shared by the stub and xnuhost. On `SIGILL`, both `runtime/xnuhost/stub/src/main.rs` (for
+booted tasks) and `runtime/xnuhost/src/cpu.rs` (kernel vCPU `SIGILL` handler fallback after
+`crate::arm64_emu::emulate_kernel`) call `xnuhost_abi::stub::emulate_v95` (`runtime/abi/src/stub.rs`) to emulate
+unsupported ARMv9.4/9.5 instructions (`FEAT_PAuth_LR`, `FEAT_CPA`, `FEAT_CSSC`) without panicking (host unit-tested
+and built; not yet phone-booted).
 
 ### 2.4 Interrupts and the timer
 
@@ -1977,6 +1979,11 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   - The filter (`feed`, `src/input.rs`) is portable and has its own host tests (`filter`, `power_key_autorepeat_dropped`,
     `touch_log_reports_merged_counter` in `src/input/tests.rs`): the events that pass, power-key autorepeat filtering,
     scan time, the resync of slots and keys after `SYN_DROPPED`, the still-screen timing, and the `merged` counter.
+  - Fold4 dual-touch and hinge (`SW_LID = 0x00` in `runtime/core/src/evdev.rs`, `accept_cover_touch`, `is_lid_device`,
+    `Remap`, and `lift_all` in `runtime/xnuhost/src/input.rs`, 2026-12-02): when `sec_touchscreen2` (cover touchscreen,
+    read-only) or a `"flip"` hinge event device reporting `SW_LID` is present, cover touches rescale into the primary
+    axis range without altering `accept_touch` or S24 Ultra's single-panel grab behaviour, and lid state changes lift
+    active fingers (`lift_all`). Verified in `xnuhost` `input::` tests on Fold4 (not yet phone-booted).
 - **The touch IC's power state** is the brightness bridge's (`runtime/bridges/brightness/README.md`, "The touch IC
   follows the display"): Samsung's IC is off while the panel is blank and One UI's input HAL, which wakes it, is
   not there in a session. The bridge writes `/sys/class/sec/tsp*/enabled` (`sec_touchscreen` only): `2,0`, `2,1`

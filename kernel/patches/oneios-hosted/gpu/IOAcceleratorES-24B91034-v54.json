@@ -1,0 +1,1040 @@
+{
+ "kernelcache_sha256": "76c97588efa58617be1efcd4281ee207255fbd4ad8e3cf4354b21d07a9e2fef4",
+ "addresses": "original kernelcache VAs; \"linked\" = as placed in kernel.kc (original + collection slide 0x1f000000000)",
+ "classes": {
+  "IOAcceleratorES": {
+   "bundle": "com.apple.iokit.IOGPUFamily",
+   "size": "0x88",
+   "meta_class": "0xfffffe000b9f48d0",
+   "meta_class_linked": "0xfffffff00b9f48d0",
+   "parent_meta_class": "0xfffffe000b836f58",
+   "static_initializer_site": "0xfffffe000a12c640",
+   "get_meta_class": "0xfffffe000a127944",
+   "vtable": "0xfffffe0008376b68",
+   "vtable_linked": "0xfffffff008376b68",
+   "slots": 168,
+   "destructor_complete": "0xfffffe000a1278e8",
+   "destructor_deleting": "0xfffffe000a1278f0",
+   "slot_table": [
+    {
+     "slot": 0,
+     "original": "0xfffffe000a1278e8",
+     "linked": "0xfffffff00a1278e8",
+     "diversity": "0x3771"
+    },
+    {
+     "slot": 1,
+     "original": "0xfffffe000a1278f0",
+     "linked": "0xfffffff00a1278f0",
+     "diversity": "0x56b7"
+    },
+    {
+     "slot": 2,
+     "original": "0xfffffe000b2efa7c",
+     "linked": "0xfffffff00b2efa7c",
+     "diversity": "0xbaa2"
+    },
+    {
+     "slot": 3,
+     "original": "0xfffffe000b2efa70",
+     "linked": "0xfffffff00b2efa70",
+     "diversity": "0x3607"
+    },
+    {
+     "slot": 4,
+     "original": "0xfffffe000b2efa40",
+     "linked": "0xfffffff00b2efa40",
+     "diversity": "0x2e4a"
+    },
+    {
+     "slot": 5,
+     "original": "0xfffffe000b2efa10",
+     "linked": "0xfffffff00b2efa10",
+     "diversity": "0x3a87"
+    },
+    {
+     "slot": 6,
+     "original": "0xfffffe000b2ef888",
+     "linked": "0xfffffff00b2ef888",
+     "diversity": "0x89a9"
+    },
+    {
+     "slot": 7,
+     "original": "0xfffffe000a127944",
+     "linked": "0xfffffff00a127944",
+     "diversity": "0xfffc"
+    },
+    {
+     "slot": 8,
+     "original": "0xfffffe000b2ec724",
+     "linked": "0xfffffff00b2ec724",
+     "diversity": "0xfc74"
+    },
+    {
+     "slot": 9,
+     "original": "0xfffffe000b2ef7f8",
+     "linked": "0xfffffff00b2ef7f8",
+     "diversity": "0x5635"
+    },
+    {
+     "slot": 10,
+     "original": "0xfffffe000b2ef7c8",
+     "linked": "0xfffffff00b2ef7c8",
+     "diversity": "0xbe60"
+    },
+    {
+     "slot": 11,
+     "original": "0xfffffe000b2ef670",
+     "linked": "0xfffffff00b2ef670",
+     "diversity": "0x32e5"
+    },
+    {
+     "slot": 12,
+     "original": "0xfffffe000b3483ec",
+     "linked": "0xfffffff00b3483ec",
+     "diversity": "0x9209"
+    },
+    {
+     "slot": 13,
+     "original": "0xfffffe000b2ef664",
+     "linked": "0xfffffff00b2ef664",
+     "diversity": "0x4a6a"
+    },
+    {
+     "slot": 14,
+     "original": "0xfffffe000b37f79c",
+     "linked": "0xfffffff00b37f79c",
+     "diversity": "0xedc5"
+    },
+    {
+     "slot": 15,
+     "original": "0xfffffe000b369758",
+     "linked": "0xfffffff00b369758",
+     "diversity": "0x5c68"
+    },
+    {
+     "slot": 16,
+     "original": "0xfffffe000b369578",
+     "linked": "0xfffffff00b369578",
+     "diversity": "0x6a10"
+    },
+    {
+     "slot": 17,
+     "original": "0xfffffe000b369398",
+     "linked": "0xfffffff00b369398",
+     "diversity": "0x7a2a"
+    },
+    {
+     "slot": 18,
+     "original": "0xfffffe000b3692d4",
+     "linked": "0xfffffff00b3692d4",
+     "diversity": "0xaf75"
+    },
+    {
+     "slot": 19,
+     "original": "0xfffffe000b369210",
+     "linked": "0xfffffff00b369210",
+     "diversity": "0x137e"
+    },
+    {
+     "slot": 20,
+     "original": "0xfffffe000b3690f4",
+     "linked": "0xfffffff00b3690f4",
+     "diversity": "0x655"
+    },
+    {
+     "slot": 21,
+     "original": "0xfffffe000b37f6ec",
+     "linked": "0xfffffff00b37f6ec",
+     "diversity": "0x43aa"
+    },
+    {
+     "slot": 22,
+     "original": "0xfffffe000b368c94",
+     "linked": "0xfffffff00b368c94",
+     "diversity": "0x12e9"
+    },
+    {
+     "slot": 23,
+     "original": "0xfffffe000b368a68",
+     "linked": "0xfffffff00b368a68",
+     "diversity": "0x4578"
+    },
+    {
+     "slot": 24,
+     "original": "0xfffffe000b3689e0",
+     "linked": "0xfffffff00b3689e0",
+     "diversity": "0x4275"
+    },
+    {
+     "slot": 25,
+     "original": "0xfffffe000b368958",
+     "linked": "0xfffffff00b368958",
+     "diversity": "0xff53"
+    },
+    {
+     "slot": 26,
+     "original": "0xfffffe000b3688a0",
+     "linked": "0xfffffff00b3688a0",
+     "diversity": "0x1814"
+    },
+    {
+     "slot": 27,
+     "original": "0xfffffe000b3687e0",
+     "linked": "0xfffffff00b3687e0",
+     "diversity": "0x122e"
+    },
+    {
+     "slot": 28,
+     "original": "0xfffffe000b3686c4",
+     "linked": "0xfffffff00b3686c4",
+     "diversity": "0x13f6"
+    },
+    {
+     "slot": 29,
+     "original": "0xfffffe000b3685a8",
+     "linked": "0xfffffff00b3685a8",
+     "diversity": "0x1d35"
+    },
+    {
+     "slot": 30,
+     "original": "0xfffffe000b3684a8",
+     "linked": "0xfffffff00b3684a8",
+     "diversity": "0xacb1"
+    },
+    {
+     "slot": 31,
+     "original": "0xfffffe000b36842c",
+     "linked": "0xfffffff00b36842c",
+     "diversity": "0x7eb0"
+    },
+    {
+     "slot": 32,
+     "original": "0xfffffe000b3683b0",
+     "linked": "0xfffffff00b3683b0",
+     "diversity": "0x1262"
+    },
+    {
+     "slot": 33,
+     "original": "0xfffffe000b3682b0",
+     "linked": "0xfffffff00b3682b0",
+     "diversity": "0x82eb"
+    },
+    {
+     "slot": 34,
+     "original": "0xfffffe000b368230",
+     "linked": "0xfffffff00b368230",
+     "diversity": "0x164e"
+    },
+    {
+     "slot": 35,
+     "original": "0xfffffe000b3681b0",
+     "linked": "0xfffffff00b3681b0",
+     "diversity": "0x37a5"
+    },
+    {
+     "slot": 36,
+     "original": "0xfffffe000b367fd0",
+     "linked": "0xfffffff00b367fd0",
+     "diversity": "0xb659"
+    },
+    {
+     "slot": 37,
+     "original": "0xfffffe000b367df0",
+     "linked": "0xfffffff00b367df0",
+     "diversity": "0x6c51"
+    },
+    {
+     "slot": 38,
+     "original": "0xfffffe000b367c10",
+     "linked": "0xfffffff00b367c10",
+     "diversity": "0xa20f"
+    },
+    {
+     "slot": 39,
+     "original": "0xfffffe000b367ae8",
+     "linked": "0xfffffff00b367ae8",
+     "diversity": "0xb3b6"
+    },
+    {
+     "slot": 40,
+     "original": "0xfffffe000b3679c0",
+     "linked": "0xfffffff00b3679c0",
+     "diversity": "0x6bcb"
+    },
+    {
+     "slot": 41,
+     "original": "0xfffffe000b367898",
+     "linked": "0xfffffff00b367898",
+     "diversity": "0x5a20"
+    },
+    {
+     "slot": 42,
+     "original": "0xfffffe000b367718",
+     "linked": "0xfffffff00b367718",
+     "diversity": "0x5062"
+    },
+    {
+     "slot": 43,
+     "original": "0xfffffe000b37f6e4",
+     "linked": "0xfffffff00b37f6e4",
+     "diversity": "0xd7"
+    },
+    {
+     "slot": 44,
+     "original": "0xfffffe000b3675bc",
+     "linked": "0xfffffff00b3675bc",
+     "diversity": "0x7c85"
+    },
+    {
+     "slot": 45,
+     "original": "0xfffffe000b3673a4",
+     "linked": "0xfffffff00b3673a4",
+     "diversity": "0x8a26"
+    },
+    {
+     "slot": 46,
+     "original": "0xfffffe000b3671ec",
+     "linked": "0xfffffff00b3671ec",
+     "diversity": "0x3539"
+    },
+    {
+     "slot": 47,
+     "original": "0xfffffe000b36718c",
+     "linked": "0xfffffff00b36718c",
+     "diversity": "0x688b"
+    },
+    {
+     "slot": 48,
+     "original": "0xfffffe000b366f74",
+     "linked": "0xfffffff00b366f74",
+     "diversity": "0x1e60"
+    },
+    {
+     "slot": 49,
+     "original": "0xfffffe000b366dbc",
+     "linked": "0xfffffff00b366dbc",
+     "diversity": "0x1955"
+    },
+    {
+     "slot": 50,
+     "original": "0xfffffe000b366d5c",
+     "linked": "0xfffffff00b366d5c",
+     "diversity": "0x689"
+    },
+    {
+     "slot": 51,
+     "original": "0xfffffe000b366b84",
+     "linked": "0xfffffff00b366b84",
+     "diversity": "0xc256"
+    },
+    {
+     "slot": 52,
+     "original": "0xfffffe000b3669ac",
+     "linked": "0xfffffff00b3669ac",
+     "diversity": "0xa383"
+    },
+    {
+     "slot": 53,
+     "original": "0xfffffe000b3667c8",
+     "linked": "0xfffffff00b3667c8",
+     "diversity": "0xf021"
+    },
+    {
+     "slot": 54,
+     "original": "0xfffffe000b366610",
+     "linked": "0xfffffff00b366610",
+     "diversity": "0x1f0a"
+    },
+    {
+     "slot": 55,
+     "original": "0xfffffe000b3661e4",
+     "linked": "0xfffffff00b3661e4",
+     "diversity": "0xb4bb"
+    },
+    {
+     "slot": 56,
+     "original": "0xfffffe000b366028",
+     "linked": "0xfffffff00b366028",
+     "diversity": "0x8ffc"
+    },
+    {
+     "slot": 57,
+     "original": "0xfffffe000b365e90",
+     "linked": "0xfffffff00b365e90",
+     "diversity": "0xb5b9"
+    },
+    {
+     "slot": 58,
+     "original": "0xfffffe000b365cd4",
+     "linked": "0xfffffff00b365cd4",
+     "diversity": "0x8764"
+    },
+    {
+     "slot": 59,
+     "original": "0xfffffe000b365bc8",
+     "linked": "0xfffffff00b365bc8",
+     "diversity": "0x5d96"
+    },
+    {
+     "slot": 60,
+     "original": "0xfffffe000b365098",
+     "linked": "0xfffffff00b365098",
+     "diversity": "0x80d9"
+    },
+    {
+     "slot": 61,
+     "original": "0xfffffe000b364f74",
+     "linked": "0xfffffff00b364f74",
+     "diversity": "0xc9c"
+    },
+    {
+     "slot": 62,
+     "original": "0xfffffe000b364e54",
+     "linked": "0xfffffff00b364e54",
+     "diversity": "0x5d0a"
+    },
+    {
+     "slot": 63,
+     "original": "0xfffffe000b364c58",
+     "linked": "0xfffffff00b364c58",
+     "diversity": "0xcbcc"
+    },
+    {
+     "slot": 64,
+     "original": "0xfffffe000b364b78",
+     "linked": "0xfffffff00b364b78",
+     "diversity": "0x617d"
+    },
+    {
+     "slot": 65,
+     "original": "0xfffffe000b364a7c",
+     "linked": "0xfffffff00b364a7c",
+     "diversity": "0x848a"
+    },
+    {
+     "slot": 66,
+     "original": "0xfffffe000b3649d4",
+     "linked": "0xfffffff00b3649d4",
+     "diversity": "0x2312"
+    },
+    {
+     "slot": 67,
+     "original": "0xfffffe000b364948",
+     "linked": "0xfffffff00b364948",
+     "diversity": "0x3540"
+    },
+    {
+     "slot": 68,
+     "original": "0xfffffe000b364874",
+     "linked": "0xfffffff00b364874",
+     "diversity": "0xc257"
+    },
+    {
+     "slot": 69,
+     "original": "0xfffffe000b3647d4",
+     "linked": "0xfffffff00b3647d4",
+     "diversity": "0x3025"
+    },
+    {
+     "slot": 70,
+     "original": "0xfffffe000b36472c",
+     "linked": "0xfffffff00b36472c",
+     "diversity": "0x9fc2"
+    },
+    {
+     "slot": 71,
+     "original": "0xfffffe000b363e20",
+     "linked": "0xfffffff00b363e20",
+     "diversity": "0x5038"
+    },
+    {
+     "slot": 72,
+     "original": "0xfffffe000b363cf0",
+     "linked": "0xfffffff00b363cf0",
+     "diversity": "0xc666"
+    },
+    {
+     "slot": 73,
+     "original": "0xfffffe000b363544",
+     "linked": "0xfffffff00b363544",
+     "diversity": "0x6cc3"
+    },
+    {
+     "slot": 74,
+     "original": "0xfffffe000b37f634",
+     "linked": "0xfffffff00b37f634",
+     "diversity": "0x550c"
+    },
+    {
+     "slot": 75,
+     "original": "0xfffffe000b37f590",
+     "linked": "0xfffffff00b37f590",
+     "diversity": "0xa19a"
+    },
+    {
+     "slot": 76,
+     "original": "0xfffffe000b37f500",
+     "linked": "0xfffffff00b37f500",
+     "diversity": "0xa51b"
+    },
+    {
+     "slot": 77,
+     "original": "0xfffffe000b37f3a4",
+     "linked": "0xfffffff00b37f3a4",
+     "diversity": "0x4577"
+    },
+    {
+     "slot": 78,
+     "original": "0xfffffe000b3a782c",
+     "linked": "0xfffffff00b3a782c",
+     "diversity": "0x573c"
+    },
+    {
+     "slot": 79,
+     "original": "0xfffffe000b3a8ef0",
+     "linked": "0xfffffff00b3a8ef0",
+     "diversity": "0x1a4e"
+    },
+    {
+     "slot": 80,
+     "original": "0xfffffe000b37f21c",
+     "linked": "0xfffffff00b37f21c",
+     "diversity": "0x6c3d"
+    },
+    {
+     "slot": 81,
+     "original": "0xfffffe000b37ef6c",
+     "linked": "0xfffffff00b37ef6c",
+     "diversity": "0xb049"
+    },
+    {
+     "slot": 82,
+     "original": "0xfffffe000b37ecb8",
+     "linked": "0xfffffff00b37ecb8",
+     "diversity": "0xc4b2"
+    },
+    {
+     "slot": 83,
+     "original": "0xfffffe000b37ecac",
+     "linked": "0xfffffff00b37ecac",
+     "diversity": "0xc90d"
+    },
+    {
+     "slot": 84,
+     "original": "0xfffffe000b377ec4",
+     "linked": "0xfffffff00b377ec4",
+     "diversity": "0x7d59"
+    },
+    {
+     "slot": 85,
+     "original": "0xfffffe000b377ebc",
+     "linked": "0xfffffff00b377ebc",
+     "diversity": "0x4897"
+    },
+    {
+     "slot": 86,
+     "original": "0xfffffe000b377de8",
+     "linked": "0xfffffff00b377de8",
+     "diversity": "0x3c68"
+    },
+    {
+     "slot": 87,
+     "original": "0xfffffe000b377dc0",
+     "linked": "0xfffffff00b377dc0",
+     "diversity": "0xb085"
+    },
+    {
+     "slot": 88,
+     "original": "0xfffffe000b377c24",
+     "linked": "0xfffffff00b377c24",
+     "diversity": "0x4529"
+    },
+    {
+     "slot": 89,
+     "original": "0xfffffe000b3779f8",
+     "linked": "0xfffffff00b3779f8",
+     "diversity": "0x639f"
+    },
+    {
+     "slot": 90,
+     "original": "0xfffffe000b377950",
+     "linked": "0xfffffff00b377950",
+     "diversity": "0xccfb"
+    },
+    {
+     "slot": 91,
+     "original": "0xfffffe000b3778c4",
+     "linked": "0xfffffff00b3778c4",
+     "diversity": "0x55eb"
+    },
+    {
+     "slot": 92,
+     "original": "0xfffffe000b3778a8",
+     "linked": "0xfffffff00b3778a8",
+     "diversity": "0xe933"
+    },
+    {
+     "slot": 93,
+     "original": "0xfffffe000b377884",
+     "linked": "0xfffffff00b377884",
+     "diversity": "0xaec3"
+    },
+    {
+     "slot": 94,
+     "original": "0xfffffe000b37682c",
+     "linked": "0xfffffff00b37682c",
+     "diversity": "0x5ec5"
+    },
+    {
+     "slot": 95,
+     "original": "0xfffffe000b3762f4",
+     "linked": "0xfffffff00b3762f4",
+     "diversity": "0x5219"
+    },
+    {
+     "slot": 96,
+     "original": "0xfffffe000b375e10",
+     "linked": "0xfffffff00b375e10",
+     "diversity": "0xc6b2"
+    },
+    {
+     "slot": 97,
+     "original": "0xfffffe000b375bd4",
+     "linked": "0xfffffff00b375bd4",
+     "diversity": "0x8a43"
+    },
+    {
+     "slot": 98,
+     "original": "0xfffffe000b375b2c",
+     "linked": "0xfffffff00b375b2c",
+     "diversity": "0x4a20"
+    },
+    {
+     "slot": 99,
+     "original": "0xfffffe000b375b1c",
+     "linked": "0xfffffff00b375b1c",
+     "diversity": "0xd9f2"
+    },
+    {
+     "slot": 100,
+     "original": "0xfffffe000b375a98",
+     "linked": "0xfffffff00b375a98",
+     "diversity": "0x981a"
+    },
+    {
+     "slot": 101,
+     "original": "0xfffffe000b375a64",
+     "linked": "0xfffffff00b375a64",
+     "diversity": "0xa27f"
+    },
+    {
+     "slot": 102,
+     "original": "0xfffffe000b375a58",
+     "linked": "0xfffffff00b375a58",
+     "diversity": "0xc4f9"
+    },
+    {
+     "slot": 103,
+     "original": "0xfffffe000b3759d0",
+     "linked": "0xfffffff00b3759d0",
+     "diversity": "0x6b87"
+    },
+    {
+     "slot": 104,
+     "original": "0xfffffe000b375764",
+     "linked": "0xfffffff00b375764",
+     "diversity": "0x60a1"
+    },
+    {
+     "slot": 105,
+     "original": "0xfffffe000b375678",
+     "linked": "0xfffffff00b375678",
+     "diversity": "0x7e78"
+    },
+    {
+     "slot": 106,
+     "original": "0xfffffe000b37558c",
+     "linked": "0xfffffff00b37558c",
+     "diversity": "0x36aa"
+    },
+    {
+     "slot": 107,
+     "original": "0xfffffe000b37540c",
+     "linked": "0xfffffff00b37540c",
+     "diversity": "0x86ef"
+    },
+    {
+     "slot": 108,
+     "original": "0xfffffe000b374f70",
+     "linked": "0xfffffff00b374f70",
+     "diversity": "0x9be9"
+    },
+    {
+     "slot": 109,
+     "original": "0xfffffe000b36f99c",
+     "linked": "0xfffffff00b36f99c",
+     "diversity": "0x7318"
+    },
+    {
+     "slot": 110,
+     "original": "0xfffffe000b36f918",
+     "linked": "0xfffffff00b36f918",
+     "diversity": "0x93b7"
+    },
+    {
+     "slot": 111,
+     "original": "0xfffffe000b36f8a4",
+     "linked": "0xfffffff00b36f8a4",
+     "diversity": "0x638e"
+    },
+    {
+     "slot": 112,
+     "original": "0xfffffe000b36f868",
+     "linked": "0xfffffff00b36f868",
+     "diversity": "0x61a6"
+    },
+    {
+     "slot": 113,
+     "original": "0xfffffe000b36f710",
+     "linked": "0xfffffff00b36f710",
+     "diversity": "0x9175"
+    },
+    {
+     "slot": 114,
+     "original": "0xfffffe000b36f6d4",
+     "linked": "0xfffffff00b36f6d4",
+     "diversity": "0x136b"
+    },
+    {
+     "slot": 115,
+     "original": "0xfffffe000b36f698",
+     "linked": "0xfffffff00b36f698",
+     "diversity": "0xdb58"
+    },
+    {
+     "slot": 116,
+     "original": "0xfffffe000b36f21c",
+     "linked": "0xfffffff00b36f21c",
+     "diversity": "0x4a31"
+    },
+    {
+     "slot": 117,
+     "original": "0xfffffe000b36ebc4",
+     "linked": "0xfffffff00b36ebc4",
+     "diversity": "0x988"
+    },
+    {
+     "slot": 118,
+     "original": "0xfffffe000b36eaf4",
+     "linked": "0xfffffff00b36eaf4",
+     "diversity": "0x5393"
+    },
+    {
+     "slot": 119,
+     "original": "0xfffffe000b36eae8",
+     "linked": "0xfffffff00b36eae8",
+     "diversity": "0xabe0"
+    },
+    {
+     "slot": 120,
+     "original": "0xfffffe000b36ea28",
+     "linked": "0xfffffff00b36ea28",
+     "diversity": "0xad9"
+    },
+    {
+     "slot": 121,
+     "original": "0xfffffe000b36e94c",
+     "linked": "0xfffffff00b36e94c",
+     "diversity": "0x6c99"
+    },
+    {
+     "slot": 122,
+     "original": "0xfffffe000b36e8cc",
+     "linked": "0xfffffff00b36e8cc",
+     "diversity": "0xd52d"
+    },
+    {
+     "slot": 123,
+     "original": "0xfffffe000b36e840",
+     "linked": "0xfffffff00b36e840",
+     "diversity": "0xe213"
+    },
+    {
+     "slot": 124,
+     "original": "0xfffffe000b36e808",
+     "linked": "0xfffffff00b36e808",
+     "diversity": "0x308f"
+    },
+    {
+     "slot": 125,
+     "original": "0xfffffe000b36e6e4",
+     "linked": "0xfffffff00b36e6e4",
+     "diversity": "0xd78d"
+    },
+    {
+     "slot": 126,
+     "original": "0xfffffe000b36e5f4",
+     "linked": "0xfffffff00b36e5f4",
+     "diversity": "0x3a1d"
+    },
+    {
+     "slot": 127,
+     "original": "0xfffffe000b36e4ec",
+     "linked": "0xfffffff00b36e4ec",
+     "diversity": "0xa390"
+    },
+    {
+     "slot": 128,
+     "original": "0xfffffe000b36e42c",
+     "linked": "0xfffffff00b36e42c",
+     "diversity": "0x240b"
+    },
+    {
+     "slot": 129,
+     "original": "0xfffffe000b36e36c",
+     "linked": "0xfffffff00b36e36c",
+     "diversity": "0x1b89"
+    },
+    {
+     "slot": 130,
+     "original": "0xfffffe000b36df90",
+     "linked": "0xfffffff00b36df90",
+     "diversity": "0x8d3c"
+    },
+    {
+     "slot": 131,
+     "original": "0xfffffe000b36df80",
+     "linked": "0xfffffff00b36df80",
+     "diversity": "0x2652"
+    },
+    {
+     "slot": 132,
+     "original": "0xfffffe000b36df70",
+     "linked": "0xfffffff00b36df70",
+     "diversity": "0x7f14"
+    },
+    {
+     "slot": 133,
+     "original": "0xfffffe000b36db44",
+     "linked": "0xfffffff00b36db44",
+     "diversity": "0x759"
+    },
+    {
+     "slot": 134,
+     "original": "0xfffffe000b36da68",
+     "linked": "0xfffffff00b36da68",
+     "diversity": "0x63c4"
+    },
+    {
+     "slot": 135,
+     "original": "0xfffffe000b36d034",
+     "linked": "0xfffffff00b36d034",
+     "diversity": "0x800f"
+    },
+    {
+     "slot": 136,
+     "original": "0xfffffe000b36cff8",
+     "linked": "0xfffffff00b36cff8",
+     "diversity": "0x9cc2"
+    },
+    {
+     "slot": 137,
+     "original": "0xfffffe000b36cfbc",
+     "linked": "0xfffffff00b36cfbc",
+     "diversity": "0x2ac"
+    },
+    {
+     "slot": 138,
+     "original": "0xfffffe000b36cbd4",
+     "linked": "0xfffffff00b36cbd4",
+     "diversity": "0x785f"
+    },
+    {
+     "slot": 139,
+     "original": "0xfffffe000b36cbc4",
+     "linked": "0xfffffff00b36cbc4",
+     "diversity": "0xcc6b"
+    },
+    {
+     "slot": 140,
+     "original": "0xfffffe000b36c840",
+     "linked": "0xfffffff00b36c840",
+     "diversity": "0x82cd"
+    },
+    {
+     "slot": 141,
+     "original": "0xfffffe000b36c830",
+     "linked": "0xfffffff00b36c830",
+     "diversity": "0x808e"
+    },
+    {
+     "slot": 142,
+     "original": "0xfffffe000b36c7b0",
+     "linked": "0xfffffff00b36c7b0",
+     "diversity": "0x37ce"
+    },
+    {
+     "slot": 143,
+     "original": "0xfffffe000b36c5bc",
+     "linked": "0xfffffff00b36c5bc",
+     "diversity": "0xa4c7"
+    },
+    {
+     "slot": 144,
+     "original": "0xfffffe000b391904",
+     "linked": "0xfffffff00b391904",
+     "diversity": "0xe8de"
+    },
+    {
+     "slot": 145,
+     "original": "0xfffffe000b3a48d4",
+     "linked": "0xfffffff00b3a48d4",
+     "diversity": "0xa343"
+    },
+    {
+     "slot": 146,
+     "original": "0xfffffe000b3a4890",
+     "linked": "0xfffffff00b3a4890",
+     "diversity": "0x4bc0"
+    },
+    {
+     "slot": 147,
+     "original": "0xfffffe000b3a59ec",
+     "linked": "0xfffffff00b3a59ec",
+     "diversity": "0xf8a6"
+    },
+    {
+     "slot": 148,
+     "original": "0xfffffe000b3a66f8",
+     "linked": "0xfffffff00b3a66f8",
+     "diversity": "0xac7f"
+    },
+    {
+     "slot": 149,
+     "original": "0xfffffe000b3a75ec",
+     "linked": "0xfffffff00b3a75ec",
+     "diversity": "0x7974"
+    },
+    {
+     "slot": 150,
+     "original": "0xfffffe000b3a7890",
+     "linked": "0xfffffff00b3a7890",
+     "diversity": "0xea1b"
+    },
+    {
+     "slot": 151,
+     "original": "0xfffffe000b3a789c",
+     "linked": "0xfffffff00b3a789c",
+     "diversity": "0x4b35"
+    },
+    {
+     "slot": 152,
+     "original": "0xfffffe000b3a4c68",
+     "linked": "0xfffffff00b3a4c68",
+     "diversity": "0x9eb4"
+    },
+    {
+     "slot": 153,
+     "original": "0xfffffe000b3a57ac",
+     "linked": "0xfffffff00b3a57ac",
+     "diversity": "0x595a"
+    },
+    {
+     "slot": 154,
+     "original": "0xfffffe000b3a7658",
+     "linked": "0xfffffff00b3a7658",
+     "diversity": "0x5b2b"
+    },
+    {
+     "slot": 155,
+     "original": "0xfffffe000b3a8d38",
+     "linked": "0xfffffff00b3a8d38",
+     "diversity": "0x699e"
+    },
+    {
+     "slot": 156,
+     "original": "0xfffffe000b3a8d44",
+     "linked": "0xfffffff00b3a8d44",
+     "diversity": "0x2b52"
+    },
+    {
+     "slot": 157,
+     "original": "0xfffffe000b3a8dc4",
+     "linked": "0xfffffff00b3a8dc4",
+     "diversity": "0xf40e"
+    },
+    {
+     "slot": 158,
+     "original": "0xfffffe000b3a8e50",
+     "linked": "0xfffffff00b3a8e50",
+     "diversity": "0xddb"
+    },
+    {
+     "slot": 159,
+     "original": "0xfffffe000b3a8ed0",
+     "linked": "0xfffffff00b3a8ed0",
+     "diversity": "0xf88"
+    },
+    {
+     "slot": 160,
+     "original": "0xfffffe000b3a8edc",
+     "linked": "0xfffffff00b3a8edc",
+     "diversity": "0x8700"
+    },
+    {
+     "slot": 161,
+     "original": "0xfffffe000b3a7928",
+     "linked": "0xfffffff00b3a7928",
+     "diversity": "0x36c3"
+    },
+    {
+     "slot": 162,
+     "original": "0xfffffe000b3a7938",
+     "linked": "0xfffffff00b3a7938",
+     "diversity": "0x58e"
+    },
+    {
+     "slot": 163,
+     "original": "0xfffffe000b3a7948",
+     "linked": "0xfffffff00b3a7948",
+     "diversity": "0xf16e"
+    },
+    {
+     "slot": 164,
+     "original": "0xfffffe000b3a8040",
+     "linked": "0xfffffff00b3a8040",
+     "diversity": "0x3a71"
+    },
+    {
+     "slot": 165,
+     "original": "0xfffffe000b3a8050",
+     "linked": "0xfffffff00b3a8050",
+     "diversity": "0xda1e"
+    },
+    {
+     "slot": 166,
+     "original": "0xfffffe000b3a80e4",
+     "linked": "0xfffffff00b3a80e4",
+     "diversity": "0x10b6"
+    },
+    {
+     "slot": 167,
+     "original": "0xfffffe000b3a8ee8",
+     "linked": "0xfffffff00b3a8ee8",
+     "diversity": "0x8654"
+    }
+   ],
+   "stores_vtable": [
+    {
+     "original": "0xfffffe000a127870",
+     "linked": "0xfffffff00a127870"
+    },
+    {
+     "original": "0xfffffe000a1278a8",
+     "linked": "0xfffffff00a1278a8"
+    }
+   ]
+  }
+ }
+}

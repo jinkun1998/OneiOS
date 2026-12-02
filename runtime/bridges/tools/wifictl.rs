@@ -41,7 +41,7 @@ use onebridges::proto::wire::Wire;
 use onebridges::wifi::chip;
 use onebridges::wifi::p2p::WONDER_IFNAME;
 use onebridges::wifi::proto::*;
-use onebridges::wifi::supplicant::{security_parse, Supplicant, SUP_SERVICE};
+use onebridges::wifi::supplicant::{security_parse, Supplicant};
 use onebridges::wifi::wonder::{self, WonderParams, WonderResult};
 use onebridges::wifi::{frames, station, wlan};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -118,8 +118,8 @@ fn status(args: &[String]) -> i32 {
         Ok(st) => {
             let m = st.mac;
             print!(
-                "supplicant: service {SUP_SERVICE} (v{}), station interface {ifname}, address {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, {} network(s):",
-                s.version(),
+                "supplicant: service {}, station interface {ifname}, address {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, {} network(s):",
+                s.service_label(),
                 m[0],
                 m[1],
                 m[2],

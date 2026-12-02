@@ -58,6 +58,9 @@ pub struct ApplyArgs {
     /// the UI scale: 3 (default, 480x1040 points) or 2 (720x1560 points), at the panel's full resolution either way
     #[arg(long, value_parser = clap::value_parser!(i64).range(2..=3))]
     pub scale: Option<i64>,
+    /// the device profile (e.g. iPhone18,2, iPhone19,4; default: auto from build, else iPhone18,2)
+    #[arg(long)]
+    pub device: Option<String>,
     /// the build number, where SystemVersion.plist has none
     #[arg(long)]
     pub build: Option<String>,
@@ -122,6 +125,7 @@ impl ApplyArgs {
             out: self.out.clone(),
             rw: self.layout == "rw",
             config: self.policy.config.clone(),
+            device: self.device.clone(),
             scale: self.scale,
             options: Options {
                 build: self.build.clone(),

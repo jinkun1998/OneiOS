@@ -29,6 +29,8 @@ pub struct Apply {
     pub rw: bool,
     /// another userland/config folder; None: the one built into the tool
     pub config: Option<PathBuf>,
+    /// explicit device profile selector (`iPhone18,2`, `iPhone19,4`, or build); None: infer from build, else default
+    pub device: Option<String>,
     /// the UI scale, 2 or 3 (None: the profile's)
     pub scale: Option<i64>,
     pub options: Options,
@@ -41,6 +43,17 @@ pub struct Applied {
     pub report: String,
     /// items that are off, not found or warnings
     pub off: usize,
+}
+
+fn build_for_device(a: &Apply, root: &Tree) -> Option<String> {
+    if let Some(b) = a.options.build.as_deref().filter(|b| !b.is_empty()) {
+        return Some(b.to_string());
+    }
+    let plist = root.read_plist("System/Library/CoreServices/SystemVersion.plist", None).ok().flatten()?;
+    match plist.get("ProductBuildVersion") {
+        Some(crate::plist::P::Str(s)) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
 }
 
 pub fn apply(a: &Apply) -> Result<Applied> {
@@ -82,7 +95,12 @@ pub fn apply(a: &Apply) -> Result<Applied> {
             }
         }
     }
-    let device = config::device(a.config.as_deref(), a.scale)?;
+    let auto_device = if a.device.is_none() {
+        build_for_device(a, &root).as_deref().and_then(config::device_for_build)
+    } else {
+        None
+    };
+    let device = config::device_for(a.config.as_deref(), a.device.as_deref().or(auto_device), a.scale)?;
     let daemons = config::daemons(a.config.as_deref())?;
     let prefs = config::prefs(a.config.as_deref())?;
     let mut cx = Context::new(root, data, a.rw, device, daemons, prefs, a.options.clone(), m);

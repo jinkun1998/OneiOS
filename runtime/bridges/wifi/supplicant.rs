@@ -15,8 +15,12 @@
 
 use super::proto::*;
 use crate::hal::aidl::{self, CallError, Connection, Parcel, Reader};
-use crate::hal::binder::strerror;
+use crate::hal::binder::{strerror, Binder, Handler, Incoming, Looper, NoObjects};
+use crate::hal::hidl::{self, HidlParcel, HidlReader};
 use crate::{br_error, br_info};
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -94,6 +98,61 @@ pub const ST_ASSOCIATED: i32 = 6;
 pub const ST_FOURWAY_HANDSHAKE: i32 = 7;
 pub const ST_GROUP_HANDSHAKE: i32 = 8;
 pub const ST_COMPLETED: i32 = 9;
+
+// HIDL 1.0..1.4 constants (android.hardware.wifi.supplicant@1.x on /dev/hwbinder, Android 12 vendor HAL).
+const HIDL_SUP_MANAGER: &CStr = c"android.hidl.manager@1.0::IServiceManager";
+const HIDL_SUP_VERSIONS: [(u8, &CStr); 5] = [
+    (4, c"android.hardware.wifi.supplicant@1.4::ISupplicant"),
+    (3, c"android.hardware.wifi.supplicant@1.3::ISupplicant"),
+    (2, c"android.hardware.wifi.supplicant@1.2::ISupplicant"),
+    (1, c"android.hardware.wifi.supplicant@1.1::ISupplicant"),
+    (0, c"android.hardware.wifi.supplicant@1.0::ISupplicant"),
+];
+const HIDL_SUP_1_0: &CStr = c"android.hardware.wifi.supplicant@1.0::ISupplicant";
+const HIDL_SUP_1_1: &CStr = c"android.hardware.wifi.supplicant@1.1::ISupplicant";
+const HIDL_IFACE_1_0: &CStr = c"android.hardware.wifi.supplicant@1.0::ISupplicantIface";
+const HIDL_STA_IFACE_1_0: &CStr = c"android.hardware.wifi.supplicant@1.0::ISupplicantStaIface";
+const HIDL_NET_1_0: &CStr = c"android.hardware.wifi.supplicant@1.0::ISupplicantNetwork";
+const HIDL_STA_NET_1_0: &CStr = c"android.hardware.wifi.supplicant@1.0::ISupplicantStaNetwork";
+const HIDL_STA_NET_1_2: &CStr = c"android.hardware.wifi.supplicant@1.2::ISupplicantStaNetwork";
+const HIDL_STA_NET_1_3: &CStr = c"android.hardware.wifi.supplicant@1.3::ISupplicantStaNetwork";
+const HIDL_STA_NET_1_4: &CStr = c"android.hardware.wifi.supplicant@1.4::ISupplicantStaNetwork";
+const HIDL_STA_CB_1_0: &CStr = c"android.hardware.wifi.supplicant@1.0::ISupplicantStaIfaceCallback";
+const HIDL_BASE: &CStr = c"android.hidl.base@1.0::IBase";
+
+const HIDL_SUP_GET_INTERFACE: u32 = 1;
+const HIDL_SUP_ADD_INTERFACE: u32 = 9;
+const HIDL_SUP_REMOVE_INTERFACE: u32 = 10;
+const HIDL_IFACE_ADD_NETWORK: u32 = 3;
+const HIDL_IFACE_REMOVE_NETWORK: u32 = 4;
+const HIDL_IFACE_LIST_NETWORKS: u32 = 6;
+const HIDL_NET_GET_ID: u32 = 1;
+const HIDL_STA_REGISTER_CALLBACK: u32 = 14;
+const HIDL_STA_DISCONNECT: u32 = 17;
+const HIDL_STA_GET_MAC_ADDRESS: u32 = 24;
+const HIDL_NET_SET_SSID: u32 = 5;
+const HIDL_NET_SET_SCAN_SSID: u32 = 7;
+const HIDL_NET_SET_KEY_MGMT: u32 = 8;
+const HIDL_NET_SET_PROTO: u32 = 9;
+const HIDL_NET_SET_GROUP_CIPHER: u32 = 11;
+const HIDL_NET_SET_PAIRWISE_CIPHER: u32 = 12;
+const HIDL_NET_SET_PSK_PASSPHRASE: u32 = 13;
+const HIDL_NET_SET_PSK: u32 = 14;
+const HIDL_NET_SET_REQUIRE_PMF: u32 = 17;
+const HIDL_NET_SELECT: u32 = 66;
+const HIDL_NET_SET_KEY_MGMT_1_2: u32 = 75;
+const HIDL_NET_SET_PAIRWISE_CIPHER_1_2: u32 = 77;
+const HIDL_NET_SET_GROUP_CIPHER_1_2: u32 = 79;
+const HIDL_NET_SET_SAE_PASSWORD: u32 = 87;
+const HIDL_NET_SET_KEY_MGMT_1_3: u32 = 91;
+const HIDL_NET_SET_PROTO_1_3: u32 = 93;
+const HIDL_NET_SET_GROUP_CIPHER_1_3: u32 = 95;
+const HIDL_NET_SET_PAIRWISE_CIPHER_1_3: u32 = 97;
+const HIDL_NET_SET_SAE_H2E_MODE: u32 = 112;
+const HIDL_CB_STATE_CHANGED: u32 = 3;
+const HIDL_CB_DISCONNECTED: u32 = 8;
+const HIDL_CB_ASSOCIATION_REJECTED: u32 = 9;
+const HIDL_CB_AUTHENTICATION_TIMEOUT: u32 = 10;
 
 // ---- what a network asks for --------------------------------------------------------------------
 /// What a BSS's information elements offer.
@@ -365,6 +424,49 @@ pub fn decode_callback(code: u32, r: &mut Reader<'_>) -> SupEvent {
     e
 }
 
+/// Decodes a HIDL ISupplicantStaIfaceCallback@1.0 incoming call into the shared AIDL `SupEvent` codes.
+pub fn decode_hidl_callback(code: u32, r: &mut HidlReader<'_>) -> SupEvent {
+    let mut e = SupEvent::default();
+    let kind = match code {
+        HIDL_CB_STATE_CHANGED => {
+            e.state = r.u32() as i32;
+            if let Some(b) = r.read_buffer(6) {
+                e.bssid.copy_from_slice(b);
+            }
+            e.id = r.u32() as i32;
+            let _ssid = r.bytes();
+            CB_STATE_CHANGED
+        }
+        HIDL_CB_DISCONNECTED => {
+            if let Some(b) = r.read_buffer(6) {
+                e.bssid.copy_from_slice(b);
+            }
+            e.local = r.bool();
+            e.code = r.u32();
+            CB_DISCONNECTED
+        }
+        HIDL_CB_ASSOCIATION_REJECTED => {
+            if let Some(b) = r.read_buffer(6) {
+                e.bssid.copy_from_slice(b);
+            }
+            e.code = r.u32();
+            e.timed_out = r.bool();
+            CB_ASSOCIATION_REJECTED
+        }
+        HIDL_CB_AUTHENTICATION_TIMEOUT => {
+            if let Some(b) = r.read_buffer(6) {
+                e.bssid.copy_from_slice(b);
+            }
+            CB_AUTHENTICATION_TIMEOUT
+        }
+        _ => return e,
+    };
+    if !r.is_bad() {
+        e.kind = kind;
+    }
+    e
+}
+
 // ---- the client ---------------------------------------------------------------------------------
 /// What a join came to, or the supplicant's end. Called on the binder's looper thread: the receiver must not call
 /// back into the supplicant from it.
@@ -592,16 +694,183 @@ pub struct Status {
     pub poll: [i32; 5],
 }
 
+struct HidlHandler {
+    shared: Arc<Shared>,
+}
+
+thread_local! {
+    static HIDL_REPLY: RefCell<HidlParcel<'static>> = RefCell::new(HidlParcel::new());
+}
+
+impl Handler for HidlHandler {
+    fn transaction(&self, tr: Incoming<'_>) {
+        if tr.target() != CALLBACK_OBJECT {
+            tr.finish(Err(hidl::UNKNOWN_TRANSACTION));
+            return;
+        }
+        let code = tr.code();
+        HIDL_REPLY.with_borrow_mut(|reply| {
+            let answer = {
+                let (data, offsets) = tr.parts();
+                // SAFETY: `tr` keeps the incoming transaction buffers mapped until `tr.finish()`.
+                let mut r = unsafe { HidlReader::new(data, offsets) };
+                const CHAIN: [&CStr; 2] = [HIDL_STA_CB_1_0, HIDL_BASE];
+                reply.clear();
+                let res = match r.token() {
+                    None => Err(hidl::UNKNOWN_TRANSACTION),
+                    Some(token) => match code {
+                        hidl::INTERFACE_CHAIN => {
+                            reply.put_i32(0);
+                            reply.put_string_vec(&CHAIN);
+                            Ok(None)
+                        }
+                        hidl::INTERFACE_DESCRIPTOR => {
+                            reply.put_i32(0);
+                            reply.put_string(HIDL_STA_CB_1_0);
+                            Ok(None)
+                        }
+                        hidl::GET_HASH_CHAIN => {
+                            reply.put_i32(0);
+                            reply.put_empty_vec();
+                            Ok(None)
+                        }
+                        hidl::GET_DEBUG_INFO => {
+                            reply.put_i32(0);
+                            reply.put_struct(&[u64::from(u32::MAX), 0, 1]);
+                            Ok(None)
+                        }
+                        hidl::PING | hidl::SET_HAL_INSTRUMENTATION | hidl::NOTIFY_SYSPROPS_CHANGED | hidl::DEBUG => {
+                            reply.put_i32(0);
+                            Ok(None)
+                        }
+                        HIDL_CB_STATE_CHANGED
+                        | HIDL_CB_DISCONNECTED
+                        | HIDL_CB_ASSOCIATION_REJECTED
+                        | HIDL_CB_AUTHENTICATION_TIMEOUT
+                            if token == HIDL_STA_CB_1_0 =>
+                        {
+                            reply.put_i32(0);
+                            Ok(Some(decode_hidl_callback(code, &mut r)))
+                        }
+                        _ if token == HIDL_STA_CB_1_0 => {
+                            reply.put_i32(0);
+                            Ok(None)
+                        }
+                        _ => Err(hidl::UNKNOWN_TRANSACTION),
+                    },
+                };
+                if let Ok(Some(ev)) = res {
+                    if ev.kind != 0 {
+                        self.shared.callback(&ev);
+                    }
+                }
+                res.map(|_| ())
+            };
+            tr.finish(answer.map(|()| reply as &dyn crate::hal::binder::Outgoing));
+        });
+    }
+
+    fn dead(&self, cookie: u64) {
+        self.shared.death(cookie);
+    }
+}
+
+enum SupTransport {
+    Aidl(Connection),
+    Hidl { binder: Arc<Binder>, handler: Arc<HidlHandler>, looper: Option<Looper>, minor: u8 },
+}
+
 pub struct Supplicant {
-    conn: Connection,
+    transport: SupTransport,
     shared: Arc<Shared>,
     ifname: String,
     service: Option<u32>, // handles
-    service_version: i32, // its getInterfaceVersion: 2 (S24 Ultra) or 3 (base S25)
+    service_version: i32, // AIDL interface version (2/3) or HIDL minor version
     iface: Option<u32>,
     network: Option<u32>,
     added_iface: bool,
     network_id: i32,
+}
+
+fn hidl_parcel(token: &CStr) -> HidlParcel<'static> {
+    let mut p = HidlParcel::new();
+    p.put_token(token);
+    p
+}
+
+fn hidl_call<T>(
+    binder: &Binder,
+    handler: &dyn Handler,
+    handle: u32,
+    code: u32,
+    p: &HidlParcel<'_>,
+    on_reply: impl FnOnce(&mut HidlReader<'_>) -> Result<T, CallError>,
+) -> Result<T, CallError> {
+    let err = |rc| CallError { rc, specific: 0 };
+    let reply = binder.transact(handle, code, p, handler).map_err(err)?;
+    if let Some(st) = reply.status_code() {
+        return Err(err(if st != 0 { st } else { -libc::EIO }));
+    }
+    let (data, offsets) = reply.parts();
+    // SAFETY: `reply` stays alive until after `on_reply` finishes reading or acquires handles.
+    let mut r = unsafe { HidlReader::new(data, offsets) };
+    let exception = r.i32();
+    if r.is_bad() || exception != 0 {
+        return Err(err(-libc::EPROTO));
+    }
+    let (code, _desc) = r.status_struct().ok_or_else(|| err(-libc::EPROTO))?;
+    if code != 0 {
+        return Err(CallError { rc: -libc::EREMOTEIO, specific: code as i32 });
+    }
+    on_reply(&mut r)
+}
+
+fn hidl_take_handle(binder: &Binder, r: &mut HidlReader<'_>) -> Result<u32, CallError> {
+    let h = r.handle().ok_or(CallError { rc: -libc::ENOENT, specific: 0 })?;
+    binder.acquire(h).map_err(|rc| CallError { rc, specific: 0 })?;
+    Ok(h)
+}
+
+fn connect_hidl_supplicant(look_only: bool, shared: &Arc<Shared>) -> Result<(SupTransport, u32, u8), CallError> {
+    let err = |rc| CallError { rc, specific: 0 };
+    let path = Binder::path_from_env("ONEIOS_HWBINDER", "/dev/hwbinder");
+    let binder = Arc::new(Binder::open(Path::new(&path)).map_err(|_| err(-libc::ENODEV))?);
+    let handler = Arc::new(HidlHandler { shared: shared.clone() });
+    let mut p = HidlParcel::new();
+    for (minor, fq) in HIDL_SUP_VERSIONS {
+        p.clear();
+        p.put_token(HIDL_SUP_MANAGER);
+        p.put_string(fq);
+        p.put_string(c"default");
+        let found = {
+            let reply = binder.transact(0, 1 /* IServiceManager::get */, &p, &NoObjects).map_err(err)?;
+            if let Some(st) = reply.status_code() {
+                return Err(err(if st != 0 { st } else { -libc::EIO }));
+            }
+            let (data, offsets) = reply.parts();
+            // SAFETY: `reply` keeps the buffer valid until after handle acquire.
+            let mut r = unsafe { HidlReader::new(data, offsets) };
+            let exception = r.i32();
+            if r.is_bad() || exception != 0 {
+                None
+            } else if let Some(service) = r.handle() {
+                binder.acquire(service).map_err(err)?;
+                Some(service)
+            } else {
+                None
+            }
+        };
+        if let Some(service) = found {
+            let looper = if look_only {
+                None
+            } else {
+                Some(Looper::start(binder.clone(), handler.clone()).map_err(|_| err(-libc::EIO))?)
+            };
+            let _ = binder.watch(service, DEATH_COOKIE);
+            return Ok((SupTransport::Hidl { binder, handler, looper, minor }, service, minor));
+        }
+    }
+    Err(err(-libc::ENOENT))
 }
 
 impl Supplicant {
@@ -615,17 +884,35 @@ impl Supplicant {
             events,
             quiet: AtomicBool::new(false),
         });
-        let (a, b) = (shared.clone(), shared.clone());
-        let conn = Connection::open(
-            None,
-            Some(Box::new(move |object, code, one_way, r: &mut Reader<'_>| a.incoming(object, code, one_way, r))),
-            Some(Box::new(move |cookie| b.death(cookie))),
-        )
-        .inspect_err(|e| br_error!("wifi: supplicant: the binder device: {}", strerror(e.errno())))
-        .ok()?;
+        let transport = match Self::open_aidl(&shared) {
+            Ok(c) => SupTransport::Aidl(c),
+            Err(e) => match connect_hidl_supplicant(shared.events.is_none(), &shared) {
+                Ok((t, service, minor)) => {
+                    let name: String =
+                        if ifname.is_empty() { "wlan0".into() } else { ifname.chars().take(15).collect() };
+                    let mut s = Supplicant {
+                        transport: t,
+                        shared,
+                        ifname: name,
+                        service: Some(service),
+                        service_version: i32::from(minor),
+                        iface: None,
+                        network: None,
+                        added_iface: false,
+                        network_id: 0,
+                    };
+                    s.finish_hidl_connect().ok()?;
+                    return Some(s);
+                }
+                Err(_) => {
+                    br_error!("wifi: supplicant: the binder device: {}", strerror(e.errno()));
+                    return None;
+                }
+            },
+        };
         let name: String = if ifname.is_empty() { "wlan0".into() } else { ifname.chars().take(15).collect() };
         let mut s = Supplicant {
-            conn,
+            transport,
             shared,
             ifname: name,
             service: None,
@@ -639,19 +926,65 @@ impl Supplicant {
         Some(s)
     }
 
+    fn open_aidl(shared: &Arc<Shared>) -> Result<Connection, crate::hal::binder::OpenError> {
+        let (a, b) = (shared.clone(), shared.clone());
+        Connection::open(
+            None,
+            Some(Box::new(move |object, code, one_way, r: &mut Reader<'_>| a.incoming(object, code, one_way, r))),
+            Some(Box::new(move |cookie| b.death(cookie))),
+        )
+    }
+
     fn look_only(&self) -> bool {
         self.shared.events.is_none()
     }
 
-    /// The service's reported interface version (0: it did not answer): 2 on the S24 Ultra's image, 3 on the base
-    /// S25's, whose methods used here are version 2's.
+    /// The service's reported interface version (AIDL) or HIDL minor version.
     pub fn version(&self) -> i32 {
         self.service_version
     }
 
+    /// Human-readable service identifier and version (`wifictl status`).
+    pub fn service_label(&self) -> String {
+        match &self.transport {
+            SupTransport::Aidl(_) => format!("{SUP_SERVICE} (v{})", self.service_version),
+            SupTransport::Hidl { minor, .. } => {
+                format!("android.hardware.wifi.supplicant@1.{minor}::ISupplicant/default (HIDL)")
+            }
+        }
+    }
+
+    fn release_handle(&self, h: u32) {
+        match &self.transport {
+            SupTransport::Aidl(conn) => conn.release(h),
+            SupTransport::Hidl { binder, .. } => binder.release(h),
+        }
+    }
+
+    fn hidl_void(&self, handle: u32, code: u32, p: &HidlParcel<'_>, what: Option<&str>) -> Result<(), CallError> {
+        let SupTransport::Hidl { binder, handler, .. } = &self.transport else {
+            return Err(CallError { rc: -libc::EINVAL, specific: 0 });
+        };
+        hidl_call(binder, &**handler, handle, code, p, |_| Ok(())).inspect_err(|e| {
+            if let Some(what) = what {
+                br_error!("wifi: supplicant: {what}: {}", why(*e));
+            }
+        })
+    }
+
+    fn hidl_handle(&self, handle: u32, code: u32, p: &HidlParcel<'_>) -> Result<u32, CallError> {
+        let SupTransport::Hidl { binder, handler, .. } = &self.transport else {
+            return Err(CallError { rc: -libc::EINVAL, specific: 0 });
+        };
+        hidl_call(binder, &**handler, handle, code, p, |r| hidl_take_handle(binder, r))
+    }
+
     /// A call whose failure is logged with `what` (None: not logged).
     fn call(&self, handle: u32, code: u32, p: &Parcel, what: Option<&str>) -> Result<(), CallError> {
-        self.conn.call_void(handle, code, p).inspect_err(|e| {
+        let SupTransport::Aidl(conn) = &self.transport else {
+            return Err(CallError { rc: -libc::EINVAL, specific: 0 });
+        };
+        conn.call_void(handle, code, p).inspect_err(|e| {
             if let Some(what) = what {
                 br_error!("wifi: supplicant: {what}: {}", why(*e))
             }
@@ -660,17 +993,45 @@ impl Supplicant {
 
     /// A handle from a reply: ours, before the reply's buffer (which holds the call's) goes back.
     fn call_handle(&self, handle: u32, code: u32, p: &Parcel) -> Result<u32, CallError> {
-        self.conn.call(handle, code, p, |r| aidl::take_handle(&self.conn, r))
+        let SupTransport::Aidl(conn) = &self.transport else {
+            return Err(CallError { rc: -libc::EINVAL, specific: 0 });
+        };
+        conn.call(handle, code, p, |r| aidl::take_handle(conn, r))
     }
 
     fn remove_networks(&self, iface: u32) {
-        let Ok(ids) =
-            self.conn.call(iface, STA_LIST_NETWORKS, &parcel_empty(SUP_STA_IFACE), |r| r.i32s(32).ok_or(-libc::EPROTO))
-        else {
-            return;
+        let ids: Vec<i32> = match &self.transport {
+            SupTransport::Aidl(conn) => {
+                let Ok(v) = conn
+                    .call(iface, STA_LIST_NETWORKS, &parcel_empty(SUP_STA_IFACE), |r| r.i32s(32).ok_or(-libc::EPROTO))
+                else {
+                    return;
+                };
+                v
+            }
+            SupTransport::Hidl { binder, handler, .. } => {
+                let Ok(v) =
+                    hidl_call(binder, &**handler, iface, HIDL_IFACE_LIST_NETWORKS, &hidl_parcel(HIDL_IFACE_1_0), |r| {
+                        r.u32s(32).ok_or(CallError { rc: -libc::EPROTO, specific: 0 })
+                    })
+                else {
+                    return;
+                };
+                v.into_iter().map(|id| id as i32).collect()
+            }
         };
         for id in &ids {
-            let _ = self.call(iface, STA_REMOVE_NETWORK, &parcel_i32(SUP_STA_IFACE, *id), Some("removeNetwork"));
+            match &self.transport {
+                SupTransport::Aidl(_) => {
+                    let _ =
+                        self.call(iface, STA_REMOVE_NETWORK, &parcel_i32(SUP_STA_IFACE, *id), Some("removeNetwork"));
+                }
+                SupTransport::Hidl { .. } => {
+                    let mut p = hidl_parcel(HIDL_IFACE_1_0);
+                    p.put_u32(*id as u32);
+                    let _ = self.hidl_void(iface, HIDL_IFACE_REMOVE_NETWORK, &p, Some("removeNetwork"));
+                }
+            }
         }
         if !ids.is_empty() {
             br_info!(
@@ -680,13 +1041,76 @@ impl Supplicant {
         }
     }
 
+    fn finish_hidl_connect(&mut self) -> Result<(), CallError> {
+        let service = self.service.ok_or(CallError { rc: -libc::ENODEV, specific: 0 })?;
+        let minor = match &self.transport {
+            SupTransport::Hidl { minor, .. } => *minor,
+            _ => return Err(CallError { rc: -libc::EINVAL, specific: 0 }),
+        };
+        let cifname = CString::new(self.ifname.as_str()).map_err(|_| CallError { rc: -libc::EINVAL, specific: 0 })?;
+        let mut gp = hidl_parcel(HIDL_SUP_1_0);
+        gp.put_iface_info(0, &cifname);
+        let mut iface = self.hidl_handle(service, HIDL_SUP_GET_INTERFACE, &gp);
+        if iface.is_err() && !self.look_only() && minor >= 1 {
+            let mut ap = hidl_parcel(HIDL_SUP_1_1);
+            ap.put_iface_info(0, &cifname);
+            iface = self.hidl_handle(service, HIDL_SUP_ADD_INTERFACE, &ap);
+            if iface.is_ok() {
+                self.added_iface = true;
+                br_info!("wifi: supplicant: it had no {}: added (removed again at the return)", self.ifname);
+            }
+        }
+        let iface =
+            iface.inspect_err(|e| br_error!("wifi: supplicant: no station interface {}: {}", self.ifname, why(*e)))?;
+        self.iface = Some(iface);
+        if self.look_only() {
+            return Ok(());
+        }
+        let mut cbp = hidl_parcel(HIDL_STA_IFACE_1_0);
+        cbp.put_binder(CALLBACK_OBJECT, CALLBACK_OBJECT);
+        self.hidl_void(
+            iface,
+            HIDL_STA_REGISTER_CALLBACK,
+            &cbp,
+            Some(
+                "registerCallback (can the supplicant call into this domain? look for avc denials \
+                 with scontext=...hal_wifi_supplicant in dmesg)",
+            ),
+        )?;
+        let _ = self.hidl_void(iface, HIDL_STA_DISCONNECT, &hidl_parcel(HIDL_STA_IFACE_1_0), None);
+        self.remove_networks(iface);
+        self.shared.lock().dead = false;
+        Ok(())
+    }
+
     /// The service, the interface, the callback.
     fn connect_service(&mut self, wait_ms: u32) -> Result<(), CallError> {
+        if matches!(self.transport, SupTransport::Hidl { .. }) {
+            let (t, service, minor) = connect_hidl_supplicant(self.look_only(), &self.shared)?;
+            self.transport = t;
+            self.service = Some(service);
+            self.service_version = i32::from(minor);
+            return self.finish_hidl_connect();
+        }
         let mut waited = 0;
         let found = loop {
             let rc = self.call_handle(0, SM_GET_SERVICE, &parcel_get_service(SUP_SERVICE));
-            if !matches!(rc, Err(e) if e.rc == -libc::ENOENT) || waited >= wait_ms {
-                break rc;
+            match rc {
+                Ok(h) => break Ok(h),
+                Err(e) if e.rc == -libc::ENOENT => {
+                    if waited == 0 {
+                        if let Ok((t, service, minor)) = connect_hidl_supplicant(self.look_only(), &self.shared) {
+                            self.transport = t;
+                            self.service = Some(service);
+                            self.service_version = i32::from(minor);
+                            return self.finish_hidl_connect();
+                        }
+                    }
+                    if waited >= wait_ms {
+                        break Err(e);
+                    }
+                }
+                Err(e) => break Err(e),
             }
             std::thread::sleep(Duration::from_millis(200)); // init is starting it
             waited += 200;
@@ -699,13 +1123,12 @@ impl Supplicant {
             )
         })?;
         self.service = Some(service);
-        let _ = self.conn.watch(service, DEATH_COOKIE);
+        let SupTransport::Aidl(conn) = &self.transport else { unreachable!() };
+        let _ = conn.watch(service, DEATH_COOKIE);
         // Its frozen interface version, kept for `wifictl status` and the log: 2 on the S24 Ultra's image, 3 on the
         // base S25's. Every code used below is a version 2 one, and version 3 moved none of them.
-        self.service_version = self
-            .conn
-            .call(service, aidl::GET_VERSION, &Parcel::with_token(SUP_ISUPPLICANT), aidl::take_i32)
-            .unwrap_or(0);
+        self.service_version =
+            conn.call(service, aidl::GET_VERSION, &Parcel::with_token(SUP_ISUPPLICANT), aidl::take_i32).unwrap_or(0);
         if self.service_version > SUP_VERSION {
             br_info!(
                 "wifi: supplicant: ISupplicant v{}: using the v2 calls (v3 appended its methods, so the codes are its too)",
@@ -744,7 +1167,7 @@ impl Supplicant {
 
     fn drop_handles(&mut self) {
         for h in [self.network.take(), self.iface.take(), self.service.take()].into_iter().flatten() {
-            self.conn.release(h);
+            self.release_handle(h);
         }
     }
 
@@ -754,8 +1177,17 @@ impl Supplicant {
 
     fn forget_network(&mut self) {
         let (Some(network), Some(iface)) = (self.network, self.iface) else { return };
-        let _ = self.call(iface, STA_REMOVE_NETWORK, &parcel_i32(SUP_STA_IFACE, self.network_id), None);
-        self.conn.release(network);
+        match &self.transport {
+            SupTransport::Aidl(_) => {
+                let _ = self.call(iface, STA_REMOVE_NETWORK, &parcel_i32(SUP_STA_IFACE, self.network_id), None);
+            }
+            SupTransport::Hidl { .. } => {
+                let mut p = hidl_parcel(HIDL_IFACE_1_0);
+                p.put_u32(self.network_id as u32);
+                let _ = self.hidl_void(iface, HIDL_IFACE_REMOVE_NETWORK, &p, None);
+            }
+        }
+        self.release_handle(network);
         self.network = None;
     }
 
@@ -768,7 +1200,12 @@ impl Supplicant {
             s.dead
         };
         let Some(iface) = self.iface.filter(|_| !dead) else { return Err(-libc::ENODEV) };
-        let rc = self.call(iface, STA_DISCONNECT, &parcel_empty(SUP_STA_IFACE), None);
+        let rc = match &self.transport {
+            SupTransport::Aidl(_) => self.call(iface, STA_DISCONNECT, &parcel_empty(SUP_STA_IFACE), None),
+            SupTransport::Hidl { .. } => {
+                self.hidl_void(iface, HIDL_STA_DISCONNECT, &hidl_parcel(HIDL_STA_IFACE_1_0), None)
+            }
+        };
         self.forget_network();
         rc.map_err(|e| e.rc)
     }
@@ -787,15 +1224,17 @@ impl Supplicant {
         })?;
         let _ = self.leave(); // one network at a time
         let iface = self.iface.ok_or(-libc::ENODEV)?;
+        if let SupTransport::Hidl { minor, .. } = &self.transport {
+            return self.join_hidl(iface, *minor, join, &plan);
+        }
         let n = self
             .call_handle(iface, STA_ADD_NETWORK, &parcel_empty(SUP_STA_IFACE))
             .inspect_err(|e| br_error!("wifi: supplicant: addNetwork: {}", why(*e)))
             .map_err(|e| e.rc)?;
         self.network = Some(n);
-        let mut rc = self
-            .conn
-            .call(n, NET_GET_ID, &parcel_empty(SUP_STA_NETWORK), aidl::take_i32)
-            .map(|id| self.network_id = id);
+        let SupTransport::Aidl(conn) = &self.transport else { unreachable!() };
+        let mut rc =
+            conn.call(n, NET_GET_ID, &parcel_empty(SUP_STA_NETWORK), aidl::take_i32).map(|id| self.network_id = id);
         let step = |rc: &mut Result<(), CallError>, code: u32, p: &mut Parcel, what: &str| {
             if rc.is_ok() {
                 *rc = self.call(n, code, p, Some(what));
@@ -875,6 +1314,143 @@ impl Supplicant {
         Ok(())
     }
 
+    fn join_hidl(&mut self, iface: u32, minor: u8, join: &OwJoin, plan: &Plan) -> Result<(), i32> {
+        let n = self
+            .hidl_handle(iface, HIDL_IFACE_ADD_NETWORK, &hidl_parcel(HIDL_IFACE_1_0))
+            .inspect_err(|e| br_error!("wifi: supplicant: addNetwork: {}", why(*e)))
+            .map_err(|e| e.rc)?;
+        self.network = Some(n);
+        let mut rc = {
+            let SupTransport::Hidl { binder, handler, .. } = &self.transport else { unreachable!() };
+            hidl_call(binder, &**handler, n, HIDL_NET_GET_ID, &hidl_parcel(HIDL_NET_1_0), |r| {
+                let id = r.u32();
+                if r.is_bad() {
+                    Err(CallError { rc: -libc::EPROTO, specific: 0 })
+                } else {
+                    Ok(id as i32)
+                }
+            })
+            .map(|id| self.network_id = id)
+        };
+        let step_parcel = |rc: &mut Result<(), CallError>, code: u32, p: &HidlParcel<'_>, what: &str| {
+            if rc.is_ok() {
+                *rc = self.hidl_void(n, code, p, Some(what));
+            }
+        };
+        let mut p = hidl_parcel(HIDL_STA_NET_1_0);
+        p.put_bytes(join.ssid());
+        step_parcel(&mut rc, HIDL_NET_SET_SSID, &p, "setSsid");
+
+        let (km_tok, km_code) = if minor >= 3 {
+            (HIDL_STA_NET_1_3, HIDL_NET_SET_KEY_MGMT_1_3)
+        } else if minor >= 2 {
+            (HIDL_STA_NET_1_2, HIDL_NET_SET_KEY_MGMT_1_2)
+        } else {
+            (HIDL_STA_NET_1_0, HIDL_NET_SET_KEY_MGMT)
+        };
+        let mut p = hidl_parcel(km_tok);
+        p.put_u32(plan.key_mgmt);
+        step_parcel(&mut rc, km_code, &p, "setKeyMgmt");
+
+        if plan.proto != 0 {
+            let (tok, code) = if minor >= 3 {
+                (HIDL_STA_NET_1_3, HIDL_NET_SET_PROTO_1_3)
+            } else {
+                (HIDL_STA_NET_1_0, HIDL_NET_SET_PROTO)
+            };
+            let mut p = hidl_parcel(tok);
+            p.put_u32(plan.proto);
+            step_parcel(&mut rc, code, &p, "setProto");
+        }
+        if plan.pairwise != 0 {
+            let (tok, code) = if minor >= 3 {
+                (HIDL_STA_NET_1_3, HIDL_NET_SET_PAIRWISE_CIPHER_1_3)
+            } else if minor >= 2 {
+                (HIDL_STA_NET_1_2, HIDL_NET_SET_PAIRWISE_CIPHER_1_2)
+            } else {
+                (HIDL_STA_NET_1_0, HIDL_NET_SET_PAIRWISE_CIPHER)
+            };
+            let mut p = hidl_parcel(tok);
+            p.put_u32(plan.pairwise);
+            step_parcel(&mut rc, code, &p, "setPairwiseCipher");
+        }
+        if plan.group != 0 {
+            let (tok, code) = if minor >= 3 {
+                (HIDL_STA_NET_1_3, HIDL_NET_SET_GROUP_CIPHER_1_3)
+            } else if minor >= 2 {
+                (HIDL_STA_NET_1_2, HIDL_NET_SET_GROUP_CIPHER_1_2)
+            } else {
+                (HIDL_STA_NET_1_0, HIDL_NET_SET_GROUP_CIPHER)
+            };
+            let mut p = hidl_parcel(tok);
+            p.put_u32(plan.group);
+            step_parcel(&mut rc, code, &p, "setGroupCipher");
+        }
+        if plan.set_pmf {
+            let mut p = hidl_parcel(HIDL_STA_NET_1_0);
+            p.put_bool(plan.require_pmf);
+            step_parcel(&mut rc, HIDL_NET_SET_REQUIRE_PMF, &p, "setRequirePmf");
+        }
+        if plan.scan_ssid {
+            let mut p = hidl_parcel(HIDL_STA_NET_1_0);
+            p.put_bool(true);
+            step_parcel(&mut rc, HIDL_NET_SET_SCAN_SSID, &p, "setScanSsid");
+        }
+        if rc.is_ok() && (plan.psk_passphrase || plan.sae_password) {
+            if plan.sae_password && minor < 2 {
+                rc = Err(CallError { rc: -libc::EOPNOTSUPP, specific: 0 });
+            } else if let Ok(ctext) = CString::new(join.key()) {
+                let (tok, code, what) = if plan.sae_password {
+                    (HIDL_STA_NET_1_2, HIDL_NET_SET_SAE_PASSWORD, "setSaePassword")
+                } else {
+                    (HIDL_STA_NET_1_0, HIDL_NET_SET_PSK_PASSPHRASE, "setPskPassphrase")
+                };
+                let mut p = hidl_parcel(tok);
+                p.put_string(&ctext);
+                step_parcel(&mut rc, code, &p, what);
+                p.wipe();
+                let mut secret = ctext.into_bytes_with_nul();
+                secret.fill(0);
+            } else {
+                rc = Err(CallError { rc: -libc::EINVAL, specific: 0 });
+            }
+        }
+        if rc.is_ok() && plan.sae_password && minor >= 4 {
+            let mut p = hidl_parcel(HIDL_STA_NET_1_4);
+            p.put_u8(1 /* H2E_OPTIONAL */);
+            let _ = self.hidl_void(n, HIDL_NET_SET_SAE_H2E_MODE, &p, None);
+        }
+        if rc.is_ok() && plan.psk_raw {
+            let mut p = hidl_parcel(HIDL_STA_NET_1_0);
+            p.put_buffer(&join.key[..32]);
+            step_parcel(&mut rc, HIDL_NET_SET_PSK, &p, "setPsk");
+            p.wipe();
+        }
+        if rc.is_ok() {
+            {
+                let mut s = self.shared.lock();
+                s.joining = true;
+                s.joined = false;
+                s.keyed = plan.key_mgmt != KM_NONE && plan.key_mgmt != KM_OWE;
+                s.reached = 0;
+                s.not_found = 0;
+            }
+            step_parcel(&mut rc, HIDL_NET_SELECT, &hidl_parcel(HIDL_STA_NET_1_0), "select");
+        }
+        if let Err(e) = rc {
+            self.shared.lock().joining = false;
+            self.forget_network();
+            return Err(e.rc);
+        }
+        br_info!(
+            "wifi: join: network {} in the supplicant, {}{}: selected",
+            self.network_id,
+            plan.kind,
+            if plan.scan_ssid { ", not in the last scan" } else { "" }
+        );
+        Ok(())
+    }
+
     pub fn frequency(&self) -> u32 {
         self.shared.lock().frequency.max(0) as u32
     }
@@ -882,8 +1458,27 @@ impl Supplicant {
     /// The interface's address, its networks' ids (at most `max`) and the signal poll; for the tool.
     pub fn status(&self, max: usize) -> Result<Status, i32> {
         let iface = self.iface.ok_or(-libc::ENODEV)?;
-        let mac = self
-            .conn
+        if let SupTransport::Hidl { binder, handler, .. } = &self.transport {
+            let mac =
+                hidl_call(binder, &**handler, iface, HIDL_STA_GET_MAC_ADDRESS, &hidl_parcel(HIDL_STA_IFACE_1_0), |r| {
+                    r.read_buffer(6)
+                        .map(|b| <[u8; 6]>::try_from(b).expect("6 bytes"))
+                        .ok_or(CallError { rc: -libc::EPROTO, specific: 0 })
+                })
+                .inspect_err(|e| br_error!("wifi: supplicant: getMacAddress: {}", why(*e)))
+                .map_err(|e| e.rc)?;
+            let networks =
+                hidl_call(binder, &**handler, iface, HIDL_IFACE_LIST_NETWORKS, &hidl_parcel(HIDL_IFACE_1_0), |r| {
+                    r.u32s(max)
+                        .map(|v| v.into_iter().map(|id| id as i32).collect())
+                        .ok_or(CallError { rc: -libc::EPROTO, specific: 0 })
+                })
+                .inspect_err(|e| br_error!("wifi: supplicant: listNetworks: {}", why(*e)))
+                .map_err(|e| e.rc)?;
+            return Ok(Status { mac, networks, poll: [0; 5] });
+        }
+        let SupTransport::Aidl(conn) = &self.transport else { unreachable!() };
+        let mac = conn
             .call(iface, STA_GET_MAC_ADDRESS, &parcel_empty(SUP_STA_IFACE), |r| {
                 r.bytes()
                     .filter(|b| b.len() == 6)
@@ -892,14 +1487,12 @@ impl Supplicant {
             })
             .inspect_err(|e| br_error!("wifi: supplicant: getMacAddress: {}", why(*e)))
             .map_err(|e| e.rc)?;
-        let networks = self
-            .conn
+        let networks = conn
             .call(iface, STA_LIST_NETWORKS, &parcel_empty(SUP_STA_IFACE), |r| r.i32s(max).ok_or(-libc::EPROTO))
             .inspect_err(|e| br_error!("wifi: supplicant: listNetworks: {}", why(*e)))
             .map_err(|e| e.rc)?;
         // SignalPollResult[]: linkId, currentRssiDbm, txBitrateMbps, rxBitrateMbps, frequencyMhz; fails while not joined
-        let poll = self
-            .conn
+        let poll = conn
             .call(iface, STA_GET_SIGNAL_POLL_RESULTS, &parcel_empty(SUP_STA_IFACE), |r| {
                 if r.i32() < 1 || r.is_bad() {
                     return Err(-libc::ENOENT);
@@ -924,17 +1517,32 @@ impl Drop for Supplicant {
         if !self.look_only() && !self.is_dead() {
             let _ = self.leave();
             if let (true, Some(service)) = (self.added_iface, self.service) {
-                // IfaceInfo: type (STA 0), name
-                let mut p = parcel_empty(SUP_ISUPPLICANT);
-                p.put_parcelable(|p| {
-                    p.put_i32(0);
-                    p.put_str(&self.ifname);
-                });
-                let _ = self.call(service, SUP_REMOVE_INTERFACE, &p, Some("removeInterface"));
+                match &self.transport {
+                    SupTransport::Aidl(_) => {
+                        // IfaceInfo: type (STA 0), name
+                        let mut p = parcel_empty(SUP_ISUPPLICANT);
+                        p.put_parcelable(|p| {
+                            p.put_i32(0);
+                            p.put_str(&self.ifname);
+                        });
+                        let _ = self.call(service, SUP_REMOVE_INTERFACE, &p, Some("removeInterface"));
+                    }
+                    SupTransport::Hidl { minor, .. } if *minor >= 1 => {
+                        if let Ok(cifname) = CString::new(self.ifname.as_str()) {
+                            let mut p = hidl_parcel(HIDL_SUP_1_1);
+                            p.put_iface_info(0, &cifname);
+                            let _ = self.hidl_void(service, HIDL_SUP_REMOVE_INTERFACE, &p, Some("removeInterface"));
+                        }
+                    }
+                    SupTransport::Hidl { .. } => {}
+                }
             }
         }
         self.shared.quiet.store(true, Ordering::Relaxed);
         self.drop_handles();
+        if let SupTransport::Hidl { looper, .. } = &mut self.transport {
+            drop(looper.take());
+        }
     }
 }
 
@@ -1176,5 +1784,56 @@ mod tests {
         assert!(e.kind == CB_ASSOCIATION_REJECTED && e.code == 17 && !e.timed_out);
         // One the bridge does not use.
         assert_eq!(decode_callback(20, &mut r).kind, 0);
+    }
+
+    #[test]
+    fn hidl_parcels_and_callbacks() {
+        let mut p = hidl_parcel(HIDL_SUP_1_0);
+        p.put_iface_info(0, c"wlan0");
+        let mut r = p.reader();
+        assert_eq!(r.token(), Some(HIDL_SUP_1_0));
+        assert!(r.read_buffer(24).is_some());
+        assert_eq!(r.read_embedded(0, 8), Some(&b"wlan0\0"[..]));
+        assert!(!r.is_bad());
+
+        let bssid = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        // onStateChanged(state, bssid, id, ssid)
+        let mut p = hidl_parcel(HIDL_STA_CB_1_0);
+        p.put_u32(ST_COMPLETED as u32);
+        p.put_buffer(&bssid);
+        p.put_u32(5);
+        p.put_bytes(b"home");
+        let mut r = p.reader();
+        assert_eq!(r.token(), Some(HIDL_STA_CB_1_0));
+        let e = decode_hidl_callback(HIDL_CB_STATE_CHANGED, &mut r);
+        assert!(e.kind == CB_STATE_CHANGED && e.state == ST_COMPLETED && e.id == 5 && e.bssid == bssid);
+
+        // onDisconnected(bssid, locallyGenerated, reasonCode)
+        let mut p = hidl_parcel(HIDL_STA_CB_1_0);
+        p.put_buffer(&bssid);
+        p.put_bool(true);
+        p.put_u32(7);
+        let mut r = p.reader();
+        assert_eq!(r.token(), Some(HIDL_STA_CB_1_0));
+        let e = decode_hidl_callback(HIDL_CB_DISCONNECTED, &mut r);
+        assert!(e.kind == CB_DISCONNECTED && e.local && e.code == 7 && e.bssid == bssid);
+
+        // onAssociationRejected(bssid, statusCode, timedOut)
+        let mut p = hidl_parcel(HIDL_STA_CB_1_0);
+        p.put_buffer(&bssid);
+        p.put_u32(17);
+        p.put_bool(true);
+        let mut r = p.reader();
+        assert_eq!(r.token(), Some(HIDL_STA_CB_1_0));
+        let e = decode_hidl_callback(HIDL_CB_ASSOCIATION_REJECTED, &mut r);
+        assert!(e.kind == CB_ASSOCIATION_REJECTED && e.code == 17 && e.timed_out && e.bssid == bssid);
+
+        // onAuthenticationTimeout(bssid)
+        let mut p = hidl_parcel(HIDL_STA_CB_1_0);
+        p.put_buffer(&bssid);
+        let mut r = p.reader();
+        assert_eq!(r.token(), Some(HIDL_STA_CB_1_0));
+        let e = decode_hidl_callback(HIDL_CB_AUTHENTICATION_TIMEOUT, &mut r);
+        assert!(e.kind == CB_AUTHENTICATION_TIMEOUT && e.bssid == bssid);
     }
 }

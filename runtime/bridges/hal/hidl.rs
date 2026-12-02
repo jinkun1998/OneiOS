@@ -108,6 +108,18 @@ impl<'a> HidlParcel<'a> {
         self.scratch_used = 0;
         self.overflow = false;
     }
+    /// Zeroes both the parcel buffer and the pointer scratch (a parcel that carried a key) and empties it.
+    pub fn wipe(&mut self) {
+        for b in self.data.iter_mut() {
+            // SAFETY: a valid &mut u8 of the vector; volatile so the zeroing is not optimised away.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        for w in self.scratch.iter_mut() {
+            // SAFETY: a valid &mut u64 of the scratch array; volatile so it is not optimised away.
+            unsafe { std::ptr::write_volatile(w, 0) };
+        }
+        self.clear();
+    }
     /// The same memory, emptied, for parcels that borrow for another lifetime (a caller keeps one parcel for every
     /// packet it sends).
     pub fn recycle<'b>(mut self) -> HidlParcel<'b> {
@@ -197,6 +209,17 @@ impl<'a> HidlParcel<'a> {
             self.data[at..at + 4].copy_from_slice(&value.to_ne_bytes());
         }
     }
+    pub fn put_u32(&mut self, value: u32) {
+        self.put_i32(value as i32);
+    }
+    /// libhwbinder Parcel::writeBool pads the 1-byte write to 4 bytes (`PAD_SIZE(1) = 4`).
+    pub fn put_bool(&mut self, value: bool) {
+        self.put_i32(i32::from(value));
+    }
+    /// libhwbinder Parcel::writeUint8 pads the 1-byte write to 4 bytes (`PAD_SIZE(1) = 4`).
+    pub fn put_u8(&mut self, value: u8) {
+        self.put_i32(i32::from(value));
+    }
 
     fn put_object(&mut self, object: &[u8]) -> usize {
         if self.offsets.len() == PARCEL_OBJECTS {
@@ -264,6 +287,15 @@ impl<'a> HidlParcel<'a> {
     /// An empty hidl_vec<T>: its ref and a null embedded buffer (getHashChain's answer).
     pub fn put_empty_vec(&mut self) {
         self.put_ref(0, 0, 0);
+    }
+    /// ISupplicant::IfaceInfo { uint32 type; uint32 pad; hidl_string name } (24 bytes, embedded NUL-terminated name at +8).
+    pub fn put_iface_info(&mut self, iface_type: u32, name: &'a CStr) {
+        let Some((at, word)) = self.scratch(3) else { return };
+        self.scratch[word] = u64::from(iface_type);
+        let n = name.to_bytes().len();
+        self.set_ref(word + 1, name.as_ptr() as u64, n as u32);
+        let parent = self.put_buffer_raw(at, 24, None);
+        self.put_buffer_raw(name.as_ptr() as u64, n + 1, Some((parent, 8)));
     }
     /// A struct of `words` u64s in scratch as a top-level buffer (DebugInfo).
     pub fn put_struct(&mut self, words: &[u64]) {
@@ -341,6 +373,17 @@ impl<'a> HidlReader<'a> {
         self.position += 4;
         v
     }
+    pub fn u32(&mut self) -> u32 {
+        self.i32() as u32
+    }
+    /// libhwbinder readBool reads 1 byte padded to a 4-byte slot; upper bytes may be unpadded.
+    pub fn bool(&mut self) -> bool {
+        (self.i32() & 0xff) != 0
+    }
+    /// libhwbinder readUint8 reads 1 byte padded to a 4-byte slot; upper bytes may be unpadded.
+    pub fn u8(&mut self) -> u8 {
+        (self.i32() & 0xff) as u8
+    }
 
     /// The object at the read position, which must be the next in the offsets list.
     fn next_object(&mut self, size: usize) -> Option<&'a [u8]> {
@@ -388,9 +431,145 @@ impl<'a> HidlReader<'a> {
         Some(unsafe { std::slice::from_raw_parts(child.buffer as *const u8, size as usize) })
     }
 
+    /// A top-level fixed-size HIDL buffer object (`readBuffer`).
+    pub fn read_buffer(&mut self, expected_len: usize) -> Option<&'a [u8]> {
+        let top = BufferObject::parse(self.next_object(BUFFER_OBJECT)?);
+        if top.kind != TYPE_PTR
+            || top.flags & BUFFER_HAS_PARENT != 0
+            || top.length != expected_len as u64
+            || (expected_len != 0 && top.buffer == 0)
+        {
+            self.bad = true;
+            return None;
+        }
+        if expected_len == 0 {
+            return Some(&[]);
+        }
+        // SAFETY: top.buffer is a buffer of expected_len bytes the parcel carries (HidlReader::new's contract).
+        Some(unsafe { std::slice::from_raw_parts(top.buffer as *const u8, expected_len) })
+    }
+
+    /// An embedded HIDL child buffer (`readEmbeddedBuffer`), matched to its `parent` object and `parent_offset`.
+    pub fn read_embedded(&mut self, parent: u64, parent_offset: u64) -> Option<&'a [u8]> {
+        let child = BufferObject::parse(self.next_object(BUFFER_OBJECT)?);
+        if child.kind != TYPE_PTR
+            || child.flags & BUFFER_HAS_PARENT == 0
+            || child.parent != parent
+            || child.parent_offset != parent_offset
+            || (child.length != 0 && child.buffer == 0)
+        {
+            self.bad = true;
+            return None;
+        }
+        if child.length == 0 {
+            return Some(&[]);
+        }
+        // SAFETY: child.buffer is a buffer of child.length bytes the parcel carries (HidlReader::new's contract).
+        Some(unsafe { std::slice::from_raw_parts(child.buffer as *const u8, child.length as usize) })
+    }
+
+    /// WifiStatus / SupplicantStatus: `{ uint32 code; uint32 pad; hidl_string description }` (24 bytes + embedded string at +8).
+    pub fn status_struct(&mut self) -> Option<(u32, String)> {
+        let parent = self.next_object as u64;
+        let top = self.read_buffer(24)?;
+        let code = ne::u32(top, 0);
+        let desc = self.read_embedded(parent, 8)?;
+        let text = desc.strip_suffix(b"\0").unwrap_or(desc);
+        Some((code, String::from_utf8_lossy(text).into_owned()))
+    }
+
+    /// The next hidl_vec<uint32_t>: its elements, at most `max`.
+    pub fn u32s(&mut self, max: usize) -> Option<Vec<u32>> {
+        let parent = self.next_object as u64;
+        let r = self.read_buffer(HIDL_REF)?;
+        let (pointer, count) = (ne::u64(r, 0), ne::u32(r, 8));
+        let child = self.read_embedded(parent, 0)?;
+        let count_usize = count as usize;
+        if count_usize > max || child.len() != count_usize.saturating_mul(4) || (count != 0 && pointer == 0) {
+            self.bad = true;
+            return None;
+        }
+        Some((0..count_usize).map(|i| ne::u32(child, i * 4)).collect())
+    }
+
+    /// The next hidl_vec<hidl_string>: its elements, at most `max`.
+    pub fn string_vec(&mut self, max: usize) -> Option<Vec<String>> {
+        let vec_idx = self.next_object as u64;
+        let r = self.read_buffer(HIDL_REF)?;
+        let count = ne::u32(r, 8) as usize;
+        let array_idx = self.next_object as u64;
+        let array = self.read_embedded(vec_idx, 0)?;
+        if count > max || array.len() != count.saturating_mul(HIDL_REF) {
+            self.bad = true;
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let s = self.read_embedded(array_idx, (i * HIDL_REF) as u64)?;
+            let s = s.strip_suffix(b"\0").unwrap_or(s);
+            out.push(String::from_utf8_lossy(s).into_owned());
+        }
+        Some(out)
+    }
+
     /// The next strong binder: a handle, or None for a null or local object (bad when there is none).
     pub fn handle(&mut self) -> Option<u32> {
         let o = super::aidl::FlatObject::parse(self.next_object(FLAT_OBJECT)?);
         (o.kind == TYPE_HANDLE).then_some(o.binder_or_handle as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scalars_structs_and_vecs_roundtrip() {
+        let mut p = HidlParcel::new();
+        p.put_token(c"android.hardware.wifi@1.0::IWifi");
+        p.put_bool(true);
+        p.put_u8(0xab);
+        p.put_u32(0x1234_5678);
+        p.put_iface_info(0, c"wlan0");
+        let mut r = p.reader();
+        assert_eq!(r.token(), Some(c"android.hardware.wifi@1.0::IWifi"));
+        assert!(r.bool());
+        assert_eq!(r.u8(), 0xab);
+        assert_eq!(r.u32(), 0x1234_5678);
+        let iface_buf = r.read_buffer(24).unwrap();
+        assert_eq!(ne::u32(iface_buf, 0), 0);
+        assert_eq!(r.read_embedded(0, 8).unwrap(), b"wlan0\0");
+        assert!(!r.is_bad());
+
+        // status_struct: 24-byte { u32 code; u32 pad; hidl_string desc } + embedded desc.
+        let desc = b"busy\0";
+        let mut st = [0u64; 3];
+        st[0] = 4; // code = 4
+        st[1] = desc.as_ptr() as u64;
+        st[2] = u64::from(desc.len() as u32 - 1);
+        let mut raw = vec![];
+        for w in &st {
+            raw.extend_from_slice(&w.to_ne_bytes());
+        }
+        let mut p = HidlParcel::new();
+        p.put_i32(0); // HIDL Status::ok()
+        let parent = p.put_buffer(&raw);
+        p.put_embedded(desc, parent, 8);
+        let u32_bytes: Vec<u8> = [7u32, 42u32].into_iter().flat_map(u32::to_ne_bytes).collect();
+        let mut u32_ref = [0u8; 16];
+        u32_ref[0..8].copy_from_slice(&(u32_bytes.as_ptr() as u64).to_ne_bytes());
+        u32_ref[8..12].copy_from_slice(&2u32.to_ne_bytes());
+        let vp = p.put_buffer(&u32_ref);
+        p.put_embedded(&u32_bytes, vp, 0);
+        p.put_string_vec(&[c"wlan0", c"wlan1"]);
+        let mut r = p.reader();
+        assert_eq!(r.i32(), 0);
+        assert_eq!(r.status_struct(), Some((4, "busy".to_owned())));
+        assert_eq!(r.u32s(16), Some(vec![7, 42]));
+        assert_eq!(r.string_vec(16), Some(vec!["wlan0".to_owned(), "wlan1".to_owned()]));
+        assert!(!r.is_bad());
+
+        p.wipe();
+        assert!(p.bytes().is_empty() && p.object_offsets().is_empty() && !p.is_overflow());
     }
 }

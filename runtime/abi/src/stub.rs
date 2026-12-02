@@ -366,6 +366,222 @@ pub unsafe fn copy_state(mut to: *mut u8, mut from: *const u8, mut n: usize) {
     }
 }
 
+/// Emulates ARMv9.4/9.5 instructions unsupported on ARMv8/ARMv9.0 hosts (`FEAT_PAuth_LR`, `FEAT_CPA`, `FEAT_CSSC`)
+/// cleanly with zero panic paths so the task stub can invoke it in-process on `SIGILL`.
+pub fn emulate_v95(regs: &mut [u64; 31], sp: &mut u64, pc: &mut u64, w: u32) -> bool {
+    let get_r = |r: usize| -> u64 {
+        if r < 31 {
+            // SAFETY: `r < 31` and `regs` has length 31.
+            unsafe { *regs.as_ptr().add(r) }
+        } else {
+            0
+        }
+    };
+    let set_r = |regs: &mut [u64; 31], r: usize, val: u64| {
+        if r < 31 {
+            // SAFETY: `r < 31` and `regs` has length 31.
+            unsafe { *regs.as_mut_ptr().add(r) = val };
+        }
+    };
+
+    // 1. FEAT_PAuth_LR PAC/AUT instructions that act as NOPs when pointer authentication is inactive.
+    if (w & 0xffff_fbff) == 0xdac1_a3fe      // paciasppc / pacibsppc
+        || (w & 0xffff_fbff) == 0xdac1_83fe  // pacnbiasppc / pacnbibsppc
+        || (w & 0xffff_fbff) == 0xdac1_8bfe  // pacia171615 / pacib171615
+        || (w & 0xffff_fbff) == 0xdac1_bbfe  // autia171615 / autib171615
+        || (w & 0xffff_f81f) == 0xdac1_901e  // autiasppcr Xm / autibsppcr Xm
+        || (w & 0xffc0_001f) == 0xf380_001f
+    // autiasppc #imm / autibsppc #imm
+    {
+        *pc = pc.wrapping_add(4);
+        return true;
+    }
+
+    // 2. FEAT_PAuth_LR authenticating returns -> branch to X30 (LR).
+    //    Exclude Rm == 31 on the register form (0xd65f_0bff / 0xd65f_0fff are native ARMv8.3 retaa/retab).
+    if (w & 0xffc0_001f) == 0x5500_001f || ((w & 0xffff_fbe0) == 0xd65f_0be0 && (w & 31) != 31) {
+        *pc = get_r(30);
+        return true;
+    }
+
+    // 3. FEAT_CPA ADDPT / SUBPT (Rn/Rd = 31 refers to SP; Rm = 31 is XZR).
+    if (w & 0xbfe0_e000) == 0x9a00_2000 {
+        let is_sub = (w >> 30) & 1;
+        let rm = ((w >> 16) & 31) as usize;
+        let shift = (w >> 10) & 7;
+        let rn = ((w >> 5) & 31) as usize;
+        let rd = (w & 31) as usize;
+        let val_n = if rn == 31 { *sp } else { get_r(rn) };
+        let val_m = get_r(rm);
+        let shifted = val_m.wrapping_shl(shift);
+        let res = if is_sub != 0 { val_n.wrapping_sub(shifted) } else { val_n.wrapping_add(shifted) };
+        if rd == 31 {
+            *sp = res;
+        } else {
+            set_r(regs, rd, res);
+        }
+        *pc = pc.wrapping_add(4);
+        return true;
+    }
+
+    // 4. FEAT_CPA MADDPT / MSUBPT (Rn/Rm/Ra/Rd = 31 refers to XZR).
+    if (w & 0xffe0_0000) == 0x9b60_0000 {
+        let rm = ((w >> 16) & 31) as usize;
+        let is_sub = (w >> 15) & 1;
+        let ra = ((w >> 10) & 31) as usize;
+        let rn = ((w >> 5) & 31) as usize;
+        let rd = (w & 31) as usize;
+        let prod = get_r(rn).wrapping_mul(get_r(rm));
+        let val_a = get_r(ra);
+        let res = if is_sub != 0 { val_a.wrapping_sub(prod) } else { val_a.wrapping_add(prod) };
+        set_r(regs, rd, res);
+        *pc = pc.wrapping_add(4);
+        return true;
+    }
+
+    // 5. FEAT_CSSC 2-source SMAX / UMAX / SMIN / UMIN.
+    if (w & 0x7fe0_f000) == 0x1ac0_6000 {
+        let sf = (w >> 31) & 1;
+        let rm = ((w >> 16) & 31) as usize;
+        let op = (w >> 10) & 3;
+        let rn = ((w >> 5) & 31) as usize;
+        let rd = (w & 31) as usize;
+        let mut val_n = get_r(rn);
+        let mut val_m = get_r(rm);
+        if sf == 0 {
+            val_n &= 0xffff_ffff;
+            val_m &= 0xffff_ffff;
+        }
+        let res = match op {
+            0 => {
+                if sf != 0 {
+                    if (val_n as i64) >= (val_m as i64) {
+                        val_n
+                    } else {
+                        val_m
+                    }
+                } else {
+                    (if (val_n as i32) >= (val_m as i32) { val_n } else { val_m }) & 0xffff_ffff
+                }
+            }
+            1 => {
+                if val_n >= val_m {
+                    val_n
+                } else {
+                    val_m
+                }
+            }
+            2 => {
+                if sf != 0 {
+                    if (val_n as i64) <= (val_m as i64) {
+                        val_n
+                    } else {
+                        val_m
+                    }
+                } else {
+                    (if (val_n as i32) <= (val_m as i32) { val_n } else { val_m }) & 0xffff_ffff
+                }
+            }
+            _ => {
+                if val_n <= val_m {
+                    val_n
+                } else {
+                    val_m
+                }
+            }
+        };
+        set_r(regs, rd, res);
+        *pc = pc.wrapping_add(4);
+        return true;
+    }
+
+    // 6. FEAT_CSSC immediate SMAX / UMAX / SMIN / UMIN (signed simm8 for SMAX/SMIN, unsigned uimm8 for UMAX/UMIN).
+    if (w & 0x7ff0_0000) == 0x11c0_0000 {
+        let sf = (w >> 31) & 1;
+        let op = (w >> 18) & 3;
+        let uimm8 = ((w >> 10) & 0xff) as u64;
+        let simm8 = ((w >> 10) & 0xff) as u8 as i8;
+        let rn = ((w >> 5) & 31) as usize;
+        let rd = (w & 31) as usize;
+        let mut val_n = get_r(rn);
+        if sf == 0 {
+            val_n &= 0xffff_ffff;
+        }
+        let res = match op {
+            0 => {
+                if sf != 0 {
+                    let imm = simm8 as i64;
+                    (if (val_n as i64) >= imm { val_n as i64 } else { imm }) as u64
+                } else {
+                    let imm = simm8 as i32;
+                    ((if (val_n as i32) >= imm { val_n as i32 } else { imm }) as u32) as u64
+                }
+            }
+            1 => {
+                if val_n >= uimm8 {
+                    val_n
+                } else {
+                    uimm8
+                }
+            }
+            2 => {
+                if sf != 0 {
+                    let imm = simm8 as i64;
+                    (if (val_n as i64) <= imm { val_n as i64 } else { imm }) as u64
+                } else {
+                    let imm = simm8 as i32;
+                    ((if (val_n as i32) <= imm { val_n as i32 } else { imm }) as u32) as u64
+                }
+            }
+            _ => {
+                if val_n <= uimm8 {
+                    val_n
+                } else {
+                    uimm8
+                }
+            }
+        };
+        set_r(regs, rd, res);
+        *pc = pc.wrapping_add(4);
+        return true;
+    }
+
+    // 7. FEAT_CSSC 1-source CTZ / CNT / ABS.
+    if (w & 0x7fff_fc00) == 0x5ac0_1800 || (w & 0x7fff_fc00) == 0x5ac0_1c00 || (w & 0x7fff_fc00) == 0x5ac0_2000 {
+        let sf = (w >> 31) & 1;
+        let op = (w >> 10) & 0x3f;
+        let rn = ((w >> 5) & 31) as usize;
+        let rd = (w & 31) as usize;
+        let mut val_n = get_r(rn);
+        if sf == 0 {
+            val_n &= 0xffff_ffff;
+        }
+        let res = match op {
+            6 => {
+                if sf != 0 {
+                    val_n.trailing_zeros() as u64
+                } else {
+                    (val_n as u32).trailing_zeros() as u64
+                }
+            }
+            7 => val_n.count_ones() as u64,
+            8 => {
+                if sf != 0 {
+                    (val_n as i64).wrapping_abs() as u64
+                } else {
+                    ((val_n as i32).wrapping_abs() as u32) as u64
+                }
+            }
+            _ => 0,
+        };
+        set_r(regs, rd, res);
+        *pc = pc.wrapping_add(4);
+        return true;
+    }
+
+    false
+}
+
 const _: () = assert!(core::mem::size_of::<XsTrapPage>() as u64 <= XS_OPS_OFF, "the trap page is one 4 KiB page");
 const _: () = assert!(
     XS_OPS_OFF + XS_THREAD_OPS as u64 * core::mem::size_of::<XsOp>() as u64 <= XS_SLOT_SIZE,
@@ -644,5 +860,109 @@ mod tests {
         assert_ne!(XS_HOST_PENDING, XS_HOST_OPS_ACK);
         assert_ne!(XS_HOST_OPS_ACK, XS_HOST_TRAPPED);
         assert_ne!(XS_HOST_PENDING, XS_HOST_TRAPPED);
+    }
+
+    #[test]
+    fn emulate_v95_insns() {
+        let mut regs = [0u64; 31];
+        let mut sp = 0x1_0000_1000u64;
+        let mut pc = 0x1_8000_0000u64;
+
+        // PAuth_LR NOPs
+        for insn in [0xdac1_a7fe, 0xdac1_a3fe, 0xdac1_83fe, 0xdac1_8bfe, 0xdac1_bbfe, 0xdac1_961e, 0xf3a0_045f] {
+            let prev = pc;
+            assert!(emulate_v95(&mut regs, &mut sp, &mut pc, insn));
+            assert_eq!(pc, prev + 4);
+        }
+
+        // PAuth_LR returns
+        regs[30] = 0x2_0000_1234;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x5520_04df)); // retabsppc
+        assert_eq!(pc, 0x2_0000_1234);
+        regs[30] = 0x2_0000_5678;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0xd65f_0ff0)); // retabsppcr x16
+        assert_eq!(pc, 0x2_0000_5678);
+
+        // CPA ADDPT / SUBPT (including SP and shift)
+        regs[24] = 0x1000_0000;
+        regs[8] = 5;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x9a08_2f1a)); // addpt x26, x24, x8, lsl #3
+        assert_eq!(regs[26], 0x1000_0028);
+        assert_eq!(pc, 0x2_0000_567c);
+
+        sp = 0x1_0000_1000;
+        regs[8] = 0x40;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x9a08_23ff)); // addpt sp, sp, x8
+        assert_eq!(sp, 0x1_0000_1040);
+
+        regs[1] = 8;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0xda01_2fe0)); // subpt x0, sp, x1, lsl #3
+        assert_eq!(regs[0], 0x1_0000_1000);
+
+        // CPA MADDPT / MSUBPT
+        regs[7] = 6;
+        regs[8] = 7;
+        regs[9] = 10;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x9b68_24e6)); // maddpt x6, x7, x8, x9
+        assert_eq!(regs[6], 52);
+        regs[11] = 3;
+        regs[12] = 4;
+        regs[13] = 20;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x9b6c_b56a)); // msubpt x10, x11, x12, x13
+        assert_eq!(regs[10], 8);
+
+        // CSSC 2-source SMAX / UMAX / SMIN / UMIN (including real Fold4 umin 0x9ad3_6d08)
+        regs[8] = 100;
+        regs[19] = 50;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x9ad3_6d08)); // umin x8, x8, x19
+        assert_eq!(regs[8], 50);
+        regs[1] = (-5i64) as u64;
+        regs[2] = 3;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x9ac2_6020)); // smax x0, x1, x2
+        assert_eq!(regs[0], 3);
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x9ac2_6420)); // umax x0, x1, x2
+        assert_eq!(regs[0], (-5i64) as u64);
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x9ac2_6820)); // smin x0, x1, x2
+        assert_eq!(regs[0], (-5i64) as u64);
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x1ac2_6020)); // smax w0, w1, w2
+        assert_eq!(regs[0], 3);
+
+        // CSSC immediate (signed simm8 for SMAX/SMIN, unsigned uimm8 for UMAX/UMIN)
+        regs[1] = (-10i64) as u64;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x91c3_fc20)); // smax x0, x1, #-1
+        assert_eq!(regs[0], (-1i64) as u64);
+        regs[1] = 10;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x91cb_fc20)); // smin x0, x1, #-1
+        assert_eq!(regs[0], (-1i64) as u64);
+        regs[1] = 0xffff_ff00u64;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x11c2_0020)); // smax w0, w1, #-128
+        assert_eq!(regs[0], ((-128i32) as u32) as u64);
+        regs[8] = 1;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x11c4_0908)); // umax w8, w8, #2
+        assert_eq!(regs[8], 2);
+
+        // CSSC 1-source CTZ / CNT / ABS (wrapping_abs on MIN)
+        regs[1] = 0x1_0000_0000;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x5ac0_1820)); // ctz w0, w1
+        assert_eq!(regs[0], 32);
+        regs[1] = 0;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0xdac0_1820)); // ctz x0, x1
+        assert_eq!(regs[0], 64);
+        regs[1] = 0x1_0000_000f;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x5ac0_1c20)); // cnt w0, w1
+        assert_eq!(regs[0], 4);
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0xdac0_1c20)); // cnt x0, x1
+        assert_eq!(regs[0], 5);
+        regs[1] = 0x8000_0000;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0x5ac0_2020)); // abs w0, w1 (i32::MIN)
+        assert_eq!(regs[0], 0x8000_0000);
+        regs[1] = i64::MIN as u64;
+        assert!(emulate_v95(&mut regs, &mut sp, &mut pc, 0xdac0_2020)); // abs x0, x1 (i64::MIN)
+        assert_eq!(regs[0], i64::MIN as u64);
+
+        // EL0 sysregs, native ARMv8.3 retaa/retab, and ordinary instructions are not swallowed.
+        for insn in [0xd538_e100, 0xd518_e100, 0xd65f_0bff, 0xd65f_0fff, 0xd503_201f, 0x8b00_0000] {
+            assert!(!emulate_v95(&mut regs, &mut sp, &mut pc, insn), "insn {insn:#010x} must not match");
+        }
     }
 }

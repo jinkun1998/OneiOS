@@ -47,7 +47,7 @@
 #      PACKAGE_EXTRA_DIR (a folder copied into the package as it is; used by the tests).
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-NDK_REVISION=28.2.13676358
+NDK_REVISION=${NDK_REVISION:-28.2.13676358}
 WITH_GUNYAH=${WITH_GUNYAH:-0}
 VERSION=""
 while [ $# -gt 0 ]; do

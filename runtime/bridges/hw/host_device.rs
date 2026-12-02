@@ -85,7 +85,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 9] = [
+static TABLE: [HostDevice; 10] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -339,6 +339,22 @@ static TABLE: [HostDevice; 9] = [
         ],
         env: &["ONEIOS_BRIGHT_MAX=2047"],
         takeover: false,
+    },
+    // Galaxy Z Fold4 (SM-F936*, q4q, SM8475 / taro; profiles/host-galaxy-zfold4-sm8475.toml). [F] live Fold4
+    // (SM-F936B, Android 16 / kernel 5.10.252) hardware checks and takeover session logs (2026-12-01 / 2026-12-02):
+    // 1812x2176@120 inner display (guest @2x in userland/config/device-iphone19,4.toml), sec_touchscreen + sec_e-pen,
+    // MediaCodec encoder/decoder, first passive SoC thermal trip at 110.0 C (ONEIOS_THERMAL_SOC_TRIPS=1,
+    // ONEIOS_THERMAL_SOC_SAMPLES=3), clean in-place return to One UI on VolUp+VolDown.
+    HostDevice {
+        name: "galaxy-zfold4",
+        label: "Galaxy Z Fold4 (SM-F936, SM8475)",
+        models: &["SM-F936"],
+        devices: &["q4q"],
+        socs: &["SM8475"],
+        platforms: &["taro"],
+        config: &["panel-fallback=1812x2176@120", "return-graceful-ms=4000", "pen=auto", "encoder=auto"],
+        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
+        takeover: true,
     },
 ];
 

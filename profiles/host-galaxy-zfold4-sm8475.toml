@@ -1,0 +1,70 @@
+# Host profile for OneiOS on Samsung Galaxy Z Fold4 (Snapdragon 8+ Gen 1). Not Apple's IPSW profile.
+# A record for the port docs; no code reads it. What xnuhost does differently on this phone comes from its row in
+# runtime/bridges/hw/host_device.rs (galaxy-zfold4, the source of truth: docs/hardware.md).
+#
+# [F] values below were read on the live Fold4 (SM-F936B, q4q, Android 16 / kernel 5.10.252) and in its hardware check
+# and takeover boot logs (2026-12-01 / 2026-12-02).
+
+[host]
+label = "Galaxy Z Fold4"
+model_prefix = "SM-F936"
+codename = "q4q"
+soc = "SM8475"
+platform = "taro"
+oneos_profile_id = "fold-8475"
+form = "foldable"
+
+[models]
+"SM-F936B" = "Global / Europe / Asia (target Fold4 device; [F] live checks & session logs)"
+"SM-F936U" = "US carrier"
+"SM-F936U1" = "US unlocked"
+"SM-F936W" = "Canada"
+"SM-F936N" = "Korea"
+"SM-F9360" = "China"
+
+[firmware]
+build = "BP2A.250605.031.A3.F936BXXUCIZJC"
+android = "16"
+kernel = "5.10.252-android12-9-31998796-abF936BXXUCIZJC, 4 KiB pages, VA 39 bits"
+selinux = "enforcing"
+root = "KernelSU"
+
+[cpu]
+# Snapdragon 8+ Gen 1 (SM8475 / CAPE): 4x Cortex-A510 (part 0xd46, cap 277, 300..2016 MHz) +
+# 3x Cortex-A710 (part 0xd47, cap 832, 633.6..2745.6 MHz) + 1x Cortex-X2 (part 0xd48, cap 1024, 787.2..3187.2 MHz).
+nvcpu_default = 8
+
+[gpu]
+chip_name = "Adreno 730 (Adreno730v3)"
+kgsl_device = "/dev/kgsl-3d0"
+udmabuf = "absent (# CONFIG_UDMABUF is not set on GKI 5.10.252)"
+svm_window = "0x1000000000..0x4000000000 (192 GiB; ENOMEM hole 0x100000000..0x7ff000000; CP_MEM_WRITE pass)"
+dma_heap = "/dev/dma_heap/system + KGSL GPUOBJ_ALLOC + 4 GiB VBO bind @ 0x4000000000 pass"
+path = "virtio-gpu 3D -> drm2kgsl -> KGSL (needs SVM low-bound or dma-heap VBO fix)"
+
+[display]
+form = "dual_screen"
+main_resolution = "1812x2176" # SurfaceFlinger active portrait mode (DRM card0-DSI-1 physical 2176x1812@120 rotated 270 deg)
+cover_resolution = "904x2316" # card0-DSI-2
+default_hz = 120
+backlights = ["panel0-backlight", "panel1-backlight"]
+oneios_display = "oneios-display + surfaceflinger layer"
+
+[input]
+touch = "sec_touchscreen (event14, 0..4095x0..4095, 10 slots, direct, MT)"
+cover_touch = "sec_touchscreen2 (event6, direct, MT)"
+pen = "sec_e-pen (event17, wacom_w90xx, 0..12293x0..14762, pressure 0..4095)"
+hinge_sensor = "akm-digital-hall (event4, EV_REL) + flip (event5, SW_LID)"
+haptics = "sec_vibrator_inputff (event12, sine effects, period 4..10 ms)"
+volume_up = "gpio-keys (event0)"
+power = "pmic_pwrkey (event1)"
+volume_down = "pmic_resin (event2)"
+
+[sensors]
+ssc = "QRTR service 400 v1 (node 9 port 0x12): lsm6dso accel/gyro/mag + TCS3407 Light ALS"
+thermal = "21 zones; lrp case thermistor; first passive trip 110.0 C (ONEIOS_THERMAL_SOC_TRIPS=1)"
+hals = "Android 12 vendor on Android 16 system: HIDL IBluetoothHci@1.0 (-qti) + ISehBluetooth@2.0, HIDL ISupplicant, HIDL ICameraProvider"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1

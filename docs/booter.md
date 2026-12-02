@@ -921,7 +921,9 @@ and traps. The header stays C (the kernel's machine layer includes it unchanged)
 `runtime/abi/src/hostcall.rs` (crate `xnuhost-abi`, no_std, `XhCpu`, `XhVector`, `XhInfo`, ...), which
 `runtime/abi/tests/headers.rs` checks against the header: every constant, every struct's size and every field's offset.
 The task stub's ABI (`stub_abi.h` in the C, the trap page, the deferred queue, the fault rules) has no C header any more:
-it is `runtime/abi/src/stub.rs`, shared by the stub and xnuhost.
+it is `runtime/abi/src/stub.rs`, shared by the stub and xnuhost. On `SIGILL` in a booted task, `runtime/xnuhost/stub/src/main.rs`
+also calls `emulate_v95` (`runtime/abi/src/stub.rs`) to emulate unsupported ARMv9.4/9.5 instructions (`FEAT_PAuth_LR`,
+`FEAT_CPA`, `FEAT_CSSC`) in-process without panicking (host unit-tested and stub-built; not yet phone-booted).
 
 ### 2.4 Interrupts and the timer
 

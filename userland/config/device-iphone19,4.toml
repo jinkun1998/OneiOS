@@ -1,0 +1,80 @@
+# The guest OneiOS presents: iPhone19,4 (iPhone Duo, V68AP) on iOS 27.2.1 for Galaxy Z Fold4.
+# Read by root tweaks (`oneios-tool image tweaks --config userland/config` with device-iphone19,4.toml). Schema matches
+# userland/config/device-iphone18,2.toml.
+#
+# Marks: [F] read from a source named beside it, [I] inferred, [U] unknown.
+
+[device]
+product = "iPhone19,4"        # [F] ipsw.me / Restore.plist
+board = "v68ap"               # [F] Restore.plist
+target_type = "V68"           # [F] BuildManifest Ap,TargetType = v68
+chip_id = 0x8160              # [F] BuildManifest ApChipID (T8160)
+board_id = 0x0E               # [F] BuildManifest ApBoardID
+device_class = "iPhone"
+os = "iOS"
+version = "27.2.1"
+
+[display]
+# Galaxy Z Fold4 main folding panel at its native portrait mode (`oneios-display` active mode 1812x2176@120).
+width = 1812
+height = 2176
+scale = 2
+points = [906, 1088]
+ppi = 374
+orientation = "portrait"
+refresh_hz = 120
+
+[adt.root]
+model = "iPhone19,4"
+"target-type" = "V68"
+compatible = ["V68AP", "iPhone19,4", "AppleARM"]
+
+[adt.chosen]
+osenvironment = "main"
+"crypto-hash-method" = "sha2-384"
+"security-domain" = 1
+"certificate-production-status" = 0
+"effective-production-status-ap" = 0
+"certificate-security-mode" = 1
+"effective-security-mode-sep" = 1
+"amfi-only-platform-code" = 1
+"display-scale" = 2
+
+[adt.product]
+"artwork-device-idiom" = "phone"
+"artwork-scale-factor" = 2
+"artwork-device-subtype" = 2034        # [F] v68ap DeviceTree /product artwork-device-subtype (0x07f2)
+"artwork-display-gamut" = "sRGB"
+
+[adt.buttons]
+"button-names" = ["volup", "voldown", "hold"]
+"home-button-type" = 2                 # [F] v68ap DeviceTree /product home-button-type = 2
+
+[adt.required]
+"arm-io/wlan" = "a node named wlan (device_type wlan) so launchd loads wifid and MobileGestalt answers wifi"
+"bluetooth" = "transport-encoding 10 (virtual transport) and local-mac-address"
+"defaults/vmm-present" = "1, so SpringBoard does not wait on panel hardware"
+"chosen/unique-chip-id" = "a stable 64-bit number per install (IOPlatformUUID, ByHost prefs)"
+"chosen/mac-address-wifi0" = "6 bytes"
+"chosen/mac-address-bluetooth0" = "6 bytes"
+"chosen/mac-address-ethernet0" = "6 bytes"
+"chosen/manifest-properties" = "present (may be empty)"
+"chosen/manifest-object-properties" = "present (may be empty)"
+"chosen/board-id" = "0x0E (device.board_id)"
+"chosen/chip-id" = "0x8160 (device.chip_id)"
+
+[adt.absent]
+baseband = "DT has baseband node; omit without modem so CommCenter does not abort"
+"filesystems/fstab" = "each image is its own container mounted by the kernel before launchd"
+
+[mobilegestalt.expect]
+ProductType = "iPhone19,4"
+DeviceClass = "iPhone"
+DeviceClassNumber = "1"
+"main-screen-width" = "1812"
+"main-screen-height" = "2176"
+"main-screen-scale" = "2"
+ArtworkDeviceSubType = "2034"
+
+[builds]
+"24B91034" = "27.2.1"

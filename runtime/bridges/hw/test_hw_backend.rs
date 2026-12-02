@@ -50,7 +50,7 @@ fn host_device() {
     // variables a bridge (or the audio helper, which inherits them) reads. The S24 Ultra's entry holds no environment
     // default: its bridges behave as today.
     let t = host_table();
-    assert!(t.len() == 9 && t[0].name == "galaxy-s24-ultra");
+    assert!(t.len() == 10 && t[0].name == "galaxy-s24-ultra");
     for (i, e) in t.iter().enumerate() {
         assert!(!e.name.is_empty() && !e.label.is_empty() && !e.models.is_empty());
         assert!(std::ptr::eq(host_find(e.name).unwrap(), e));
@@ -98,7 +98,7 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("XIAOMI-MI-A3").unwrap(), &t[8]));
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, xiaomi-mi-a3"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, xiaomi-mi-a3, galaxy-zfold4"
     );
 
     // Each known phone by its model (the phone gates' properties).
@@ -135,6 +135,7 @@ fn host_device() {
         ("s26-exynos", "SM-S942B", "m1s", "s5e9965", "s5e9965", "Samsung", "galaxy-s26-exynos"),
         ("a56", "SM-A566E", "a56x", "s5e8855", "s5e8855", "Samsung", "galaxy-a56"),
         ("mia3", "Mi A3", "laurel_sprout", "trinket", "SM6125", "QTI", "xiaomi-mi-a3"),
+        ("zfold4", "SM-F936B", "q4q", "taro", "SM8475", "QTI", "galaxy-zfold4"),
     ] {
         let p = phone(&tmp, name, model, device, platform, soc, maker);
         let (got, why) = detect(&p, &empty);
@@ -173,6 +174,14 @@ fn host_device() {
     assert!(s25p.config.contains(&"boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1"));
     assert!(s25p.config.contains(&"encoder=auto"));
     assert!(s25p.env == ["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"] && !s25p.takeover);
+    // Galaxy Z Fold4: model prefix, codename (q4q), platform (taro), defaults, and takeover opt-in.
+    let p = phone(&tmp, "zfold4-codename", "", "q4q", "", "", "");
+    assert_eq!(detect(&p, &empty), ("galaxy-zfold4", "matched by ro.product.device=q4q".to_owned()));
+    let p = phone(&tmp, "zfold4-plat", "", "", "taro", "", "");
+    assert_eq!(detect(&p, &empty), ("galaxy-zfold4", "matched by ro.board.platform=taro (the SoC's entry)".to_owned()));
+    let fold4 = host_find("galaxy-zfold4").unwrap();
+    assert!(fold4.config == ["panel-fallback=1812x2176@120", "return-graceful-ms=4000", "pen=auto", "encoder=auto",]);
+    assert!(fold4.env == ["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"] && fold4.takeover);
     let p = phone(&tmp, "s24", "SM-S921B", "e1q", "pineapple", "SM8650", "QTI");
     assert_eq!(detect(&p, &empty), ("galaxy-s24-ultra", "matched by ro.soc.model=SM8650 (the SoC's entry)".to_owned()));
     let p = phone(&tmp, "platform", "", "", "SUN", "", "");

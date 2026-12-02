@@ -161,6 +161,11 @@ phone boot of 24B156 passes.
 | app | `141-08824-252.dmg` | 16 777 216 |
 | kernelcache | `kernelcache.release.v54` | 23 545 189 |
 
+iOS 27.2.1 (`24B91034`), `iPhone19,4` (iPhone Duo, `v68ap`, `profiles/ios-27.2.1-iPhone19,4.toml`, added 2026-12-02):
+13 members (`11978537096` bytes / `11.16 GiB` of `13445557143`), verified against Apple's IPSW with
+`oneios-tool image check-ipsw`, not yet fetched, built, or phone-booted (`kernelcache.release.v6x-pandia` `24016072` B,
+`DeviceTree.v68ap.im4p` `74522` B).
+
 ## 3. `manifest.json`
 
 ```json

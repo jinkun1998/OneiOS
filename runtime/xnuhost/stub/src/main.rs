@@ -947,6 +947,16 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
                 return;
             }
         }
+        // Emulate unsupported ARMv9.4/9.5 instructions (FEAT_PAuth_LR, FEAT_CPA, FEAT_CSSC) in-process before
+        // touching FP/SIMD state or waking xnuhost.
+        if signo == SIGILL && (*tp).booted != 0 {
+            let pc = (*mc).pc;
+            if pc & 3 == 0
+                && emulate_v95(&mut (*mc).regs, &mut (*mc).sp, &mut (*mc).pc, read_volatile(pc as *const u32))
+            {
+                return;
+            }
+        }
         let st = addr_of_mut!((*tp).state);
         let trap = addr_of_mut!((*tp).trap);
 

@@ -522,7 +522,7 @@ fn wonder_session() {
     let mut f = fake_phone();
     f.country_rc = Some(-libc::EIO);
     let (rc, logs) = session(&mut f, &p, &mut r);
-    assert!(rc == Err(-libc::EINVAL) && logs.contains("not known (Input/output error)"));
+    assert!(rc == Err(-libc::EINVAL) && logs.contains(&format!("not known ({})", strerror(-libc::EIO))));
     let mut f = fake_phone();
     p.country = "DE".into(); // --country against a known, other one
     let (rc, logs) = session(&mut f, &p, &mut r);

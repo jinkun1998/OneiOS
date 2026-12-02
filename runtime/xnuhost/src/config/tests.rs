@@ -790,7 +790,14 @@ fn ram_config() {
     let set_small = format!("ram-meminfo={}", small.display());
     let set_none = format!("ram-meminfo={}/none", dir.display());
     let with = |extra: &[&str]| -> Vec<String> {
-        let mut a: Vec<String> = vec!["--image".into(), image.clone(), "--set".into(), set_meminfo.clone()];
+        let mut a: Vec<String> = vec![
+            "--image".into(),
+            image.clone(),
+            "--set".into(),
+            set_meminfo.clone(),
+            "--set".into(),
+            "host-device=none".into(),
+        ];
         for s in extra {
             a.push("--set".into());
             a.push((*s).into());
@@ -1090,7 +1097,7 @@ fn display_mode() {
     assert_eq!(panel_native(&modes), Some(pm(1440, 3120, 120)));
     assert_eq!(panel_native(&modes[..1]), Some(pm(1080, 2340, 120))); // an FHD+ panel is its own native
     assert!(panel_native(&modes[5..]).is_none() && panel_native(&[]).is_none());
-    let bench_hidl = ["--image", image.as_str(), "--mode", "bench", "--bluetooth", "hidl"];
+    let bench_hidl = ["--image", image.as_str(), "--mode", "bench", "--bluetooth", "hidl", "--set", "host-device=none"];
     let mut c = run(&bench_hidl).unwrap();
     assert!(c.scale == 3 && c.hz == 0 && c.scale_fixup);
     assert_eq!(c.corner_radius, 0);
@@ -1562,9 +1569,14 @@ fn session_mode() {
     let pixel = host_props(&dir, "mode-pixel", "Pixel 11 Pro", "Tensor G5");
     let find = |name| bhw::host_find(name).map(Host);
 
-    // The table: the S24 Ultra and the S26 Ultra allow it, no other row.
+    // The table: the S24 Ultra, the S26 Ultra, and the Z Fold4 allow it, no other row.
     for e in bhw::host_table() {
-        assert_eq!(e.takeover, e.name == "galaxy-s24-ultra" || e.name == "galaxy-s26-ultra", "{}", e.name);
+        assert_eq!(
+            e.takeover,
+            e.name == "galaxy-s24-ultra" || e.name == "galaxy-s26-ultra" || e.name == "galaxy-zfold4",
+            "{}",
+            e.name
+        );
     }
 
     // hosted: the default, and the same config as no setting at all, on the S24 Ultra too.

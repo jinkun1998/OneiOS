@@ -167,6 +167,22 @@ pub const TABLE: &[HostDevice] = &[
         env: &["ONEIOS_BRIGHT_MAX=2047"],
         takeover: false,
     },
+    HostDevice {
+        name: "galaxy-zfold4",
+        label: "Galaxy Z Fold4 (SM-F936, SM8475)",
+        models: &["SM-F936"],
+        devices: &["q4q"],
+        socs: &["SM8475"],
+        platforms: &["taro"],
+        config: &[
+            "panel-fallback=1812x2176@120",
+            "return-graceful-ms=4000",
+            "pen=auto",
+            "encoder=auto",
+        ],
+        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
+        takeover: true,
+    },
 ];
 
 /// What was read (an empty string: not there).
@@ -329,6 +345,10 @@ mod tests {
         assert_eq!(name(&facts("", "laurel_sprout", "trinket", "")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "", "trinket", "")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "", "", "Trinket")), "xiaomi-mi-a3");
+        assert_eq!(name(&facts("SM-F936B", "q4q", "taro", "SM8475")), "galaxy-zfold4");
+        assert_eq!(name(&facts("", "q4q", "", "")), "galaxy-zfold4");
+        assert_eq!(name(&facts("", "", "taro", "")), "galaxy-zfold4");
+        assert_eq!(name(&facts("", "", "", "SM8475")), "galaxy-zfold4");
         assert_eq!(name(&facts("", "pa1q", "", "")), "galaxy-s25");
         assert_eq!(name(&facts("SM-S921B", "e1q", "pineapple", "SM8650")), "galaxy-s24-ultra");
         assert_eq!(name(&facts("", "", "SUN", "")), "galaxy-s25-ultra");
@@ -353,6 +373,8 @@ mod tests {
         assert_eq!(line(&f), "host: galaxy-s25-plus (Galaxy S25+ (SM-S936, SM8750)), matched by ro.product.model=SM-S936B; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3");
         let f = parse("ro.product.model=SM-S948B\nro.soc.model=SM8850\n");
         assert!(line(&f).ends_with("defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1"));
+        let f = parse("ro.product.model=SM-F936B\nro.product.device=q4q\nro.board.platform=taro\nro.soc.model=SM8475\n");
+        assert_eq!(line(&f), "host: galaxy-zfold4 (Galaxy Z Fold4 (SM-F936, SM8475)), matched by ro.product.model=SM-F936B; defaults: panel-fallback=1812x2176@120, return-graceful-ms=4000, pen=auto, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3");
         let f = parse("ro.product.model=Pixel 11 Pro\nro.soc.model=Tensor G5\nsoc0.soc_id=519\ndt=google,zuma,\n");
         assert_eq!(
             line(&f),

@@ -515,6 +515,41 @@ impl RealKgsl {
         }
         base.checked_add(alloc.mmapsize).ok_or(Errno(libc::EOVERFLOW))
     }
+
+    /// Probes whether a single page at `addr` maps via `MAP_FIXED_NOREPLACE` with matching GPU address.
+    fn probe_svm_fixed(&self, addr: u64, flags: u32) -> bool {
+        let Ok(alloc) = self.alloc_svm(4096, flags) else {
+            return false;
+        };
+        let Ok(ptr) = self.mmap_svm(alloc.id, addr, alloc.mmapsize) else {
+            self.free_id(alloc.id);
+            return false;
+        };
+        let gpuaddr = self.gpuobj_gpuaddr(alloc.id);
+        self.munmap_svm(ptr, alloc.mmapsize);
+        self.free_id(alloc.id);
+        gpuaddr == Ok(addr)
+    }
+
+    /// Fallback floor probe for 5.10+ GKI kernels where `mmap(0x1000)` allocates top-down near `svm_hi`.
+    /// Picks the largest contiguous `[lo, svm_hi)` window that has no `ENOMEM` aperture hole.
+    fn probe_svm_window_floor(&self, flags: u32, svm_hi: u64) -> Option<u64> {
+        const CANDIDATES: [u64; 6] =
+            [0x10_0000_0000, 0x8_0000_0000, 0x1_0000_0000, 0x4000_0000, 0x1000_0000, 0x100_0000];
+        for lo in CANDIDATES {
+            if lo >= svm_hi || svm_hi - lo < MIN_SVM_VA_SIZE {
+                continue;
+            }
+            let mid = ((lo + svm_hi) / 2) & !0xfff;
+            if self.probe_svm_fixed(lo, flags)
+                && self.probe_svm_fixed(lo + MIN_SVM_VA_SIZE, flags)
+                && self.probe_svm_fixed(mid, flags)
+            {
+                return Some(lo);
+            }
+        }
+        None
+    }
 }
 
 impl KgslDev for RealKgsl {
@@ -544,7 +579,7 @@ impl KgslDev for RealKgsl {
         }
 
         let ioc_flag = KGSL_MEMFLAGS_IOCOHERENT as u32;
-        let (use_writeback, use_iocoherent, svm_lo) =
+        let (use_writeback, use_iocoherent, mut svm_lo) =
             match self.probe_svm_low(KGSL_MEMFLAGS_USE_CPU_MAP | KGSL_CACHEMODE_WRITEBACK | ioc_flag, false) {
                 Ok((lo, eff_flags)) if (eff_flags & KGSL_MEMFLAGS_IOCOHERENT) != 0 => (true, true, lo),
                 _ => match self.probe_svm_low(KGSL_MEMFLAGS_USE_CPU_MAP | KGSL_CACHEMODE_WRITEBACK, true) {
@@ -560,9 +595,14 @@ impl KgslDev for RealKgsl {
 
         let cache_flag = if use_writeback { KGSL_CACHEMODE_WRITEBACK } else { KGSL_CACHEMODE_WRITECOMBINE }
             | if use_iocoherent { ioc_flag } else { 0 };
-        let svm_hi = self
-            .probe_svm_high(KGSL_MEMFLAGS_USE_CPU_MAP | cache_flag)
-            .map_err(|e| format!("KGSL SVM high-bound probe failed: {e}"))?;
+        let svm_flags = KGSL_MEMFLAGS_USE_CPU_MAP | cache_flag;
+        let svm_hi = self.probe_svm_high(svm_flags).map_err(|e| format!("KGSL SVM high-bound probe failed: {e}"))?;
+
+        if svm_hi <= svm_lo || svm_hi - svm_lo < MIN_SVM_VA_SIZE {
+            if let Some(floor) = self.probe_svm_window_floor(svm_flags, svm_hi) {
+                svm_lo = floor;
+            }
+        }
 
         if svm_hi <= svm_lo {
             return Err(format!("invalid KGSL SVM window: lo=0x{svm_lo:x} hi=0x{svm_hi:x}"));

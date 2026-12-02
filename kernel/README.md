@@ -69,6 +69,8 @@ patched tree with one commit per patch, for writing patches), `kernel/tests/host
    not the same one: the board archives bind each build's original classes at their addresses
    (`<Class>-<build>-v54.json`, picked by the device copy's `board.toml` `os_profile`; kernel/prelink/README.md
    "Another build").
+   `ios-27.2.1-24B91034/` is the scaffold for iOS 27.2.1 (`24B91034`, `iPhone19,4` / `v68ap`); its `kernelcache_sha256`
+   pin and prelink records are still pending `scripts/image/kernel-inputs.sh` and `oneios-tool prelink port` (not yet built).
 3. `kernel/device/`: OneiOS as a UniXNU device repository: `board.toml`, `configs/oneios_defconfig`,
    `socs/linuxhost`, and the board series `patches/xnu-12377/series`: 18 of Droid-VM's iPadOS 27 patches, one of
    xnu-linux-toolchain, three of ours.

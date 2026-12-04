@@ -54,7 +54,13 @@ pub const MEDIA_VIDIOC_QUERYBUF: u32 = 9;
 pub const MEDIA_VIDIOC_QBUF: u32 = 15;
 pub const MEDIA_VIDIOC_STREAMON: u32 = 18;
 pub const MEDIA_VIDIOC_STREAMOFF: u32 = 19;
+pub const MEDIA_VIDIOC_G_PARM: u32 = 21;
+pub const MEDIA_VIDIOC_S_PARM: u32 = 22;
 pub const MEDIA_VIDIOC_G_CTRL: u32 = 27;
+pub const MEDIA_VIDIOC_S_CTRL: u32 = 28;
+pub const MEDIA_VIDIOC_G_EXT_CTRLS: u32 = 71;
+pub const MEDIA_VIDIOC_S_EXT_CTRLS: u32 = 72;
+pub const MEDIA_VIDIOC_TRY_EXT_CTRLS: u32 = 73;
 pub const MEDIA_VIDIOC_ENUM_FRAMESIZES: u32 = 74;
 pub const MEDIA_VIDIOC_ENCODER_CMD: u32 = 77;
 pub const MEDIA_VIDIOC_SUBSCRIBE_EVENT: u32 = 90;
@@ -84,6 +90,24 @@ pub const MEDIA_DEC_CMD_START: u32 = 0;
 pub const MEDIA_DEC_CMD_STOP: u32 = 1;
 /// V4L2_CID_MIN_BUFFERS_FOR_CAPTURE (VIDIOC_G_CTRL: the decoder's CAPTURE buffers the guest adds two to).
 pub const MEDIA_CID_MIN_BUFFERS_FOR_CAPTURE: u32 = 0x0098_0927;
+/// V4L2 stateful codec control IDs (`V4L2_CID_CODEC_BASE = 0x0099_0900`, Linux `v4l2-controls.h`).
+pub const MEDIA_CID_MPEG_VIDEO_B_FRAMES: u32 = 0x0099_09ca;
+pub const MEDIA_CID_MPEG_VIDEO_GOP_SIZE: u32 = 0x0099_09cb;
+pub const MEDIA_CID_MPEG_VIDEO_BITRATE_MODE: u32 = 0x0099_09ce;
+pub const MEDIA_CID_MPEG_VIDEO_BITRATE: u32 = 0x0099_09cf;
+pub const MEDIA_CID_MPEG_VIDEO_BITRATE_PEAK: u32 = 0x0099_09d0;
+pub const MEDIA_CID_MPEG_VIDEO_HEADER_MODE: u32 = 0x0099_09d8;
+pub const MEDIA_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER: u32 = 0x0099_09e2;
+pub const MEDIA_CID_MPEG_VIDEO_FORCE_KEY_FRAME: u32 = 0x0099_09e5;
+pub const MEDIA_CID_MPEG_VIDEO_H264_I_PERIOD: u32 = 0x0099_0a66;
+pub const MEDIA_CID_MPEG_VIDEO_H264_LEVEL: u32 = 0x0099_0a67;
+pub const MEDIA_CID_MPEG_VIDEO_H264_PROFILE: u32 = 0x0099_0a6b;
+/// `enum v4l2_mpeg_video_bitrate_mode` values.
+pub const MEDIA_MPEG_VIDEO_BITRATE_MODE_VBR: u32 = 0;
+pub const MEDIA_MPEG_VIDEO_BITRATE_MODE_CBR: u32 = 1;
+pub const MEDIA_MPEG_VIDEO_BITRATE_MODE_CQ: u32 = 2;
+/// `V4L2_CAP_TIMEPERFRAME` (`struct v4l2_captureparm` / `v4l2_outputparm` `.capability`).
+pub const MEDIA_CAP_TIMEPERFRAME: u32 = 0x1000;
 /// V4L2_FRMSIZE_TYPE_STEPWISE (VIDIOC_ENUM_FRAMESIZES).
 pub const MEDIA_FRMSIZE_TYPE_STEPWISE: u32 = 3;
 
@@ -194,6 +218,50 @@ pub struct MediaV4l2Format {
     pub rest: [u8; 200 - 192],
 }
 
+/// struct v4l2_control (8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaV4l2Control {
+    pub id: u32,
+    pub value: i32,
+}
+
+/// struct v4l2_ext_controls (64-bit Linux UAPI, 32 bytes; in virtio-media followed inline by `count` packed 20-byte
+/// `struct v4l2_ext_control` entries).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaV4l2ExtControls {
+    pub which: u32,
+    pub count: u32,
+    pub error_idx: u32,
+    pub request_fd: i32,
+    pub reserved: u32,
+    pub pad: u32,
+    pub controls: u64,
+}
+
+/// Wire size of one packed `struct v4l2_ext_control` (id: u32, size: u32, reserved2: u32, value/ptr: 8 bytes).
+pub const MEDIA_V4L2_EXT_CONTROL_BYTES: usize = 20;
+
+/// struct v4l2_streamparm (204 bytes; `captureparm` and `outputparm` share the same initial layout: `capability`,
+/// `mode`, `timeperframe.numerator`, `timeperframe.denominator`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaV4l2StreamParm {
+    pub type_: u32,
+    pub capability: u32,
+    pub mode: u32,
+    pub timeperframe_num: u32,
+    pub timeperframe_den: u32,
+    pub rest: [u8; 200 - 16],
+}
+
+impl Default for MediaV4l2StreamParm {
+    fn default() -> Self {
+        Self { type_: 0, capability: 0, mode: 0, timeperframe_num: 0, timeperframe_den: 0, rest: [0u8; 200 - 16] }
+    }
+}
+
 // SAFETY: repr(C), integers only, no padding (the asserts below and tests/headers.rs).
 unsafe impl Pod for MediaV4l2Plane {}
 // SAFETY: as above.
@@ -202,6 +270,15 @@ unsafe impl Pod for MediaV4l2Buffer {}
 unsafe impl Pod for MediaPlaneFormat {}
 // SAFETY: as above.
 unsafe impl Pod for MediaV4l2Format {}
+// SAFETY: as above.
+unsafe impl Pod for MediaV4l2Control {}
+// SAFETY: as above.
+unsafe impl Pod for MediaV4l2ExtControls {}
+// SAFETY: as above.
+unsafe impl Pod for MediaV4l2StreamParm {}
 
 const _: () = assert!(std::mem::size_of::<MediaV4l2Buffer>() == 88 + 64, "v4l2_buffer + v4l2_plane");
 const _: () = assert!(std::mem::size_of::<MediaV4l2Format>() == 208, "v4l2_format");
+const _: () = assert!(std::mem::size_of::<MediaV4l2Control>() == 8, "v4l2_control");
+const _: () = assert!(std::mem::size_of::<MediaV4l2ExtControls>() == 32, "v4l2_ext_controls");
+const _: () = assert!(std::mem::size_of::<MediaV4l2StreamParm>() == 204, "v4l2_streamparm");

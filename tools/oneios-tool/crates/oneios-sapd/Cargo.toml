@@ -1,0 +1,11 @@
+[package]
+name = "oneios-sapd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "opt-in storefront-signing (sapd) staging for an already-built OneiOS image set"
+
+[dependencies]
+anyhow.workspace = true
+oneios-common.workspace = true
+oneios-tweaks.workspace = true

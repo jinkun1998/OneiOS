@@ -231,3 +231,37 @@ fn test_input_coalescing() {
         assert_eq!(backlog(&dev), 18);
     }
 }
+
+#[test]
+fn drain_batches_full_report_before_single_interrupt() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let dev = create(0, 45).unwrap();
+    let mut d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0, 2, 16, ram.pa(0x10000)).unwrap();
+    // Post 8 empty buffers so a full 6-event report can drain immediately on SYN_REPORT.
+    for i in 0..8 {
+        d.send(0, &[(ram.pa(0x50000 + i * 8), 8, true)], i == 7);
+    }
+    // Clear any prior ISR bits.
+    let isr_before = dev.mmio_read(0x60, 4);
+    if isr_before != 0 {
+        dev.mmio_write(0x64, 4, isr_before);
+    }
+    // Queue 5 non-SYN events: no descriptor is returned and no interrupt is raised mid-report.
+    for &(kind, code, val) in &[
+        (EV_ABS, ABS_MT_SLOT, 0),
+        (EV_ABS, ABS_MT_POSITION_X, 500),
+        (EV_ABS, ABS_MT_POSITION_Y, 900),
+        (EV_ABS, ABS_MT_PRESSURE, 64),
+        (EV_MSC, MSC_TIMESTAMP, 12345),
+    ] {
+        event(&dev, kind, code, val);
+    }
+    assert_eq!(d.used_idx(0), 0);
+    assert_eq!(dev.mmio_read(0x60, 4), 0);
+    // SYN_REPORT drains all 6 events via push_quiet and raises ISR_QUEUE once at the end.
+    event(&dev, EV_SYN, SYN_REPORT, 0);
+    assert_eq!(d.used_idx(0), 6);
+    assert_eq!(backlog(&dev), 0);
+    assert_eq!(dev.mmio_read(0x60, 4) & 1, 1);
+}

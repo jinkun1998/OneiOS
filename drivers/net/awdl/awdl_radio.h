@@ -10,11 +10,19 @@
 /* Maximum assumed TSF drift between correlated samples. */
 #define SWITCH_AWDL_CLOCK_DRIFT_PPM 500u
 #define SWITCH_AWDL_CLOCK_JUMP_US   3000u
+#define ONEIOS_AWDL_TSF_MAP_JUMP_US 50000u
 
 struct switch_awdl_radio_clock {
     struct awdl_tsf_clock affine;
     uint32_t epoch, uncertainty_ns, invalid_epoch;
     uint8_t renewal_attempted;
+};
+
+/* Maps a foreign-epoch radio TSF (e.g. WCN7851 radiotap TSFT) smoothly onto the guest awdl_tsf_clock epoch so
+ * awdl_core timers and peer timestamps never jump backwards when the first RX frame arrives or a vdev resets. */
+struct oneios_awdl_tsf_map {
+    uint64_t offset;
+    uint8_t mapped;
 };
 
 struct switch_awdl_radio_clock_request {
@@ -37,6 +45,18 @@ uint64_t switch_awdl_radio_clock_tolerance_us(uint32_t previous_uncertainty_ns, 
                                               uint64_t elapsed_ns);
 int switch_awdl_radio_clock_request_begin(struct switch_awdl_radio_clock_request *request, int independent);
 void switch_awdl_radio_clock_request_complete(struct switch_awdl_radio_clock_request *request, int error);
+void oneios_awdl_tsf_map_reset(struct oneios_awdl_tsf_map *map);
+uint64_t oneios_awdl_tsf_map_sample(struct oneios_awdl_tsf_map *map, struct awdl_tsf_clock *clock, uint64_t raw_tsf,
+                                    uint64_t host_ns);
+
+/* Derive RFC 4291 EUI-64 IPv6 link-local address (fe80::...) from a 6-byte Ethernet MAC. */
+void oneios_awdl_eui64_linklocal(const uint8_t mac[6], uint8_t out[16]);
+/* Stateless AWDL link-local MAC + IPv6 translator between wifip2pd's awdl0 MAC (guest_mac) and Wonder's hardware
+ * PASSTHRU vdev MAC (air_mac). Rewrites Ethernet src/dst, IPv6 link-local src/dst, L4 checksums (TCP/UDP/ICMPv6 via
+ * RFC 1624), and mDNS (UDP 5353) AAAA payloads so awdl0 stays on wifip2pd's expected address while over-the-air AWDL
+ * frames match Wonder's hardware-ACK MAC. Returns non-zero if any byte was rewritten. */
+int oneios_awdl_nat_tx(uint8_t *eth, size_t len, const uint8_t guest_mac[6], const uint8_t air_mac[6]);
+int oneios_awdl_nat_rx(uint8_t *eth, size_t len, const uint8_t guest_mac[6], const uint8_t air_mac[6]);
 
 enum switch_awdl_tx_outcome {
     SWITCH_AWDL_TX_ACKED,

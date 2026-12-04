@@ -101,7 +101,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--set brightness-hold-off=0\|1` (`brightness-hold-off=`, also in `xnuhost.conf`) | `0` | opt-in: hold non-zero brightness writes while iOS's display is off and apply them on wake (docs/switches.md, docs/hardware.md); explicit `ONEIOS_BRIGHTNESS_HOLD_OFF` in the environment still wins |
 | `--set haptic-min-intensity=0..1000` (`haptic-min-intensity=`, also in `xnuhost.conf`) | `0` | opt-in: drop vibration requests weaker than N of 1000 (docs/switches.md, docs/hardware.md 5); explicit `ONEIOS_HAPTIC_MIN_INTENSITY` in the environment still wins |
 | `--set ram-hold-percent=N` | 7 | what holding the guest's RAM costs the host beyond its bytes, % of it, 0 to 50 (2026-11-23) |
-| `--set gpu-level=deadline\|hold\|governor` (`gpu-level=`) | `deadline` | the GPU's level (`docs/gpu.md` 2.2b): the top only for a frame that would miss its deadline; `hold`: every render-server frame at the top to 150 ms after it (the rule before 2026-11-15); `governor`: KGSL's governor alone. Passed to the renderer as `ONEIOS_GPU_LEVEL` |
+| `--set gpu-level=deadline\|hold\|governor` (`gpu-level=`) | `deadline` | the GPU's level (`docs/gpu.md` 2.2b): smooth 3-tier `Governor <-> Interactive Mid (~63% clock via KGSL min_pwrlevel + L3 boost, uclamp 384, touch-down pre-boost + 500 ms hysteresis + touch_wake) <-> Top (PWR_MAX, uclamp 640)` only on sustained Mid budget miss (falls back to 2-tier when `min_pwrlevel` is unavailable); `hold`: every render-server frame at the top to 150 ms after it; `governor`: KGSL's governor alone. Passed to the renderer as `ONEIOS_GPU_LEVEL` |
 | `--set gpu-priority=0\|1` (`gpu-priority=`) | 1 | 1: each GPU context's KGSL priority from its owner's class (render server and front 4, default and background 8), background contexts at KGSL's lowest level at a still screen while no other context has GPU work queued (`docs/gpu.md` 2.2b); 0: the guest's queue priority, as upstream, and no lowest level (`ONEIOS_GPU_PRIORITY=off`) |
 | `--set boot-args-add=oneios-pool-cut=0` (guest boot argument, 2026-11-23) | on | 0: the Metal plug-in's runtime keeps every command buffer a spare command pool made, as before; on: a pool holding more than 8 command buffers past its last 10 s of use is released at its give-back (`docs/gpu.md`, "The command pools held the render server's small blobs"). Read by the plug-in from `kern.bootargs` at its load (`METAL2VULKAN_POOL_USE_WINDOW_S=0`); needs the add-on of 2026-11-23 or later |
 | `--set boot-args-add=oneios-idle-spares=0` \| `oneios-bo-cache-idle=0` (guest boot arguments, 2026-11-23) | on, on | idle-spares=0: the Metal plug-in's runtime ages its parked images and buffers and its spare dedicated image blocks only as another is parked, taken or returned, as before (`METAL2VULKAN_IDLE_SPARES=0`); on: its 2 s idle trim frees those past their 1 s and 10 s. bo-cache-idle=0: no idle trim of Turnip's BO cache; on: every 60 s the BOs cached 30 s unasked go back (`docs/gpu.md`, "The idle memory"). Both read by the plug-in from `kern.bootargs` at its load; need the add-on of 2026-11-23 23:00 or later |
@@ -116,7 +116,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--set camera-vm=hide\|show` (`camera-vm=`, also in `xnuhost.conf`; 2026-11-23) | `hide` | `hide`: when the camera helper lists a camera, xnuhost adds `cameracaptured` to the first `owner-hide-vmm=` word of the boot arguments (or makes the word), so the kernel answers `kern.hv_vmm_present` 0 to cameracaptured alone: 24A446's CMCapture drops every back stream in a VM ([hardware.md](hardware.md) 7). One line: `camera: cameracaptured is not told of the VM (owner-hide-vmm gets it\|has it): ...`; an error line when the boot arguments or the kernel's 127 characters for the list have no room. `show`: cameracaptured sees the VM (the back cameras dropped), as before 2026-11-23 |
 | `--set camera-model=NAME` (`camera-model=`, also in `xnuhost.conf`; 2026-11-23) | `OneiOSAP` | `/product unique-model` when the camera helper lists a camera (MobileGestalt's `HWModelDescriptionForCamera`; CMCapture's per-model folder is NAME less "AP"). 3-15 letters and digits ending in "AP", else refused. `OneiOSAP` is in no table of AVFCapture's AVGestalt, so VirtualAudio starts, and hosted 0088 shows `CMCapture.framework/OneiOS` as a link to the sealed `V54`; `V54AP` (the iPhone's, the name from 2026-11-22) makes VirtualAudio's webcam subport stop all audio, for an A/B boot only ([hardware.md](hardware.md) 7, "The model name stopped all audio"). A change makes MobileGestalt's cache again once (the identity, hosted 0084). One line: `camera: unique-model NAME (camera-model=): ...` |
 | `--set haptics-native-impacts=0\|1` (`haptics-native-impacts=`, also in `xnuhost.conf`) | unset | iOS's short taps as the vibrator HAL's own presets (TICK, CLICK, HEAVY_CLICK) instead of 20 ms motor starts, both halves with one setting: 1 asks the haptics bridge for them and adds `oneios_native_impacts=1` after the boot arguments (kept whole); refused (exit 2) without `hw-backend-haptics=treble`, with `hw-backend-fallback=1`, with `haptics=off\|sim` or the bridges off, or when the boot arguments say `oneios_native_impacts=` otherwise. 0: off, whatever the environment says. Unset: `ONEIOS_HAPTIC_NATIVE_IMPACTS=1` in xnuhost's environment decides, as before (the OneOS fork passes none). [hardware.md](hardware.md) 5, "Native impacts". Default off on every phone; host-tested only |
-| `--host-device auto\|none\|NAME` (`host-device=`, also in `xnuhost.conf`) | `auto` | the host phone ([hardware.md](hardware.md) 7h): `auto` reads `ro.product.model`, `ro.product.device`, `ro.board.platform`, `ro.soc.model`, `ro.soc.manufacturer` (fallbacks: `/sys/devices/soc0/machine`, `/proc/device-tree/compatible`) and takes the matching entry of `runtime/bridges/hw/host_device.rs` (`galaxy-s24-ultra`, `galaxy-s25-ultra`, `galaxy-s25`, `galaxy-s26-ultra`, `galaxy-s26`, `galaxy-s26-exynos`, `galaxy-a56`); `none`: no entry; a name forces that entry; another name is refused (exit 2). The entry's defaults go under the command line and the image set. One line at the start: `host: NAME (...), matched by ro.product.model=...; read: ...; defaults: ...` (or `host: unknown phone (read: ...): today's defaults`) |
+| `--host-device auto\|none\|NAME` (`host-device=`, also in `xnuhost.conf`) | `auto` | the host phone ([hardware.md](hardware.md) 7h): `auto` reads `ro.product.model`, `ro.product.device`, `ro.board.platform`, `ro.soc.model`, `ro.soc.manufacturer` (fallbacks: `/sys/devices/soc0/machine`, `/proc/device-tree/compatible`) and takes the matching entry of `runtime/bridges/hw/host_device.rs` (`galaxy-s24-ultra`, `galaxy-s25-ultra`, `galaxy-s25`, `galaxy-s25-plus`, `galaxy-s26-ultra`, `galaxy-s26`, `galaxy-s26-exynos`, `galaxy-a56`, `xiaomi-mi-a3`, `galaxy-s23`); `none`: no entry; a name forces that entry; another name is refused (exit 2). The entry's defaults go under the command line and the image set. One line at the start: `host: NAME (...), matched by ro.product.model=...; read: ...; defaults: ...` (or `host: unknown phone (read: ...): today's defaults`) |
 | `--host-props FILE`, `--host-root DIR` (`host-props=`, `host-root=`) | the property area, `/` | a getprop dump read instead of the property area (`[key]: [value]` or `key=value` lines; an unreadable file is refused), and a folder for `/` of the sysfs and proc fallbacks: host tests, or a PC replaying a phone's `adb shell getprop` |
 | `--set session-mode=hosted\|takeover` (`session-mode=`, also in `xnuhost.conf`; 2026-11-23) | `hosted` | `takeover`: the opt-in Android takeover (section 2.9d): only with `mode=takeover`, `input=1` and a host-table row that allows it (the S24 Ultra, the S26 Ultra), else exit 2; it grabs the native touchscreen alone (`touch-exclusive` on unless given), the side keys read and never grabbed. `hosted`: the session as before, byte for byte |
 | `--host-info` | - | prints `host-info: device=NAME takeover=yes\|no (why)` for this phone and exits (section 2.9d); no image needed. The OneOS switch's preflight reads it |
@@ -126,6 +126,8 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--ro-bind PATH...` (first argument only) | - | remounts existing bind mounts read-only via `mount(2)` (`MS_BIND \| MS_REMOUNT \| MS_RDONLY`) directly (KernelSU BusyBox 1.36 on S25/S26 cannot match single-file bind mounts in `/proc/mounts`; ported from `burugou05-wq/OneiOS` `e85405f1`) |
 | `--set corner-radius=N`, `artwork-subtype=N` (also in `xnuhost.conf`) | `0`, `0` | `/product display-corner-radius` in points (0..200; 0 writes nothing; 34 on `galaxy-s25`) and `/product artwork-device-subtype` (0..10000; 0 picks 2340 on 1080x2340 panels, else 2868; ported from `NoNameBuilder/OneiOS` `120df342`, `2a021be7`) |
 | `--set thermal-cap=0\|1` (also in `xnuhost.conf`) | `1` | 1: narrow vCPUs at critical cell temperature (default on `main`, S24 Ultra unchanged); 0: keep every core while still reporting thermal levels to iOS (`NoNameBuilder/OneiOS` `23cb7469`) |
+| `--set thermal-cap-dwell-ms=MILLISECONDS` (`thermal-cap-dwell-ms=`, also in `xnuhost.conf`; also `ONEIOS_THERMAL_CAP_DWELL_MS`; 2026-12-03) | `0` (off) | once the thermal step stands, a lower one applies only after this long (0 to 600000; a raise applies at once; runtime/bridges/thermal `dwell_cap`); the levels iOS sees are unchanged. Stops the S24 Ultra's ride of its 48-50 C case threshold under a load that does not end: the step in at 50.0 C, out under 48.0 C, the workload crowded back in 30-60 s (2026-12-03 sessions: 15 in, 12 out, periods of 60-90 s, each toggle re-placing every vCPU). 120000-180000 (4-6 polls) is the starting point for an A/B; the open line says `the cap's dwell N ms` when set |
+| `--set gpu-anim-hold-ms=MILLISECONDS` (`gpu-anim-hold-ms=`, also in `xnuhost.conf`; also `ONEIOS_GPU_ANIM_HOLD_MS`; 2026-12-03) | `0` (off) | opt-in animation-window GPU residency floor (`0..=10000`; `docs/gpu.md`, `gpu3d_kgsl/policy.rs`): holds `Level::Top` and the 120 Hz `8333 us` budget across touch gestures and foreground app launches (`Class::Front`) so launch-fault stalls (`interval_us > 35 ms`) past the 500 ms touch hold do not relax the budget to `16667 us` and step `Top -> Mid -> Governor` mid-animation (`addon24446`: `up +87/down +85`, `over budget +257`). `1500` ms is the starting point for an A/B; the startup `gpu: level:` line adds `anim hold N ms (gpu-anim-hold-ms)` when set |
 | `--set non-pac-emu=auto\|0\|1` (`non-pac-emu=`, also in `xnuhost.conf`) | `auto` | ARMv8.0 software `SIGILL` emulation (`runtime/xnuhost/src/arm64_emu.rs`) for ARMv8.3 PAC (software-no-PAC mode), ARMv8.1 LSE atomics (`CAS`/`CASP`/`SWP`/`LDADD`..`LDUMIN`), ARMv8.3 RCpc `LDAPR`, scalar FP16 + `FJCVTZS` in the task stub (`stub/src/fp16.rs`), and A13-class ISA fallbacks (`arm64_emu_a13.rs`: `FCMA`, `FHM`, `DotProd`, `RDM`, `SHA3`, `AdvSIMD FP16`, `RCpc2`, `DIT`/`SB`) in kernel (`sysreg.rs`) and user (`task.rs`) traps. `auto`: active only when the host lacks hardware PAC (`XH_FEATURE_PAC == 0`, e.g. SM6125; inactive with zero overhead on Galaxy S24 Ultra). `1`: force software emulation and allow `arm64e` kernels on non-PAC hosts (otherwise unlowered `arm64e` kernels are refused on non-PAC hosts). `0`: disabled even on non-PAC hosts. Logs `non-pac-emu: on (...)` at boot when active and periodic/stop `non-pac-emu:` trap counts when any trap was emulated. The 60 s line also carries `+N stub-fast (+P pac, +L lse, +R rcpc, +F fp16; sample pc .. insn ..; by last pc +A fips, +B dsc, +C exec header, +D other)`, the traps the task stub's `SIGILL` handler answered itself (banked from exited threads too; the sample is the `pc`/word of the thread with the most traps that minute; `by last pc` splits the live threads' traps of the minute by where each thread last trapped: libcorecrypto's FIPS `__TEXT`, the shared cache, a standalone image's exec-hashed header range, anything else, `arm64_emu::stub_pc_region`), and `+D dsc-header pages lowered`, the dyld shared-cache dylib page 0s (`MH_DYLIB` + `MH_DYLIB_IN_CACHE`) whose code past `32 + sizeofcmds` was lowered while the header and load commands stay byte for byte (`insn::dsc_dylib_header_end_word`; table edits below that word refuse the whole page). Standalone Mach-O header pages and FIPS dylibs are still kept (2026-12-01, host-tested only: [laurel-sprout.md](laurel-sprout.md) 7). A standalone image keeps Apple's words only in the bytes exec hashes again, `round_page(32 + sizeofcmds)` in 4 KiB kernel pages (`insn::macho_signed_header_bytes`); until 2026-12-01 it was rounded to 16 KiB and pages 1..3 of most executables' `__text` trapped (laurel-sprout.md 7, host-tested only) |
 | `--set a64-table=PATH` (`a64-table=`, also in `xnuhost.conf`) | `""` (auto-discover) | Precomputed `A64T` v1 runtime page-patch sidecar (`oneios-tool a64 lower --runtime-table FILE`, loaded read-only via `mmap` in `arm64_emu_table.rs`): lowers userland LSE/FP16/bucket-race sites and populates zero-slack trampoline pages in RAM at `user_text_fixup`/`on_user_task_map` without modifying sealed APFS images or weakening AMFI. When empty and `non-pac-emu` is active, auto-discovers `<stage>/config/a64-patch-table.bin` then `<image>/a64-patch-table.bin`. Ignored when `non-pac-emu` is inactive |
 | `--set wifi=auto\|off\|tap\|cell\|sim` | `auto` | `cell` gives iOS a made-up joined open network (`OneiOS uplink`) routed over the tap + `oneios-net.sh` NAT so iOS uses any phone uplink (mobile data included; `NoNameBuilder/OneiOS` `2c7ca0ef`) |
@@ -1098,8 +1100,11 @@ The same reading goes to the guest on the bridge's channel 6 (`drivers/thermal`)
   after the kernel's own flush of a whole pmap (`hosted_tlb_flush_pmap`, which unmaps `[0, user_va_limit)` too). Each
   release stamps the task (`last_release`, one store); a thread `xnuhost-trim` (nice 10, never realtime) looks every 5 s
   (every second when `task-trim-idle` is under 5 s) and orders a task none of whose threads is released (`running` 0),
-  whose last release is `task-trim-idle` s old (10 s in the pressure mode, 2.2), and whose last trim is at least
-  `task-trim-idle` s old (per-task re-trim cooldown) one `XS_OP_UNMAP` of `[0, the stub
+  whose last release is `task-trim-idle` s old (10 s in the pressure mode, 2.2), whose `VmPTE` exceeds 64 KiB
+  (`TRIM_MIN_PTE_BYTES`: stub-only tasks at ~12–14 KiB are marked trimmed without issuing `XS_OP_UNMAP`), and whose last
+  trim is at least its per-task re-trim cooldown old (`task-trim-idle` s initially, backing off exponentially to
+  60/120/240 s calm or 60/120 s under pressure when a periodic daemon wakes within `2 * task-trim-idle` s of a trim,
+  resetting after staying idle `>= 4 * task-trim-idle` s) one `XS_OP_UNMAP` of `[0, the stub
   region)` through its service thread, like any order: under the task's order lock, after the maps and unmaps queued
   before it (which it undoes). Linux frees the task's VMAs and page tables there; the stub region (threads' slots,
   signal stacks, the service page) stays. `trim_one` re-checks `running == 0` and `last_release` after reading
@@ -1160,9 +1165,15 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
   the other releases still go at once. The test kernel checks it on two vCPUs: thread B released on vCPU 1 while thread A
   (or an order) on vCPU 0 carries 128 maps and the unmap, 200 rounds; both threads' loads fault every time. Without the
   `unmaps_out` wait (the first draft, `a97687f`) 40-60 of 200 rounds saw the old page.
-- **Spins (`spin-host`, `spin-task`, microseconds, default 0).** Each side may spin before it sleeps. With each thread
-  on its own core this halves nothing that pinning does not already remove, and on a shared core it costs the spin
-  every time (below), so both are off.
+- **Spins (`spin-host`, `spin-task`, microseconds, default unset -> bounded adaptive multi-core spin; explicit `0` disables).**
+  On a 1-core pinned vCPU (`cpu-pin=1` without `core_ctl`), the vCPU and iOS thread share one core so spinning wastes the
+  spin every time and stays `0 us`. When a vCPU runs on a multi-core cluster mask (`mask.count_ones() > 1`, e.g. S24
+  Ultra's 6 P-cores under Qualcomm `core_ctl`) and `spin-host`/`spin-task` are unset, each side spins up to `16 us`
+  (`ADAPTIVE_SPIN_US`) only while the previous turn was a hot fault/syscall burst (`<= 100 us`, `ADAPTIVE_SPIN_HOT_US`),
+  staying `0 us` on idle or long compute turns (2026-12-03, host-tested only). In the same change, `task.rs` + `cpu.rs`
+  coalesce redundant `sched_setaffinity` calls when moving between vCPUs sharing the same affinity mask, quantize
+  `uclamp.min` to 64-unit buckets, skip initial `sched_setattr` for fresh default (`0..1024`) threads, and apply 2 ms
+  downward hysteresis on active vCPU `own_uclamp` (`idle()` still clears to `0` immediately).
 - **The kick (direct since 2026-11-23, fix-fps-scheduler-migration).** A vCPU that waits in `thread_run` for the iOS
   thread it released sleeps in the hand-off's futex on that thread's core (`cpu-pin`). When another thread raised its
   interrupt line (an IPI, a device), `cpu::line` (the C's `xh_cpu_line`) signalled the vCPU's thread (`SIG_KICK`): that thread had to be woken
@@ -1697,7 +1708,12 @@ bridge device that serves only it. One log line says which:
 `bluetooth: on: the phone's controller through its HAL 1.1, address ...`, `bluetooth: on: a stand-in controller
 (bluetooth=sim), address ...` or `bluetooth: off (...)` with the reason. Boot arguments whose `owner-hide-vmm=` list
 names bluetoothd get an error line (`boot arguments: owner-hide-vmm names bluetoothd: ...`) and are left as they are:
-24A446's bluetoothd crashes in a loop with the virtual machine hidden ([hardware.md](hardware.md) 4). The guest's
+24A446's bluetoothd crashes in a loop with the virtual machine hidden ([hardware.md](hardware.md) 4). Likewise,
+`owner-hide-vmm=` lists naming `audiomxd` or `mediaplaybackd` get error lines (Batch 12 on SM-S928B proved hiding the VM
+from `audiomxd` skips `HapticServerManager` / `com.apple.audio.hapticd` startup, causing 1,104 CoreHaptics XPC timeouts,
+and hiding it from `mediaplaybackd` forces a Buffered AirPlay PTP media clock that stalls Safari playback). When Wi-Fi
+is up (`wifi=auto`), xnuhost automatically adds `wifip2pd` and `airplayd` to `owner-hide-vmm=` so AirDrop/AWDL XPC and
+AirPlay discovery stay enabled. The guest's
 Bluetooth driver changes the nub's transport-encoding from 1 to 10 when the host serves a controller, and the kernel
 adds `BT_HCI_TRANSPORT=H4:POSIX` to bluetoothd's environment (hosted 0087; since 2026-11-23): in a VM bluetoothd powers
 on only with 10, and the variable keeps its HCI on the H4 transport ([hardware.md](hardware.md) 4, "Bluetooth powers
@@ -1896,16 +1912,57 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   `/product artwork-device-subtype` stays the identity's (2868). The Data seed's `identity.expect` holds the
   scale the image was built with; a `--set scale=` that differs from the image's makes `oneios-mg` report it.
 - **`drm`.** Direct KMS: DRM master on `/dev/dri/card0`, the connected panel's largest mode (then the fastest, then
-  the preferred one; up to 256 modes read, since the kernel copies none of a list that does not fit), three dumb
-  buffers (two if the driver refuses the third), a legacy `SETCRTC`, then each frame is written into a buffer that is
-  neither on the panel nor the target of the flip in flight and `PAGE_FLIP`ped with `DRM_MODE_PAGE_FLIP_EVENT` at
-  once when no flip is in flight; otherwise it waits as *ready*, and the flip thread (`xh-drm-flip`, asleep in
-  `poll(2)` on the DRM descriptor; it alone reads the events) flips it when the event comes. A frame written while
-  one is ready replaces it (a mailbox: that one is never shown). Each buffer copies the frame's damage plus whatever
-  it missed while the others were written (`display.rs` `Chain`). A B,G,R,X/A blob scanout's frame is handed to the
+  the preferred one; up to 256 modes read, since the kernel copies none of a list that does not fit), up to four dumb
+  buffers (buffers 2 and 3 are optional spares, so 2- and 3-buffer drivers still work), an initial synchronous atomic
+  modeset (`DRM_CLIENT_CAP_UNIVERSAL_PLANES` + `DRM_CLIENT_CAP_ATOMIC`, `DRM_IOCTL_MODE_CREATEPROPBLOB` for `MODE_ID`,
+  and `DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET` binding connector `CRTC_ID`, CRTC `ACTIVE=1` + `MODE_ID`,
+  and the primary plane's `FB_ID`/`CRTC_ID`/`SRC_*`/`CRTC_*` — plus normalizing Qualcomm connector
+  `frame_trigger_mode = default` (`0`, matching One UI on S24 Ultra so `prepare_for_kickoff` always waits for prior
+  `PP_DONE` instead of `posted_start` overlapping mid-transfer) when present — falling back to legacy `SETCRTC` if
+  atomic modeset is unavailable), and then pipelined non-blocking atomic commits (`Present::Atomic`). On Qualcomm
+  `msm_drm` command-mode 2-LM panels (`E3_S6E3HAF_AMB679FN01`, `1440x3120x120xcmdHS`, `qcom,lm-split = <720 720>`,
+  `has_src_split=1`), two hardware constraints gate `120 Hz` (`8.32 ms` TE): (1) SM8650's max MDP `core_clk` is
+  `514 MHz`, so a single SSPP fetching `1440x3120` at 1 px/clk takes `8.64 ms` (`320 us` past TE #2, hitting
+  `wr_ptr_line_count [3015 / 3120]` and forcing every active frame to `16.64 ms` / `60 Hz`); (2) DSI
+  `qcom,mdss-mdp-transfer-time-us` is `7,533 us` out of `8,333 us` (only `800 us` margin before the next TE). Matching
+  Samsung/QTI HWC (`libsdmcore.so` `SrcSplitConfig` + `libsdedrm.so`), `probe_atomic_modeset` inspects CRTC/plane
+  `capabilities` blobs (`DRM_IOCTL_MODE_GETPROPBLOB`) and, when `has_src_split=1` and width is even `>= 1024`, pairs
+  two independent physical SSPP planes (skipping SmartDMA virtual slaves with `primary_smart_plane_id=` and duplicate
+  `xin_id`s, validated via `ATOMIC_TEST_ONLY | ATOMIC_ALLOW_MODESET`) covering `0..w/2` and `w/2..w` (`720+720`,
+  normalizing `zpos`, `alpha`, `blend_op = opaque`, `multirect_mode = none`, `rotation = rotate-0`) so `wr_ptr_irq ->
+  ctl_done_irq` drops to `~6.65 ms` (`1.67 ms` ahead of TE #2). Combined with `frame_trigger_mode = default` (`0`)
+  during modeset and pipelined
+  `DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_NONBLOCK` (`0x600`) updating both planes' `FB_ID` + Qualcomm CRTC
+  `output_fence` (`CRTC_PROP_OUTPUT_FENCE`, signaling at `ctl_done_irq` / `PP_DONE` once SDE SSPP has completely
+  finished reading the buffer into DDIC GRAM — tear-free buffer release without `RETIRE_FENCE`'s premature `wr_ptr_irq`
+  wakeup, with `RETIRE_FENCE` as fallback; `max_inflight = 2`, NO `OUT_FENCE_PTR` and NO `PAGE_FLIP_EVENT`), Commit N+1
+  enters hardware ahead of TE while Commit N transfers so scanout sustains `120 Hz` (`8.33 ms`). Using
+  `ATOMIC_ALLOW_MODESET` (instead of legacy `SETCRTC`) forces Qualcomm `msm_drm` / Samsung `mcd_panel` LTPO panels to
+  switch out of idle One UI's 30 Hz/60 Hz VRR rate into 120 Hz; if `/sys/class/lcd/panel/vrr` still reports a lower rate
+  after the first modeset (for example if DRM's cached CRTC mode already matched via `drm_mode_equal`), `drm_init`
+  performs a same-resolution alternate-rate bounce (`bounce -> target`) so `dsi_display_set_mode` reprograms the DDIC to
+  the target refresh rate. On non-Qualcomm atomic drivers without connector `RETIRE_FENCE`, `Present::Atomic` falls back
+  to CRTC `OUT_FENCE_PTR` (`ATOMIC_NONBLOCK`, `max_inflight = 1`) or `ATOMIC_NONBLOCK | PAGE_FLIP_EVENT`
+  (`max_inflight = 1`). All KMS commit ioctls (`ATOMIC`, `PAGE_FLIP`, `SETCRTC`) run on `xh-drm-flip`
+  (`drm_events_main`) **without holding `Mutex<Drm>`** (reserving the buffer as `Chain.submitting` while unlocked),
+  polling `Arc<OwnedFd>` `sync_file` fences / `drm_fd` alongside `drm_wake` with zero fd leaks and zero timer wakeups
+  while idle; `xh-drm-copy` only picks a free buffer, runs the 4-strip parallel copy (~2 ms), marks it `ready`, wakes
+  `xh-drm-flip` when a commit slot is open, and returns immediately so the guest's flush never stalls behind `msm_drm`
+  commit waits. With 4 buffers (`front` + up to 2 pipelined in-flight commits + 1 `ready`/free copy buffer),
+  `xh-drm-copy` never waits for a buffer (`waited == 0`). If atomic capabilities,
+  plane/property lookup, or a commit fails permanently (non-`EBUSY`), it logs once and steps down cleanly to legacy
+  `PAGE_FLIP` with `DRM_MODE_PAGE_FLIP_EVENT` (where `xh-drm-flip` polls `drm_fd` for `DRM_EVENT_FLIP_COMPLETE`), then
+  `SETCRTC`, then `DIRTYFB`. A frame written while one is ready
+  replaces it (a mailbox: that one is never shown). Each buffer
+  copies the frame's damage plus whatever it missed while the others were written (`display.rs` `Chain`). A
+  B,G,R,X/A blob scanout's frame is handed to the
   copy thread (`xh-drm-copy`; `display::post`, as a direct display helper is handed one): the GPU device's command
-  lane holds the flush's answer and goes on with the next commands (the render server's submissions) while the thread
-  copies the rows from the guest's pages straight into the buffer and answers. A half-float scanout and the 2D device
+  lane holds the flush's answer and goes on with the next commands (the render server's submissions) while `xh-drm-copy`
+  copies the rows from the guest's pages straight into the buffer and answers. For large BGRX rectangles (`h >= 256` and
+  `w * h >= 262,144` pixels, such as full `1440x3120` frames with mismatched strides), `blob_rows_bgrx` fans out across
+  a persistent zero-allocation 4-strip copy pool (`xh-drm-copy` plus three worker threads `xh-drm-cp1..3`, all
+  non-realtime `SCHED_OTHER` with the UI `uclamp.min = 384` hint, matching One UI Hyper `UCLAMP_MIN_BOOST` 350-400), falling back to single-threaded copies for small
+  dirty rects. A half-float scanout and the 2D device
   are copied on the lane, also straight into the buffer (`display::scanout_write`). Synchronous DRM writes
   (`scanout_write` and `display::flush`) serialize on `drm_write` and bump a monotonic queue generation in `DrmQueue`,
   superseding any untaken or in-flight-popped older `DrmJob` (keeping its damage rect and retiring its flush) so an
@@ -1931,9 +1988,14 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   flip nor copy thread issues KMS ioctls after master hand-back. Only a flip
   the driver refuses for good steps down, once and logged: to a `SETCRTC` a frame (a whole commit, which a
   command-mode panel needs [I]), then to one buffer with `DIRTYFB`. `display: KMS WxH@HZ on connector C, crtc K (N
-  buffers: ...)` at the start, and `display: 10 s: KMS N frames by page flip|mode set|DIRTYFB, A flipped by the flip
-  thread at a later vblank, R replaced before their flip, W copies waited for a buffer, M flips later than 50 ms`
-  every 10 s while frames come.
+  buffers: ...)` at the start, and `display: 10 s: KMS N frames by atomic|page flip|mode set|DIRTYFB, A flipped by the
+  flip thread at a later vblank, R replaced before their flip, W copies waited for a buffer, M flips later than 50 ms;
+  commit p50/p95/max ... ms; flip p50/p95/max ... ms (E events)[, interval p50/p95 ... ms]` every 10 s while frames
+  come (`commit` reports time inside the unlocked KMS commit ioctl; `interval p50/p95` reports consecutive
+  retirement-to-retirement intervals on glass for all presenting modes). Also note that
+  `gpu3d_kgsl/policy.rs` only widens the frame budget above `8333 us` (120 Hz) when the render interval exceeds
+  `SLOW_INTERVAL_US` (`35 ms`, ~28 fps idle/still screens) so active 44-63 fps swipes stay at TOP clock instead of
+  dropping to Governor mid-swipe.
   Until 2026-11-28 the flush copied the guest's rows into xnuhost's frame, then the frame into the back buffer, and
   first waited for the flip before it, all on the GPU device's command lane under its lock: the render server's
   next submissions, queued behind the flush, waited for two 17.9 MB copies and up to a vblank (v0.1.40 session of
@@ -1968,6 +2030,12 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
     events (`BTN_TOUCH`, side keys), contact down/lift lifecycles, partially drained reports, S Pen / motion-sensor
     reports, and the first motion report after touch-down (`first_motion_end`, so edge-swipe start is never lost) stay
     strict FIFO.
+  - **Batched virtio-input report interrupts & input reader priority** (`runtime/core/src/virtio.rs`,
+    `src/virtio_input.rs`, `src/input.rs`; host-tested in `drain_batches_full_report_before_single_interrupt`, not yet
+    booted): `drain()` writes every event of a report (through `SYN_REPORT`) into the used ring with `push_quiet()` and
+    raises a single queue interrupt via `signal_queue(0)` at the end of the batch so the guest never wakes mid-report,
+    and the `xh-input` reader thread runs at normal CFS nice `-5` (never realtime) to avoid multi-millisecond evdev read
+    delays under vCPU saturation.
   - **Power-key autorepeat dropped** (`src/input.rs`, ported 2026-11-29 from `Clysmic590/OneIOS-s25plus` `e5b1ccdc`;
     host-tested in `power_key_autorepeat_dropped`, not yet booted): Linux `KEY_POWER` autorepeat events (`value == 2`)
     are dropped rather than forwarded to iOS; press (`1`) and release (`0`) pass unchanged.
@@ -2101,8 +2169,10 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   gravity vector, 256 per g, +-16 g; `ABS_RX/RY/RZ` 16 per degree per second, +-2000; `ABS_HAT0X/HAT0Y/HAT1X` 16 per
   microtesla with a magnetometer), and `oneios-motion=7` (15 with a magnetometer) is added to the guest's command line
   unless it has an `oneios-motion=`; with a light sensor `oneios-als-spu=1` likewise. The bridges then start the hub's
-  thread: one frame per accelerometer sample to that device (none while more than 60 events wait for the guest's
-  buffers: counted as dropped), each light reading to the brightness bridge (`Bright::als_feed`; the evdev `als_rear` is
+  thread: one frame per accelerometer sample to that device, rate-limited to at most 50 Hz (`motion::RateLimiter`,
+  `MIN_INTERVAL_NS = 20 ms`, so a 200+ Hz sensor hub such as SM-S928B SSC's 236 Hz does not flood the shared
+  virtio-input IRQ/worker; host-tested in `rate_limiter_caps_high_rate_hub_to_50hz`, not yet booted) and none while more
+  than 60 events wait for the guest's buffers (counted as dropped), each light reading to the brightness bridge (`Bright::als_feed`; the evdev `als_rear` is
   then not opened); the streams stop while iOS's display is off (the bridge device's `OB_BRIGHT_POWER`) and at the stop
   (`Bridges::close`, first). No hub (no QRTR, no service 400, no answer): `sensors=auto` boots as with `off` (one line);
   `sensors=ssc` too, but with no light sensor at all (the rear one gives 0 lux on the S24). Log lines: `sensors: on: ssc
@@ -2698,7 +2768,19 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
    objects in `kgsl_renderer_destroy` (and skips redundant per-object unbinds once the slice unbind succeeds), releases
    the vCPU uclamp boost refcount (`kgsl_vcpu_animating(-1)`) when `oneios_lowest` clears `constraint_on`, clears the
    cached `oneios_low_queue` slot on `DRM_MSM_SUBMITQUEUE_CLOSE` before KGSL reuses the drawctxt id, and drops parked
-   guest dma-buf fds immediately on early `get_blob` failures;
+   guest dma-buf fds immediately on early `get_blob` failures; patch `0014` drops `vCPU uclamp.min` immediately on
+   idle / step-down; patch `0015` (host-tested, not yet phone-booted) adds 3-tier `drm2kgsl_renderer_set_tier(0/1/2)`
+   with One UI-matched `uclamp.min` (`0 / 384 / 640`, overrideable via `DRM2KGSL_VCPU_UCLAMP_MIN`) and per-context
+   `KGSL_PROP_L3_PWR_CONSTRAINT` (`0x22`, `KGSL_CONSTRAINT_L3_PWRLEVEL` level `1` on Mid & Top,
+   `KGSL_CONSTRAINT_L3_NONE` on Governor), paired with `gpu3d_kgsl`'s hardware-agnostic ~63% `min_pwrlevel`
+   interactive floor (e.g. S24 Ultra index `7` = `629 MHz`, saved at open and restored on Governor / display-off /
+   `quiesce()`), `input.rs` touch-down pre-boost + KGSL `touch_wake` + 500 ms touch hysteresis, and a zero-polling
+   `xh-gpu-mid` idle watchdog; Track B (2026-12-03, host-tested, not yet phone-booted): `virtio_gpu.rs` adds ARM64
+   `dsb oshst` write-combining store barriers on all KMS dumb-buffer copy workers (`xh-drm-copy` + `xh-drm-cp1..3` +
+   single-threaded paths) before `DRM_IOCTL_MODE_ATOMIC`, wakes fast-lane `backboardd` as soon as its specific missing
+   `res_id` is registered (instead of draining every unrelated slow-lane `create_blob` in flight), and `policy.rs`
+   bounds `mid_x16` around hardware `mid_hw_x16` (`<= 2.5x` on S24 Ultra, with fast `MID_DECAY_DELAY = 16` recovery) so
+   Mid-tier outliers cannot pin steady `2.5 ms` frames at `Top (1000 MHz)`;
    guest side UniXNU-droidvm's `DroidVMVirtioGpu3D.cpp` and the Metal plugin. (In since: `src/virtio_gpu.rs` serves 2D and 3D, the renderer is `src/gpu3d_kgsl.rs` on drm2kgsl, [gpu.md](gpu.md).)
 8. Then: the bridges' first run on the phone (network, sound, haptics, Bluetooth are wired and untested),
    battery, a guest-initiated shutdown on `SIGTERM`, the uid drop and trap batching.

@@ -4,7 +4,7 @@
 //! getter of (the options word, rotation, framebufferOnly, isDrawable, the purgeable state) the handle keeps.
 
 use super::device::{device_of, DeviceRef, NmbDevice};
-use super::memory::{purgeable, NmbBuffer, NmbHeap};
+use super::memory::{next_root_key, purgeable, MemoryKey, NmbBuffer, NmbHeap};
 use super::{boxed, e, get, get_mut, guard, raw, release, words, Options};
 use metal2vulkan_runtime as rt;
 use rt::{TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage};
@@ -31,6 +31,8 @@ pub struct NmbTextureDescriptor {
 
 pub struct NmbTexture {
     pub(crate) texture: rt::Texture,
+    /// Underlying memory identity (`Root`, `Host`/IOSurface range, or `Block` range), inherited across views and over-buffer textures.
+    pub(crate) key: MemoryKey,
     /// The Metal pixel format asked for (0: the texture's own): rt holds some of Apple's in another (`super::stored`), and
     /// `nmb_texture_describe` answers this one.
     asked: u64,
@@ -105,9 +107,10 @@ fn reached(pf: rt::PixelFormat, usage: TextureUsage) -> bool {
 }
 
 impl NmbTexture {
-    fn new(texture: rt::Texture, d: &NmbDevice, index: Option<u32>, source: &NmbTextureDescriptor) -> NmbTexture {
+    fn new(texture: rt::Texture, d: &NmbDevice, index: Option<u32>, source: &NmbTextureDescriptor, key: MemoryKey) -> NmbTexture {
         NmbTexture {
             texture,
+            key,
             asked: source.format,
             xr_over: None,
             device: d as *const NmbDevice,
@@ -144,7 +147,7 @@ pub extern "C" fn nmb_texture_new_swizzle(device: *mut NmbDevice, descriptor_: *
         let d = get(device)?;
         let (desc, source) = descriptor(descriptor_, swizzle)?;
         let (t, index) = at_index(d, desc.pixel_format, desc.usage, |i| d.device.new_texture(&desc, i)).map_err(|w| format!("texture: {w}"))?;
-        Ok(boxed(NmbTexture::new(t, d, index, source)))
+        Ok(boxed(NmbTexture::new(t, d, index, source, next_root_key())))
     })
 }
 
@@ -164,7 +167,7 @@ fn over_buffer(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor,
     let (desc, source) = descriptor(descriptor_, swizzle)?;
     let (t, index) = at_index(d, desc.pixel_format, desc.usage, |i| b.buffer.new_texture(&desc, i, offset, bytes_per_row))
         .map_err(|w| format!("texture over a buffer: {w}"))?;
-    Ok(boxed(NmbTexture::new(t, d, index, source)))
+    Ok(boxed(NmbTexture::new(t, d, index, source, b.key)))
 }
 
 /// One of Apple's extended-range forms over a buffer or a surface (`BGR10_XR`, `BGRA10_XR`, the two-plane
@@ -181,7 +184,7 @@ fn over_buffer_xr(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescript
     let usage = desc.usage | TextureUsage::SHADER_WRITE;
     let (t, index) = at_index(d, super::stored(asked), usage, |i| b.buffer.new_xr_texture(&desc, i, offset, bytes_per_row, planes))
         .map_err(|w| format!("extended-range texture over a buffer: {w}"))?;
-    let mut texture = NmbTexture::new(t, d, index, source);
+    let mut texture = NmbTexture::new(t, d, index, source, b.key);
     // (the two-plane form's CPU access is refused: `xr_rows`)
     texture.xr_over = Some(XrOver { buffer: b.buffer.clone(), offset, bytes_per_row });
     Ok(boxed(texture))
@@ -228,7 +231,7 @@ pub extern "C" fn nmb_texture_new_on_surface_swizzle(buffer: *mut NmbBuffer, des
             };
             let (t, index) = at_index(d, desc.pixel_format, desc.usage, |i| b.buffer.new_ycbcr_texture(&desc, i, spec))
                 .map_err(|w| format!("ycbcr texture over a surface: {w}"))?;
-            return Ok(boxed(NmbTexture::new(t, d, index, source)));
+            return Ok(boxed(NmbTexture::new(t, d, index, source, b.key)));
         }
         over_buffer(buffer, descriptor_, offset, bytes_per_row, swizzle)
     })
@@ -304,7 +307,7 @@ fn view(texture: *mut NmbTexture, format: u64, kind: Option<u64>, levels: *const
     let mut out = NmbTexture::new(v, d, index, &NmbTextureDescriptor {
         kind: 0, format: 0, width: 0, height: 0, depth: 0, levels: 0, samples: 0, array_length: 0, usage: 0,
         options: t.options, rotation: t.rotation, framebuffer_only: t.framebuffer_only as u64, is_drawable: 0,
-    });
+    }, t.key);
     out.framebuffer_only = t.framebuffer_only;
     out.asked = asked;
     if is_xr {
@@ -580,7 +583,9 @@ pub extern "C" fn nmb_heap_new_texture_swizzle(heap: *const NmbHeap, descriptor_
         };
         match at_index(d, desc.pixel_format, desc.usage, |i| d.device.new_heap_texture(&desc, i, h.inner.range(), at)) {
             Ok((t, index)) => {
-                let mut out = NmbTexture::new(t, d, index, source);
+                let end = placed.map_or(h.inner.size, |(_, size)| at.saturating_add(size));
+                let key = MemoryKey::Block { block: h.inner.block.id.get() as u64, start: at, end };
+                let mut out = NmbTexture::new(t, d, index, source, key);
                 out.options = h.options;
                 out.heap = Some((h.inner.clone(), placed));
                 Ok(boxed(out))

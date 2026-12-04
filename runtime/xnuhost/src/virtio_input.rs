@@ -222,20 +222,26 @@ fn report_end(ev: Event) -> bool {
 }
 
 impl Input {
-    /// Moves backlog events into buffers the guest has posted on the event queue.
+    /// Moves backlog events into buffers the guest has posted on the event queue, raising one interrupt after the
+    /// whole batch is in the used ring so the guest never wakes mid-report before `SYN_REPORT` is visible.
     fn drain(&self, dev: &Virtio<Input>, s: &mut State) {
         let mut iov = [Viov::EMPTY; 4];
+        let mut pushed = false;
         while s.count > 0 {
-            let Some((head, _)) = dev.pop(0, &mut iov) else { return };
+            let Some((head, _)) = dev.pop(0, &mut iov) else { break };
             if iov[0].writable() && iov[0].len() >= 8 {
                 iov[0].write_at(0, &s.queued(0).bytes());
                 s.consume_event();
-                dev.push(0, head, 8);
+                dev.push_quiet(0, head, 8);
             } else {
-                dev.push(0, head, 0);
+                dev.push_quiet(0, head, 0);
             }
+            pushed = true;
         }
-        if s.losing {
+        if pushed {
+            dev.signal_queue(0);
+        }
+        if s.count == 0 && s.losing {
             // all handed over: the episode ends
             s.losing = false;
             logi!("input: {}: the guest takes events again ({} lost since the boot)", s.name, s.lost);

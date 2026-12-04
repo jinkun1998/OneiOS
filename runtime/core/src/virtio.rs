@@ -701,16 +701,16 @@ impl<D: Device> Virtio<D> {
         Some((head, n))
     }
 
-    fn put(&self, st: &mut State, qi: usize, head: u16, written: u32) {
+    fn put_ring(&self, st: &mut State, qi: usize, head: u16, written: u32) -> bool {
         let q = st.q[qi];
         if q.num == 0 {
-            return;
+            return false;
         }
-        let Some(used) = translate(q.used, 4 + 8 * u64::from(q.num)) else { return };
+        let Some(used) = translate(q.used, 4 + 8 * u64::from(q.num)) else { return false };
         let base = used.as_ptr();
         // SAFETY: the used ring's 4 + 8 * num bytes are mapped; the index is the u16 at byte 2 and slot < num.
         unsafe {
-            let Some(idx) = ring_index(base.add(2).cast()) else { return };
+            let Some(idx) = ring_index(base.add(2).cast()) else { return false };
             let at = idx.load(Ordering::Relaxed);
             let slot = usize::from(at) % q.num as usize;
             let elem = base.add(4 + 8 * slot).cast::<u32>();
@@ -719,10 +719,13 @@ impl<D: Device> Virtio<D> {
             idx.store(at.wrapping_add(1), Ordering::Release);
         }
         st.st[qi].returned += 1;
-        if self.device.quiet_queues() & (1 << qi) != 0 && Self::no_interrupt(&q) {
-            return; // the driver asked for none on this queue (VIRTQ_AVAIL_F_NO_INTERRUPT)
+        !(self.device.quiet_queues() & (1 << qi) != 0 && Self::no_interrupt(&q))
+    }
+
+    fn put(&self, st: &mut State, qi: usize, head: u16, written: u32) {
+        if self.put_ring(st, qi, head, written) {
+            self.raise(st, ISR_QUEUE);
         }
-        self.raise(st, ISR_QUEUE);
     }
 
     /// Takes the next available chain of `queue` without the guest's kick (device-initiated data, as input events):
@@ -749,6 +752,37 @@ impl<D: Device> Virtio<D> {
         if (queue as usize) < QUEUES {
             self.put(&mut self.st(), queue as usize, head, written);
         }
+    }
+
+    /// Returns chain `head` to the guest's used ring without raising the interrupt yet. Pair with [`Self::signal_queue`]
+    /// at the end of a multi-descriptor batch (such as an input report through `SYN_REPORT`) so the guest takes one
+    /// interrupt for the whole batch instead of waking mid-report.
+    pub fn push_quiet(&self, queue: u32, head: u16, written: u32) {
+        let _g = self.lock.lock();
+        let qi = queue as usize;
+        if qi < QUEUES {
+            let mut st = self.st();
+            let _ = self.put_ring(&mut st, qi, head, written);
+        }
+    }
+
+    /// Raises the queue interrupt once after one or more [`Self::push_quiet`] calls, honoring `VIRTQ_AVAIL_F_NO_INTERRUPT`
+    /// on quiet queues.
+    pub fn signal_queue(&self, queue: u32) {
+        let _g = self.lock.lock();
+        let qi = queue as usize;
+        if qi >= QUEUES {
+            return;
+        }
+        let mut st = self.st();
+        let q = st.q[qi];
+        if q.num == 0 {
+            return;
+        }
+        if self.device.quiet_queues() & (1 << qi) != 0 && Self::no_interrupt(&q) {
+            return;
+        }
+        self.raise(&mut st, ISR_QUEUE);
     }
 
     /// The features the guest's driver accepted (bits 0-63).

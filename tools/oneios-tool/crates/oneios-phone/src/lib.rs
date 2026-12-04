@@ -9,6 +9,7 @@ pub mod adb;
 pub mod app;
 pub mod cpu;
 pub mod cycle;
+pub mod devices;
 pub mod hw;
 pub mod host;
 pub mod kb;
@@ -22,6 +23,8 @@ pub mod qrtr;
 pub mod session;
 pub mod sparse;
 pub mod wifi;
+
+pub use devices::{devices_main, DevicesCli};
 
 use adb::Adb;
 

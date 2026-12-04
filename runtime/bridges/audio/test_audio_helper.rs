@@ -81,6 +81,8 @@ struct Knobs {
     /// An MMAP stream whose reader never takes a frame (the DSP did not start: the S25's HAL now and then); set while
     /// a run is going and that stream's server stops taking too (what the S25's dead stream did: nothing).
     dead_mmap: bool,
+    /// Causes the next `FakeStream::write` to return `AAUDIO_ERROR_DISCONNECTED` once (audio route / server switch).
+    disconnect_once: bool,
     /// The audio policy's media index on the speaker (fix-audio-volume).
     media_index: i32,
     media_sets: u32,
@@ -256,6 +258,13 @@ impl AStream for FakeStream {
         self.closed.store(true, Ordering::Relaxed);
     }
     fn write(&self, pcm: &[i16], frames: i32, timeout_ns: i64) -> i32 {
+        {
+            let mut k = self.fake.k();
+            if k.disconnect_once {
+                k.disconnect_once = false;
+                return AAUDIO_ERROR_DISCONNECTED;
+            }
+        }
         // As AudioTrack's blocking write: what fits goes at once, the rest as room comes, until the timeout.
         let t0 = time::monotonic_s();
         let mut done = 0i32;
@@ -770,6 +779,7 @@ fn audio_helper() {
             mmap_capacity: 3072,
             mmap_below: 240,
             dead_mmap: false,
+            disconnect_once: false,
             media_index: 7,
             media_sets: 0,
             media_bad: 0,
@@ -1234,6 +1244,70 @@ fn audio_helper() {
     run.header(AU_STOP, true, 0, 0);
     run.down();
     k().dead_mmap = false;
+
+    // 13. Target above MMAP buffer_capacity (S24 Ultra: 3072 frames = 64 ms, burst 96, target 70 -> 75 ms after an
+    // underrun): priming must cap AAudio's silence fill to `buffer_size - burst` and exit once `count + queued >= need`
+    // instead of deadlocking forever in permanent silence while dropping the guest's song as overflows.
+    eprintln!("-- MMAP exclusive: target above 64 ms buffer_capacity (no priming deadlock)");
+    k().hal = Hal::MmapExclusive;
+    k().mmap_burst = 96;
+    k().mmap_capacity = 3072;
+    std::env::set_var("ONEIOS_AUDIO_TARGET_MS", "70");
+    let run = Run::up(&fake, "0");
+    fake.reset_late();
+    run.header(AU_START, true, 2, 48000);
+    p.play(&run, 0.5, 0.0);
+    run.wait_in(24000);
+    let played_first = run.stats().played;
+    assert!(played_first >= 12000, "priming stalled before first play: played={played_first}");
+    if fake.host_on_time("no overflow at 70 ms target on 64 ms MMAP buffer") {
+        assert_eq!(run.stats().overflows, 0);
+    }
+    // Starve the stream so an underrun raises target to 75 ms (> 64 ms capacity) and re-enters priming.
+    nap_s(0.15);
+    p.play(&run, 0.6, 0.0);
+    nap_s(0.05);
+    let after = run.stats();
+    assert!(
+        after.played >= played_first + 20000,
+        "priming deadlocked after underrun above capacity: before={played_first} after={} target={} ms overflows={}",
+        after.played,
+        frames_ms(run.helper.ring().target),
+        after.overflows
+    );
+    if fake.host_on_time("no overflow after re-priming above capacity") {
+        assert_eq!(after.overflows, 0);
+    }
+    run.header(AU_STOP, true, 0, 0);
+    run.down();
+    std::env::remove_var("ONEIOS_AUDIO_TARGET_MS");
+    k().mmap_burst = 192;
+
+    // 14. Mid-stream AAUDIO_ERROR_DISCONNECTED (route change / audioserver handoff): writer flags Reconnect and
+    // receive loop reopens the MMAP exclusive stream cleanly while keeping `guest_on` and resuming playback.
+    eprintln!("-- MMAP exclusive: mid-stream AAUDIO_ERROR_DISCONNECTED reopens and resumes");
+    k().hal = Hal::MmapExclusive;
+    let run = Run::up(&fake, "60");
+    let opens = k().out_opens;
+    run.header(AU_START, true, 2, 48000);
+    p.play(&run, 0.3, 0.0);
+    assert!(fake.last_out().mmap && k().out_opens == opens + 1);
+    assert!(run.stats().played > 0);
+    k().disconnect_once = true;
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 2.0 && k().out_opens < opens + 2 {
+        p.play(&run, 0.05, 0.0);
+    }
+    assert_eq!(k().out_opens, opens + 2);
+    assert!(fake.last_out().mmap && run.helper.ring().out_path == OutPath::MmapExclusive);
+    assert!(run.helper.ring().playing());
+    let played = run.stats().played;
+    p.play(&run, 0.5, 0.0);
+    nap_s(0.1);
+    assert!(run.stats().played > played, "reopened stream did not advance playback");
+    run.header(AU_STOP, true, 0, 0);
+    run.down();
+
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
     std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
 }

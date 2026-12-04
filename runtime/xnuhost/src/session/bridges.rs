@@ -65,6 +65,10 @@ fn place_mask(p: &Placement, vcpu: usize) -> u64 {
     p.plan.pin_mask(&p.base, vcpu)
 }
 
+fn current_place_mask(vcpu: usize) -> u64 {
+    PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()).map_or(0, |p| place_mask(p, vcpu))
+}
+
 fn place(tid: i32, vcpu: usize) {
     let Some(p) = PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()) else { return };
     let mask = place_mask(p, vcpu);
@@ -99,7 +103,7 @@ fn vcpu_uclamp(vcpu: usize) -> u32 {
 /// Before 2026-11-23 the device set the vCPU thread's clamp itself, and drm2kgsl's boost overwrote it (and back).
 fn cpufreq_apply(vcpu: usize, util: u32) {
     if let Some(v) = cpu::current().filter(|v| v.index() == vcpu) {
-        cpu::own_uclamp(v, util);
+        cpu::own_uclamp_active(v, util, cpu::counter());
     }
 }
 
@@ -140,6 +144,7 @@ fn core_name(implementer: u32, part: u32) -> &'static str {
         (_, 0xd82) => "Cortex-X4",
         (_, 0xd46) => "Cortex-A510",
         (_, 0xd4d) => "Cortex-A715",
+        (_, 0xd47) => "Cortex-A710",
         (_, 0xd4e) => "Cortex-X3",
         (_, 0) => "unknown",
         _ => "an Arm core",
@@ -262,6 +267,7 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
     let placement = Placement { base: plan.clone(), plan, host: Some(host), pin, core_ctl_mask, cpufreq };
     let p = PLACEMENT.get_or_init(|| placement);
     cpu::set_place(Some(place));
+    cpu::set_place_mask(Some(current_place_mask));
     cpu::set_uclamp(Some(vcpu_uclamp));
     let host = p.host.as_ref().expect("the host's topology");
     logi!(
@@ -303,6 +309,7 @@ fn pin_by_index(config: &Config) {
     let placement = Placement { base: plan.clone(), plan, host: None, pin: false, core_ctl_mask: 0, cpufreq: None };
     let _ = PLACEMENT.set(placement);
     cpu::set_place(Some(place));
+    cpu::set_place_mask(Some(current_place_mask));
     logi!("cpu: cpu-pin=2: vCPU i and the iOS thread it runs on host CPU i");
 }
 
@@ -311,6 +318,7 @@ fn pin_by_index(config: &Config) {
 /// What the session keeps of the bridges, to close them at the stop.
 #[derive(Default)]
 pub struct Bridges {
+    pub audio: Option<Arc<AudioHelper>>,
     pub haptic: Option<Arc<Haptic>>,
     pub camera: Option<Arc<Camera>>,
     pub brightness: Option<Arc<Bright>>,
@@ -643,10 +651,13 @@ impl Bridges {
             logi!("brightness: no light sensor: sensors=ssc and the sensor hub has no ambient_light (the rear sensor is not used)");
         }
         self.brightness = Bright::open(&bright).map(Arc::new);
-        // The hub's streams: motion frames to the guest's motion device, light readings to the brightness bridge.
+        // The hub's streams: motion frames to the guest's motion device (capped at 50 Hz so a 236 Hz sensor hub does
+        // not flood the shared virtio-input IRQ/worker), light readings to the brightness bridge.
         if let Some((hub, motion_dev)) = sensors {
-            let motion: Option<MotionFn> =
-                motion_dev.map(|dev| Arc::new(move |m: &Motion| crate::motion::send(&dev, m)) as MotionFn);
+            let motion: Option<MotionFn> = motion_dev.map(|dev| {
+                let limiter = crate::motion::RateLimiter::new(crate::motion::MIN_INTERVAL_NS);
+                Arc::new(move |m: &Motion| limiter.send(&dev, m)) as MotionFn
+            });
             let light: Option<LightFn> = self
                 .brightness
                 .clone()
@@ -669,6 +680,7 @@ impl Bridges {
         if !config.thermal_cap {
             topts.cap_off = true;
         }
+        topts.cap_dwell_ms = config.thermal_cap_dwell_ms;
         self.thermal = Thermal::open(&topts).map(Arc::new);
         if let Some(t) = &self.thermal {
             t.on_cap(Some(Arc::new(thermal_step)));
@@ -761,15 +773,21 @@ impl Bridges {
                     if net_device(slots, &net, open) {
                         self.wifi_up = true;
                         // iOS 27's wifip2pd rejects AirDrop/AWDL XPC clients with "virtual machine does not support
-                        // Wi-Fi" when kern.hv_vmm_present is 1 (observed live on SM-S928B v0.1.47, 2026-11-28).
-                        match cfg::boot_args_hide_vmm_add(&mut config.boot_args, cfg::BOOT_ARGS_SIZE, "wifip2pd") {
-                            Ok(added) => logi!(
-                                "wifi: wifip2pd is not told of the VM (owner-hide-vmm{}): AirDrop/AWDL XPC stays enabled",
-                                if added { " gets it" } else { " has it" }
-                            ),
-                            Err(_) => loge!(
-                                "wifi: no room in the boot arguments for owner-hide-vmm=wifip2pd: wifip2pd refuses XPC in a VM"
-                            ),
+                        // Wi-Fi" when kern.hv_vmm_present is 1 (observed live on SM-S928B v0.1.47, 2026-11-28), and
+                        // airplayd requires the same to bring up Bonjour/AWDL AirPlay discovery (Batch 12, 2026-12-03).
+                        for (daemon, why) in [
+                            ("wifip2pd", "AirDrop/AWDL XPC stays enabled"),
+                            ("airplayd", "AirPlay discovery stays enabled"),
+                        ] {
+                            match cfg::boot_args_hide_vmm_add(&mut config.boot_args, cfg::BOOT_ARGS_SIZE, daemon) {
+                                Ok(added) => logi!(
+                                    "wifi: {daemon} is not told of the VM (owner-hide-vmm{}): {why}",
+                                    if added { " gets it" } else { " has it" }
+                                ),
+                                Err(_) => loge!(
+                                    "wifi: no room in the boot arguments for owner-hide-vmm={daemon}: {daemon} refuses features in a VM"
+                                ),
+                            }
                         }
                     } else {
                         onebridges::wifi::wlan::close();
@@ -783,7 +801,11 @@ impl Bridges {
         // Sound: the helper's stream (bin/oneios-audio), else silence.
         let audio: Arc<dyn AudioBackend> =
             match runtime_path(&config.runtime, "oneios-audio").and_then(|p| AudioHelper::spawn(&p)) {
-                Some(h) => Arc::new(h),
+                Some(h) => {
+                    let h = Arc::new(h);
+                    self.audio = Some(Arc::clone(&h));
+                    h
+                }
                 None => Arc::new(NullAudio),
             };
         let (base, spi) = slots.next();
@@ -957,6 +979,15 @@ impl Bridges {
         }
         if let Some(c) = self.camera.take() {
             c.close(); // the helper closes the camera and exits
+        }
+        if let Some(a) = self.audio.take() {
+            let _ = a.stop(true);
+            let _ = a.stop(false);
+            let pid = a.pid();
+            if pid > 0 {
+                // SAFETY: our audio helper child process (spawned by AudioHelper::spawn).
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
         }
         if let Some(b) = self.brightness.take() {
             b.shutdown(); // One UI's backlight level again, the touch and pen ICs awake, the light sensor as it was

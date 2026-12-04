@@ -4,7 +4,9 @@
 #    IOSurfaces) are not treated as tiled-mutable during GMEM loads/stores.
 # 2. `tu_clear_blit.cc`: `tu_gmem_transfer_swap_fixup` on GMEM loads/stores (`event_blit_run`,
 #    `r2d_dst_impl`, `r3d_dst_impl`, `r3d_dst_gmem`), avoiding a double R<->B swap on BGRA8
-#    attachments when a frame mixes GMEM and sysmem passes; and fix `tu_copy_image_to_image`
+#    attachments when a frame mixes GMEM and sysmem passes; disable `BLIT_EVENT_STORE_AND_CLEAR`
+#    when `gmem_transfer` overrides `COLOR_SWAP` to `WZYX` on a non-mutable swapped view (which
+#    otherwise swaps R<->B on the clear color); and fix `tu_copy_image_to_image`
 #    checking `src_image->layout[0].is_mutable` where `dst_image->layout[0].is_mutable` is meant.
 # 3. `fd6_layout.c` + `tu_clear_blit.{cc,h}`: `tu_attachment_unpadded` loads and stores unpadded
 #    explicit-layout / host-imported linear attachments over their exact texels (3D load / CP_BLIT
@@ -174,7 +176,34 @@ index a0eca08..65366e2 100644
        dst_format = src_format;
     } else {
        /* Both formats use UBWC and so neither can be reinterpreted.
-@@ -5342,7 +5383,7 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
+@@ -5287,12 +5328,17 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
+ {
+    assert(blit_event_type != BLIT_EVENT_CLEAR);
+    uint32_t clear_mask = 0;
++   const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
+ 
+    /* BLIT_EVENT_STORE_AND_CLEAR would presumably swallow the
+     * BLIT_EVENT_CLEAR at the start of a renderpass, and be more efficient.
++    * Disable it when gmem_transfer overrides COLOR_SWAP to WZYX on a non-mutable
++    * swapped view (e.g. linear BGRA8 with WXYZ), which would otherwise swap R<->B
++    * on the clear value.
+     */
+    if (blit_event_type == BLIT_EVENT_STORE && clear_value &&
+        attachment->clear_mask &&
++       (fdl_view->is_mutable || fdl_view->color_swap == WZYX) &&
+        use_generic_clear_for_image_clear(cmd, iview->image)) {
+       blit_event_type = BLIT_EVENT_STORE_AND_CLEAR;
+ 
+@@ -5328,8 +5374,6 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
+    uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, format);
+    event_blit_setup(cs, buffer_id, attachment, blit_event_type, clear_mask);
+ 
+-   const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
+-
+    for_each_layer(i, attachment->used_views, cmd->state.framebuffer->layers) {
+       if (cmd->state.pass->has_fdm && cmd->state.fdm_subsampled) {
+             struct apply_blit_scissor_state state = {
+@@ -5342,7 +5386,7 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
        } else if (scissor_per_layer) {
           tu6_emit_blit_scissor(cmd, cs, i, align_scissor);
        }

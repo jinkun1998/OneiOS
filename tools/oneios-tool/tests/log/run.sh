@@ -37,12 +37,12 @@ check() {  # check NAME ARGS...: run twice, compare, report
 first=""
 for log in $logs; do
   base=$(basename "$log" .log)
-  for command in stacks timeline gpu cpu display perf; do
+  for command in stacks timeline gpu cpu display perf thermal; do
     check "$base.$command" "$command" "$log"
   done
   check "$base.stacks-summary" stacks "$log" --summary
   check "$base.stacks-raw" stacks "$log" --no-sym
-  for command in gpu cpu display perf; do
+  for command in gpu cpu display perf thermal; do
     check "$base.$command.json" "$command" "$log" --json
     check "$base.$command.csv" "$command" "$log" --csv
     "$tool" json check "$work/$base.$command.json.txt" 2>/dev/null || { echo "FAIL   $base.$command.json: not JSON"; status=1; }

@@ -57,15 +57,19 @@ int main(void)
   CHECK(oneios_camera_reader_next(&r, &h, &got) == -EAGAIN);  // the file's end stands for "no frame in time"
   oneios_camera_reader_close(&r);
 
-  // The commands reach the node as the ABI's 24 bytes.
+  // The commands reach the node as the ABI's 24 bytes (including ONEIOS_CAMERA_TORCH with clamping to 1000).
   put(path, "", 0, NULL, 0);
-  CHECK(oneios_camera_reader_open(&r, path) == 0 && oneios_camera_reader_select(&r, ONEIOS_CAMERA_FRONT, 1280, 720, 0) == 0);
+  CHECK(oneios_camera_reader_open(&r, path) == 0 && oneios_camera_reader_select(&r, ONEIOS_CAMERA_FRONT, 1280, 720, 0) == 0 &&
+        oneios_camera_reader_set_torch(&r, ONEIOS_CAMERA_WIDE, 1500) == 0 &&
+        oneios_camera_reader_set_torch(&r, ONEIOS_CAMERA_WIDE, 0) == 0);
   oneios_camera_reader_close(&r);
-  struct oneios_camera_command sent[2];
+  struct oneios_camera_command sent[4];
   int fd = open(path, O_RDONLY);
   CHECK(read(fd, sent, sizeof sent) == (ssize_t)sizeof sent);
   close(fd);
   CHECK(sent[0].command == ONEIOS_CAMERA_SENSOR && sent[0].a == ONEIOS_CAMERA_FRONT && sent[1].command == ONEIOS_CAMERA_FORMAT && sent[1].a == 1280 && sent[1].b == 720);
+  CHECK(sent[2].command == ONEIOS_CAMERA_TORCH && sent[2].a == ONEIOS_CAMERA_WIDE && sent[2].b == 1000);
+  CHECK(sent[3].command == ONEIOS_CAMERA_TORCH && sent[3].a == ONEIOS_CAMERA_WIDE && sent[3].b == 0);
   // And the kernel's command code takes them.
   struct oca_state state;
   oca_defaults(&state);

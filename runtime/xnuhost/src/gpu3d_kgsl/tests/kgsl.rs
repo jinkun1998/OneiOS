@@ -36,6 +36,7 @@ pub const NR_GPU_COMMAND: u64 = 0x4a;
 pub const NR_GPUMEM_BIND_RANGES: u64 = 0x56;
 pub const PROP_DEVICE_INFO: u32 = 0x1;
 pub const PROP_PWR_CONSTRAINT: u32 = 0x12;
+pub const PROP_L3_PWR_CONSTRAINT: u32 = 0x22;
 pub const MEMFLAGS_VBO: u64 = 1 << 34;
 pub const MEMFLAGS_IOCOHERENT: u64 = 1 << 31;
 pub const USER_MEM_TYPE_DMABUF: u32 = 3;
@@ -274,9 +275,10 @@ pub struct Stand {
     /// GPU_COMMANDs the renderer sent and TIMESTAMP_EVENT(FENCE)s it asked for (patch 0007's two paths).
     pub gpu_commands: u32,
     pub fence_events: u32,
-    /// Queues made (DRAWCTXT_CREATE's flags; queue i + 1 is id i + 1) and power constraints set (patch 0008).
+    /// Queues made (DRAWCTXT_CREATE's flags; queue i + 1 is id i + 1) and power constraints set (patch 0008/0015).
     pub queue_flags: Vec<u32>,
     pub constraints: Vec<Constraint>,
+    pub l3_constraints: Vec<Constraint>,
     /// Ordered lifecycle events (`drawctxt_destroy`, `unbind`, `free`) for teardown ordering tests (patch 0012).
     pub events: Vec<(&'static str, u32)>,
     /// When true, `DRAWCTXT_DESTROY` returns the id to `free_queues` for reuse (mimics KGSL's IDR reuse).
@@ -299,6 +301,7 @@ static STAND: Mutex<Stand> = Mutex::new(Stand {
     fence_events: 0,
     queue_flags: Vec::new(),
     constraints: Vec::new(),
+    l3_constraints: Vec::new(),
     events: Vec::new(),
     reuse_queues: false,
     free_queues: Vec::new(),
@@ -477,6 +480,14 @@ impl Stand {
                         let l = c.data as *const ConstraintPwrlevel;
                         let level = if l.is_null() { !0 } else { (*l).level };
                         self.constraints.push(Constraint { context: c.context_id, kind: c.kind, level });
+                    } else if p.kind == PROP_L3_PWR_CONSTRAINT
+                        && p.sizebytes == std::mem::size_of::<DeviceConstraint>()
+                        && self.l3_constraints.len() < 64
+                    {
+                        let c = &*(p.value as *const DeviceConstraint);
+                        let l = c.data as *const ConstraintPwrlevel;
+                        let level = if l.is_null() { !0 } else { (*l).level };
+                        self.l3_constraints.push(Constraint { context: c.context_id, kind: c.kind, level });
                     }
                     0
                 }

@@ -24,6 +24,8 @@ script before it may replace it; the commands and the results are below. What is
 | `ios` | `scripts/ios/{ios-sign,macho-check,make-tbds}.py` (over the `ipsw` program), `userland/metal/shim/codesign` and `userland/metal/build.sh`'s inline Python (**retired 2026-11-21**: deleted) | done; the callers (`scripts/setup/ios-toolchain.sh`, `userland/helpers`, `userland/camera`, `userland/metal`) run it | yes: `sign` 96 of 96 byte for byte, `macho-check` 11 of 11 reports, `tbds` every exported name of 24A446's 4723 stubs (4.5 s; no `ipsw`), the Metal steps' tree, record and sidecar ("ios", below) |
 | `json` | the inline `python3 -c 'import json ...'` lines of the shell scripts (new, 2026-11-21) | done | not applicable; 4 unit tests (the edited file as Python's `json.dump(indent=2)` wrote it) |
 | `a64` | ported from `akshaynexus/iOSPlus10` `op10tool` (`laurel-sprout`, MIT) for non-PAC ARMv8.0–8.2 Project Treble targets | host-tested only (`census`, `lower`, `verify`, `preflight`, `selftest`) | unit tests + `a64 selftest` (`qemu-aarch64` native `-cpu max` vs lowered `-cpu cortex-a53`); S24 Ultra defaults untouched |
+| `corefp` (2026-12-03) | nothing (new): Apple Music Android's libCoreFP.so set — unpack, deps (the ELF surface: an ARM64 Android ELF, bionic-only, BIND_NOW), run (load + init under the bootstrap stub, qemu-aarch64), boot (the Store/FairPlay chain of a log, incl. the bridge's selector map), and `image fairplay-patch` (the App Store/FairPlay patch of an already-built set, local materials only) | host-tested only; the patch is a canary for evaluation, not booted on a phone | 8 unit tests + `tests/corefp/run.sh` (28 checks: synthetic object, the real Apple cores, a fake set, a synthetic fairplay boot — incl. the device-type and scoped-identity-sign selectors; no S24 Ultra default changes) |
+| `image sapd-patch` (2026-12-03, crate oneios-sapd) | the opt-in storefront-signing kit (`docs/sapd.md`): stage `tools/sapd` (the Rust SAP/signing service, built by `scripts/sapd/build.sh` into `out/sapd`) and hakios's Mescal inject library into an already-built set — a `oneios-init` service under `/private/var/oneios`, the binary + four Apple files + dylibs, an optional `store.conf`, and (with `--os-root`) the launchd-cache `DYLD_INSERT_LIBRARIES` env for the store daemons | host-tested here (a fake seed tree + the real out/sapd materials); the iOS cross-link and a boot are not | `oneios-sapd`: stage-file layout + material verification; the port's host tests live in `tools/sapd` (`scripts/sapd/host-test.sh`) |
 
 **No Python of this repository is left** (2026-11-21: the owner retired it; the last were `scripts/ios/`, the root tweaks' frozen original and the comparisons' Python halves, which went with it). The Python that still runs is other projects' pinned code inside the kernel and Metal builds (todo_rust.md section 7, "external"). The image scripts call `oneios-tool image`
 (`IMAGETOOL_IMPL` is gone; `scripts/image/imagetool.py` is left in the tree, unused), as do the retired tools' callers (`kernel/prelink/build.sh`
@@ -685,6 +687,39 @@ oneios-tool json set out/k/xnu-inputs.json "patches[path=$PATCH].sha256" "\"$sum
 An edited file keeps its keys' order and is written as Python's `json.dump(..., indent=2)` wrote it (two spaces,
 non-ASCII as `\uXXXX`, a newline at the end), so a file the scripts edited before reads the same. Tests: 4 unit
 tests (paths, selectors, the written bytes against `json.dumps`' for the same edits).
+
+## devices: the supported OneiOS host phones (2026-12-03)
+
+`oneios-tool devices` (crate `crates/oneios-phone`, `devices.rs`) prints the OneiOS host table — the phones xnuhost
+knows, from `runtime/bridges/hw/host_device.rs` (the source of truth; `crates/oneios-phone/src/host.rs` mirrors it and
+`table_matches_the_bridges` keeps them in sync) — so the OneOS app's device-support check can read the host-device list
+instead of a hardcoded app list. `runtime/package.sh` writes it as a runtime package's `lib/devices.json` (step 1e),
+beside `lib/switches.json`; a phone added to the host table is in the manifest with no other change.
+
+```
+oneios-tool devices [--json] [--runtime DIR]   # --json the manifest ({devices: [...]}), else a human table
+```
+
+`devices --json` is `{"devices": [{"name", "label", "models": [...], "devices": [...], "socs": [...], "platforms": [...],
+"takeover"}]}`, one object per host row. The OneOS app reads it with `OneiosSystem.hostDevicesOf` (docs/oneios.md,
+"the device list is de-centralized into the OneiOS repo") and matches a phone's `ro.product.model`/soc with
+`offeredOnHost`. Test: `devices.rs`'s `the_manifest_lists_every_host_row`.
+
+**The committed copy at the repo root** (2026-12-03): `devices.json` is the same manifest, committed at the repo root
+so the OneOS app can fetch it from
+`https://raw.githubusercontent.com/akshaynexus/OneiOS/main/devices.json` before any runtime is staged (its resolution
+order: this fetch, the app's last-good cached copy, the staged runtime's `lib/devices.json`, the built-in app list).
+It is generated, never edited by hand: `devices.rs`'s
+`the_committed_devices_json_matches_the_table` (`cargo test -p oneios-phone`) fails with the refresh command when the
+host table moved and the commit was not refreshed —
+
+```
+cargo run --release --manifest-path tools/oneios-tool/Cargo.toml -- devices --json > devices.json
+```
+
+— and the refreshed file is committed in the same commit as the host-table change. `runtime/package.sh` still writes
+`lib/devices.json` from the tree's own tool (step 1e), so a runtime package always carries its own tree's table; the
+committed copy is for the app's fetch alone.
 
 ## switches and conf: xnuhost's switches and an image's xnuhost.conf (2026-11-25)
 
@@ -2050,9 +2085,19 @@ Limits:
 - `xnu.macho`'s own `__DWARF` sections (source 2) were not met in a real file; a dSYM (sources 1 and 3 share the
   reader) and the debug map were.
 
+**`log thermal` (2026-12-03): the thermal bridge's side.** Five tables from the bridge's own lines: the level changes
+(`level`, `was`, `by` which rule, and the case/SoC/zone/battery readings), the host's cap steps (`step`, the level,
+the mask the P vCPUs sit on), the load line (host CPU %, sys/user/irq, swap in/out, xnuhost %, battery C and state
+with the charging current, case C, SoC C and its zone), the clocks line (one row per cpufreq policy: `busy%`,
+`mean_mhz`, `top_mhz`, `at_top%`, `under_half%`), and a per-level span summary (changes, total/max seconds, the share
+of the boot). The notes end with the bounce count: a level A that returns inside 150 s of leaving (`A -> B -> A`), the
+shape of the case rule riding its SLEEPING threshold when the phone runs hot — one cap toggle each (thermal_step
+re-places every vCPU). Built from the 2026-12-03 S24 Ultra sessions, where the case rode 47-50 C: 15 SLEEPING-in,
+12 out. Tested: `cargo test -p oneios-log` (`synthetic.rs` `thermal_report`).
+
 ## log
 
-`oneios-tool log stacks|timeline|summary|diff|gpu|cpu|display|perf|pen LOG...` reads an xnuhost session log
+`oneios-tool log stacks|timeline|summary|diff|gpu|cpu|display|perf|thermal|pen LOG...` reads an xnuhost session log
 ([todo_rust.md](todo_rust.md) has each subcommand). No Python original.
 
 `log perf`'s table of the host vCPUs (`perf: cpuN` lines) has a column `host_wait%` since 2026-11-23: the vCPU thread's
@@ -3939,3 +3984,84 @@ oneios-tool a64 preflight [--cache] DSC
   lower LSE/FP16 sites on those pages. Commands are in [docs/laurel-sprout.md](../../docs/laurel-sprout.md) 7, last part.
 - **Status**: offline lowering is host-tested only; `--runtime-table` (`A64T` v1) is phone-booted on the Xiaomi Mi A3
   (2026-11-30, [docs/laurel-sprout.md](../../docs/laurel-sprout.md) 7).
+
+## corefp: Apple Music's libCoreFP.so, and the FairPlay kit of an image (2026-12-03)
+
+Crate `crates/oneios-corefp`; kernel side `kernel/patches/oneios-hosted/fairplay` (series 0118,
+`oneios-tool kernel gen fairplay`). What this is, in one paragraph ([docs/userland.md](../../docs/userland.md)
+"App Store and FairPlay" has the full Story): Apple ships its CoreFoundation port ("CoreFP") inside Apple Music
+for Android as `lib/arm64-v8a/libCoreFP.so`. `corefp` extracts that set from the APK, reads its real dependency
+surface, loads it on the host under a mini bootstrap (`stub/loader.c`, under qemu-aarch64) to prove what kind of
+code it is, and — the part that moves the App Store/FairPlay goal — the **make-image FairPlay kit**: a kernel-side
+**FairPlayIOKit bridge** (the real kext is FORCE_OUT; without a service fairplayd hung lockdownd and the apps
+behind it — droidvm's evidence) plus the extracted lib set as the staged audit artifact of the selector mapping.
+The honest finding, verified on the real file: the .so is an ARM64 **Android ELF** importing only 31 bionic
+`@LIBC` functions and exporting `JNI_OnLoad`, so it is not the bridge — the bridge is the kernel IOKit service
+(series 0118, default off, `oneios-fairplay=1`) — and it contains no FairPlay key code. The bridge's purpose is
+a **working FairPlay channel** (service present, opens, the software device-identity surface answers), not
+content decryption: the DRM key/attestation operations (content keys, playback licenses, SE attestation, any
+purchase bypass) need Apple's server-issued keys for a recognized device (no Apple device key/SE) and are not
+claimed — they answer `0xe00002c7`, logged. Nothing of Apple's is in git: the tools read/stage the
+extracted set from `inputs/corefp` or `out/corefp` (both git-ignored), never download at patch time, and never
+write the .so or the kernel into a release.
+
+```sh
+oneios-tool corefp unpack APK|XAPK DIR      # the arm64 lib set of the APK into DIR/lib/arm64-v8a/ + DIR/corefp.json
+                                            #  (source, package, libCoreFP.so's SHA-256)
+oneios-tool corefp deps SO [--check]        # NEEDED / imports / exports / relocations of one ARM64 Android .so;
+                                            #  --check: every import has a binding in the bootstrap (exit 1 else)
+oneios-tool corefp run SO [--stub DIR] [--ndk PATH] [--qemu PATH]
+                                            # load SO with the bootstrap stub under qemu-aarch64 and run its
+                                            #  init path: JNI_OnLoad; it prints the result (0x10006 = JNI_VERSION_1_6
+                                            #  on the two Apple cores) and exits 0 when the init ran
+oneios-tool corefp boot LOG                 # the Store/FairPlay chain of a boot, from a text log (the acceptance
+                                            #  proxy): fairplayd spawn + error = 3, the lockdownd/accountsd hang
+                                            #  evidence, AMSErrorDomain, itunescloudd/amsengagementd, MobileStore;
+                                            #  reports the bridge's per-selector log lines as the selector map
+                                            #  (the software surface's names when they are ours)
+oneios-tool image fairplay-patch SET        # patch an ALREADY-BUILT image set in place: verify the local materials,
+     [--libs DIR|APK] [--kernel P] [--kernel-out DIR] [--seed-tree DATA] [--overlay O]
+                                            #  inject into SET/overlay/userland/corefp (+ the seed tree's
+                                            #  /private/var/oneios/corefp), stage the fairplay kernel beside the
+                                            #  set, verify offline (deps --check, record SHA-256, the kernel hashes)
+oneios-tool kernel gen fairplay             # the kernel-side archive (liboneiosfairplay.a): the FairPlayIOKit
+                                            #  IOService + user client of series 0118; built by kernel/build-hosted.sh
+```
+
+- `run` proves on the host what the library is: libCoreFP.so loads, all 31 of its undefined symbols (all bionic,
+  `@LIBC`) bind, all 190 RELATIVE + 31 JUMP_SLOT relocations apply, and `JNI_OnLoad` returns `0x10006`
+  (JNI_VERSION_1_6 — the value Android's runtime requires of an init that succeeded). Its bionic sibling
+  `libCoreLSKD.so` (32 imports, 1527 relocations) does the same. The stub is a statically linked aarch64 program
+  built with the NDK's clang — the same toolchain that builds oneios-tool for the phone — run under qemu-aarch64
+  user mode, the same mechanism `a64 selftest` uses; it is not a boot, kernel or otherwise. The same numbers are
+  what say the .so cannot be the bridge: it has no IOKit and no FairPlay code to bridge with.
+- The bridge (`kernel gen fairplay` + `image fairplay-patch --kernel`): the kernel's `FairPlayIOKit` service is
+  the real fix for the hang — the IOKit channel completes (IOServiceOpen succeeds). The user client answers the
+  software **device-identity provisioning** surface — selector 6 device identity (a self-signed, per-device
+  certificate; root derived from the Data store's identity), 7 keyseed (a per-device, per-label 32-byte key),
+  8 verify identity, 9 device type (the OneiOS device-type answer, a OneiOS code + the booter's device model),
+  10 scoped identity sign (device id + a caller scope label + an optional request + a mode byte, mirroring
+  Apple Music Android's `sign(DataBufferView, IBag, BundleInfoWrapper, byte)`) — and logs every other selector
+  once per process: `oneios-fairplay: selector N from NAME:
+  0x...`, so the boot log maps the selector ABI. The numbers 6-10 are OneiOS's own and provisional until the
+  first staged boot names the real ones; the tool's selector table (`crates/oneios-corefp/src/selectors.rs`)
+  mirrors the kernel and `kernel/tests/host.sh` checks the two agree. Default off (`oneios-fairplay=1`), no S24
+  Ultra default flipped without a booted A/B comparison.
+- `run` exits 0 only when the object loaded, every import bound, and JNI_OnLoad returned; 3 when the stub refused it
+  (an import without a binding, no JNI_OnLoad, a map failure) or qemu failed. `deps --check` is the static half of
+  that guarantee (the binding table below is compared with `stub/loader.c`'s by `tests/corefp/run.sh`, so the two
+  cannot drift).
+- **Status (2026-12-03):** all host-tested on the build laptop — `cargo test` (the crate's unit tests: the binding-table parity, the
+  boot scan, the record, the selector map, the fairplay selector report), `kernel/tests/host.sh` (the 0118
+  invariants: archive in the build list and the defconfig's force-loads, the call from `oneios_board_late_start`,
+  the gate before allocation **and before the identity crypto**, the off default, the selector constants,
+  the self-test's RFC 4231 vector, the scoped-identity blob, and the mirrored `selectors.rs` table), and
+  `tests/corefp/run.sh`
+  against the synthetic aarch64 object built by the test, the real `libCoreFP.so`/`libCoreLSKD.so` of Apple Music
+  7.1.0-beta in `inputs/corefp` (git-ignored; the APK fetched to `out/apk` via apkeep, not in git), a fake already-built
+  set for `fairplay-patch` (overlay, seed tree, and `--kernel`), and a synthetic fairplay boot-log for the selector
+  report. Not booted on a phone: the kernel archive compiles inside a kernel build (`kernel gen fairplay`, the
+  `iokit` record's flags), and what a staged boot must show is the start line, the selector map (which of the
+  software surface's selectors 6-10 fairplayd reaches, and what else it asks), and `corefp boot LOG` free of
+  fairplayd's `error = 3` and the lockdownd/accountsd hang. No S24 Ultra defaults changed; `--patch-fairplay` stays
+  off in build.sh and `oneios-fairplay=1` is needed on the evaluation boot.

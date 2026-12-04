@@ -127,6 +127,24 @@ impl SmallPools {
     }
 }
 
+/// Underlying memory identity of a buffer or texture so `nmb_command_buffer_uses_{buffer,texture}` catches
+/// IOSurface aliases, texture views, textures over buffers, and overlapping heap placements (not just C pointer identity).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MemoryKey {
+    /// Standalone texture (and any views created from it).
+    Root(u64),
+    /// Host-mapped / IOSurface virtual address range `[start, end)` in this process.
+    Host { start: u64, end: u64 },
+    /// Backing Vulkan memory block range `[start, end)` (normal/slab buffers, textures over them, and heap allocations).
+    Block { block: u64, start: u64, end: u64 },
+}
+
+static NEXT_ROOT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_root_key() -> MemoryKey {
+    MemoryKey::Root(NEXT_ROOT_ID.fetch_add(1, Relaxed))
+}
+
 /// What a buffer gives back at its release.
 pub(crate) enum Hold {
     /// A block of its own (rt gives it back once no command buffer uses it).
@@ -140,6 +158,7 @@ pub(crate) enum Hold {
 pub struct NmbBuffer {
     pub(crate) buffer: rt::Buffer,
     pub(crate) device: DeviceRef,
+    pub(crate) key: MemoryKey,
     hold: Option<Hold>,
     /// The options word it was made with (the frontend keeps its own copy for resourceOptions).
     #[allow(dead_code)]
@@ -163,7 +182,13 @@ impl Drop for NmbBuffer {
 
 impl NmbBuffer {
     pub(crate) fn new(buffer: rt::Buffer, device: DeviceRef, hold: Hold, options: u64) -> NmbBuffer {
-        NmbBuffer { buffer, device, hold: Some(hold), options, purgeable: AtomicU64::new(2) }
+        let start = buffer.offset();
+        let key = MemoryKey::Block { block: buffer.block().get() as u64, start, end: start.saturating_add(buffer.length()) };
+        NmbBuffer { buffer, device, key, hold: Some(hold), options, purgeable: AtomicU64::new(2) }
+    }
+
+    pub(crate) fn new_with_key(buffer: rt::Buffer, device: DeviceRef, key: MemoryKey, hold: Hold, options: u64) -> NmbBuffer {
+        NmbBuffer { buffer, device, key, hold: Some(hold), options, purgeable: AtomicU64::new(2) }
     }
 }
 
@@ -242,7 +267,8 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
         // SAFETY: the caller's contract: the OS pages covering `[pointer, pointer + length)` are mapped readable and writable until `release` runs.
         let (block, _) = unsafe { d.device.import_host_memory(base, import_len, release) }.map_err(e("no-copy buffer"))?;
         let buffer = d.device.new_buffer(block.id, offset, length, None).map_err(e("no-copy buffer"))?;
-        Ok(boxed(NmbBuffer::new(buffer, d as *const NmbDevice, Hold::Block(block), options)))
+        let key = MemoryKey::Host { start: addr, end: addr.saturating_add(length) };
+        Ok(boxed(NmbBuffer::new_with_key(buffer, d as *const NmbDevice, key, Hold::Block(block), options)))
     })
 }
 
@@ -427,7 +453,10 @@ pub extern "C" fn nmb_heap_new_buffer(heap: *const NmbHeap, length: u64, options
             (offset, None)
         };
         match d.device.new_heap_buffer(h.inner.range(), at, length) {
-            Ok(buffer) => Ok(boxed(NmbBuffer::new(buffer, h.device, Hold::Heap(h.inner.clone(), placed), options))),
+            Ok(buffer) => {
+                let key = MemoryKey::Block { block: h.inner.block.id.get() as u64, start: at, end: at.saturating_add(length) };
+                Ok(boxed(NmbBuffer::new_with_key(buffer, h.device, key, Hold::Heap(h.inner.clone(), placed), options)))
+            }
             Err(why) => {
                 if let Some(range) = placed {
                     h.inner.free(range);

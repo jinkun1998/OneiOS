@@ -102,7 +102,10 @@ Thunderbolt, accessory port), and seven decided by hand (`FORCE_OUT`: `kec.pthre
 clients, the ANE HAL, FairPlayIOKit, and IOAudioCodecs, whose start waits for FairPlayIOKit; since 2026-11-25 also
 the sensor processor AppleSPU and the four kexts that link it, below). The profile's 31 roots are kept whatever their personalities. A left-out kext that a kept one
 links against returns for its code only, without personalities. FairPlayIOKit is out although it is not hardware
-(obfuscated calls through computed tables; reason in `prelink roots`). Today (2026-11-12): 319 in the kernelcache, 130
+(obfuscated calls through computed tables; reason in `prelink roots`). Since 2026-12-03 the opt-in software
+**FairPlayIOKit bridge** (series 0118, `oneios-tool kernel gen fairplay`, default off: `oneios-fairplay=1`) stands
+the service back up in the kernel's own classes (the pattern of the software AppleKeyStore, 0022), so a boot can
+evaluate fairplayd's channel without the obfuscated kext (kernel/patches/oneios-hosted/fairplay/README.md). Today (2026-11-12): 319 in the kernelcache, 130
 roots, 150 in the closure (20 returned dependencies), 169 absent, 135 fileset entries (15 of the closure are codeless
 KPIs). The counts of 2026-11-10 (133, 154, 139) were from before the last three `FORCE_OUT` entries.
 

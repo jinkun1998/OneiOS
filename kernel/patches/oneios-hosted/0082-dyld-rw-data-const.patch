@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -2316,6 +2316,50 @@
+@@ -2316,6 +2316,51 @@
  extern void commpage_update_dyld_flags(uint64_t);
  TUNABLE_WRITEABLE(uint64_t, dyld_flags, "dyld_flags", 0);
  
@@ -41,9 +41,10 @@ diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 +		    "every process unnests the shared cache)\n", dyld_flags);
 +		return;
 +	}
-+	commpage_update_dyld_flags(dyld_flags | HOSTED_DYLD_FLAG_RW_DATA_CONST);
++	dyld_flags |= HOSTED_DYLD_FLAG_RW_DATA_CONST;
++	commpage_update_dyld_flags(dyld_flags);
 +	printf("oneios-dyld-flags: commpage dyld flags 0x%llx (0x200000: the shared cache's __DATA_CONST is copy-on-write, "
-+	    "no TPRO on this host)\n", dyld_flags | HOSTED_DYLD_FLAG_RW_DATA_CONST);
++	    "no TPRO on this host)\n", dyld_flags);
 +}
 +/* after vm_commpage_init (kernel_bootstrap_thread) and before bsd_init starts launchd */
 +STARTUP(LOCKDOWN, STARTUP_RANK_MIDDLE, hosted_dyld_flags_init);
@@ -52,7 +53,7 @@ diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
  STATIC int
  sysctl_dyld_flags(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
  {
-@@ -2329,6 +2373,15 @@
+@@ -2329,6 +2374,15 @@
  
  	int res = sysctl_handle_quad(oidp, arg1, arg2, req);
  	if (req->newptr && res == 0) {

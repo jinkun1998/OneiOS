@@ -385,6 +385,7 @@ impl<S: EventSink> Source<S> {
             return;
         }
         crate::frame_path::touch(scan_ns.max(0) as u64 / 1000); // the frame line's touch -> next flush
+        crate::gpu3d_kgsl::touch_activity(self.timing.frames == 0);
         let read = if now_ns > scan_ns { now_ns - scan_ns } else { 0 };
         let merged_now = self.sink.merged();
         if self.timing.frames == 0 {
@@ -678,6 +679,10 @@ fn read_state(s: &Source<InputDev>) -> Option<State> {
 }
 
 fn reader_main(mut devices: Devices, running: std::sync::Arc<AtomicBool>) {
+    // Slightly favor the touchscreen/side-key reader under normal CFS (never realtime: AGENTS.md) so saturated vCPUs
+    // and DRM copy threads do not delay evdev reads by 5-10 ms (Batch 12: read max 10,062 us).
+    // SAFETY: gettid and setpriority of this thread only.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -5) };
     let mut fds: Vec<libc::pollfd> = devices
         .sources
         .iter()
@@ -940,7 +945,10 @@ pub fn start(
     }
     let running = std::sync::Arc::new(AtomicBool::new(true));
     let r = running.clone();
-    let thread = std::thread::Builder::new().spawn(move || reader_main(devices, r)).map_err(|_| Failed)?;
+    let thread = std::thread::Builder::new()
+        .name("xh-input".into())
+        .spawn(move || reader_main(devices, r))
+        .map_err(|_| Failed)?;
     *READER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Reader { running, thread });
     Ok(())
 }

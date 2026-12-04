@@ -254,12 +254,88 @@ impl Pages {
 }
 
 // ---- the level --------------------------------------------------------------------------------------------------------
+/// Target interactive compositor floor as a percentage of the GPU's top frequency (63% matches Samsung One UI
+/// `debug.sf.gpu_freq_index = 7` = 629 MHz of 1000 MHz on S24 Ultra, scaling cleanly to any Adreno frequency table).
+pub const MID_TARGET_PCT: u64 = 63;
+
+/// Interactive touch-hold hysteresis after the last touch event (500 ms: matches Samsung `input_booster` 200 ms head +
+/// 300 ms tail and prevents dropping `Mid -> Governor` mid-gesture).
+pub const TOUCH_HOLD_NS: u64 = 500_000_000;
+
+/// Consecutive easy frames at `Level::Mid` (outside touch hold) before stepping down `Mid -> Governor`.
+const MID_DOWN_FRAMES: u32 = 16;
+
+/// Hardware-derived interactive mid-tier clock from KGSL's descending `gpu_available_frequencies` (index 0 = fastest).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MidLevel {
+    /// KGSL `/sys/class/kgsl/kgsl-3d0/min_pwrlevel` index (`0` = fastest, `len - 1` = slowest).
+    pub pwrlevel_idx: usize,
+    pub freq_hz: u64,
+    pub top_hz: u64,
+    pub bottom_hz: u64,
+    /// `top_hz / freq_hz` in x16 fixed-point (`>= 16`).
+    pub mid_x16: u32,
+}
+
+/// Parses KGSL's `gpu_available_frequencies` text (descending Hz) preserving `pwrlevel` index order.
+pub fn parse_frequencies(text: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    for tok in text.split(|c: char| !c.is_ascii_digit()).filter(|w| !w.is_empty()) {
+        if let Ok(hz) = tok.parse::<u64>() {
+            if hz != 0 {
+                out.push(hz);
+            }
+        }
+    }
+    out
+}
+
+/// Picks the interactive mid-tier `pwrlevel` closest to [`MID_TARGET_PCT`] (~63%) of `top_hz` from KGSL's descending
+/// frequency table (`freqs_hz[0]` fastest, `freqs_hz[len - 1]` slowest). Never picks index `0` (top) or `len - 1`
+/// (bottom); returns `None` when fewer than 3 frequencies exist or the table is not descending.
+pub fn pick_mid_level(freqs_hz: &[u64]) -> Option<MidLevel> {
+    if freqs_hz.len() < 3 {
+        return None;
+    }
+    let top_hz = freqs_hz[0];
+    let bottom_hz = *freqs_hz.last()?;
+    if top_hz <= bottom_hz {
+        return None;
+    }
+    let target = top_hz * MID_TARGET_PCT / 100;
+    let mut best_idx = 1usize;
+    let mut best_diff = freqs_hz[1].abs_diff(target);
+    for (idx, &hz) in freqs_hz.iter().enumerate().take(freqs_hz.len() - 1).skip(2) {
+        let diff = hz.abs_diff(target);
+        if diff < best_diff {
+            best_diff = diff;
+            best_idx = idx;
+        }
+    }
+    let freq_hz = freqs_hz[best_idx];
+    if freq_hz == 0 || freq_hz >= top_hz {
+        return None;
+    }
+    let mid_x16 = ((top_hz * 16 + freq_hz / 2) / freq_hz).clamp(16, (top_hz * 16 / bottom_hz).max(16)) as u32;
+    Some(MidLevel { pwrlevel_idx: best_idx, freq_hz, top_hz, bottom_hz, mid_x16 })
+}
+
 /// The level now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Level {
     #[default]
     Governor = 0,
-    Top = 1,
+    /// Interactive mid-tier floor (~63% clock via KGSL `min_pwrlevel` + L3 bus constraint, vCPU uclamp 384, IFPC on).
+    Mid = 1,
+    /// Turbo top clock (`KGSL_CONSTRAINT_PWR_MAX` + L3 bus constraint + hold, vCPU uclamp 640).
+    Top = 2,
+}
+
+impl Level {
+    /// Numeric tier for `drm2kgsl_renderer_set_tier` (`0 = Governor`, `1 = Mid`, `2 = Top`).
+    pub fn tier(self) -> u8 {
+        self as u8
+    }
 }
 
 /// gpu-level=deadline|hold|governor
@@ -271,10 +347,12 @@ pub enum Mode {
     Governor = 2,
 }
 
-/// What the caller does for a frame: nothing new, hold the top level (until hold_ms after this frame), or let it go now.
+/// What the caller does for a frame: nothing new, hold the interactive mid-tier floor, hold the top level, or release
+/// back to the governor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
+    Mid,
     Top,
     Governor,
 }
@@ -329,6 +407,28 @@ pub struct Policy {
     pub gov_x16: u32,
     /// gpu-down=bottom (docs/switches.md): the way down judges a frame at KGSL's lowest clock, as before 3b36ff0
     pub down_at_bottom: bool,
+    /// True when the host exposes a writable interactive mid-tier floor (`min_pwrlevel` at ~63% top clock).
+    pub has_mid: bool,
+    /// Hardware `top_hz / mid_hz` x16 ratio from `gpu_available_frequencies` (e.g. 25 = x1.56 for 629/1000 MHz).
+    pub mid_hw_x16: u32,
+    /// Measured `mid_us / top_us` x16 ratio (0 until measured; falls back to `mid_hw_x16`).
+    pub mid_x16: u32,
+    /// GPU time of a frame (average) at `Level::Mid`.
+    pub mid_us: u32,
+    /// Monotonic ns deadline until which touch/gesture hysteresis keeps `Level::Mid` from dropping to `Level::Governor`.
+    pub touch_hold_until_ns: u64,
+    /// Opt-in animation-window residency floor (`gpu-anim-hold-ms`, default `0` = off): when non-zero, touch activity
+    /// and foreground app-launch transitions (`Class::Front`) hold `Level::Top` and the 120 Hz `budget_us` for this
+    /// many nanoseconds so app open/close animations do not drop `Top -> Mid -> Governor` across launch-stall gaps.
+    pub anim_hold_ns: u64,
+    /// Monotonic ns deadline for the active animation-window `Level::Top` residency floor (`0` when inactive).
+    pub anim_hold_until_ns: u64,
+    /// Consecutive `Mid` frames exceeding `fit` (escalates `Mid -> Top` at 2, or immediately on hard budget miss).
+    pub mid_over_fit: u32,
+    /// Consecutive easy `Mid` frames after `touch_hold_until_ns` before stepping `Mid -> Governor`.
+    pub mid_easy: u32,
+    /// Required consecutive easy `Mid` frames before stepping `Mid -> Governor` (backs off on `Governor` misses).
+    pub mid_down_need: u32,
     pub easy: u32,
     pub down_need: u32,
     /// consecutive fast frames at TOP (would fit at DOWN_GUESS_X16), reset on a heavy TOP frame or a governor miss:
@@ -336,6 +436,7 @@ pub struct Policy {
     pub fast_at_top: u32,
     // counters (since the start)
     pub frames: u64,
+    pub frames_mid: u64,
     pub frames_top: u64,
     pub ups: u64,
     pub downs: u64,
@@ -357,12 +458,23 @@ pub const FENCE_SLOW_US: u64 = 100_000;
 /// the real ratio ([`Policy::gov_x16`]); a frame that (nearly) misses there sends the level back up at once.
 pub const DOWN_GUESS_X16: u32 = 32;
 
+/// Only widen the frame budget above `budget_us` (`8333 us`, 120 Hz) when frames arrive slower than this interval
+/// (`~28 fps`, idle / still screens). Faster interactive bursts (e.g. 44-63 fps swipes at 15-25 ms intervals) keep
+/// the 120 Hz `budget_us` so KGSL stays at TOP instead of stepping down to Governor and entering a clock-drop spiral.
+pub const SLOW_INTERVAL_US: u32 = 35_000;
+
 /// Consecutive fast frames at TOP required after a governor miss (`misses > 0`) before `gov_x16` begins decaying back
 /// toward [`DOWN_GUESS_X16`]: strictly above short heavy bursts so genuinely heavy workloads stay stably at TOP, while
 /// a single boot-time miss can no longer pin the GPU at TOP (and vCPU `uclamp.min 1024`) for the entire session.
 const POST_MISS_DECAY_DELAY: u32 = 256;
 /// After [`POST_MISS_DECAY_DELAY`] fast frames at TOP following a miss, decay `gov_x16` by 1 every N fast frames.
 const POST_MISS_DECAY_STEP: u32 = 8;
+/// Consecutive fast frames at TOP (fitting at hardware `mid_hw_x16`) before an elevated `mid_x16` decays back toward
+/// `mid_hw_x16`: long enough to prevent 133 ms `Top <-> Mid` oscillation after a Mid miss, while still recovering on
+/// genuinely light 120 Hz workloads.
+const MID_DECAY_DELAY: u32 = 32;
+/// After [`MID_DECAY_DELAY`] fast frames at TOP, decay `mid_x16` by 1 every N fast frames toward `mid_hw_x16`.
+const MID_DECAY_STEP: u32 = 4;
 
 fn avg(avg: u32, sample: u32) -> u32 {
     if avg != 0 {
@@ -385,6 +497,7 @@ impl Policy {
             fit_pct: 80,
             down_frames: 8,
             down_need: 8,
+            mid_down_need: MID_DOWN_FRAMES,
             idle_us: 100_000,
             follow_us: 1_000_000,
             quiet_us: 500_000,
@@ -393,8 +506,48 @@ impl Policy {
         }
     }
 
+    /// Enables the 3-tier `Governor <-> Mid <-> Top` ladder using hardware ratio `mid_hw_x16` (`top_hz / mid_hz * 16`).
+    /// Disabled automatically when `down_at_bottom` (`gpu-down=bottom`) is active.
+    pub fn configure_mid(&mut self, mid_hw_x16: u32) {
+        if !self.down_at_bottom && mid_hw_x16 > 16 {
+            self.has_mid = true;
+            self.mid_hw_x16 = mid_hw_x16;
+            self.mid_x16 = mid_hw_x16;
+        } else {
+            self.has_mid = false;
+            self.mid_hw_x16 = 0;
+            self.mid_x16 = 0;
+        }
+    }
+
+    /// Physical upper bound for the learned `Mid -> Top` slowdown ratio (`mid_x16`): bounded tightly around hardware
+    /// `mid_hw_x16` (`~1.6x * mid_hw_x16`, capped at `48/16 = 3.0x`, `40/16 = 2.5x` on S24 Ultra) rather than KGSL's
+    /// full bottom-clock `ratio_x16` (`200/16 = 12.5x`), so a heavy Mid frame can never poison `mid_x16` and pin the
+    /// GPU permanently at `Level::Top`.
+    fn mid_max_x16(&self) -> u32 {
+        let hw = self.mid_hw_x16.max(16);
+        let ceiling = ((hw * 8) / 5).max(hw + 8).min(48);
+        ceiling.min(self.ratio_x16.max(16))
+    }
+
     fn fit(&self, budget_us: u32) -> u32 {
         (budget_us as u64 * self.fit_pct as u64 / 100) as u32
+    }
+
+    /// A frame of `top_us` at the top, at the interactive mid-tier clock: measured `mid_x16`, else hardware
+    /// `mid_hw_x16`, bounded by [`Self::mid_max_x16`].
+    pub fn at_mid(&self, top_us: u32) -> u32 {
+        let max_r = self.mid_max_x16();
+        let r = if self.mid_x16 != 0 { self.mid_x16.clamp(16, max_r) } else { self.mid_hw_x16.max(16).min(max_r) };
+        (top_us as u64 * r as u64 / 16) as u32
+    }
+
+    /// A frame of `mid_us` at the interactive mid-tier clock, estimated at the governor's burst clock.
+    pub fn at_governor_from_mid(&self, mid_us: u32) -> u32 {
+        let mid_r = self.mid_x16.max(self.mid_hw_x16).max(16);
+        let gov_r = if self.gov_x16 != 0 { self.gov_x16 } else { DOWN_GUESS_X16.min(self.ratio_x16.max(16)) };
+        let scale = gov_r.max(mid_r);
+        (mid_us as u64 * scale as u64 / mid_r as u64) as u32
     }
 
     /// A frame of `top_us` at the top, at the governor's clock in a burst: the measured ratio ([`Policy::gov_x16`]),
@@ -407,6 +560,91 @@ impl Policy {
     /// A frame of `top_us` at the top, at the lowest clock (ratio_x16).
     pub fn at_bottom(&self, top_us: u32) -> u32 {
         (top_us as u64 * self.ratio_x16 as u64 / 16) as u32
+    }
+
+    /// True while the opt-in animation-window residency floor (`anim_hold_ns > 0`) is active at `now_ns`.
+    pub fn in_anim_hold(&self, now_ns: u64) -> bool {
+        self.anim_hold_ns != 0 && self.anim_hold_until_ns != 0 && now_ns < self.anim_hold_until_ns
+    }
+
+    /// Animation/transaction activity arrived at `now_ns` (touch or new `Class::Front` app launch): when opt-in
+    /// `anim_hold_ns > 0`, extends `anim_hold_until_ns` and promotes immediately to `Level::Top` so the animation
+    /// window never starts cold at `Governor`/`Mid` or steps down mid-launch.
+    pub fn anim_activity(&mut self, now_ns: u64) -> Action {
+        if self.mode != Mode::Deadline || self.anim_hold_ns == 0 {
+            return Action::None;
+        }
+        let until = now_ns.saturating_add(self.anim_hold_ns);
+        if until > self.anim_hold_until_ns {
+            self.anim_hold_until_ns = until;
+        }
+        self.easy = 0;
+        self.mid_easy = 0;
+        self.mid_over_fit = 0;
+        self.last_bg_min_ns = 0;
+        if self.level != Level::Top {
+            self.level = Level::Top;
+            self.told = Level::Top;
+            self.ups += 1;
+            return Action::Top;
+        }
+        Action::None
+    }
+
+    /// Touch input arrived at `now_ns`: extends interactive hysteresis (`TOUCH_HOLD_NS`) and, when 3-tier `Mid` is
+    /// enabled and the GPU is at `Governor`, immediately pre-boosts `Governor -> Mid` so opening frames of a gesture
+    /// never suffer cold-start governor lag. When opt-in `anim_hold_ns > 0`, extends `anim_hold_until_ns` and promotes
+    /// to `Level::Top` instead.
+    pub fn touch_activity(&mut self, now_ns: u64) -> Action {
+        if self.mode != Mode::Deadline {
+            return Action::None;
+        }
+        let until = now_ns.saturating_add(TOUCH_HOLD_NS);
+        if until > self.touch_hold_until_ns {
+            self.touch_hold_until_ns = until;
+        }
+        if self.anim_hold_ns != 0 {
+            return self.anim_activity(now_ns);
+        }
+        if self.has_mid && self.level == Level::Governor {
+            self.level = Level::Mid;
+            self.told = Level::Mid;
+            self.ups += 1;
+            self.easy = 0;
+            self.mid_easy = 0;
+            self.mid_over_fit = 0;
+            self.last_bg_min_ns = 0;
+            return Action::Mid;
+        }
+        Action::None
+    }
+
+    /// Next monotonic ns deadline at which an idle `Level::Mid` hold should expire back to `Level::Governor`
+    /// (`None` when not at `Level::Mid`, so the idle watchdog sleeps indefinitely with zero timer wakeups).
+    pub fn next_idle_deadline_ns(&self) -> Option<u64> {
+        if self.level != Level::Mid {
+            return None;
+        }
+        let frame_until = if self.last_frame_ns != 0 { self.last_frame_ns.saturating_add(TOUCH_HOLD_NS) } else { 0 };
+        let anim_until = if self.anim_hold_ns != 0 { self.anim_hold_until_ns } else { 0 };
+        let deadline = self.touch_hold_until_ns.max(frame_until).max(anim_until);
+        (deadline != 0).then_some(deadline)
+    }
+
+    /// Expires an idle `Level::Mid` hold back to `Level::Governor` once both touch hysteresis and active frames have
+    /// been quiet past `TOUCH_HOLD_NS`.
+    pub fn expire_idle(&mut self, now_ns: u64) -> Option<Action> {
+        let deadline = self.next_idle_deadline_ns()?;
+        if now_ns < deadline {
+            return None;
+        }
+        self.level = Level::Governor;
+        self.told = Level::Governor;
+        self.downs += 1;
+        self.mid_easy = 0;
+        self.mid_over_fit = 0;
+        self.mid_down_need = MID_DOWN_FRAMES;
+        Some(Action::Governor)
     }
 
     /// A fenced submission of a context of class `cls` is about to reach KGSL at `now_ns`; `deadline_us` is the time
@@ -439,16 +677,26 @@ impl Policy {
                 let since = (now_ns - self.last_render_ns) / 1000;
                 if since >= 500 {
                     // a second submission of one frame is not an interval
-                    self.interval_us = avg(self.interval_us, since.min(u32::MAX as u64) as u32);
+                    let sample = since.min(u32::MAX as u64) as u32;
+                    // Entering an active burst (<= SLOW_INTERVAL_US, >28 fps) from a slow idle cadence
+                    // (> SLOW_INTERVAL_US) must restore the 120 Hz budget immediately instead of taking 5-7 EMA
+                    // frames stuck at slow_budget_us (Batch 12: 88 fps burst with interval_us 49-75 ms).
+                    self.interval_us = if sample <= SLOW_INTERVAL_US && self.interval_us > SLOW_INTERVAL_US {
+                        sample
+                    } else {
+                        avg(self.interval_us, sample)
+                    };
                 }
             }
             self.last_render_ns = now_ns;
         }
         self.last_frame_ns = now_ns;
+        let in_touch_hold = self.touch_hold_until_ns != 0 && now_ns < self.touch_hold_until_ns;
+        let in_anim = self.in_anim_hold(now_ns);
         let mut budget = self.budget_us;
         if deadline_us != 0 {
             budget = deadline_us.max(1000);
-        } else if !cold && self.interval_us > budget {
+        } else if !cold && !in_touch_hold && !in_anim && self.interval_us > SLOW_INTERVAL_US {
             budget = self.interval_us.min(self.slow_budget_us);
         }
         let fit = self.fit(budget);
@@ -456,8 +704,12 @@ impl Policy {
         let bg_min_active = self.last_bg_min_ns != 0 && now_ns.saturating_sub(self.last_bg_min_ns) < 200_000_000;
         if self.mode == Mode::Hold {
             want = Level::Top; // 0005's rule: every frame at the top
+        } else if in_anim {
+            want = Level::Top; // opt-in gpu-anim-hold-ms: keep Top across touch/app-launch animation window
         } else if cold {
-            // The governor sits at its lowest level after a pause: a frame known to take that long there gets the top.
+            // After a pause the governor sits at its bottom clock: prefer Interactive Mid (~63% clock) when available
+            // instead of slamming 1000 MHz Turbo immediately, escalating to Top only if Mid is known too slow or
+            // PWR_MIN must be cancelled.
             let predict = if self.cold_us != 0 {
                 self.cold_us
             } else if self.top_us != 0 {
@@ -465,40 +717,76 @@ impl Policy {
             } else {
                 0
             };
-            want = if predict == 0 || predict > fit { Level::Top } else { Level::Governor };
-            // Background contexts (or display-off) were at the lowest level just now: KGSL keeps that until it expires
-            // unless a faster one comes.
-            if bg_min_active {
-                want = Level::Top;
+            if self.has_mid {
+                let mid_too_slow = self.top_us != 0 && self.at_mid(self.top_us) > fit;
+                want = if bg_min_active || mid_too_slow {
+                    Level::Top
+                } else if in_touch_hold || predict == 0 || predict > fit {
+                    Level::Mid
+                } else {
+                    Level::Governor
+                };
+            } else {
+                want = if bg_min_active || predict == 0 || predict > fit { Level::Top } else { Level::Governor };
             }
             self.easy = 0;
-            self.down_need = self.down_frames;
-        } else if bg_min_active || (self.level == Level::Governor && self.gov_us > fit) {
+            self.mid_easy = 0;
+            self.mid_over_fit = 0;
+            if gap_us >= self.quiet_us as u64 {
+                self.down_need = self.down_frames;
+                self.mid_down_need = MID_DOWN_FRAMES;
+            } else {
+                // Keep half the miss backoff across brief 100..500 ms inter-swipe pauses so Top <-> Mid and
+                // Mid <-> Governor do not immediately reset and ping-pong on the next gesture.
+                self.down_need = (self.down_need / 2).max(self.down_frames);
+                self.mid_down_need = (self.mid_down_need / 2).max(MID_DOWN_FRAMES);
+            }
+        } else if bg_min_active {
+            want = Level::Top;
+        } else if self.has_mid {
+            if self.level == Level::Governor && (in_touch_hold || self.gov_us > fit) {
+                want = if self.mid_us > fit { Level::Top } else { Level::Mid };
+            }
+        } else if self.level == Level::Governor && self.gov_us > fit {
             want = Level::Top;
         }
         if want == Level::Top && bg_min_active {
             self.last_bg_min_ns = 0;
         }
         if want != self.level {
-            if want == Level::Top {
+            if want as u8 > self.level as u8 {
                 self.ups += 1;
             } else {
                 self.downs += 1;
             }
             self.easy = 0;
+            self.mid_easy = 0;
+            self.mid_over_fit = 0;
         }
         self.level = want;
         self.frames += 1;
-        if want == Level::Top {
-            self.frames_top += 1;
+        match want {
+            Level::Top => self.frames_top += 1,
+            Level::Mid => self.frames_mid += 1,
+            Level::Governor => {}
         }
         let frame = Frame { level: want, cold, budget_us: budget };
-        let action = if want == Level::Top {
-            Action::Top
-        } else if self.told == Level::Top {
-            Action::Governor
-        } else {
-            Action::None
+        let action = match want {
+            Level::Top => Action::Top, // always renews drm2kgsl's PWR_MAX hold timer
+            Level::Mid => {
+                if self.told != Level::Mid {
+                    Action::Mid
+                } else {
+                    Action::None
+                }
+            }
+            Level::Governor => {
+                if self.told != Level::Governor {
+                    Action::Governor
+                } else {
+                    Action::None
+                }
+            }
         };
         self.told = want;
         (action, frame)
@@ -519,7 +807,44 @@ impl Policy {
             if self.mode != Mode::Deadline {
                 return;
             }
-            // Whether it would fit at the governor's clock (a burst's: not its bottom, which a cold frame meets).
+            if self.in_anim_hold(self.last_frame_ns) {
+                self.easy = 0;
+                return;
+            }
+            if self.has_mid {
+                // Step down smoothly one tier (`Top -> Mid`) once frames fit comfortably at the ~63% mid-tier clock.
+                let cost = self.at_mid(gpu_us);
+                self.easy = if cost <= fit { self.easy + 1 } else { 0 };
+                let hw_ratio = self.mid_hw_x16.max(16);
+                let fast_for_hw = (gpu_us as u64 * hw_ratio as u64 / 16) as u32 <= fit;
+                if fast_for_hw {
+                    self.fast_at_top = self.fast_at_top.saturating_add(1);
+                } else if gpu_us > f.budget_us {
+                    self.fast_at_top = 0;
+                } else {
+                    self.fast_at_top = self.fast_at_top.saturating_sub(4);
+                }
+                if self.mid_x16 > hw_ratio
+                    && fast_for_hw
+                    && (self.misses == 0
+                        || (self.fast_at_top >= MID_DECAY_DELAY
+                            && (self.fast_at_top - MID_DECAY_DELAY) % MID_DECAY_STEP == 0))
+                {
+                    self.mid_x16 = (self.mid_x16 - 1).max(hw_ratio);
+                }
+                if self.level == Level::Top && self.easy >= self.down_need {
+                    self.level = Level::Mid;
+                    self.downs += 1;
+                    self.easy = 0;
+                    self.mid_easy = 0;
+                    self.mid_over_fit = 0;
+                    if self.mid_us > fit {
+                        self.mid_us = 0;
+                    }
+                }
+                return;
+            }
+            // Classic 2-tier path (`!has_mid`): whether it would fit at the governor's burst clock.
             let cost = if self.down_at_bottom { self.at_bottom(gpu_us) } else { self.at_governor(gpu_us) };
             self.easy = if cost <= fit { self.easy + 1 } else { 0 };
             let fast_for_guess = (gpu_us as u64 * DOWN_GUESS_X16 as u64 / 16) as u32 <= fit;
@@ -553,6 +878,54 @@ impl Policy {
             }
             return;
         }
+        if f.level == Level::Mid {
+            self.mid_us = avg(self.mid_us, gpu_us);
+            if !f.cold && self.top_us != 0 {
+                let r = (gpu_us as u64 * 16 / self.top_us as u64).clamp(16, self.mid_max_x16() as u64) as u32;
+                self.mid_x16 =
+                    if self.mid_x16 != 0 { ((self.mid_x16 as u64 * 3 + r as u64 + 2) / 4) as u32 } else { r };
+            }
+            if self.mode != Mode::Deadline {
+                return;
+            }
+            // Escalate Mid -> Top immediately on a hard budget miss (> budget_us) or after 2 consecutive frames over
+            // `fit` (80% of budget); ignore isolated minor blips that still beat the refresh deadline.
+            if gpu_us > f.budget_us || (gpu_us > fit && self.mid_over_fit + 1 >= 2) {
+                self.misses += 1;
+                if self.level != Level::Top {
+                    self.level = Level::Top;
+                    self.ups += 1;
+                }
+                self.easy = 0;
+                self.mid_easy = 0;
+                self.mid_over_fit = 0;
+                self.fast_at_top = 0;
+                self.down_need = if self.down_need < 64 { (self.down_need * 2).min(64) } else { 64 };
+            } else if gpu_us > fit {
+                self.mid_over_fit += 1;
+                self.mid_easy = 0;
+            } else {
+                self.mid_over_fit = 0;
+                // Never drop Mid -> Governor while interactive touch or animation-window hysteresis is active.
+                let touch_held = (self.touch_hold_until_ns != 0 && self.last_frame_ns < self.touch_hold_until_ns)
+                    || self.in_anim_hold(self.last_frame_ns);
+                if !touch_held && self.at_governor_from_mid(gpu_us) <= fit {
+                    self.mid_easy += 1;
+                    let need = self.mid_down_need.max(MID_DOWN_FRAMES);
+                    if self.level == Level::Mid && self.mid_easy >= need {
+                        self.level = Level::Governor;
+                        self.downs += 1;
+                        self.mid_easy = 0;
+                        if self.gov_us > fit {
+                            self.gov_us = 0;
+                        }
+                    }
+                } else {
+                    self.mid_easy = 0;
+                }
+            }
+            return;
+        }
         self.gov_us = avg(self.gov_us, gpu_us);
         if f.cold {
             self.cold_us = avg(self.cold_us, gpu_us);
@@ -562,34 +935,55 @@ impl Policy {
             self.gov_x16 = if self.gov_x16 != 0 { ((self.gov_x16 as u64 * 3 + r as u64 + 2) / 4) as u32 } else { r };
         }
         if gpu_us > fit {
-            // It (nearly) missed at the governor's clock: the next frames at the top, and longer before trying again.
+            // It (nearly) missed at the governor's clock: step up to Mid first when available, else Top.
             self.misses += 1;
-            if self.level != Level::Top {
-                self.level = Level::Top;
+            let target = if self.has_mid { Level::Mid } else { Level::Top };
+            if (self.level as u8) < (target as u8) {
+                self.level = target;
                 self.ups += 1;
             }
             self.easy = 0;
+            self.mid_easy = 0;
+            self.mid_over_fit = 0;
             self.fast_at_top = 0;
-            self.down_need = if self.down_need < 64 { self.down_need * 4 } else { 64 };
+            if self.has_mid {
+                self.mid_down_need = (self.mid_down_need.max(MID_DOWN_FRAMES) * 2).min(128);
+            } else {
+                self.down_need = if self.down_need < 64 { self.down_need * 4 } else { 64 };
+            }
         }
     }
 
-    /// Whether `frame_done` stepped `level` down from `Top` to `Governor` without `told` being synced yet.
-    /// Consuming this lets `fence_retired` drop KGSL's top-level hold and vCPU uclamp boost immediately instead
-    /// of leaving them armed until the next frame submission.
-    pub fn take_step_down(&mut self) -> bool {
-        if self.level == Level::Governor && self.told == Level::Top {
-            self.told = Level::Governor;
-            true
+    /// Consumes a step-down made inside `frame_done` (`Top -> Mid`, `Top -> Governor`, or `Mid -> Governor`) before
+    /// the next `frame_start`, returning the `Action` to apply immediately in `fence_retired`.
+    pub fn take_step_down_action(&mut self) -> Option<Action> {
+        if (self.level as u8) < (self.told as u8) {
+            self.told = self.level;
+            match self.level {
+                Level::Mid => Some(Action::Mid),
+                Level::Governor => Some(Action::Governor),
+                Level::Top => None,
+            }
         } else {
-            false
+            None
         }
     }
 
-    /// While the display is off (`gpu-off-level=1`): drop any held top level and record that KGSL is pinned to its
+    /// Whether `frame_done` stepped `level` down without `told` being synced yet.
+    pub fn take_step_down(&mut self) -> bool {
+        self.take_step_down_action().is_some()
+    }
+
+    /// While the display is off (`gpu-off-level=1`): drop any held Mid/Top level and record that KGSL is pinned to its
     /// lowest level (`PWR_MIN`), so the first wake frame cancels the constraint even if it arrives inside `idle_us`.
     pub fn display_off(&mut self, now_ns: u64, priority_on: bool) -> (Action, bool) {
-        let action = if self.level == Level::Top || self.told == Level::Top {
+        self.touch_hold_until_ns = 0;
+        self.anim_hold_until_ns = 0;
+        self.easy = 0;
+        self.mid_easy = 0;
+        self.mid_over_fit = 0;
+        self.mid_down_need = MID_DOWN_FRAMES;
+        let action = if self.level != Level::Governor || self.told != Level::Governor {
             self.level = Level::Governor;
             self.told = Level::Governor;
             Action::Governor
@@ -603,9 +997,25 @@ impl Policy {
         (action, priority_on)
     }
 
-    /// Whether background contexts get the lowest level now: no counted frame for quiet_us (the screen is still).
+    /// Drops any active Mid/Top state immediately on session teardown or display-helper disconnect so the GPU is
+    /// never left pinned above Governor.
+    pub fn quiesce(&mut self) {
+        self.level = Level::Governor;
+        self.told = Level::Governor;
+        self.easy = 0;
+        self.mid_easy = 0;
+        self.mid_over_fit = 0;
+        self.mid_down_need = MID_DOWN_FRAMES;
+        self.fast_at_top = 0;
+        self.touch_hold_until_ns = 0;
+        self.anim_hold_until_ns = 0;
+    }
+
+    /// Whether background contexts get the lowest level now: no counted frame for quiet_us and no active touch hold.
     pub fn background_min(&mut self, now_ns: u64) -> bool {
         if self.mode != Mode::Deadline
+            || (self.touch_hold_until_ns != 0 && now_ns < self.touch_hold_until_ns)
+            || self.in_anim_hold(now_ns)
             || (self.last_frame_ns != 0 && now_ns - self.last_frame_ns < self.quiet_us as u64 * 1000)
         {
             return false;

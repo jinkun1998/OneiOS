@@ -100,3 +100,16 @@ the gains and the stages are in [plan-ios-first-session.md](plan-ios-first-sessi
   bridge uses it (the return restarts those services already).
 - [ ] Stage 3: the display on DRM/KMS with surfaceflinger and the composer stopped (a read-only probe first).
 - [x] Stage 4: `ram-session-reserve` from the measured floor (2026-11-23: 1536 MiB with the lock, the swap-in floor of two sessions; with the tasks counted on their own, docs/booter.md 2.2 "The terms of 2026-11-23").
+- [ ] **Thermals, the S24 Ultra (2026-12-03, from the saved sessions):** the session's sustained burn is
+  ~740% of 800 host CPU (sys ~340%) for tens of minutes under ordinary app use; the case climbs 37 -> 50 C to the
+  SLEEPING gate; the SoC junctions plateau at 94-96 C while the kernel's own first passive trip is 108 C, so the
+  bridge tells iOS HEAVY for most of a loaded session (50 `heavy (was nominal` events in the 2026-12-02/03 logs)
+  although the silicon is not throttling; and the case rides 47-50 C at the SLEEPING edge, a cap toggle every 60-90 s
+  (15 in, 12 out). Candidates measured into switches, awaiting an A/B phone boot each:
+  `ONEIOS_THERMAL_SOC_TRIPS=1` (+ `ONEIOS_THERMAL_SOC_SAMPLES=2/3`, the SM8750 phones' rule raised to the kernel's
+  own trips, docs/hardware.md 7h) and `thermal-cap-dwell-ms` (the ride, runtime/bridges/thermal/README.md). The
+  guest side's top resident is backboardd (average ~90% over 901 `oneios-cpu` windows, six logs) and spawn storms
+  pay ~70 us/fault on the host (`oneios-top`'s vm_fault lines) — the display and memory agents' side.
+- [ ] **The thermal listener's cool-down gates, generalized:** if the A/B accepts `thermal-cap-dwell-ms`, consider
+  the same dwell for `PerfPowerServices`' replies or the guest's own reactions (nothing today; measured first,
+  `oneios-tool log thermal` gives the counts).

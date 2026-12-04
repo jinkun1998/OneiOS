@@ -18,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use regex::{Captures, Regex};
 
 /// The archives the hosted kernel force-loads beside the committed ones, in this order (the link order).
-pub const FORCE_LOADED: [&str; 7] = ["gpu", "aes", "keystore", "net", "hid", "audio", "codec"];
+pub const FORCE_LOADED: [&str; 8] = ["gpu", "aes", "keystore", "fairplay", "net", "hid", "audio", "codec"];
 
 fn read(path: &Path) -> Result<String> {
     let text = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;

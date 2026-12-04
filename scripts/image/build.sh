@@ -20,6 +20,11 @@
 #          byte, tools/oneios-tool/README.md "image tweaks")
 #          --seed tar|apfs the Data seed's format. tar (default) is made anywhere; apfs needs macOS
 #          --no-pack       stop after the set folder; no .tar.zst
+#          --patch-fairplay
+#                          the opt-in CoreFP/FairPlay patch of an already-built image (experimental,
+#                          local materials only: inputs/corefp or out/corefp, or COREFP_SRC=...; see
+#                          docs/userland.md "App Store and FairPlay"). Off by default: the default
+#                          build is unchanged
 #          --os-root DIR, --systemos-root DIR, --app-root DIR
 #                          the volumes' files are already readable here (mounted by other means, or a
 #                          fixture): do not mount the images. With --os-root, apfs-fuse/hdiutil is not needed
@@ -50,6 +55,11 @@ Options:
                                    auto|kvm|gunyah targets native-EL1 VM + Project Treble (hw-backend=auto)
                                    and requires a native VM XNU kernel (kernel/build-native-vm.sh)
   --allow-hosted-kernel            Explicit escape hatch allowing a hosted kernel build record in native VM mode
+  --patch-fairplay                 Opt-in CoreFP/FairPlay patch of the image (local materials only;
+                                   inputs/corefp or out/corefp, or COREFP_SRC=DIR|APK; docs/userland.md
+                                   "App Store and FairPlay"). Off by default
+  --patch-sapd                     Opt-in storefront-signing patch (sapd + the Mescal inject library, from
+                                   out/sapd; docs/sapd.md). Off by default
   --hook FILE                      Custom userland hook executable (Hook API 1)
   --no-hook                        Skip the userland hook (seed is unmodified /private/var)
   --seed tar|apfs                  Data seed format (default: tar; apfs is macOS only)
@@ -75,7 +85,7 @@ relpath() {
 }
 
 kernel= no_kernel=0 hook= no_hook=0 seed=tar pack=1 profile= os_root= sys_root= app_root=
-vm_backend=xnuhost allow_hosted_kernel=0
+vm_backend=xnuhost allow_hosted_kernel=0 patch_fairplay=0 patch_sapd=0
 while [ $# -gt 0 ]; do
   case "$1" in
   -h|--help) usage; exit 0 ;;
@@ -88,6 +98,8 @@ while [ $# -gt 0 ]; do
   --no-hook) no_hook=1 ;;
   --seed) [ $# -ge 2 ] || die "--seed tar|apfs"; seed=$2; shift ;;
   --no-pack) pack=0 ;;
+  --patch-fairplay) patch_fairplay=1 ;;
+  --patch-sapd) patch_sapd=1 ;;
   --os-root) [ $# -ge 2 ] || die "--os-root DIR"; os_root=$2; shift ;;
   --systemos-root) [ $# -ge 2 ] || die "--systemos-root DIR"; sys_root=$2; shift ;;
   --app-root) [ $# -ge 2 ] || die "--app-root DIR"; app_root=$2; shift ;;
@@ -303,6 +315,36 @@ else
   echo "no userland hook: the seed is the OS volume's own /$P_DATA_SOURCE"
 fi
 cleanup; mounts=()
+
+# the optional FairPlay kit (`--patch-fairplay`, scripts/image/corefp-stage.sh, docs/image-format.md 6 and
+# docs/userland.md "App Store and FairPlay"): from local materials only, hands the extracted Apple Music
+# lib set to the guest as overlay/userland/corefp and bakes it into the seed tree; the FairPlay piece itself
+# is the kernel-side FairPlayIOKit bridge (series 0118, oneios-tool kernel gen fairplay, default off —
+# oneios-fairplay=1), whose kernel.kc the --kernel option of the make-image run carries into the set. Off by
+# default; COREFP_SRC may name the APK/XAPK or extracted dir (default inputs/corefp, then out/corefp, both
+# git-ignored; nothing is downloaded here). Experimental, no release default changes.
+if [ "$patch_fairplay" = 1 ] || [ -n "$COREFP_SRC" ]; then
+  if [ -n "$COREFP_SRC" ] || [ -d "$ROOT/inputs/corefp" ] || [ -d "$ROOT/out/corefp" ]; then
+    echo "corefp stage: the CoreFP canary of an already-built image (local materials; docs/userland.md)"
+    corp_args=(--set "$NEW" --overlay "$WORK/overlay" --seed-tree "$WORK/data")
+    [ -n "$COREFP_SRC" ] && corp_args+=(--libs "$COREFP_SRC")
+    "$ROOT/scripts/image/corefp-stage.sh" "${corp_args[@]}" || die "the corefp stage failed (exit $?)"
+  else
+    die "--patch-fairplay: no local CoreFP inputs (inputs/corefp or out/corefp); extract them first with `oneios-tool corefp unpack APK DIR`"
+  fi
+fi
+
+# the optional storefront-signing kit (`--patch-sapd`, scripts/image/sapd-stage.sh, docs/sapd.md): the Rust
+# apd service (tools/sapd, built by scripts/sapd/build.sh into out/sapd) + hakios's Mescal inject library,
+# staged into the seed tree under /private/var/oneios and the overlay, so oneios-init starts sapd at boot and
+# the App Store / Weather chain can sign its requests. Local materials only (out/sapd, git-ignored); the
+# default build is unchanged. The launchd-cache env injection needs the mounted OS volume root (--os-root).
+if [ "$patch_sapd" = 1 ]; then
+  [ -d "$ROOT/out/sapd" ] || die "--patch-sapd: no $ROOT/out/sapd — build it first with scripts/sapd/build.sh (docs/sapd.md)"
+  sapd_args=(--set "$NEW" --overlay "$WORK/overlay" --seed-tree "$WORK/data")
+  [ -n "$os_root" ] && sapd_args+=(--os-root "$os_root")
+  "$ROOT/scripts/image/sapd-stage.sh" "${sapd_args[@]}" || die "the sapd stage failed (exit $?)"
+fi
 
 tool seed-pack "$WORK/data" "$WORK/data.meta.json" "$WORK/data.seed.tar" --epoch "$P_EPOCH" --owners "$WORK/owners.tsv" > "$WORK/seed.json"
 if [ "$seed" = apfs ]; then

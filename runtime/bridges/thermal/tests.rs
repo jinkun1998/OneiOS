@@ -695,3 +695,26 @@ fn treble_multi_soc_zones() {
     assert_eq!(raw.skin, 415);
     assert_eq!(raw.battery, 325);
 }
+
+// ---- the cap's dwell (dwell_cap) ---------------------------------------------------------------
+
+#[test]
+fn dwell_cap_zero_is_today() {
+    // dwell 0: every wanted cap applies at once, lower or higher
+    assert_eq!(dwell_cap(0, 2, 0, 0), 0);
+    assert_eq!(dwell_cap(0, 0, 0, 2), 2);
+    assert_eq!(dwell_cap(0, 2, 1000, 0), 0);
+}
+
+#[test]
+fn dwell_cap_holds_a_drop_until_it_has_stood() {
+    // applied 2 at 0 ms, wanted 0 from 10 ms on with a 120 s dwell: the cap stays 2 ...
+    assert_eq!(dwell_cap(120_000, 2, 10_000, 0), 2);
+    // ... until 120 s of standing; from there on 0 applies
+    assert_eq!(dwell_cap(120_000, 2, 119_999, 0), 2);
+    assert_eq!(dwell_cap(120_000, 2, 120_000, 0), 0);
+    // a raise is at whatever moment (here a step from 0 to 2 while the dwell had been holding)
+    assert_eq!(dwell_cap(120_000, 0, 30_000, 2), 2);
+    // equal caps pass through
+    assert_eq!(dwell_cap(120_000, 2, 5_000, 2), 2);
+}

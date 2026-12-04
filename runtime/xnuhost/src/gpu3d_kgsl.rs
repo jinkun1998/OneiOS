@@ -13,8 +13,8 @@ pub mod policy;
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd, RawFd};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use xh_core::bytes::le;
 
 use drm2kgsl_sys as d2k;
@@ -25,11 +25,158 @@ use crate::gpu3d::{self, Chunk, Entry, Errno, Gpu3d, LogFn, Retire};
 // ---- the log ---------------------------------------------------------------------------------------------------------
 static SINK: AtomicUsize = AtomicUsize::new(0);
 /// gpu-down=bottom (docs/switches.md), set once by session.rs before the GPU opens.
-pub static DOWN_AT_BOTTOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static DOWN_AT_BOTTOM: AtomicBool = AtomicBool::new(false);
 /// gpu-kgsl-ui-rb=1 (docs/switches.md), set once by session.rs before the GPU opens.
-pub static UI_RB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static UI_RB: AtomicBool = AtomicBool::new(false);
 /// gpu-off-level=1 (docs/switches.md), set once by session.rs before the GPU opens.
-pub static OFF_LEVEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub static OFF_LEVEL: AtomicBool = AtomicBool::new(true);
+/// gpu-anim-hold-ms=N (default 0 = off; docs/gpu.md), set once by session.rs before the GPU opens.
+pub static ANIM_HOLD_MS: AtomicU64 = AtomicU64::new(0);
+/// True once `open()` has initialized `drm2kgsl` in this process, so `quiesce()` never touches uninitialized C state.
+static OPENED: AtomicBool = AtomicBool::new(false);
+
+const MIN_PWRLEVEL_PATH: &str = "/sys/class/kgsl/kgsl-3d0/min_pwrlevel";
+const TOUCH_WAKE_PATH: &str = "/sys/class/kgsl/kgsl-3d0/touch_wake";
+/// Minimum spacing between redundant `touch_wake` writes during continuous finger motion (ns).
+const TOUCH_WAKE_COOLDOWN_NS: u64 = 50_000_000;
+
+/// Hardware KGSL interactive mid-tier floor state (`/sys/class/kgsl/kgsl-3d0/min_pwrlevel`): saves One UI's original
+/// `min_pwrlevel` at open and always restores it on `Level::Governor`, `display_off`, and `quiesce()`.
+struct MidSysfs {
+    orig_idx: usize,
+    mid_idx: usize,
+    mid_mhz: u64,
+    active: bool,
+}
+
+static MID_SYSFS: Mutex<Option<MidSysfs>> = Mutex::new(None);
+static TOUCH_WAKE_OK: AtomicBool = AtomicBool::new(false);
+static LAST_TOUCH_WAKE_NS: AtomicU64 = AtomicU64::new(0);
+static MID_WATCH: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+fn set_mid_floor(on: bool) {
+    let mut g = MID_SYSFS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = g.as_mut() else { return };
+    if m.active == on {
+        return;
+    }
+    let idx = if on { m.mid_idx } else { m.orig_idx };
+    if std::fs::write(MIN_PWRLEVEL_PATH, format!("{idx}\n")).is_ok() {
+        m.active = on;
+    }
+}
+
+fn wake_mid_watchdog() {
+    let _g = MID_WATCH.0.lock().unwrap_or_else(|e| e.into_inner());
+    MID_WATCH.1.notify_one();
+}
+
+/// Applies a [`Policy`] [`Action`] to KGSL (`min_pwrlevel` floor + `drm2kgsl` L3/PWR_MAX/uclamp tier) without holding
+/// `ST`.
+fn apply_action(action: Action) {
+    match action {
+        Action::None => {}
+        Action::Governor => {
+            set_mid_floor(false);
+            d2k::set_tier(0);
+        }
+        Action::Mid => {
+            set_mid_floor(true);
+            d2k::set_tier(1);
+            wake_mid_watchdog();
+        }
+        Action::Top => {
+            set_mid_floor(true);
+            d2k::set_tier(2);
+        }
+    }
+}
+
+/// Zero-polling watchdog thread for `Level::Mid`: sleeps indefinitely on `Condvar::wait` whenever the policy is at
+/// `Governor` or `Top`, and wakes once at `next_idle_deadline_ns` to restore `min_pwrlevel` and drop `uclamp.min` back
+/// to 0 after a tap/gesture settles idle.
+fn mid_watchdog_main() {
+    loop {
+        let deadline_ns = {
+            let mut g = st();
+            match g.as_mut() {
+                Some(s) => {
+                    let now_ns = xh_core::time::monotonic_ns();
+                    if let Some(action) = s.pol.expire_idle(now_ns) {
+                        drop(g);
+                        apply_action(action);
+                        continue;
+                    }
+                    s.pol.next_idle_deadline_ns()
+                }
+                None => None,
+            }
+        };
+        let guard = MID_WATCH.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return;
+        }
+        match deadline_ns {
+            None => {
+                drop(MID_WATCH.1.wait(guard).unwrap_or_else(|e| e.into_inner()));
+            }
+            Some(dl) => {
+                let now_ns = xh_core::time::monotonic_ns();
+                if dl > now_ns {
+                    let wait = std::time::Duration::from_nanos(dl - now_ns);
+                    drop(MID_WATCH.1.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner()));
+                } else {
+                    drop(guard);
+                }
+            }
+        }
+    }
+}
+
+/// Called from `input.rs` on touch frames (`gesture_start = true` on initial touch-down): immediately triggers KGSL
+/// `touch_wake` (waking GMU out of IFPC) and pre-arms the interactive Mid-tier floor + 500 ms touch hysteresis so the
+/// opening frames of a gesture are never cold-throttled and mid-swipe animations never drop to the governor.
+pub fn touch_activity(gesture_start: bool) {
+    if !OPENED.load(Ordering::Acquire) {
+        return;
+    }
+    if OFF_LEVEL.load(Ordering::Relaxed) && (!onebridges::brightness::display_on() || crate::display::is_headless()) {
+        return;
+    }
+    let now_ns = xh_core::time::monotonic_ns();
+    if TOUCH_WAKE_OK.load(Ordering::Relaxed) {
+        let last = LAST_TOUCH_WAKE_NS.load(Ordering::Relaxed);
+        if gesture_start || now_ns.saturating_sub(last) >= TOUCH_WAKE_COOLDOWN_NS {
+            LAST_TOUCH_WAKE_NS.store(now_ns, Ordering::Relaxed);
+            let _ = std::fs::write(TOUCH_WAKE_PATH, b"1\n");
+        }
+    }
+    let action = {
+        let Ok(mut g) = ST.try_lock() else { return };
+        let Some(s) = g.as_mut() else { return };
+        s.pol.touch_activity(now_ns)
+    };
+    if action != Action::None {
+        apply_action(action);
+    }
+}
+
+/// Drops any active KGSL top/mid clock hold, restores original `min_pwrlevel`, stops `oneios_hold_thread` keep-alives,
+/// and clears vCPU GPU boost immediately without blocking on renderer locks (safe on session teardown and
+/// display-helper disconnect).
+pub fn quiesce() {
+    set_mid_floor(false);
+    crate::cpu::clear_gpu_boost();
+    if OPENED.load(Ordering::Acquire) {
+        d2k::set_tier(0);
+    }
+    if let Ok(mut g) = ST.try_lock() {
+        if let Some(s) = g.as_mut() {
+            s.pol.quiesce();
+        }
+    }
+    wake_mid_watchdog();
+}
 
 /// A line to the sink set at the open: at most 511 bytes, line breaks at its end dropped (as say() did).
 fn say(level: u8, line: &str) {
@@ -154,6 +301,7 @@ struct Totals {
 #[derive(Default)]
 struct Said {
     frames: u64,
+    mid: u64,
     top: u64,
     ups: u64,
     downs: u64,
@@ -257,15 +405,21 @@ impl St {
             || p.lowest_refused != s.refused
             || p.lowest_undone != s.undone
         {
+            let mid_part = if p.has_mid {
+                format!(", at mid {} (mid {} us)", p.frames_mid - s.mid, p.mid_us)
+            } else {
+                String::new()
+            };
             say!(
                 1,
-                "gpu: {} s level: frames {}, at the top {}; up +{} down +{}; missed at the governor's +{}, over budget +{}; \
+                "gpu: {} s level: frames {}, at the top {}{}; up +{} down +{}; missed at the governor's +{}, over budget +{}; \
                  GPU time at the top {} us, the governor's {} us (x{}.{:02} of the top's{}), after a pause {} us; frame interval {} us; background \
                  submissions at the lowest +{} (kept off it: others' work queued, surfaces read, or waited {} ms +{}; ended by \
                  others' work +{})",
                 secs,
                 p.frames - s.frames,
                 p.frames_top - s.top,
+                mid_part,
                 p.ups - s.ups,
                 p.downs - s.downs,
                 p.misses - s.misses,
@@ -285,6 +439,7 @@ impl St {
         }
         *s = Said {
             frames: p.frames,
+            mid: p.frames_mid,
             top: p.frames_top,
             ups: p.ups,
             downs: p.downs,
@@ -370,11 +525,11 @@ impl St {
 /// drm2kgsl's retire callback: the stats, the level's frame, then the device's answer.
 fn fence_retired(ctx: u32, ring: u32, fence: u64) {
     let now = now_us();
-    let (drop_top, retire) = {
+    let (step_down, retire) = {
         let mut g = st();
         let Some(s) = g.as_mut() else { return };
         let mut done: Option<Pending> = None;
-        let mut drop_top = false;
+        let mut step_down: Option<Action> = None;
         let mut fg_done = 0;
         let mut t = std::mem::take(&mut s.t);
         if let Some(c) = s.find(ctx).filter(|_| (ring as usize) < STAT_RINGS) {
@@ -415,16 +570,16 @@ fn fence_retired(ctx: u32, ring: u32, fence: u64) {
                 let from = newest.at.max(from_last);
                 let gpu = now.saturating_sub(from);
                 s.pol.frame_done(&newest.frame, gpu.min(u32::MAX as u64) as u32);
-                drop_top = s.pol.take_step_down();
+                step_down = s.pol.take_step_down_action();
             }
         }
         s.t = t;
         s.fg_pending = s.fg_pending.saturating_sub(fg_done);
         s.report(now);
-        (drop_top, s.retire.clone())
+        (step_down, s.retire.clone())
     };
-    if drop_top {
-        d2k::set_level(false);
+    if let Some(action) = step_down {
+        apply_action(action);
     }
     if let Some(f) = retire {
         f(ctx, ring, fence);
@@ -657,7 +812,7 @@ impl Gpu3d for Kgsl {
         if !d2k::context_exists(id) {
             return;
         }
-        let (first, was, cls, lowest, shown, name, name_len, number, background, front) = {
+        let (first, was, cls, lowest, shown, name, name_len, number, background, front, anim_action) = {
             let mut g = st();
             let Some(s) = g.as_mut() else { return };
             let Some(i) = s.ctx.iter().position(|c| c.id == id) else { return };
@@ -684,6 +839,16 @@ impl Gpu3d for Kgsl {
             if said {
                 s.context_lines += 1;
             }
+            // Opt-in gpu-anim-hold-ms: an app/extension entering Class::Front (scene create / launch) arms the
+            // animation-window Top residency floor so app-open animations do not drop Mid/Governor across launch faults.
+            let display_on = !OFF_LEVEL.load(Ordering::Relaxed)
+                || (onebridges::brightness::display_on() && !crate::display::is_headless());
+            let anim_action =
+                if display_on && !ctx.render && new_cls == Class::Front && (first || c.cls != Class::Front) {
+                    s.pol.anim_activity(now_us() * 1000)
+                } else {
+                    Action::None
+                };
             (
                 first,
                 c.cls,
@@ -695,8 +860,12 @@ impl Gpu3d for Kgsl {
                 said.then_some(s.context_lines),
                 s.background.clone(),
                 s.front.clone(),
+                anim_action,
             )
         };
+        if anim_action != Action::None {
+            apply_action(anim_action);
+        }
         if first || cls != was {
             d2k::set_class(id, cls as u32, lowest);
         }
@@ -764,7 +933,8 @@ impl Gpu3d for Kgsl {
                     Some(i) => {
                         let now = now_us() * 1000;
                         let c = s.ctx[i];
-                        let display_off = OFF_LEVEL.load(Ordering::Relaxed) && !onebridges::brightness::display_on();
+                        let display_off = OFF_LEVEL.load(Ordering::Relaxed)
+                            && (!onebridges::brightness::display_on() || crate::display::is_headless());
                         let (action, next, lowest) = if display_off {
                             let (action, lowest) = s.pol.display_off(now, s.priority_on);
                             (action, Frame::default(), lowest)
@@ -792,7 +962,7 @@ impl Gpu3d for Kgsl {
                 }
             };
             if action != Action::None {
-                d2k::set_level(action == Action::Top);
+                apply_action(action);
             }
             if lowest != lowest_was {
                 d2k::set_class(id, cls as u32, lowest);
@@ -923,6 +1093,10 @@ impl Gpu3d for Kgsl {
             s.retire = Some(retire);
         }
     }
+
+    fn shutdown(&self) {
+        quiesce();
+    }
 }
 
 /// The stream as 32-bit words, when it lies aligned (the device's copy does).
@@ -932,9 +1106,27 @@ fn bytemuck_words(b: &[u8]) -> Option<&[u32]> {
     (head.is_empty() && tail.is_empty()).then_some(words)
 }
 
+static MID_WATCH_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn probe_mid_sysfs(mid: policy::MidLevel) -> Option<MidSysfs> {
+    let raw = xh_core::fs::read_bytes(MIN_PWRLEVEL_PATH, 31).ok()?;
+    let orig_idx = String::from_utf8_lossy(&raw).trim().parse::<usize>().ok()?;
+    if orig_idx <= mid.pwrlevel_idx {
+        return None;
+    }
+    // No-op round-trip write of the saved original value verifies write permission without altering One UI's clock.
+    std::fs::write(MIN_PWRLEVEL_PATH, format!("{orig_idx}\n")).ok()?;
+    Some(MidSysfs { orig_idx, mid_idx: mid.pwrlevel_idx, mid_mhz: mid.freq_hz / 1_000_000, active: false })
+}
+
+fn probe_touch_wake() -> bool {
+    std::fs::OpenOptions::new().write(true).open(TOUCH_WAKE_PATH).is_ok()
+}
+
 /// The level's settings (policy.rs; xnuhost.conf gpu-level=, gpu-priority=, which the session turns into these
-/// variables): the mode, the name lists, and the ratio of KGSL's top clock to its lowest (its own list of the levels a
-/// client may be at, read once; 4.0 when it cannot be read).
+/// variables): the mode, the name lists, the interactive mid-tier clock (~63% of top, e.g. 629 MHz / pwrlevel 7 on
+/// S24 Ultra) when KGSL's `min_pwrlevel` sysfs is writable, KGSL `touch_wake`, and the ratio of KGSL's top clock to
+/// its lowest (read once; 4.0 when it cannot be read).
 fn level_start(s: &mut St) {
     let mode = std::env::var("ONEIOS_GPU_LEVEL").ok();
     let m = match mode.as_deref() {
@@ -942,43 +1134,72 @@ fn level_start(s: &mut St) {
         Some("governor") => Mode::Governor,
         _ => Mode::Deadline,
     };
+    let mut freqs = Vec::new();
     let (mut top, mut bottom) = (0u64, 0u64);
     if let Ok(text) = xh_core::fs::read_bytes("/sys/class/kgsl/kgsl-3d0/gpu_available_frequencies", 511) {
         let text = String::from_utf8_lossy(&text);
-        for hz in text.split(|c: char| !c.is_ascii_digit()).filter(|w| !w.is_empty()) {
-            let hz: u64 = hz.parse().unwrap_or(u64::MAX);
+        freqs = policy::parse_frequencies(&text);
+        for &hz in &freqs {
             top = top.max(hz);
-            if hz != 0 && (bottom == 0 || hz < bottom) {
+            if bottom == 0 || hz < bottom {
                 bottom = hz;
             }
         }
     }
     s.pol = Policy::new(m);
     s.pol.down_at_bottom = DOWN_AT_BOTTOM.load(Ordering::Relaxed);
+    let anim_hold_ms = std::env::var("ONEIOS_GPU_ANIM_HOLD_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| ANIM_HOLD_MS.load(Ordering::Relaxed))
+        .min(10_000);
+    s.pol.anim_hold_ns = anim_hold_ms.saturating_mul(1_000_000);
+    let anim_desc =
+        if anim_hold_ms != 0 { format!("; anim hold {anim_hold_ms} ms (gpu-anim-hold-ms)") } else { String::new() };
     if top != 0 && bottom != 0 && top > bottom {
         s.pol.ratio_x16 = (top * 16 / bottom) as u32;
     }
+    let mut mid_desc = String::new();
+    if m == Mode::Deadline && !s.pol.down_at_bottom {
+        if let Some(mid) = policy::pick_mid_level(&freqs) {
+            if let Some(sysfs) = probe_mid_sysfs(mid) {
+                mid_desc = format!(
+                    "; interactive mid {} MHz (pwrlevel {}, orig {}, uclamp 384/640)",
+                    sysfs.mid_mhz, sysfs.mid_idx, sysfs.orig_idx
+                );
+                *MID_SYSFS.lock().unwrap_or_else(|e| e.into_inner()) = Some(sysfs);
+                s.pol.configure_mid(mid.mid_x16);
+                if !MID_WATCH_STARTED.swap(true, Ordering::AcqRel) {
+                    let _ = std::thread::Builder::new().name("xh-gpu-mid".into()).spawn(mid_watchdog_main);
+                }
+            }
+        }
+    }
+    let tw = m == Mode::Deadline && probe_touch_wake();
+    TOUCH_WAKE_OK.store(tw, Ordering::Relaxed);
     s.background = std::env::var("ONEIOS_GPU_BACKGROUND").ok();
     s.front = std::env::var("ONEIOS_GPU_FRONT").ok();
     let priority = std::env::var("ONEIOS_GPU_PRIORITY").ok();
     let off = priority.as_deref() == Some("off");
     s.priority_on = !off; // as patch 0008 reads it
-    d2k::set_level(false); // drm2kgsl's level is ours from now on (patch 0008)
+    d2k::set_tier(0); // drm2kgsl's level is ours from now on (patch 0008/0015)
     say!(
         1,
-        "gpu: level: {}; KGSL's clocks {}-{} MHz (top/lowest x{}.{:02}); priority by the owner's class {}; background by name \
-         (never on screen): {}",
+        "gpu: level: {}; KGSL's clocks {}-{} MHz (top/lowest x{}.{:02}){}{}; touch_wake={}; priority by the owner's class {}; \
+         background by name (never on screen): {}",
         match m {
             Mode::Hold => "hold (every render-server frame at the top, to 150 ms after it: gpu-level=hold)",
             Mode::Governor => "the governor's alone (gpu-level=governor)",
             Mode::Deadline =>
-                "by deadline (the top only for a frame that would miss 8.3 ms at 120 Hz, or its work interval's deadline, \
-                 at the governor's clock)",
+                "by deadline (Governor <-> Mid ~63% on touch/burst <-> Top only on Mid budget miss, 8.3 ms at 120 Hz)",
         },
         bottom / 1_000_000,
         top / 1_000_000,
         s.pol.ratio_x16 / 16,
         s.pol.ratio_x16 % 16 * 100 / 16,
+        mid_desc,
+        anim_desc,
+        if tw { "on" } else { "off" },
         if off {
             "off (gpu-priority=0)"
         } else if UI_RB.load(Ordering::Relaxed) {
@@ -1081,6 +1302,7 @@ pub fn open(
         context_lines: 0,
     };
     level_start(&mut s);
+    OPENED.store(true, Ordering::Release);
     *st() = Some(s);
     say!(
         1,

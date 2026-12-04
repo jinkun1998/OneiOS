@@ -909,14 +909,11 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
         // (cpu_base_timebase == 0, mach_absolutetime_asleep == 0), so returning timebase_from_counter(CNTVCT_EL0)
         // here matches handle_mach_absolute_time_trap/handle_mach_continuous_time_trap exactly without a vCPU
         // round-trip. Apple's libsystem_kernel loads the trap number with 32-bit `movn w16, #2/#3` (zero-extending
-        // to 0xffff_fffd / 0xffff_fffc), so match `(int32_t)x16` exactly as XNU's `handle_svc` does. Owner's call
-        // (2026-12-01): the `(int32_t)` match is on non-PAC hosts only (`non_pac_emu != 0`, the Mi A3) until an A/B
-        // boot on the Galaxy S24 Ultra; PAC hosts keep the old 64-bit compare (which Apple's `movn w16` never meets,
-        // so they keep taking the kernel round-trip as before).
+        // to 0xffff_fffd / 0xffff_fffc), so match `(int32_t)x16` exactly as XNU's `handle_svc` does.
         if signo == SIGSYS && (*tp).booted != 0 {
             let num = (*config).timebase_num as u64;
             let den = (*config).timebase_den as u64;
-            let x16 = if (*config).non_pac_emu != 0 { (*mc).regs[16] as i32 as i64 } else { (*mc).regs[16] as i64 };
+            let x16 = (*mc).regs[16] as i32 as i64;
             if num != den
                 && den != 0
                 && (x16 == -3 || x16 == -4)

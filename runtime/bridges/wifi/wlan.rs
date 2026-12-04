@@ -117,8 +117,14 @@ const DROPS_SAID: u32 = 8;
 const SIOCETHTOOL: u32 = 0x8946;
 const SIOCGIFFLAGS: u32 = 0x8913;
 const SIOCSIFFLAGS: u32 = 0x8914;
+const ETHTOOL_GSTRINGS: u32 = 0x1b;
 const ETHTOOL_GGRO: u32 = 0x2b;
 const ETHTOOL_SGRO: u32 = 0x2c;
+const ETHTOOL_GSSET_INFO: u32 = 0x37;
+const ETHTOOL_GFEATURES: u32 = 0x3a;
+const ETHTOOL_SFEATURES: u32 = 0x3b;
+const ETH_SS_FEATURES: u32 = 4;
+const ETH_GSTRING_LEN: usize = 32;
 
 const CT_QUEUE: usize = 32;
 const JOIN_TIMEOUT_MS: u64 = 25000; // the guest's driver gives up at 30 s
@@ -1128,10 +1134,96 @@ fn gro(ifname: &str, set: Option<bool>) -> Result<bool, i32> {
     Ok(v[1] != 0)
 }
 
-/// The state file: (ifname, disable_ipv6, gro); None when it is missing (Err(true)) or not one (Err(false)).
-fn read_state(path: &str, mut v6: i32, mut g: i32) -> Result<(String, i32, i32), bool> {
+/// Look up a netdev feature index by ethtool feature string name (e.g. "rx-lro", "rx-gro-hw") via
+/// ETHTOOL_GSSET_INFO + ETHTOOL_GSTRINGS(ETH_SS_FEATURES).
+fn ethtool_feature_index(ifname: &str, name: &str) -> Result<Option<(usize, usize)>, i32> {
+    // struct ethtool_sset_info { u32 cmd; u32 reserved; u64 sset_mask; u32 data[1]; } (20 bytes)
+    let mut info = [0u8; 20];
+    info[0..4].copy_from_slice(&ETHTOOL_GSSET_INFO.to_ne_bytes());
+    info[8..16].copy_from_slice(&(1u64 << ETH_SS_FEATURES).to_ne_bytes());
+    let mut r = ifreq(ifname);
+    r[16..24].copy_from_slice(&(info.as_mut_ptr() as u64).to_ne_bytes());
+    ioctl_ifreq(SIOCETHTOOL, &mut r)?;
+    let mask = u64::from_ne_bytes(info[8..16].try_into().unwrap());
+    if mask & (1u64 << ETH_SS_FEATURES) == 0 {
+        return Ok(None);
+    }
+    let count = u32::from_ne_bytes(info[16..20].try_into().unwrap()) as usize;
+    if count == 0 || count > 1024 {
+        return Ok(None);
+    }
+    // struct ethtool_gstrings { u32 cmd; u32 string_set; u32 len; u8 data[count * ETH_GSTRING_LEN]; }
+    let mut buf = vec![0u8; 12 + count * ETH_GSTRING_LEN];
+    buf[0..4].copy_from_slice(&ETHTOOL_GSTRINGS.to_ne_bytes());
+    buf[4..8].copy_from_slice(&ETH_SS_FEATURES.to_ne_bytes());
+    buf[8..12].copy_from_slice(&(count as u32).to_ne_bytes());
+    let mut r = ifreq(ifname);
+    r[16..24].copy_from_slice(&(buf.as_mut_ptr() as u64).to_ne_bytes());
+    ioctl_ifreq(SIOCETHTOOL, &mut r)?;
+    let target = name.as_bytes();
+    for i in 0..count {
+        let off = 12 + i * ETH_GSTRING_LEN;
+        let raw = &buf[off..off + ETH_GSTRING_LEN];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        if &raw[..end] == target {
+            return Ok(Some((i, count)));
+        }
+    }
+    Ok(None)
+}
+
+/// Read (`set: None`) or set (`set: Some(on)`) a named ethtool netdev feature (`rx-lro`, `rx-gro-hw`). Returns
+/// `Ok(None)` when the interface does not expose or allow changing the feature. Used to turn off hardware receive
+/// aggregation (such as Qualcomm FISA on Linux 6.1, which triggers `EINVAL` in `AF_PACKET` `PACKET_VNET_HDR` for
+/// coalesced UDP/QUIC frames) for the session and restore it cleanly on return.
+fn ethtool_feature(ifname: &str, name: &str, set: Option<bool>) -> Result<Option<bool>, i32> {
+    let Some((idx, count)) = ethtool_feature_index(ifname, name)? else { return Ok(None) };
+    let blocks = count.div_ceil(32);
+    let block = idx / 32;
+    let bit = 1u32 << (idx % 32);
+    // struct ethtool_gfeatures { u32 cmd; u32 size; struct ethtool_get_features_block features[blocks]; }
+    // Each block is 4 * u32: available, requested, active, never_changed.
+    let mut gf = vec![0u32; 2 + blocks * 4];
+    gf[0] = ETHTOOL_GFEATURES;
+    gf[1] = blocks as u32;
+    let mut r = ifreq(ifname);
+    r[16..24].copy_from_slice(&(gf.as_mut_ptr() as u64).to_ne_bytes());
+    ioctl_ifreq(SIOCETHTOOL, &mut r)?;
+    let avail = gf[2 + block * 4];
+    let active = gf[2 + block * 4 + 2];
+    if avail & bit == 0 {
+        return Ok(None);
+    }
+    let Some(want) = set else {
+        return Ok(Some(active & bit != 0));
+    };
+    // struct ethtool_sfeatures { u32 cmd; u32 size; struct ethtool_set_features_block features[blocks]; }
+    // Each block is 2 * u32: valid, requested.
+    let mut sf = vec![0u32; 2 + blocks * 2];
+    sf[0] = ETHTOOL_SFEATURES;
+    sf[1] = blocks as u32;
+    sf[2 + block * 2] = bit;
+    sf[2 + block * 2 + 1] = if want { bit } else { 0 };
+    let mut r = ifreq(ifname);
+    r[16..24].copy_from_slice(&(sf.as_mut_ptr() as u64).to_ne_bytes());
+    ioctl_ifreq(SIOCETHTOOL, &mut r)?;
+    Ok(Some(want))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostState {
+    ifname: String,
+    disable_ipv6: i32,
+    gro: i32,
+    lro: Option<i32>,
+    gro_hw: Option<i32>,
+}
+
+/// The state file: (ifname, disable_ipv6, gro, optional lro/gro_hw); Err(true) when missing, Err(false) when invalid.
+fn read_state(path: &str, mut v6: i32, mut g: i32) -> Result<HostState, bool> {
     let text = std::fs::read_to_string(path).map_err(|e| e.kind() == std::io::ErrorKind::NotFound)?;
     let mut ifname = String::new();
+    let (mut lro, mut gro_hw) = (None, None);
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("ifname=") {
             ifname = v.split_whitespace().next().unwrap_or("").chars().take(15).collect();
@@ -1139,43 +1231,70 @@ fn read_state(path: &str, mut v6: i32, mut g: i32) -> Result<(String, i32, i32),
             v6 = v.trim().parse().unwrap_or(v6);
         } else if let Some(v) = line.strip_prefix("gro=") {
             g = v.trim().parse().unwrap_or(g);
+        } else if let Some(v) = line.strip_prefix("lro=") {
+            lro = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("gro_hw=") {
+            gro_hw = v.trim().parse().ok();
         }
     }
     if ifname.is_empty() || ifname.contains('/') {
         return Err(false);
     }
-    Ok((ifname, v6, g))
+    Ok(HostState { ifname, disable_ipv6: v6, gro: g, lro, gro_hw })
 }
 
 /// What One UI left, written before anything changes; [`restore`] (the stop, and `wifictl restore` after a killed
-/// xnuhost) reads it. Two settings only, and neither breaks One UI's Wi-Fi when it is never put back: IPv6 off is
-/// how the framework itself leaves wlan0 between networks (it turns it on when it joins), GRO off only costs
-/// receive speed.
+/// xnuhost) reads it. Settings changed here never break One UI's Wi-Fi even if never put back: IPv6 off is how the
+/// framework itself leaves wlan0 between networks (it turns it on when it joins), GRO/LRO/GRO-HW off only trades
+/// host receive coalescing for clean per-datagram delivery to iOS.
 fn host_take(ifname: &str, state_path: Option<&str>) {
     let p = format!("/proc/sys/net/ipv6/conf/{ifname}/disable_ipv6");
     let mut v6 = read_int(&p, 0);
     let mut g = gro(ifname, None).map_or(1, i32::from);
+    let mut lro = ethtool_feature(ifname, "rx-lro", None).ok().flatten().map(i32::from);
+    let mut gro_hw = ethtool_feature(ifname, "rx-gro-hw", None).ok().flatten().map(i32::from);
     // A file that is there already is a start after a restart in place: its values are One UI's, the current ones ours.
-    let kept = state_path.and_then(|s| read_state(s, v6, g).ok()).filter(|(old, _, _)| old == ifname);
+    let kept = state_path.and_then(|s| read_state(s, v6, g).ok()).filter(|old| old.ifname == ifname);
     match (&kept, state_path) {
-        (Some((_, ov6, og)), _) => {
-            v6 = *ov6;
-            g = *og;
+        (Some(old), _) => {
+            v6 = old.disable_ipv6;
+            g = old.gro;
+            if old.lro.is_some() {
+                lro = old.lro;
+            }
+            if old.gro_hw.is_some() {
+                gro_hw = old.gro_hw;
+            }
         }
         (None, Some(path)) => {
-            let _ = std::fs::write(path, format!("ifname={ifname}\ndisable_ipv6={v6}\ngro={g}\n"));
+            let mut text = format!("ifname={ifname}\ndisable_ipv6={v6}\ngro={g}\n");
+            if let Some(v) = lro {
+                text.push_str(&format!("lro={v}\n"));
+            }
+            if let Some(v) = gro_hw {
+                text.push_str(&format!("gro_hw={v}\n"));
+            }
+            let _ = std::fs::write(path, text);
         }
         (None, None) => {}
     }
     write_int(&p, 1);
     let _ = gro(ifname, Some(false));
+    let lro_off = if lro == Some(1) { ethtool_feature(ifname, "rx-lro", Some(false)).is_ok() } else { false };
+    let gro_hw_off = if gro_hw == Some(1) { ethtool_feature(ifname, "rx-gro-hw", Some(false)).is_ok() } else { false };
     // One IP stack on the link: One UI's IPv4 addresses on wlan0 go (its framework adds them again after the return).
     let _ = std::process::Command::new("sh")
         .arg("-c")
         .arg(format!("PATH=/system/bin:$PATH ip -4 addr flush dev {ifname} >/dev/null 2>&1"))
         .status();
+    let hw_note = match (lro_off, gro_hw_off) {
+        (true, true) => ", rx-lro off, rx-gro-hw off",
+        (true, false) => ", rx-lro off",
+        (false, true) => ", rx-gro-hw off",
+        (false, false) => "",
+    };
     br_info!(
-        "wifi: {ifname} is iOS's for the session: IPv4 addresses removed, IPv6 off (was {}), GRO off (was {}); the old values are in {}",
+        "wifi: {ifname} is iOS's for the session: IPv4 addresses removed, IPv6 off (was {}), GRO off (was {}){hw_note}; the old values are in {}",
         if v6 != 0 { "off" } else { "on" },
         if g != 0 { "on" } else { "off" },
         state_path.unwrap_or("(nowhere: no session folder)")
@@ -1185,15 +1304,21 @@ fn host_take(ifname: &str, state_path: Option<&str>) {
 /// wlan0's settings back from a state file (the stop; `wifictl restore` after a killed xnuhost). -ENOENT: nothing to
 /// give back; -EINVAL: not a state file.
 pub fn restore(state_path: &str) -> Result<(), i32> {
-    let (ifname, v6, g) =
-        read_state(state_path, 0, 1).map_err(|missing| if missing { -libc::ENOENT } else { -libc::EINVAL })?;
-    write_int(&format!("/proc/sys/net/ipv6/conf/{ifname}/disable_ipv6"), v6);
-    let _ = gro(&ifname, Some(g != 0));
+    let st = read_state(state_path, 0, 1).map_err(|missing| if missing { -libc::ENOENT } else { -libc::EINVAL })?;
+    write_int(&format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", st.ifname), st.disable_ipv6);
+    let _ = gro(&st.ifname, Some(st.gro != 0));
+    if let Some(v) = st.lro {
+        let _ = ethtool_feature(&st.ifname, "rx-lro", Some(v != 0));
+    }
+    if let Some(v) = st.gro_hw {
+        let _ = ethtool_feature(&st.ifname, "rx-gro-hw", Some(v != 0));
+    }
     let _ = std::fs::remove_file(state_path);
     br_info!(
-        "wifi: {ifname} given back: IPv6 {}, GRO {}",
-        if v6 != 0 { "off" } else { "on" },
-        if g != 0 { "on" } else { "off" }
+        "wifi: {} given back: IPv6 {}, GRO {}",
+        st.ifname,
+        if st.disable_ipv6 != 0 { "off" } else { "on" },
+        if st.gro != 0 { "on" } else { "off" }
     );
     Ok(())
 }
@@ -1548,8 +1673,12 @@ impl WonderOps for PhoneWonder {
     }
 
     /// The wiphy's own regulatory domain (a self-managed one), else the kernel's: both answer GET_REG with the wiphy
-    /// named.
+    /// named. Falls back to global GET_REG if the per-wiphy query fails or returns a non-country code such as `"00"`.
     fn country(&mut self, wiphy: u32) -> Result<String, i32> {
+        let valid = |s: &str| {
+            let b = s.as_bytes();
+            b.len() >= 2 && b[0].is_ascii_uppercase() && b[1].is_ascii_uppercase()
+        };
         let mut cc = String::new();
         let get = |nl: &mut Nl80211, attrs: &[u8], cc: &mut String| {
             nl.call(CMD_GET_REG, 0, attrs, |a| {
@@ -1561,8 +1690,15 @@ impl WonderOps for PhoneWonder {
         let mut w = nl::Writer::new(8);
         w.u32(ATTR_WIPHY, wiphy);
         let mut rc = get(&mut self.nl, w.finish().unwrap_or_default(), &mut cc);
-        if rc.is_err() || cc.is_empty() {
-            rc = get(&mut self.nl, &[], &mut cc);
+        if rc.is_err() || !valid(&cc) {
+            let mut global = String::new();
+            let grc = get(&mut self.nl, &[], &mut global);
+            if grc.is_ok() && (valid(&global) || cc.is_empty()) {
+                cc = global;
+                rc = grc;
+            } else if rc.is_err() {
+                rc = grc;
+            }
         }
         rc?;
         if cc.is_empty() {
@@ -1728,8 +1864,12 @@ mod tests {
             ("sizeof(struct virtio_net_hdr)", VNET_HDR as i64), ("VIRTIO_NET_HDR_F_NEEDS_CSUM", c(VIRTIO_NET_HDR_F_NEEDS_CSUM)),
             ("VIRTIO_NET_HDR_GSO_NONE", c(VIRTIO_NET_HDR_GSO_NONE)),
             ("VIRTIO_NET_HDR_GSO_UDP_L4", c(VIRTIO_NET_HDR_GSO_UDP_L4)), ("VIRTIO_NET_HDR_GSO_ECN", c(VIRTIO_NET_HDR_GSO_ECN)), ("SIOCETHTOOL", SIOCETHTOOL as i64),
-            ("SIOCGIFFLAGS", SIOCGIFFLAGS as i64), ("SIOCSIFFLAGS", SIOCSIFFLAGS as i64), ("ETHTOOL_GGRO", ETHTOOL_GGRO.into()),
-            ("ETHTOOL_SGRO", ETHTOOL_SGRO.into()), ("sizeof(struct ifreq)", 40), ("sizeof(struct packet_mreq)", 16),
+            ("SIOCGIFFLAGS", SIOCGIFFLAGS as i64), ("SIOCSIFFLAGS", SIOCSIFFLAGS as i64),
+            ("ETHTOOL_GSTRINGS", ETHTOOL_GSTRINGS.into()), ("ETHTOOL_GGRO", ETHTOOL_GGRO.into()),
+            ("ETHTOOL_SGRO", ETHTOOL_SGRO.into()), ("ETHTOOL_GSSET_INFO", ETHTOOL_GSSET_INFO.into()),
+            ("ETHTOOL_GFEATURES", ETHTOOL_GFEATURES.into()), ("ETHTOOL_SFEATURES", ETHTOOL_SFEATURES.into()),
+            ("ETH_SS_FEATURES", ETH_SS_FEATURES.into()), ("ETH_GSTRING_LEN", ETH_GSTRING_LEN as i64),
+            ("sizeof(struct ifreq)", 40), ("sizeof(struct packet_mreq)", 16),
         ];
         crate::hal::test_c::check(
             "nl80211",
@@ -1803,7 +1943,15 @@ mod tests {
         let path = p.to_str().unwrap();
         assert_eq!(restore(path), Err(-libc::ENOENT));
         std::fs::write(&p, "ifname=wlan0\ndisable_ipv6=1\ngro=0\n").unwrap();
-        assert_eq!(read_state(path, 0, 1), Ok(("wlan0".into(), 1, 0)));
+        assert_eq!(
+            read_state(path, 0, 1),
+            Ok(HostState { ifname: "wlan0".into(), disable_ipv6: 1, gro: 0, lro: None, gro_hw: None })
+        );
+        std::fs::write(&p, "ifname=wlan0\ndisable_ipv6=0\ngro=1\nlro=1\ngro_hw=0\n").unwrap();
+        assert_eq!(
+            read_state(path, 0, 1),
+            Ok(HostState { ifname: "wlan0".into(), disable_ipv6: 0, gro: 1, lro: Some(1), gro_hw: Some(0) })
+        );
         std::fs::write(&p, "ifname=../x\n").unwrap();
         assert_eq!(read_state(path, 0, 1), Err(false));
         assert_eq!(restore(path), Err(-libc::EINVAL));

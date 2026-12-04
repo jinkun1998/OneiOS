@@ -346,6 +346,24 @@ first, with the capture plug-in of that target. With no `xnu` or `kb` in the req
 image's build (`runtime.json` `kernels`, by the profile's `[os] build`) and `<stage>/kb-<build>/`; a build with no
 `kernels` entry (24A446, the A56's 20F66) gets `kernel` and `kb/` as before.
 
+**The optional FairPlay kit (`--patch-fairplay`, 2026-12-03).** Off by default (the default build is
+byte-for-byte unchanged): `build.sh --patch-fairplay` (or, on an **already-built** set,
+`oneios-tool image fairplay-patch SET [--libs DIR|APK] [--kernel P] [--seed-tree DATA] [--overlay O]`,
+from the `scripts/image/corefp-stage.sh` wrapper) verifies that the local materials are present
+(`inputs/corefp` or `out/corefp`, both git-ignored — nothing is downloaded at patch time and the repo
+never carries Apple binaries), and hands them to the guest as
+`overlay/userland/corefp/{lib/arm64-v8a, corefp.json, STAGED.txt}` — the overlay files the runtime
+hands to the guest — while `--seed-tree` (build.sh passes `$WORK/data`) also puts the same files into
+the Data seed's `/private/var/oneios/corefp`. The actual FairPlay piece is the kernel-side
+**FairPlayIOKit bridge** (kernel series 0118, `oneios-tool kernel gen fairplay`, default off,
+`oneios-fairplay=1`): with `--kernel P` the patch verifies a kernel.kc built with the archive and its
+`.hashes` and stages them beside the set for the phone's kernel swap (the repo's documented
+test-boot step). Offline verification afterwards: `corefp deps --check` on the staged
+`libCoreFP.so`, the record's SHA-256, and the kernel's hashes. Honest limits, stated in the staged
+`STAGED.txt` and in [userland.md](userland.md) 4a: the .so (an ARM64 Android ELF, bionic-only) is
+the audit artifact of the selector mapping, no FairPlay DRM key operations are claimed (no Apple
+device key/SE), and the acceptance proxy after a staged boot is `oneios-tool corefp boot LOG`.
+
 CDHashes in `overlay/userland/owner-trust.json`. The build says where its plug-in came from in one line, `Metal
 plug-in: ...`, and in its `ok` event's `metal` field:
 

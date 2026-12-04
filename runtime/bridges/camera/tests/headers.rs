@@ -40,6 +40,7 @@ fn camera_proto() {
         ("OC_CMD_INFO", OC_CMD_INFO.into()),
         ("OC_CMD_START", OC_CMD_START.into()),
         ("OC_CMD_STOP", OC_CMD_STOP.into()),
+        ("OC_CMD_TORCH", OC_CMD_TORCH.into()),
         ("OC_FRAME_MAGIC", OC_FRAME_MAGIC.into()),
     ];
     let mut probe = Probe::new(&header, &[]);
@@ -147,6 +148,7 @@ fn camera_abi() {
         ("ONEIOS_CAMERA_FOCUS", ONEIOS_CAMERA_FOCUS.into()),
         ("ONEIOS_CAMERA_MODE", ONEIOS_CAMERA_MODE.into()),
         ("ONEIOS_CAMERA_FORMAT", ONEIOS_CAMERA_FORMAT.into()),
+        ("ONEIOS_CAMERA_TORCH", ONEIOS_CAMERA_TORCH.into()),
     ];
     let mut probe = Probe::new(&header, &[]);
     for (name, _) in consts {
@@ -282,6 +284,13 @@ fn ndk_numbers() {
         // meta.rs reads the same numbers from the HAL's buffers (backend_ndk.c's _Static_assert)
         ("ACAMERA_CONTROL_AE_TARGET_FPS_RANGE", CAM_TAG_AE_TARGET_FPS_RANGE.into()),
         ("ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES", CAM_TAG_AE_AVAILABLE_FPS_RANGES.into()),
+        ("ACAMERA_FLASH_MODE", CAM_TAG_FLASH_MODE.into()),
+        ("ACAMERA_FLASH_INFO_AVAILABLE", CAM_TAG_FLASH_INFO_AVAILABLE.into()),
+        ("ACAMERA_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL", CAM_TAG_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL.into()),
+        ("ACAMERA_FLASH_INFO_STRENGTH_DEFAULT_LEVEL", CAM_TAG_FLASH_INFO_STRENGTH_DEFAULT_LEVEL.into()),
+        ("ACAMERA_FLASH_MODE_OFF", FLASH_MODE_OFF.into()),
+        ("ACAMERA_FLASH_MODE_SINGLE", FLASH_MODE_SINGLE.into()),
+        ("ACAMERA_FLASH_MODE_TORCH", FLASH_MODE_TORCH.into()),
         ("ACAMERA_LENS_FACING", CAM_TAG_LENS_FACING.into()),
         ("ACAMERA_LENS_INFO_AVAILABLE_FOCAL_LENGTHS", CAM_TAG_FOCAL_LENGTHS.into()),
         ("ACAMERA_REQUEST_AVAILABLE_CAPABILITIES", CAM_TAG_CAPABILITIES.into()),

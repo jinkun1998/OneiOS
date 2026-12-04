@@ -940,7 +940,10 @@ impl Machine {
         // the sealed V54 folder. self.unique_model (xnuhost's camera-model=) wins; without it an identity tree's
         // /product keeps its own.
         if cameras != 0 {
-            product.add("camera");
+            let cam = product.add("camera");
+            if cameras & CAMERA_REAR != 0 {
+                cam.put_u32("flash", 1);
+            }
             if self.unique_model.is_some() || product.get("unique-model").is_none() {
                 product.put_str("unique-model", self.unique_model.as_deref().unwrap_or(CAMERA_MODEL));
             }

@@ -43,7 +43,11 @@ pub struct Table {
 
 impl Table {
     pub fn new(name: &str, columns: &[&'static str]) -> Table {
-        Table { name: name.to_string(), columns: columns.to_vec(), rows: Vec::new() }
+        Table {
+            name: name.to_string(),
+            columns: columns.to_vec(),
+            rows: Vec::new(),
+        }
     }
 
     pub fn push(&mut self, row: Vec<Cell>) {
@@ -56,9 +60,20 @@ impl Table {
         if self.rows.is_empty() {
             return;
         }
-        let shown: Vec<Vec<String>> = self.rows.iter().map(|r| r.iter().map(Cell::shown).collect()).collect();
+        let shown: Vec<Vec<String>> = self
+            .rows
+            .iter()
+            .map(|r| r.iter().map(Cell::shown).collect())
+            .collect();
         let widths: Vec<usize> = (0..self.columns.len())
-            .map(|c| shown.iter().map(|r| r[c].chars().count()).chain([self.columns[c].len()]).max().unwrap_or(0))
+            .map(|c| {
+                shown
+                    .iter()
+                    .map(|r| r[c].chars().count())
+                    .chain([self.columns[c].len()])
+                    .max()
+                    .unwrap_or(0)
+            })
             .collect();
         let last = self.columns.len() - 1;
         let mut line = String::new();
@@ -82,8 +97,9 @@ impl Table {
             let _ = writeln!(out, "{}", line.trim_end());
         };
         // A column is left-aligned when it holds text.
-        let is_text: Vec<bool> =
-            (0..self.columns.len()).map(|c| self.rows.iter().any(|r| matches!(r[c], Cell::Text(_)))).collect();
+        let is_text: Vec<bool> = (0..self.columns.len())
+            .map(|c| self.rows.iter().any(|r| matches!(r[c], Cell::Text(_))))
+            .collect();
         let header: Vec<String> = self.columns.iter().map(|c| c.to_string()).collect();
         emit(&header, &|c| is_text[c], out);
         for row in &shown {
@@ -100,7 +116,15 @@ impl Table {
                 s.to_string()
             }
         };
-        let _ = writeln!(out, "{}", self.columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(","));
+        let _ = writeln!(
+            out,
+            "{}",
+            self.columns
+                .iter()
+                .map(|c| quote(c))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         for row in &self.rows {
             let cells: Vec<String> = row
                 .iter()

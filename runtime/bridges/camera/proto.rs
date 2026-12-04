@@ -85,6 +85,8 @@ pub const OC_FACING_EXTERNAL: i32 = 2;
 pub const OC_CMD_INFO: u32 = 1;
 pub const OC_CMD_START: u32 = 2;
 pub const OC_CMD_STOP: u32 = 3;
+/// Torch / flashlight control: `role` (0 = default rear wide), `width` = level in 0..=1000 milli-units (0 = off).
+pub const OC_CMD_TORCH: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -191,6 +193,8 @@ pub const ONEIOS_CAMERA_SENSOR: u32 = 3;
 pub const ONEIOS_CAMERA_FOCUS: u32 = 4;
 pub const ONEIOS_CAMERA_MODE: u32 = 5;
 pub const ONEIOS_CAMERA_FORMAT: u32 = 6;
+/// Torch / flashlight command: `a` = role (0 = rear wide), `b` = level in 0..=1000 milli-units (0 = off).
+pub const ONEIOS_CAMERA_TORCH: u32 = 7;
 
 /// The 120-byte frame header `read()` gives (NCFRAME1), then the picture.
 #[repr(C)]

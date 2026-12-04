@@ -32,11 +32,11 @@ for Android, and the kernel-side drivers compile and link-check against the kern
 | AirDrop | `drivers/net/awdl/` (portable C11 AWDL protocol core, `BSD-2-Clause-Patent`, ported from `brunostjohn/ios-on-switch-lmao` through `e3f17fb2a9`) + `kernel/patches/oneios-hosted/0113-necp-signing-identifier-retry.patch` (NECP `SIGNING_IDENTIFIER` outside `APP_ID` with drop-flag `0x08` session retry, from `0150b66424`) + `kernel/patches/oneios-hosted/net/OneiOSAwdl.{cpp,h}`, `OneiOSAwdlNeighbor.{c,h}` (`awdl0` `ifnet`, `IFEF_AWDL`/`ND6ALT`, MTU `1484` with `1420` fallback, `OW_AWDL_TX_DONE` completion, `IO80211InterfaceRole="AirLink"`, user-client event ring, `VIRTUAL_IF_CREATE`/`DELETE`/`STATE` on `en0`); `drivers/bluetooth/oneios_bt_h4.c` + `oneios_bt_coex.h` (BLE duplicate-filter bypass on `0xfce2` sub-op `0x1e` cleared on `0x0c03` reset + AWDL-active LE scan window/duty-cycle shaping on `0x200b`/`0x2041`, from `fcb9e9c885`) | `runtime/bridges/wifi/awdl.rs`, `wonder.rs`, `proto.rs`, `wlan.rs`, `devices/virtio_net.rs` (live Wonder 1.5 PASSTHRU vdev bridge `wonder0`/`wondertap0` over `OW_AWDL_*`, jumbo 1600 B AWDL MPDUs, `OW_AWDL_TX_DONE` completion, `guest_awdl_mac` echo drop, lazy open on `OW_AWDL_ENABLE`, guaranteed teardown on disable/exit), `wifictl p2p` and `wifictl wonder` (`oneios-tool phone wifi p2p\|wonder`) | **ported and host-tested (2026-11-29, not yet booted on phone)**: `0113` applies cleanly to XNU `necp.{h,c}`; C11 AWDL core tests, `onebridges` `awdl`/`proto`/`virtio_net` tests, `oneios-kernel` `net_transport` golden tests, `kernel/tests/host.sh`, and Bluetooth dup-bypass + coex scan-shaping tests all pass; requires kernel rebuild (`0113` + `liboneiosnet.a` + `liboneiosdrivers.a`), runtime rebuild (`xnuhost`), and phone boot to verify live AirDrop with an iPhone (section 4a) |
 | Haptics | `drivers/haptics` (port of iOSPlus10's LaurelVibrator and haptic node) and, since 2026-11-12, the Actuator IOAudio2Device of the audio archive (UI and keyboard taps) | `runtime/bridges/haptics`: evdev force feedback | **fully working on the phone (the owner, 2026-11-28, SM-S928B)**: UI, keyboard, Core Haptics and system haptics through the Actuator + hosted 0078/0086 and the evdev force-feedback bridge (section 5) |
 | Audio | `DroidVMVirtioSnd.c` + `DroidVMAudio.cpp`: the hosted kernel's audio archive since 2026-11-12 (before: not built, no device in iOS) | `devices/virtio_snd.rs`, `audio/aaudio_helper.rs` (`oneios-audio`) | helper run on the phone beside One UI (plays and records, 0 underruns, about 130 ms); host-tested against a fake AAudio; in sessions iOS's I/O thread failed for large buffers (system sounds 3 s late or lost): hosted 0052, not yet run; no volume (audiomxd threw at every volume set: no hardware volume control on the Speaker) and the host at One UI's media volume: the control and the host at full scale, 2026-11-22, not yet on the phone (section 6, "Volume") |
-| Camera | `drivers/camera`: the `oneios,camera` transport, `/dev/oneios-camera`; `userland/camera`: the capture plug-in (`H9ISPCaptureDeviceCreate`) | `runtime/bridges/camera`: helper `oneios-camera` (provider HAL in a session, Camera2 NDK with One UI), ring, device, `camctl` | host and kernel sides built and host-tested; in iOS (2026-11-22) the plug-in makes its device, CMCapture made no source (no `/product unique-model`: fixed with the camera nodes, not run yet, section 7); one phone run (2026-11-11): cameraserver lists 4 cameras and opens one for a root client, no frame arrived (no binder threads in the process: fixed, the fix not yet run on the phone); the HAL back end never run (section 7) |
+| Camera | `drivers/camera`: the `oneios,camera` transport, `/dev/oneios-camera`; `userland/camera`: the capture plug-in (`H9ISPCaptureDeviceCreate`) — Samsung-side sensor/CCIs and provider inventory for this device: `docs/s24u-firmware-mining.md` §3 (HP2 on CCI-0, IMX854 shared slot-6 on CCI-2, UniHAL gate `vendor.camera.unihal.enable=true`) | `runtime/bridges/camera`: helper `oneios-camera` (provider HAL in a session, Camera2 NDK with One UI), ring, device, `camctl` | host and kernel sides built and host-tested; in iOS (2026-11-22) the plug-in makes its device, CMCapture made no source (no `/product unique-model`: fixed with the camera nodes, not run yet, section 7); one phone run (2026-11-11): cameraserver lists 4 cameras and opens one for a root client, no frame arrived (no binder threads in the process: fixed, the fix not yet run on the phone); the HAL back end never run (section 7) |
 | Backlight and light sensor | `drivers/brightness`: the backlight service (port of iOSPlus10's `AppleARMBacklight`), the light readings; the HID light sensor device, built into the hosted kernel's HID archive | `runtime/bridges/brightness`: the backlight sysfs node, `als_rear` by evdev, `brightctl` | both built; host tested; in a PC boot the HID device starts and Apple's `AppleUSBALSService` attaches to it; on the phone backboardd finds the service; the slider reached no request because CoreBrightness ran VMBLControl (fixed 2026-11-12 in backboardd through the Metal plug-in, not yet run; section 7a) |
 | Motion sensors and the front light (2026-11-25; on by default since the merge into main: xnuhost `sensors=auto`, `sensors=off` turns it off; the motion half was off in v0.1.30: its kernel class `AppleSPUHIDDevice` clashed with `com.apple.driver.AppleSPU`'s and v0.1.29 panicked at kernel start on the S24 Ultra; on again on fix/motion-spu-clash, where `prelink roots` leaves AppleSPU and the kexts that link it out of both collections and xnuhost gives the motion device only to a collection without it; the front light sensor stays either way) | the HID archive: UniXNU-droidvm's `AppleSPUHIDDevice`s (accelerometer, gyroscope, orientation) and a compass (`oneios-motion=MASK`); the light sensor as an iPhone's SPU ALS (`oneios-als-spu=1`) | `runtime/bridges/sensors`: the sensor hub (SSC) over QRTR (QMI 400, ported from ios-redfin), xnuhost's motion device `/arm-io/input-N`; `sensorctl`, `oneios-tool phone qrtr` | host-tested and built. On the S24 Ultra (v0.1.29, 2026-11-25 05:05) the hub answered a root process (`sensors: on: ssc (sensors=auto): service 400 ...`, `sensors: streaming: accelerometer, gyroscope, magnetometer, light`), then the kernel panicked on the AppleSPU clash; the fix (fix/motion-spu-clash) is not booted (section 7i) |
 | Battery | `drivers/battery`: an `IOPMPowerSource` powerd reads | `runtime/bridges/battery`: Android's `power_supply` nodes, polled, changes sent over the bridge channel; `batteryctl` | both built; host tested with a fake sysfs; one phone session (2026-11-12 23:45, on the charger): published, and a "plugged in" sound before the lock screen (the startup chime: section 7c) |
-| Thermal | `drivers/thermal`: `OneiOSThermal` (the readings and the level in the registry); `userland/helpers/oneios-thermal` sets iOS's `com.apple.system.thermalpressurelevel` from it | `runtime/bridges/thermal`: the thermal zones, Samsung's thermistors, the battery's sensors; a level on iOS's scale; xnuhost's CPU step when hot; `thermalctl` | host built and tested; the bridge and `thermalctl` run on the phone (2026-11-12); the step, the driver and the helper not yet run; an idle session's heat traced to the guest's idle cache flush (xnuhost's `setway-skip`: -40% CPU) (section 7d) |
+| Thermal | `drivers/thermal`: `OneiOSThermal` (the readings and the level in the registry); `userland/helpers/oneios-thermal` sets iOS's `com.apple.system.thermalpressurelevel` from it — Samsung's stock thermistor→cap ladder and the 144→120→90→60 fps gates: `docs/s24u-firmware-mining.md` §2 (cluster caps, GPU DVFS floor 155 MHz, powerhint thermistors) | `runtime/bridges/thermal`: the thermal zones, Samsung's thermistors, the battery's sensors; a level on iOS's scale; xnuhost's CPU step when hot; `thermalctl` | host built and tested; the bridge and `thermalctl` run on the phone (2026-11-12); the step, the driver and the helper not yet run; an idle session's heat traced to the guest's idle cache flush (xnuhost's `setway-skip`: -40% CPU) (section 7d) |
 | Hardware backends (2026-11-15) | - | `runtime/bridges/hw`, `hal`: `hw-backend=samsung\|treble` (default samsung, unchanged), per bridge `hw-backend-<bridge>`; treble = the AIDL HALs through servicemanager, evdev by capabilities, standard sysfs classes by named paths | treble done for the backlight, battery, thermal sensors and vibrator (host and stand-in phone tests, both backends); touch and keys share one capability lookup; the light sensor, Wi-Fi, Bluetooth, display next; not run on a phone (section 7e, the audit table) |
 | Host device (2026-11-21) | - | `runtime/bridges/hw/host_device.rs`: which known phone xnuhost runs on (properties, soc0, the device tree) and its defaults from one table; `host-device=auto\|none\|NAME` (section 7h) | host-tested; not run on a phone |
 | Touch screen and buttons | `kernel/patches/oneios-hosted/hid`: UniXNU's NativeHidInput (digitizer, buttons) under the collection's `IOHIDDevice`, UniXNU-droidvm's virtio-input transport with the side keys | xnuhost's `input.rs` (evdev, no grab) and `virtio_input.rs`; `input_script.rs` for a host with no panel | built; in a PC boot backboardd opens both services and scripted touches and keys are queued for it as HID events; never run on the phone (section 7b) |
@@ -190,7 +190,8 @@ eight CPUs have `paca` and `pacg` [F, owner's phone]. Top frequencies are not in
 
 Not owned here. The references agent found the working path on this SoC (`docs/references.md` section 1): the guest's
 NativeMetal plug-in, metal2vulkan and Turnip over virtio-gpu's DRM native context, served on the host by
-virglrenderer's `drm2kgsl` on `/dev/kgsl-3d0`. That is the 3D half of booter's `runtime/xnuhost/src/virtio_gpu.rs`;
+virglrenderer's `drm2kgsl` on `/dev/kgsl-3d0`. Stock DVFS envelope for this GPU (floors, powerhint table, Adreno 750
+/gen7-9-1 nodes): `docs/s24u-firmware-mining.md` §2.2. That is the 3D half of booter's `runtime/xnuhost/src/virtio_gpu.rs`;
 the KGSL proxy (NativeAdreno's own user client) was retired upstream and our metal2vulkan/reims-vgpu path is the
 fallback only. Facts for it from the phone [F]: Adreno 750 v2 (`Adreno750v2`, 1.0 GHz top), `/dev/kgsl-3d0`
 (crw-rw-rw-, `msm_kgsl`), `/dev/udmabuf` present (`CONFIG_UDMABUF=y`), `/dev/dma_heap/system` and the qcom heaps
@@ -1960,17 +1961,50 @@ data frames onto Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0`) in `xnuh
     refresh the facade; `oneios_awdl_active()` exposes a lock-free atomic flag for Bluetooth coexistence.
   - Subclasses only kernel-builtin `IOService` / `IOUserClient` (not `IONetworkingFamily`), keeping `OneiOSWifi.late.o`
     vtable bindings untouched.
-- **Host Wonder 1.5 bridge (`runtime/bridges/wifi/awdl.rs`, `wonder.rs`, `wlan.rs`)**:
+- **Host Wonder 1.5/1.6 bridge (`runtime/bridges/wifi/awdl.rs`, `wonder.rs`, `wlan.rs`)**:
   - `OW_HELLO` triggers a read-only `probe()` (`OW_AWDL_CAPS`); Wonder is never opened until `wifip2pd` sends
     `OW_AWDL_ENABLE { enable: 1 }`.
-  - On enable, `AwdlSession` opens `wonder0`, applies Samsung Wonder 1.5's required order (`SET_REGULATORY` with
-    `wlan0`'s own country, `SET_FREQUENCY`, `SET_FIXED_TX_RATE` HT MCS 0, `SET_FILTER` `00:25:00:ff:94:73`), brings
-    `wonder0` up (`wondertap0`), reads `GET_IF_MAC_ADDR`, and replies `OW_AWDL_STATE`.
+  - On enable, `AwdlSession` opens `wonder0`, applies Samsung Wonder's required order (`SET_REGULATORY` with
+    `wlan0`'s own country — falling back from per-wiphy `"00"` to global `GET_REG` before defaulting to `"US"` —
+    `SET_FREQUENCY`, `SET_FIXED_TX_RATE` HT MCS 0, `SET_FILTER` `00:25:00:ff:94:73`), logs optional `GET_CAP` (subcmd
+    8), enables `SET_FEATURES(CH_HOPPING=1)` (subcmd 11, feature 0) on Wonder 1.6+, brings `wonder0` up (`wondertap0`),
+    reads `GET_IF_MAC_ADDR`, and replies `OW_AWDL_STATE`.
+  - **S24 Ultra One UI 8 STA MCC `-EINVAL` (`-22`) fix (2026-12-03):** On SM-S928B (`qca_cld3_kiwi_v2.ko` +
+    `wonder.ko` 1.6.4), live Batch 9a boots showed every `OW_AWDL_ENABLE` on 5745 MHz failing after 2.5–3.15 s with
+    `ONEIOS AWDL: Wonder stopped (error -22)` while `wlan0` was associated on 5220 MHz. Disassembly of
+    `qca_cld3_kiwi_v2.ko` (`__wlan_hdd_start_wondertap_intf`) and `wonder.ko` (`wonder_start` / `wondertap_init`)
+    proved the cause: `wonder_mac80211_init` defaults `ch_hopping` to 0, and `qca_cld3_kiwi_v2.ko` rejects same-band
+    STA MCC (`policy_mgr_will_freq_lead_to_mcc(5745) == true && !(features & BIT(3))`) with `"STA MCC, CH hopping
+    disabled, dont allow connection"` -> `-22` across 6 retries (`msleep(400)`). Both `AwdlSession::open_wonder()` and
+    `wonder::run()` (`wifictl wonder`) now send `SET_FEATURES(0 /* CH_HOPPING */, 1)` when subcmd 11 is advertised, and
+    `AwdlSession::open_wonder()` also falls back across non-MCC AWDL social channels (`sta.freq_mhz` if AWDL-valid for
+    SCC, then `2437` DBS, `5220`, `5745`) if `set_up(true)` still returns `-EINVAL` (e.g. Wonder 1.5 or countries
+    disallowing ch 149), with step-level `xnuhost E awdl:` error logging. Verified live in Batch 10b on S24 Ultra
+    (`Wonder wonder0 up on 5745 MHz (sta 5220 MHz, country IN, vdev 16:f3:6c:36:fa:f2)`, 208 AWDL Action Frames and
+    incoming AirDrop TCP SYNs received over the air from a Mac).
+  - **S24 Ultra live AirDrop peer-freeze & IPv6 link-local fixes (2026-12-03, host-tested, pending kernel+runtime phone
+    boot):** Batch 10b (`ioslog.txt`) exposed two guest-kernel bugs after Wonder came up:
+    1. **Foreign hardware TSF epoch teleport (`OneiOSAwdl.cpp`, `drivers/net/awdl/awdl_radio.{h,c}`):** `awdl_core`
+       started on guest `mach_absolute_time()` (`~103,131 s`), then `oneios_awdl_host_rx()` anchored `gClock` directly
+       to WCN7851's smaller hardware radiotap `TSFT` on the first received frame, teleporting `gClock` backwards by
+       hours (`awdl_handle_af()` dropped all 208 peer frames on `last_observation - m->tsf > 5 s`, and `armTimer()`
+       slept for hours). `oneios_awdl_host_tx_done()` also re-anchored `gClock` to a stale `done->tsf_us`. Fix:
+       `oneios_awdl_tsf_map_sample()` maps host radiotap TSFT smoothly into `gClock`'s epoch via a modular offset (and
+       re-bases on `>50 ms` discontinuities), and `oneios_awdl_host_tx_done()` uses `nowTsf()` directly.
+    2. **Stale `awdl0` IPv6 link-local after adopting Wonder's `vdev_mac` (`OneiOSAwdl.cpp`, `OneiOSAwdlNeighbor.{h,c}`):**
+       `awdl0` was created with initial MAC `fe:b4:a9:89:bc:d8` (`fe80::fcb4:a9ff:fe89:bcd8`), then `oneios_awdl_host_state()`
+       changed `awdl0`'s MAC to Wonder's `vdev_mac` (`16:f3:6c:36:fa:f2`) via `ifnet_set_lladdr()` without updating
+       IPv6. The Mac discovered the phone over AWDL and sent 9 AirDrop TCP SYNs to `fe80:7::14f3:6cff:fe36:faf2:8770`,
+       all dropped by XNU (`ip6_input_check_interface: no interface match ... received via awdl0`). Fix:
+       `oneios_awdl_refresh_linklocal()` purges stale link-local IPv6 addresses (`in6_purgeaddr`) and re-attaches the
+       new EUI-64 link-local (`in6_ifattach_aliasreq`, immediately non-tentative on `IFEF_IPV6_ND6ALT` and posting
+       `RTM_NEWADDR`/`KEV_INET6_NEW_LL_ADDR`), and `OneiOSAwdl` updates `OneiOSAwdlInterface`'s `IOMACAddress` property.
   - The `oneios-awdl` worker sleeps on `poll([wake_pipe, rx_fd], -1)` (no polling loops or `sleep`), filters incoming
     radiotap frames via `wonder::radiotap_rx` (stripping FCS, dropping bad-FCS, non-AWDL, and self-echoed frames
     matching either Wonder's `vdev_mac` or the guest's `guest_awdl_mac`), forwards AWDL action & data frames as
     `OW_AWDL_RX` with TSFT/RSSI/frequency metadata, wraps outbound guest MPDUs with `wonder::radiotap_tx` (rate-limit
-    logging channel-retune errors), and emits `OW_AWDL_TX_DONE` for unicast AWDL data frames.
+    logging channel-retune errors), emits `OW_AWDL_TX_DONE` for unicast AWDL data frames, and logs a 60 s `awdl:`
+    TX/RX/retune summary while Wonder is active.
   - On `OW_AWDL_ENABLE { enable: 0 }`, `VIRTUAL_IF_DELETE`, or `Wlan::close_session()` / `Drop`, `AwdlSession::disable()`
     closes `AF_PACKET`, brings `wonder0` down (closing `wondertap0`), and deletes `wonder0` so One UI's Wi-Fi and
     Quick Share remain clean.
@@ -3286,14 +3320,62 @@ a peak above 0 with nothing heard is the host's side (AAudio, the HAL, the route
 Clysmic590/OneIOS-s25plus `224aba7d` (its S25+ played silence; the line told the two apart). One compare per sample
 under the ring's lock, already held for the copy. Host test: `aaudio_helper::pcm_signal_tests`. Not booted.
 
+### Mid-song cutoffs, crackles, and underruns on Safari playback (2026-12-03; host-tested, not yet booted)
+
+Traced from S24 Ultra session logs (`out/session-logs/2026-11-23-mac-s1824/xnuhost-2.log`,
+`out/session-logs/2026-12-03/s24u-batch11-all/`, and `out/session-logs/2026-12-03/s24u-batch12-all/`):
+
+1. **Mid-song cutoff #1 — priming deadlock above MMAP `buffer_capacity` (`xnuhost-2.log`).** S24 Ultra MMAP exclusive
+   has `buffer_capacity = 3072` frames (64.0 ms) and `burst = 96` frames (2 ms), while `target_max_ms` is 80 ms (3840
+   frames). Once underruns raised `target` to 65 ms (3120 frames > 3072 capacity) and set `priming = true`, `writer()`
+   waited for `queued >= need` inside AAudio alone — impossible because `queued` can never exceed `buffer_capacity` —
+   freezing `played` at `2607360` for 90+ s while `overflows` climbed to 1,268 (`3,651,840` frames dropped).
+   - **Fix (`runtime/bridges/audio/aaudio_helper.rs`):** `buffer_fit()` now syncs before reading `buffer_size` /
+     `buffer_capacity`; `aaudio_prime_cap()` caps AAudio's priming fill to `buffer_size - burst` on MMAP (full
+     `buffer_size` on Legacy mixer), and priming exits once `r.count >= CHUNK && queued >= aaudio_need && (need <=
+     aaudio_cap || count + queued >= need)` so any target headroom above 62 ms buffers cleanly in `r.ring`.
+2. **Mid-song cutoff #2 — `AAUDIO_ERROR_DISCONNECTED` (`-899`) never reopened (`aaudio_helper.rs`).** On `n < 0` from
+   `AAudioStream_write`, `writer()` only logged, slept 50 ms, and retried on the dead stream forever.
+   - **Fix:** `Reopen::{FallbackLegacy, Reconnect}` triggers `restart_speaker()` on `AAUDIO_ERROR_DISCONNECTED` or 3
+     consecutive write errors, reopening on the current path while preserving `guest_on` and the adapted `target`, and
+     escalating to Legacy mixer after 2 disconnects without a read (or any disconnect before the first read on MMAP).
+3. **Crackles & runaway slip oscillation (`s24u-batch11-all/xnuhost-safari-video.log`).**
+   - Cutting a burst of silent chunks from `r.ring` blindly subtracted `CHUNK` from the slow 1 s EMA `level` (which had
+     not absorbed the burst yet), plunging `level` far below actual AAudio fill (39–51 ms) and driving runaway
+     `slips_up`/`slips_down` (`+1038/-673`). **Fix:** clamp `level` to `(margin - CHUNK)` and `ring_average` to
+     `r.count`, and scale MMAP's downward slip deadband (`1..=5 ms`, `target / 4`).
+   - Hard DC-step transitions to/from zero on underruns, partial stop tails, ring overflows, and resume after silence
+     produced sharp clicks/crackles. **Fix:** `declick_chunk()` applies a 64-frame (~1.33 ms) micro-ramp only at those
+     boundaries while leaving steady-state audio (including +-1..3 frame slip chunks) bit-exact.
+4. **Repeated underruns under 700–800% CPU load (`s24u-batch11-all/xnuhost-safari-video.log`).** Guest Speaker periods
+   arrived 5–88 ms late (172 periods > 5 ms, 48 > 20 ms of 7,285; 0 AAudio xruns during playback), causing 6 audible
+   underruns as `target` crawled +5 ms at a time from 10 ms to 40 ms.
+   - **Fix:** `Ring::maybe_proactive_raise()` steps `target` up by +5 ms on MMAP when a real guest stall (`>= 4 ms`
+     inter-period gap) drains `ring + queued` within 3 ms of the writer's underrun threshold `low` (with a 100 ms
+     cooldown after any raise so back-to-back events do not double-step); `writer()` tightens its condvar wait from 2
+     ms to 1 ms when MMAP `queued < low + 3 ms`; `AudioHelper::send()` (`backend.rs`) and `Helper::run()`
+     (`aaudio_helper.rs`) avoid per-period heap allocations. S24 Ultra defaults (`target_ms = 5`, new MMAP stream at
+     10 ms, `SCHED_OTHER`, `nice = 0`, `uclamp.min = 512`, no realtime host threads) are unchanged.
+5. **Batch 12 `owner-hide-vmm` regression (`s24u-batch12-all/`):** adding `audiomxd` to `owner-hide-vmm` prevented
+   `HapticServerManager` from initializing `com.apple.audio.hapticd` (552+ `AVHapticClient` XPC timeouts, `haptics
+   server up 0`); Batch 11 without `audiomxd` in `owner-hide-vmm` published both Speaker (`pspk`) and Actuator (`pact`)
+   and started `hapticd`. Adding `mediaplaybackd` caused Safari's `mediaplaybackd` to select a Buffered AirPlay
+   pipeline instead of local Speaker output. Keep `airplayd` in `owner-hide-vmm` (which enables AirPlay discovery) and
+   keep `audiomxd` and `mediaplaybackd` out.
+
+Phone proof lines for the next S24 Ultra boot: `oneios-audio: speaker running:` shows `played` advancing continuously
+even if `target` reaches 65–80 ms (`0 overflows`, `0 dropped`), no runaway `slips` oscillation (`slips +N/-M` near
+zero-drift), any route/server disconnect logs `reopening the speaker stream` and resumes without stopping playback, and
+`oneios-tool ioslog health` shows `audio: started 1` and `haptics: server up 1`.
+
 ### Missing, unknown
 
-- **Not run yet in a test cycle of mine:** `owner-hide-vmm=audiomxd,com.apple.WebKit.GPU` (VirtualAudio's Null device
-  when the guest says it is a VM; audiomxd took both devices without it, so whether it changes the routes is [U]),
-  the kernel's self-test tone, a sound iOS is asked for (the lock click with the power key; [U] iOS's ringer state:
-  the buttons' Ring Enable bit is 0, which may mean silent, so UI sounds may be muted), the microphone in a session,
-  and the helper with the stall fix. The Mac `kernel.kc` I built before (`61d926d8`, `636ec3fa`) is superseded:
-  `kernel.kc` from main has the archive and boots.
+- **Confirmed broken in Batch 12 (2026-12-03):** do NOT add `audiomxd` or `mediaplaybackd` to `owner-hide-vmm`
+  (keep only `wifip2pd,cameracaptured,airplayd`) — hiding VMM from `audiomxd` breaks `HapticServerManager` / `hapticd`
+  startup and hiding VMM from `mediaplaybackd` breaks local Speaker routing, while VirtualAudio already publishes
+  Speaker (`pspk`) and Actuator (`pact`) without them. Still not verified in a clean session: the
+  kernel's self-test tone, the lock click with the power key ([U] iOS's ringer state: the buttons' Ring Enable bit is 0,
+  which may mean silent, so UI sounds may be muted), and the microphone in a session.
 - Playback from uid 0 with system_server gone works (above). [U] Recording in a session: whether the record app-op
   silences uid 0 without system_server (AppOpsManager is a system_server service) is not measured yet.
 - [U] Whether VirtualAudio of iPhone18,2 builds its speaker route on "Speaker" and "Mic" (UniXNU-droidvm's iPad
@@ -3648,6 +3730,131 @@ Proof lines (`phone pull-log`, iOS's log, with the Camera app open): no `Compile
 stream (format N)`, `stream: posted StreamStarted`, `stream Back Camera: the first frame: ...`, `Back Camera
 PrimaryScaler: the first picture given ...`; xnuhost's `virtio: 60 s` with `camera#0 q0 +N` while the app is open.
 
+### Black screen + 226%/154% CPU recovery spin on S24 Ultra takeover (2026-12-03; built and host-tested, not yet booted)
+
+In `out/session-logs/2026-12-02/s24u-batch6-120hz/ioslog/ioslog.txt` and `out/session-logs/2026-12-03/s24u-batch11-all/xnuhost-camera.log`
+(`session-mode=takeover`, iOS 27.2.1 `24B156`), `oneios-camera` connected directly to Samsung's vendor AIDL provider
+(`android.hardware.camera.provider.ICameraProvider/internal/0`, `hal: 5 cameras` -> `the helper has 3 cameras`), and
+`Camera.app` built a 3-connection graph, but the viewfinder stayed black while `cameracaptured` spun at ~226% CPU,
+`Camera` at ~154% CPU, and `logd` at ~56% CPU, and `oneios-camera` never received `OC_CMD_START`.
+
+- **Root cause #1 (iOS capture plug-in, proven by batch6 ioslog):** `BWFigVideoCaptureStream` init (`BWFigVideoCaptureStream.m:647`)
+  calls `FigMotionGetGravityFactor` (`FigMotionProcessingUtilities.c:301`) -> `GetFocalLengthParametersFromArrayUsingModuleInfo`
+  (`FigMotionProcessingUtilities.c:1893`), which asserts `lensIDcf && actuatorIDcf && integratorIDcf` (`err=-12783`) on
+  the stream's `ModuleInfo` dictionary. `userland/camera/OneiOSCaptureDevice.c` returned only `sensorID` in `ModuleInfo`,
+  aborting `FigCaptureSourceActivate` (`err=-12783`) before `stream_start()` and driving `CAMCaptureEngine` into an
+  infinite ~30 ms session-recovery retry loop.
+  **Fix:** `OneiOSCaptureDevice.c` now populates `ModuleLensID`, `ModuleActuatorID`, `ModuleIntegratorID`, `ModuleFocusID`,
+  and `ModuleIRFilterID` (`0`) in `ModuleInfo` (allowing `FigMotionGetGravityFactor` to fall back to the default
+  `FocalLengthCharacterization` entry) and lists `ModelID`, `LocalizedName`, and `Manufacturer` in `SupportedPropertiesDictionary`.
+- **Root cause #2 (host HAL backend, audited for first `OC_CMD_START` on S24 Ultra AIDL v2):**
+  1. `runtime/bridges/camera/meta.rs` treated any presence of `ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION` (`0x150002`)
+     as camera-wide HAL buffer management, even for `SESSION_CONFIGURABLE` (`1`, AIDL v2+), where `HalStream.enableHalBufferManager`
+     decides per stream. **Fix:** only `HIDL_DEVICE_3_5` (`0`) sets `CamInfo::hal_buffers = true`.
+  2. `runtime/bridges/camera/backend_hal/ffi.rs` passed `HalStream.overrideFormat` directly to `AHardwareBuffer_allocate`
+     (failing if `0` or a vendor override format) and silently dropped frames on `AHardwareBuffer_lockPlanes` or plane
+     stride mismatches. **Fix:** `resolve_alloc_format()` defaults `<= 0` to `YCbCr_420_888`, `AHardwareBuffer_allocate`
+     falls back to `YCbCr_420_888` / `CAMERA_OUTPUT | CPU_READ_OFTEN` with diagnostic error logging, and `buffer_done`
+     logs `AHardwareBuffer_lockPlanes`/plane failures once per stream.
+
+Proof lines on next phone boot (`session-mode=takeover`):
+- iOS log: no `lensIDcf && actuatorIDcf && integratorIDcf` / `err=-12783` recovery loop; `ONEIOS CAMERA: ios: ... stream ...: the graph starts the stream`, `stream: posted StreamStarted`, `the first frame:`, `PrimaryScaler: the first picture given`.
+- `xnuhost.log`: `oneios-camera: hal: camera 0 (wide) ...` (or front `1`), `camera: on: WxH at N fps`, and `cameracaptured`/`Camera` CPU drops from 226%/154% spin to steady streaming.
+
+### Batch 12 `cameracaptured` crashes (`Unknown pixel format ()`, `-12780`) + Flashlight/Torch (2026-12-03; built and host-tested, not yet booted)
+
+In Batch 12 (`out/session-logs/2026-12-03/s24u-batch12-all/ioslog/ioslog.txt`, `session-mode=takeover`, iOS 27.2.1
+`24B156`), the `ModuleInfo` fix eliminated the 1,806 `err=-12783` assertions, advancing graph build into
+`BWMultiStreamCameraSourceNode`, where two remaining plug-in gaps blocked the live viewfinder and caused 2 of the 3
+`cameracaptured` corpses (the 3rd corpse, `cameracaptured[418]`, was an `InactiveHard 150 MB` jetsam kill during
+background `ShaderPreloader` + Metal shader compilation):
+
+- **Root cause #1 (2x SIGABRT crashes in `cameracaptured[61]` & `[413]`):** Switching to Video mode (format 27) threw
+  `NSInternalInconsistencyException: 'Unknown pixel format ()'` in `_FigCapturePixelFormatBytesPerPixel(0)` <-
+  `-[BWMultiStreamCameraSourceNode _bytesPerOutputBufferForOutputConfiguration:outputID:]` <-
+  `-[BWMultiStreamCameraSourceNode _preferIntermediateTapOverSecondaryScalerForPreviewOutputBasedOnBandwidth]`.
+  `OneiOSCaptureDevice.c` omitted `"IntermediateTap"` from `SupportedOutputs`, so `_supportedPixelFormatsForOutputID:`
+  returned empty and `_FigCapturePixelFormatWithLeastAverageBandwidth` returned `0`.
+  **Fix:** `OneiOSCaptureDevice.c` now publishes `"IntermediateTap"` and `"StillImageIntermediateTap"` in
+  `SupportedOutputs`, and adds `"IntermediateTap"` to the plug-in's active rendered outputs (`OUTPUTS = 4`).
+- **Root cause #2 (Photo-mode `-12780` graph teardown loop):** `BWMultiStreamCameraSourceNode` asserted
+  `metadataOutputCapabilities[semanticMaskType]` (`BWMultiStreamCameraSourceNode.m:5351`), then
+  `ltmThumbnailConfiguration` (`BWMultiStreamCameraSourceNode.m:8677`), then failed with `err=-12780`
+  (`BWMultiStreamCameraSourceNode.m:1781`) because `SupportedOutputs` lacked `"Metadata"` (`LTMThumbnail`,
+  `PreLTMThumbnail`, `PostColorProcessingThumbnail`, and semantic mask capabilities) AND `stream_set_property` /
+  `stream_copy_property` dropped `"Metadata"` from `VideoOutputConfigurations` instead of preserving and returning its
+  feature configurations (`Width`, `Height`, `PixelFormat`, alignment).
+  **Fix:** `OneiOSCaptureDevice.c` now populates `SupportedOutputs["Metadata"]` (`LTMThumbnail` with
+  `PostLTMThumbnailSupported=true` & `MaxOutputDimensions`, `PreLTMThumbnail`, `PostColorProcessingThumbnail`, and
+  `'L008'` semantic mask capabilities), preserves and merges all extra keys in `VideoOutputConfigurations` and
+  `VideoOutputsEnabled` (with H16ISP-compatible default `Width`/`Height`/`PixelFormat`/alignment on readback), and
+  exposes `FaceDetectionConfiguration` and `SupportedISPProcessionSessionTypes` to clear noisy `-12787` errors.
+- **Flashlight / Torch end-to-end (`userland/camera/` + `runtime/bridges/camera/`):**
+  - `OneiOSCaptureDevice.c` now stores and serves `TorchLevel`, `TorchActive`, `TorchBeamWidth`,
+    `LowCurrentTorchEnabled`, `HighCurrentTorchEnabled`, and `FlashMode`, and forwards `TorchLevel` (`0.0..1.0` ->
+    `0..1000` milli-units) via `oneios_camera_reader_set_torch()` (`ONEIOS_CAMERA_TORCH = 7`) both while streaming (on
+    the worker's open reader) and standalone (transient reader for Control Center `FigFlashlightLocal`), turning torch
+    OFF cleanly on `stream_finalize`.
+  - `runtime/bridges/camera/` (`proto.rs`, `msg.rs`, `meta.rs`, `core.rs`, `link.rs`, `helper.rs`, `virtio_camera.rs`,
+    `backend_hal.rs`, `backend_hal/ffi.rs`, `backend_ndk.rs`, `camctl.rs`) adds `OC_CMD_TORCH = 4` / `Kind::Torch = 7`,
+    reads `ANDROID_FLASH_INFO_AVAILABLE` (`0x50000`) & `ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL` (`0x50002`), drives
+    Samsung S24 Ultra's AIDL v2 `ICameraDevice::turnOnTorchWithStrengthLevel` (method 7) / `setTorchMode` (method 6)
+    when idle, patches `ANDROID_FLASH_MODE` (`0x40002`) in capture requests while streaming, falls back to Qualcomm
+    `pm8350c-flash-led` (`/sys/class/leds/led:torch_0/brightness`) or `/sys/class/camera/flash/rear_flash`, guarantees
+    torch OFF on `HalBackend`/`NdkBackend`/`Core` drop, helper exit, and virtio reset, and adds `camctl torch off|1..100`.
+  - **Remaining kernel/loader wiring needed for Control Center Flashlight UI:** `FlashlightModule.bundle` and
+    `+[AVFlashlight hasFlashlight]` require MobileGestalt `"camera-flash"` (DeviceTree `/product/camera` `flash = <1>`
+    in `runtime/loader/src/machine.rs`), and the kernel driver `drivers/camera/` needs a ~15-line pass-through from
+    `ONEIOS_CAMERA_TORCH` (`7`) to `OC_CMD_TORCH` (`4`).
+
+Proof lines on Batch 13 phone boot (`session-mode=takeover`):
+- iOS log: zero `Unknown pixel format ()` crashes, zero `metadataOutputCapabilities[semanticMaskType]` /
+  `ltmThumbnailConfiguration` / `BWMultiStreamCameraSourceNode.m:1781 err=-12780` errors, and live
+  `stream ...: the graph starts the stream` -> `the first frame:` -> `the first picture given`.
+- Host / `camctl`: `camctl --backend hal list` shows `flash(1..5)` on camera 0 (`wide`); `camctl --backend hal torch 50`
+  logs `hal: camera 0 torch 500/1000 (strength ...)` and turns off cleanly on exit.
+
+### The last graph-build gap: the FrontVirtualWide node's `Depth` output (2026-12-03/04; built + host-tested, not yet phone-booted)
+
+Despite Batch 13, the overnight boot of 2026-12-04 (logs pulled to `out/session-logs/2026-12-03-live-camera/`,
+runtime 0.1.57, iOS 27.2.1 `24B156`) still shows **no camera ever starting**: 108 graph builds
+(`captureSession_StartRunning`), every one `Idle -> Starting Running -> Idle`, zero sessions reaching Running.
+
+- **Evidence trail (ioslog.txt):** after the fixed `metadataOutputCapabilities[semanticMaskType]` /
+  `ltmThumbnailConfiguration` asserts (`:5351`/`:8677`), the multi-stream node requests the front virtual's outputs and
+  our plug-in refuses two of them:
+
+      ONEIOS CAMERA: ios: cameracaptured[61]: stream: set VideoOutputHandlers = {...}
+      ONEIOS CAMERA: ios: cameracaptured[61]: stream: an output not here: Depth
+      ONEIOS CAMERA: ios: cameracaptured[61]: stream: an output not here: StillImageIntermediateTap
+      ONEIOS CAMERA: ios: cameracaptured[61]: stream: set VideoOutputConfigurations = { Metadata = { LTMThumbnailConfiguration = ...
+
+  then `BWMultiStreamCameraSourceNode` fails `Fig assert: "err == 0 "` at bail
+  (**`BWMultiStreamCameraSourceNode.m:1777`** on 24B156, `:1781` on 24A446) with `err=-12780`, cascading through
+  `FigCaptureCameraSourcePipeline.m:4635/6049/582` into `captureSession_commitInflightConfiguration: error (-12780)`
+  and `resetSessionRunningStateOnFatalError: Error (-12780) is fatal`. All 108 fatal builds are
+  `FigCaptureSourceDeactivate: <... FrontVirtualWide Camera ...>`, `csp_configureMultiStreamCameraNode: FrontSuperWide`
+  — the back camera is never even tried, because the session's recovery restarts the same configuration forever.
+- **Root cause:** every `FrontVirtualWide` graph (the only source Camera.app configures) wires a **Depth** output
+  (`VideoOutputHandlers` set with a `PixelBufferHandler`, then `VideoOutputConfigurations`). Our plug-in advertised six
+  outputs in `SupportedOutputs` but no `Depth`, dropped handler dictionaries of any non-rendered output, and read back
+  configurations/enabled maps that had never heard of `Depth` — the negotiation fails and CMCapture tears the graph
+  down as fatal, which the Camera app then retries, forever.
+- **Fix (`userland/camera/OneiOSCaptureDevice.c`):** `Depth` is published in `SupportedOutputs`
+  (FES-sized, `'420f'`); the set path now keeps the graphs' `PixelBufferHandler` blocks of the passive outputs
+  (`Depth`, `StillImageIntermediateTap`, `Metadata`) in `extra_handlers` instead of dropping them; and at stream create
+  the `VideoOutputConfigurations`/`VideoOutputsEnabled` read-back seeds the passive outputs as known, disabled entries
+  with default configurations sized from the stream's largest format. The passive outputs carry no frames of ours
+  (mirroring `Metadata`), which is what negotiation requires; a wrong synthesized depth map would be worse than none.
+- **What a passing phone boot shows:** iOS log has no `BWMultiStreamCameraSourceNode.m:1777/1781` / no
+  `resetSessionRunningStateOnFatalError: Error (-12780)`; `transitionToSessionStatus` shows
+  `Idle -> Starting Running -> Running` at least once after Camera opens; `xnuhost.log` gains the usual
+  `ONEIOS CAMERA: ios: ... stream ...: the graph starts the stream` and `the first frame:` lines. Plugin CDHash of the
+  build: `e3bc9399a80f4c8b415acc45966e88149c2d767e` (`out/userland/camera-fix/`, staged with
+  `oneios-tool phone addon out/userland/camera-fix/H9ISP.gpuaddon`).
+- **Host tests:** `userland/camera/tests/host.sh` (reader 28 checks, formats/scalers/pool 126 checks, 0 failed; the Mac
+  device test skipped on Linux); `userland/camera/build.sh` compiles the plug-in with `-Werror` (iOS 27 SDK, arm64e).
+
 ### Missing, unknown
 
 - **The first session with the sensor IDs, the resolved formats and the two Metal fixes** (the phone check:
@@ -3665,7 +3872,9 @@ PrimaryScaler: the first picture given ...`; xnuhost's `virtio: 60 s` with `came
 
 ## 7a. Panel backlight and ambient light (fable-brightness, 2026-11-11)
 
-Details and the phone test: `runtime/bridges/brightness/README.md`, `drivers/brightness/README.md`.
+Details and the phone test: `runtime/bridges/brightness/README.md`, `drivers/brightness/README.md`. The panel's own
+per-VRR brightness/gamma banks and HBM↔refresh coupling (why a 120 Hz jump can flicker without both banks eager):
+`docs/s24u-firmware-mining.md` §1.3.
 
 ### The phone
 
@@ -3992,6 +4201,37 @@ Bringup's sessions of 2026-11-12, read only from outside (runtime 0.1.7-dev with
 | GPU clock | 231 MHz | 231-1000 MHz (1000 most of the time) | 231-1000 MHz |
 | CPU in use (800 = all cores) | 30-240 | 360-530 | 300-500 |
 | xnuhost / the whole session | - | 235-410 / 300-480 | 240-420 / 300-500 |
+
+### The sustained burn and the threshold ride (2026-12-03, out/session-logs/2026-12-02*-s24u-batch*, 2026-12-03*, the owner's phone, runtime 0.1.57)
+
+Six saved sessions read with `oneios-tool log thermal LOG` (the report of 2026-12-03, one command from a saved log;
+the same numbers by hand are in it). Ordinary app use (Safari, the camera, widgets, Mail — not a stress test):
+
+- The host sits at **~700-745 % of 800 CPU, sys ~340 %** for tens of minutes; xnuhost itself ~290-390 %.
+- The SoC junctions (the hottest of the `cpu-*` zones) plateau at **94-96 C** the whole time, while the kernel's own
+  first passive trip is at 108 C on this phone: the silicon is below its throttle, and the bridge's default SoC rule
+  (HEAVY from 95 C, `ONEIOS_THERMAL_SOC_TRIPS` unset on the S24 Ultra — the SM8750 phones have it from their table
+  rows) tells iOS HEAVY almost whenever a heavy app is open: 50 `heavy (was nominal` events across those logs. iOS
+  then spends less on its own scheduler for as long, work stretches, and the total energy of the same work grows.
+- The case (`lrp`) climbs steadily 37 -> 50 C and then rides the SLEEPING edge: **15 `sleeping (was trapping` and
+  12 `trapping (was sleeping` events**, periods of 60-90 s, each one a cap toggle (`thermal_step`, every vCPU
+  re-placed) — the flapping `dwell_cap` (`thermal-cap-dwell-ms`, opt-in) exists for.
+- The two biggest guest-side residencies: `backboardd` at **~90 % of one vCPU on average over 901 `oneios-cpu`
+  windows** and `cameracaptured` at 68 % over 205 (the camera agent's side); `kernel_task` spikes to 307-794 % are
+  bounded. Spawn storms pay the hosted slow path per fault (`oneios-top: ... vm_fault 17139 (1052033 us)` in one 10 s
+  window): the memory/mmap agents' side.
+- Swap: with the RAM locked, swap stays at a trickle (mostly < 300 KiB/s in, one 6.4 MB/s burst), versus the 2.4 MB/s
+  of the 2026-11-14 sessions that made the first thermal fix.
+
+**Candidate policy changes, each opt-in until a phone A/B (no S24 Ultra default flips unbooted, CLAUDE.md):**
+
+| Switch | Sets | The A/B measures (`oneios-tool log thermal`) |
+|---|---|---|
+| `ONEIOS_THERMAL_SOC_TRIPS=1` (+ `ONEIOS_THERMAL_SOC_SAMPLES=2..3`) | the SoC rule raised to the kernel's own trips (HEAVY at first-passive+10 C = 118 C here) | `heavy` windows shrink toward real throttle; level changes per session fewer; case slope under the same workload |
+| `thermal-cap-dwell-ms=120000..180000` | the host step rides out the case's 47-50 C hysteresis band | `bounce:` count to 0-1, cap step toggles (table `host cap steps`) roughly by the dwell factor; case max and `heavy` span watched for regressions |
+
+A default flip for the S24 Ultra's table row (`host_device.rs`) or a change of the default dwell happens only after
+such an A/B records better-or-equal `thermal:` lines (level/case/steadiness) at equal `oneios-cpu` throughput.
 
 Where a still lock screen's CPU goes (`thermalctl top`, session 4, 10 s after the first frame): xnuhost 281%, all of it
 the eight vCPU threads (`xnu-cpu0` 55% ... `xnu-cpu7` 6%), the iOS processes 80% (two at 26% and 23%). The vCPU
@@ -4685,8 +4925,13 @@ decoder"):
 
 One tree for every known host phone: xnuhost finds which phone it runs on at its start and takes that phone's
 defaults from one compiled-in table, `runtime/bridges/hw/host_device.rs` (its API: `onebridges::hw::host_*`).
+The same table is published twice more (2026-12-03): `oneios-tool devices --json` writes it as a runtime package's
+`lib/devices.json` (step 1e of `runtime/package.sh`), and the repo commits it at its root as `devices.json` —
+regenerated by the `oneios-phone` guard test when the table moves — so the OneOS app can read the host-device list
+from `https://raw.githubusercontent.com/akshaynexus/OneiOS/main/devices.json` before any runtime is staged
+(tools/oneios-tool/README.md, "devices").
 The table is the source of truth: the host profile files (`profiles/host-galaxy-s24-ultra-sm8650.toml`, one for every S24 Ultra model number,
-The SM-S928W too; `profiles/host-galaxy-s25-ultra-sm8750.toml`, `profiles/host-galaxy-s25-sm8750.toml`, `profiles/host-galaxy-s25-plus-sm8750.toml`, `profiles/host-galaxy-s26-ultra-sm8850.toml`, `profiles/host-galaxy-s26-sm8850.toml`, `profiles/host-galaxy-s26-exynos-s5e9965.toml`, `profiles/host-xiaomi-mi-a3-sm6125.toml`, `profiles/host-galaxy-zfold4-sm8475.toml`) are records for
+the SM-S928W too; `profiles/host-galaxy-s25-ultra-sm8750.toml`, `profiles/host-galaxy-s25-sm8750.toml`, `profiles/host-galaxy-s25-plus-sm8750.toml`, `profiles/host-galaxy-s26-ultra-sm8850.toml`, `profiles/host-galaxy-s26-sm8850.toml`, `profiles/host-galaxy-s26-exynos-s5e9965.toml`, `profiles/host-galaxy-s23-sm8550.toml`, `profiles/host-xiaomi-mi-a3-sm6125.toml`, `profiles/host-galaxy-zfold4-sm8475.toml`) are records for
 the port docs and are read by no code (the runtime package carries them in `lib/profiles/`, beside the IPSW profiles). The bridges' ctl tools (`brightctl`, `batteryctl`, `thermalctl`,
 `bridgectl`) and `oneios-tool phone status` use the same table.
 
@@ -4719,6 +4964,7 @@ environment variable that is set) > the table's default > the built-in default.
 | `galaxy-s26-exynos` | `SM-S942*`, `SM-S941*`, `m1s`, `s5e9965`, `erd9965` [I] (burugou05-wq/OneiOS `e85405f1`) | `gpu=2d`, `panel-fallback=1080x2340@120` | No physical `m1s` unit captured yet; no KGSL on Exynos 2600 (Xclipse 960 on amdgpu), so 2D fallback and FHD+ panel fallback until verified |
 | `galaxy-a56` | `SM-A566*`, `a56x`, SoC `s5e8855` (the fork's gate: `ro.soc.model`), platform `s5e8855` [I] | `gpu=auto`, `panel-fallback=1080x2340@120`, `width=720`, `height=1560`, `scale=2`, `hz=60`, `return-graceful-ms=4000`, `hw-backend-haptics=treble`, `hw-backend-fallback=1` | [F] no KGSL (Xclipse 540 on amdgpu, `/dev/dri/renderD128`). `gpu=auto` since 2026-11-24 (`gpu=2d` before, when xnuhost's 3D half was drm2kgsl only): xnuhost's amdgpu renderer only when the kernel's gpuaddon carries the A56's Metal plug-in (`OneiOSRadeonMetal`) and the renderer's self-test passes at the start, else 2D as before with a `gpu: 2D only: ...` line ([a56-gpu.md](a56-gpu.md) 2; its 8 MiB GPU pool then unused); `gpu=2d` in the image's `xnuhost.conf` keeps it 2D. Not run on an A56. The panel: 1080x2340 [F] (the fork's `docs/a56-guide.md`), as for the S25. Since 2026-11-24 (the other A56 fork, Musicalista/OneiOS-A56 to `c83b9ca`, [a56.md](a56.md) "The second port"): the guest frame 720x1560 @2x at 60 Hz [F] (the same 360x780 points as 1080x2340 @3x, 2.25x fewer pixels for its CPU compositor; the display helper scales the frame to the panel; the frame is taken as one setting, and its scale wins over the image set's `scale=3` but not over the command line's, and not where the command line or the image set gives a width or a height); `return-graceful-ms=4000` [F] (hosted 0106 sends logd `SIGTERM` in that window, so iOS's log reaches the Data store); haptics on the AIDL vibrator HAL [I] (issue 73's log: `haptics: off: no force-feedback device with FF_PERIODIC + FF_SINE under /dev/input`; the fork found no vibrator either), with the evdev search behind it if the HAL is not registered. Bluetooth: the AIDL HAL, no HIDL one [F]: the probe finds it with no setting (section 4, "AIDL mode", 2026-11-24; not run on an A56). Touch, battery and thermal names [U]: samsung stays |
 | `xiaomi-mi-a3` | `Mi A3*`, `laurel_sprout`, SoC `SM6125`/`Trinket`, platform `trinket` [F] (`akshaynexus/iOSPlus10` `laurel-sprout` `b2ffcac`; record `profiles/host-xiaomi-mi-a3-sm6125.toml`, [laurel-sprout.md](laurel-sprout.md)) | `gpu=auto`, `panel-fallback=720x1560@60`, `width=720`, `height=1560`, `scale=2`, `hz=60`, `return-graceful-ms=4000`, `astc=0`, `hw-backend=treble`, `hw-backend-fallback=1`, `ram-gpu-reserve=1024M` (2026-12-01: the KGSL SVM renderer's buffers are host memory beside the guest's RAM, [treble.md](treble.md)), `ram-tasks=200`, `ram-tasks-awake=100`, `ram-task-cost=2M`, `ram-session-reserve=512M`, `sensors-hz=25` (section 7i), `ONEIOS_BRIGHT_MAX=2047`; xnuhost also adds `oneios-cpufreq-classes=0x3c8` (section 1) | First non-Samsung Project Treble test device (`takeover: false`). [F] 4× Kryo 260 Gold + 4× Kryo 260 Silver (**ARMv8.0 only — no PAC/LSE/RCpc**: needs `arm64` iOS such as `profiles/ios-16.5-a56.toml` `20F66` first, or PAC-lowered userland), 6 GB RAM (`MemTotal 5738336 kB`), Adreno 610 v1 KGSL (`0x06010000`; its 4.14 kernel has no `/dev/udmabuf` and no `KGSL_MEMFLAGS_VBO`, so `gpu=auto` runs 3D Metal on the KGSL SVM renderer, [gpu.md](gpu.md) 2.4e), 720×1560@60 AMOLED (320 dpi `@2x`, DCS backlight max `2047`), Goodix GT9883 / FocalTech FT3518 evdev touch, PM6125 PON + GPIO 5 side keys (never grabbed), LineageOS 24 on 4.14 legacy HIDL vendor. **Booted with OneiOS to the lock screen on 2026-12-01** (iOS 27.2.1 `24B156`, Treble standalone, 3D on KGSL SVM; [laurel-sprout.md](laurel-sprout.md)) |
+| `galaxy-s23` | `SM-S911*` (S23 base, issue #111), `dm1q`, SoC `SM8550`, platform `kalama` [F] (record `profiles/host-galaxy-s23-sm8550.toml`, [s23.md](s23.md)) | `panel-fallback=1080x2340@120` | [F] the issue's SM-S911B: Snapdragon 8 Gen 2 (`SM8550`/kalama), Android 17 One UI 9 (`S911BXXUAGZIF`), 5.15 GKI kernel (root DirtyFrag), Adreno 740 v2 (`/dev/kgsl-3d0`, `/dev/dri/card0+renderD128`), 1080x2340@120 panel, 8 GB, Cortex-X3/A715/A710/A510. No new code: all-Arm cores (implementer `0x41`) so the topology rule makes the A510 cluster E / the rest P (no Oryon exception); **ARMv9 with hardware PAC** so `non-pac-emu` stays off; the Adreno 740 is handled generically by the drm2kgsl / KGSL-SVM paths (`/dev/udmabuf` on a 5.15 GKI [I]); `0xd47` → `Cortex-A710` was added to the layout-log core names. Not set (all [U] until an S23 runs): the SoC thermal trips (the SM8750s' 105/125 C are not assumed), touch/pen/keys/BT/audio/backlight node names, `encoder=auto`'s codec path (no S Pen, so no `pen=auto`). Not booted on an S23 (host-tested only: `host.rs`, `test_hw_backend.rs`, `test-verify-host.sh`). `takeover: false` |
 | `galaxy-zfold4` | `SM-F936*`, `q4q`, SoC `SM8475`, platform `taro` (`profiles/host-galaxy-zfold4-sm8475.toml`) | `panel-fallback=1812x2176@120`, `return-graceful-ms=4000`, `pen=auto`, `encoder=auto`, `ONEIOS_THERMAL_SOC_TRIPS=1`, `ONEIOS_THERMAL_SOC_SAMPLES=3` | [F] live `SM-F936B` (`q4q`, Android 16 on kernel `5.10.252`, 2026-12-02): Adreno 730 KGSL (`/dev/kgsl-3d0`, `# CONFIG_UDMABUF is not set`, `KGSL SVM` window `[0x1000000000, 0x4000000000)` passes `CP_MEM_WRITE`, ENOMEM hole `0x100000000..0x7ff000000`, `/dev/dma_heap/system` + 4 GiB VBO passes), inner panel `2176x1812@120` (`DSI-1` preferred) and cover panel `904x2316@120` (`DSI-2` preferred), `sec_touchscreen` / `sec_touchscreen2`, `sec_e-pen`, hinge `SW_LID` (`event5`) + `akm-digital-hall` (`event4`), `sec_vibrator_inputff` (`event12`), passive SoC thermal trip at 110.0 C, MediaCodec encoder/decoder, and Android 12 vendor HIDL HALs (`IBluetoothHci@1.0`, `IWifi@1.5`, `ISupplicant@1.4`, `ICameraProvider`); `takeover: true` (`session-mode=takeover` allowed). KGSL SVM window floor probing (`probe_svm_window_floor` in `runtime/xnuhost/src/gpu3d_kgsl_svm/uapi.rs`) is live-verified via `gpuctl` (`PASS via KGSL SVM (USE_CPU_MAP)`), `wifictl chip status` (`IWifi HIDL 1.5: started, station interface(s): wlan0`) and `wifictl status` (`android.hardware.wifi.supplicant@1.4::ISupplicant/default (HIDL)`, `wlan0`, 1 network) pass live beside One UI (`hal::hidl::` `1 passed`, `wifi::` `45 passed, 1` host-relative header test skipped on device), `brightctl info` (`panel0-backlight` `510` + `als_rear`), `displayctl drm`, `batteryctl`, `bridgectl net`, `wifictl p2p`, `bridgectl audio`, `sensorctl qrtr`, `camctl`, `encctl`, and `thermalctl` pass beside One UI, and cover touch + `SW_LID` (`flip`) input filtering passes live `xnuhost` `input::` unit tests on Fold4 (`8 passed`); HIDL BT/Camera, dual-panel/hinge display switching, and an iOS 27.2.1 `24B91034` phone boot remain unbooted |
 
 **The S24 Ultra's models.** One entry for every model number, matched by `ro.product.model`'s prefix (record: `profiles/host-galaxy-s24-ultra-sm8650.toml`; host-tested for
@@ -4734,7 +4980,8 @@ each one below: `runtime/bridges/hw/test_hw_backend.rs`, `host.rs`, `scripts/por
 
 Which keys an entry may hold: xnuhost settings that `config.rs` merges as device defaults (`gpu`, `panel-fallback`, `corner-radius`, `artwork-subtype`, `boot-args-add`, `thermal-cap`, `hz`, `width`, `height` and `scale` (one frame), `return-graceful-ms`, `astc`, `hw-backend*`; an
 entry with another key makes xnuhost refuse to start, and the test `config::tests::host_device` forces every entry and checks each default
-lands), and environment variables a bridge reads (`ONEIOS_BRIGHT_MAX`, `ONEIOS_THERMAL_SOC_TRIPS`, `ONEIOS_THERMAL_SOC_SAMPLES`; xnuhost sets them while it has one thread,
+lands), and environment variables a bridge reads (`ONEIOS_BRIGHT_MAX`, `ONEIOS_THERMAL_SOC_TRIPS`,
+`ONEIOS_THERMAL_SOC_SAMPLES`, `ONEIOS_THERMAL_CAP_DWELL_MS`; xnuhost sets them while it has one thread,
 without overwriting a variable the session set). `gpu`'s default moved with this: unset until the config's finish (C: `xh_config_finish`), so an
 image set's `gpu=` is now taken (it was read and dropped before; no image this tree writes has one).
 

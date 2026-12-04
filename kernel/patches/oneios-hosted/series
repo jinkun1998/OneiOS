@@ -638,9 +638,48 @@
 # argument nothing changes (the S24 Ultra's boot arguments do not carry it). `oneios-cpufreq:` line. README.md,
 # "0115". Not booted.
 0115-cpufreq-classes.patch
-# 0116 (2026-12-02): allow arm64e binaries in ml_grade_binary/grade_arm64e_binary when hosted_arm64e_slices_on() is
+# 0116 (2026-12-02): skip advisory MADV_FREE_REUSABLE / MADV_FREE refmod unmaps while system RAM (>= 1024 MiB
+# memorystatus available) and the task's phys_footprint (< 50% of its jetsam limit) both have generous headroom, for
+# ranges <= 4 MiB. Eliminates the madvise -> refmod task_unmap -> immediate fast-fill + user-TLB-lock storm in
+# backboardd and SpringBoard. Boot-arg oneios-madv-reusable-skip=0 restores stock behavior. README.md, "0116".
+0116-madvise-reusable-skip.patch
+# 0117 (2026-12-02): opt-in libmalloc deferred reclamation (oneios-malloc-reclaim=NAME[,NAME...]) for named
+# processes (ported from DriftCore647/OneiOS-S25-Ultra@2c07baaf). Injects MallocNanoZone=1,
+# MallocAllowInternalSecurity=1, MallocDeferredReclaim=1 at exec for exact basename matches so libmalloc xzone batches
+# frees in the vm_reclaim ring instead of issuing ~58k madvise syscalls/30 s. Default off. README.md, "0117".
+0117-malloc-deferred-reclaim.patch
+# 0118 (2026-12-03): the opt-in FairPlayIOKit bridge (oneios-fairplay=1, default off — no booted A/B comparison
+# exists yet: an S24 Ultra default is not flipped). The real kext is FORCE_OUT (obfuscated), so fairplayd found no
+# service and droidvm saw it hang lockdownd and the apps behind it. kernel/patches/oneios-hosted/fairplay's
+# software IOService (class FairPlayIOKit, a user client answering and logging every IOConnectCallStructMethod
+# selector) makes the channel complete instead of hanging; under the RECOVERED wire shapes of fairplayd.H2
+# (21 the 552-byte in-place workhorse, 22/23 NULL-input/byref-out queries, 26 the 16-byte control op) the
+# identity-provisioning surface is answered in software — 21 scoped identity sign, 22 device identity, 23
+# hardware info (the AMS-evidenced 24-byte kind-tagged record, kinds 1..20 our allocation), 26 device type;
+# 7 keyseed and 8 verify identity keep the OneiOS numbers — the semantic assignment is ours [U] until a staged
+# boot logs the real per-operation numbers; the DRM operations are honest refusals, and no path returns
+# 0xE00002BD (the lockdownd reopen trigger); the three entitled user-client spellings register as classes
+# sharing the table; the stager is oneios-tool image fairplay-patch / build.sh --patch-fairplay, the evidence
+# oneios-tool corefp boot LOG. Not a security boundary, not the real FairPlay. README.md, "0118"; the
+# mirrored selector table is tools/oneios-tool/crates/oneios-corefp/src/selectors.rs.
+0118-fairplayiokit.patch
+# 0119 (2026-12-03): the hotfix for the backboardd crash loop (out/session-logs/2026-12-03-sbcrash). Apple's
+# shader-graph compiler in backboardd (DG::GenerateFunctionDigraph, E5DB::GetE5FunctionInformation,
+# DG::AddTensorLabel; unslid PC, x0=nil, x1=0x200000003, x2=0x5080001513, the base 0x41476e20 in the faulting
+# thread's registers) opens AGXAccelerator with the escaped device type 0x41476e2x; NativeAdreno's bridge refuses
+# it (oneios-gpu-open ... -> 0xe00002c7), and backboardd takes the translation fault (esr=0x9200000f, far page
+# managed=-1) in the SAME instant, every life, until runningboardd kills SpringBoard and the widgets too: the loop
+# (deaths at 61659.267 pid 63 and 61701.643 pid 246 in that log, re-spawns 246 then 318). The kernel answers the
+# AUDITED range 0x41476e20..0x41476e23 by re-entering the same service with the device surface that works today
+# (open type 0x4149, AGXDeviceUserClient): once per type logged (oneios-gpu-open-answer:), boot-argument
+# oneios-gpu-open-answer=0 restores the plain refusal. Every other refusal keeps its answer — the plug-in's progress
+# markers by design (NativeAdrenoMetalPlugin.mm reads them), IOGPU's type 1 to 0111, the served 0x4148/0x4149 never
+# reach the hook (the audit and the whole-0x4147 sweep: kernel/tests/host.sh, gpu/tests/test_open_answer.c).
+# README.md, "0119"; the line's shape in docs/gpu.md, "The Metal discovery".
+0119-gpu-open-answer-as.patch
+# 0120 (2026-12-02): allow arm64e binaries in ml_grade_binary/grade_arm64e_binary when hosted_arm64e_slices_on() is
 # true, even if hostsubtype is CPU_SUBTYPE_ARM64_V8 (39-bit user VA) or execfeatures lacks CPU_SUBTYPE_PTRAUTH_ABI.
-# Fixes EBADARCH (86) on /sbin/newfs_apfs in iOS 27.2.1 (24B91034) on Galaxy Z Fold4. Not booted yet.
-0116-arm64e-grade-hosted.patch
-# 0117 (2026-12-02): log the exact branch and CPU type/subtype when exec or Mach-O loading returns EBADARCH / LOAD_BADARCH under XNU_HOSTED.
-0117-ebadarch-diag.patch
+# Fixes EBADARCH (86) on /sbin/newfs_apfs in iOS 27.2.1 (24B91034) on Galaxy Z Fold4.
+0120-arm64e-grade-hosted.patch
+# 0121 (2026-12-02): log the exact branch and CPU type/subtype when exec or Mach-O loading returns EBADARCH / LOAD_BADARCH under XNU_HOSTED.
+0121-ebadarch-diag.patch

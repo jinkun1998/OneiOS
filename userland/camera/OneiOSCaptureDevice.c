@@ -104,6 +104,7 @@ static CFStringRef port_back, port_front;
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
 static CFStringRef md_port;             /* kFigCaptureStreamMetadata_PortType */
 static CFStringRef md_sensor_id;        /* kFigCapturePropertyValue_SensorID ("sensorID"): ModuleInfo's key */
+static CFStringRef md_module_keys[5];   /* ModuleLensID, ModuleActuatorID, ModuleIntegratorID, ModuleFocusID, ModuleIRFilterID */
 static CFStringRef wb_keys[3];          /* kFigCaptureStreamWhiteBalanceGainKey_Red, _Green, _Blue (CMCaptureCore) */
 
 static CFStringRef
@@ -129,6 +130,11 @@ find_functions(void)
 	md_attachment = symbol_string("kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
 	md_port = symbol_string("kFigCaptureStreamMetadata_PortType");
 	md_sensor_id = symbol_string("kFigCapturePropertyValue_SensorID");
+	md_module_keys[0] = symbol_string("kFigCapturePropertyValue_ModuleLensID");
+	md_module_keys[1] = symbol_string("kFigCapturePropertyValue_ModuleActuatorID");
+	md_module_keys[2] = symbol_string("kFigCapturePropertyValue_ModuleIntegratorID");
+	md_module_keys[3] = symbol_string("kFigCapturePropertyValue_ModuleFocusID");
+	md_module_keys[4] = symbol_string("kFigCapturePropertyValue_ModuleIRFilterID");
 	wb_keys[0] = symbol_string("kFigCaptureStreamWhiteBalanceGainKey_Red");
 	wb_keys[1] = symbol_string("kFigCaptureStreamWhiteBalanceGainKey_Green");
 	wb_keys[2] = symbol_string("kFigCaptureStreamWhiteBalanceGainKey_Blue");
@@ -245,7 +251,9 @@ struct prop {
 static const struct prop stream_props[] = {
 	/* ModuleInfo must be listed: BWFigCaptureStream asks it with requireSupported, and answers -12787 itself for a name
 	 * that is not here (phone 2026-11-23: "failed to copy ModuleInfo (err=-12787)") */
-	{ "PortType", "String", "ReadOnly" }, { "ModuleInfo", "Collection", "ReadOnly" }, { "UniqueID", "String", "ReadOnly" }, { "NonLocalizedName", "String", "ReadOnly" },
+	{ "PortType", "String", "ReadOnly" }, { "ModuleInfo", "Collection", "ReadOnly" }, { "UniqueID", "String", "ReadOnly" },
+	{ "ModelID", "String", "ReadOnly" }, { "NonLocalizedName", "String", "ReadOnly" }, { "LocalizedName", "String", "ReadOnly" },
+	{ "Manufacturer", "String", "ReadOnly" },
 	/* asked with requireSupported too, when CMCapture makes the source (its DefaultWhiteBalanceGains): phone 2026-11-23, "failed to
 	 * copy WhiteBalanceGain (err=-12787)" for both streams */
 	{ "WhiteBalanceGain", "Collection", "ReadOnly" },
@@ -257,11 +265,15 @@ static const struct prop stream_props[] = {
 	{ "MaximumAllowedFrameRate", "Number", "ReadWrite" }, { "VideoOutputConfigurations", "Collection", "ReadWrite" },
 	{ "VideoOutputsEnabled", "Collection", "ReadWrite" }, { "VideoOutputHandlers", "Collection", "WriteOnly" },
 	{ "DeferAdditionOfAttachments", "Boolean", "ReadWrite" }, { "TorchLevel", "Number", "ReadWrite" },
-	{ "HighCurrentTorchEnabled", "Boolean", "ReadWrite" }, { "ColorSpace", "Number", "ReadWrite" }, { "ZoomFactor", "Number", "ReadWrite" },
+	{ "TorchActive", "Boolean", "ReadOnly" }, { "TorchBeamWidth", "Number", "ReadWrite" },
+	{ "LowCurrentTorchEnabled", "Boolean", "ReadWrite" }, { "HighCurrentTorchEnabled", "Boolean", "ReadWrite" },
+	{ "ColorSpace", "Number", "ReadWrite" }, { "ZoomFactor", "Number", "ReadWrite" },
 	{ "ExposureBias", "Number", "ReadWrite" }, { "DeviceOrientation", "Number", "ReadWrite" }, { "FlashMode", "Number", "ReadWrite" },
 	{ "StillImageCaptureNow", "Collection", "WriteOnly" }, { "LockAENow", "Boolean", "WriteOnly" }, { "UnlockAENow", "Boolean", "WriteOnly" },
 	{ "LockAWBNow", "Boolean", "WriteOnly" }, { "UnlockAWBNow", "Boolean", "WriteOnly" }, { "MaxIntegrationTime", "Number", "ReadWrite" },
 	{ "AEMaxGain", "Number", "ReadWrite" }, { "AEMinGain", "Number", "ReadWrite" }, { "FaceDetectionEnabled", "Boolean", "ReadWrite" },
+	{ "FaceDetectionConfiguration", "Collection", "ReadWrite" }, { "LTMThumbnailMetadataEnabled", "Boolean", "ReadWrite" },
+	{ "DeliverLTMThumbnailMetadataOnStreamingOutputs", "Boolean", "ReadWrite" },
 	{ "VideoRecordingInProgress", "Boolean", "ReadWrite" }, { "MemoryPoolID", "Number", "ReadWrite" },
 	{ "ChromaNoiseReductionEnabled", "Boolean", "ReadWrite" }, { "TemporalNoiseReductionEnabled", "Boolean", "ReadWrite" },
 	{ "MultipleOutputSupportEnabled", "Boolean", "ReadWrite" }, { "VideoOutputsColorInfo", "Collection", "ReadWrite" },
@@ -274,6 +286,7 @@ static const struct prop stream_props[] = {
 }, device_props[] = {
 	{ "StreamArray", "Collection", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" }, { "ClientIsActive", "Boolean", "ReadWrite" },
 	{ "SupportedSynchronizedStreamsGroups", "Collection", "ReadOnly" }, { "MemoryPoolID", "Number", "ReadWrite" },
+	{ "SupportedISPProcessionSessionTypes", "Collection", "ReadOnly" },
 };
 
 static CFDictionaryRef
@@ -299,9 +312,10 @@ supported(const struct prop *p, size_t n)
 #define PF_XF20 0x78663230u     /* 'xf20': 10-bit 4:2:0 full range */
 #define PF_XF22 0x78663232u     /* 'xf22': 10-bit 4:2:2 full range */
 #define PF_BGRA 0x42475241u     /* 'BGRA' */
+#define PF_L008 0x4c303038u     /* 'L008': 8-bit single-channel semantic mask */
 #define MAX_STREAMS 2
-#define OUTPUTS 3
-static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
+#define OUTPUTS 4
+static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage", "IntermediateTap" };
 
 struct camera {
 	uint32_t role;                  /* ONEIOS_CAMERA_WIDE, ONEIOS_CAMERA_FRONT */
@@ -518,6 +532,48 @@ output_info(int width, int height)
 	return o;
 }
 
+static CFDictionaryRef
+metadata_feature_cap(int max_w, int max_h, uint32_t pf, bool post_ltm)
+{
+	CFMutableDictionaryRef cap = new_dict(), dims = new_dict();
+	CFNumberRef pfn = number_i((int)pf);
+
+	put(dims, "width", number_i(max_w));
+	put(dims, "height", number_i(max_h));
+	put(cap, "MaxOutputDimensions", dims);
+	put(cap, "SupportedPixelFormats", CFArrayCreate(NULL, (const void **)&pfn, 1, &kCFTypeArrayCallBacks));
+	CFRelease(pfn);
+	if (post_ltm) {
+		put(cap, "PostLTMThumbnailSupported", CFRetain(kCFBooleanTrue));
+	}
+	return cap;
+}
+
+/*
+ * SupportedOutputs["Metadata"] capabilities checked by BWMultiStreamCameraSourceNode (iOS 27.2.1 24B156):
+ * - BWMultiStreamCameraSourceNode.m:5351 asserts metadataOutputCapabilities[semanticMaskType]
+ * - BWMultiStreamCameraSourceNode.m:8677 reads LTMThumbnail.{PostLTMThumbnailSupported,MaxOutputDimensions}
+ *   before setting and reading back VideoOutputConfigurations["Metadata"]["LTMThumbnailConfiguration"].
+ */
+static CFDictionaryRef
+metadata_output_info(void)
+{
+	static const char *const mask_keys[] = {
+		"HumanFullBodiesMask", "HumanHairMask", "HumanSkinsMask", "SkyMask",
+		"FocusSegmentationMask", "LightSourceMask", "WeightSegmentMap",
+	};
+	CFMutableDictionaryRef m = new_dict();
+
+	put(m, "LTMThumbnail", metadata_feature_cap(512, 512, PF_420F, true));
+	put(m, "PreLTMThumbnail", metadata_feature_cap(512, 512, PF_420F, false));
+	put(m, "PostColorProcessingThumbnail", metadata_feature_cap(512, 512, PF_420F, false));
+	for (size_t i = 0; i < sizeof(mask_keys) / sizeof(mask_keys[0]); i++) {
+		put(m, mask_keys[i], metadata_feature_cap(512, 384, PF_L008, false));
+	}
+	put(m, "DetectedObjectsInfo", new_dict());
+	return m;
+}
+
 static int
 int_at(CFDictionaryRef d, const char *key)
 {
@@ -643,6 +699,18 @@ format(CFStringRef name, CFDictionaryRef entry, struct ocf_format *k)
 	put(outputs, "PrimaryScaler", output_info(native_w, native_h));
 	put(outputs, "SecondaryScaler", output_info(native_w, native_h));
 	put(outputs, "StillImage", output_info(w, h));
+	/* IntermediateTap must be listed: BWMultiStreamCameraSourceNode._preferIntermediateTapOverSecondaryScalerForPreviewOutputBasedOnBandwidth
+	 * queries _supportedPixelFormatsForOutputID("IntermediateTap") -> _FigCapturePixelFormatWithLeastAverageBandwidth;
+	 * an absent entry returns 0 and throws NSInternalInconsistencyException "Unknown pixel format ()" (Batch 12 crash). */
+	put(outputs, "IntermediateTap", output_info(native_w, native_h));
+	put(outputs, "StillImageIntermediateTap", output_info(w, h));
+	/* Depth must be listed too: the FrontVirtualWide multi-stream node (the only source every Camera.app session
+	 * configures, 108 of 108 graph builds on the overnight 2026-12-04 boot) wires a Depth output through
+	 * VideoOutputHandlers -> VideoOutputConfigurations, and with no "Depth" in SupportedOutputs the node bails
+	 * BWMultiStreamCameraSourceNode.m:1777 err=-12780 ("Error (-12780) is fatal"), resetting the session and
+	 * spinning Camera.app's recovery loop forever (Idle -> Starting Running -> Idle, 108 times, never Running). */
+	put(outputs, "Depth", output_info(native_w, native_h));
+	put(outputs, "Metadata", metadata_output_info());
 	put(f, "SupportedOutputs", outputs);
 	return f;
 }
@@ -926,9 +994,17 @@ struct stream {
 	CFStringRef port;
 	CFArrayRef formats;
 	CFDictionaryRef supported, colour_info;
+	CFMutableDictionaryRef extra_configs;   /* VideoOutputConfigurations for non-video outputs (e.g. Metadata) */
+	CFMutableDictionaryRef extra_enabled;   /* VideoOutputsEnabled for non-video outputs */
+	CFMutableDictionaryRef extra_handlers;  /* PixelBufferHandlers of the non-video outputs (Depth, StillImageIntermediateTap, Metadata) */
 	int sensor_id;                  /* ModuleInfo sensorID (CameraSetup.plist DefaultSensorIDs) */
 	int format_index;
 	double min_fps, max_fps, zoom;
+	double torch_level, torch_beam_width;
+	bool low_current_torch, high_current_torch;
+	int flash_mode;
+	_Atomic uint32_t pending_torch_milli;
+	_Atomic bool torch_dirty;
 	unsigned stills_wanted;
 	struct output out[OUTPUTS];
 	pthread_mutex_t lock;
@@ -947,6 +1023,17 @@ static struct stream *
 stream_of(CMBaseObjRef o)
 {
 	return derived_storage(o);
+}
+
+/* The supported-but-passive outputs: advertised in SupportedOutputs and configured/enabled/handled by the graph,
+ * but no frames of ours are delivered on them (nothing reads their pools). Depth is what the FrontVirtualWide node's
+ * graph build needs to see configured; a depth map synthesized from one stream's picture would be wrong for the fused
+ * output, so the handler is kept and called when (if) real disparity arrives — today it never does, mirroring how
+ * Metadata outputs behave. */
+static bool
+passive_output(CFTypeRef name)
+{
+	return key_is(name, "Metadata") || key_is(name, "Depth") || key_is(name, "StillImageIntermediateTap");
 }
 
 static int
@@ -1002,6 +1089,159 @@ let_go(struct output *out)
 	ocp_release_all(&out->held, &pb_ops, NULL);
 }
 
+static bool
+is_mask_config_key(CFStringRef key)
+{
+	return key_is(key, "HumanFullBodiesMaskConfiguration") || key_is(key, "HumanHairMaskConfiguration") ||
+	    key_is(key, "HumanSkinsMaskConfiguration") || key_is(key, "SkyMaskConfiguration") ||
+	    key_is(key, "FocusSegmentationMaskConfiguration") || key_is(key, "LightSourceMaskConfiguration") ||
+	    key_is(key, "WeightSegmentMapConfiguration");
+}
+
+static bool
+is_thumbnail_config_key(CFStringRef key)
+{
+	return key_is(key, "LTMThumbnailConfiguration") || key_is(key, "PreLTMThumbnailConfiguration") ||
+	    key_is(key, "PostColorProcessingThumbnailConfiguration");
+}
+
+static CFMutableDictionaryRef
+make_metadata_feature_cfg(int width, int height, uint32_t pf)
+{
+	CFMutableDictionaryRef d = new_dict();
+
+	put(d, "Width", number_i(width));
+	put(d, "Height", number_i(height));
+	put(d, "PixelFormat", number_i((int)pf));
+	put(d, "BufferPoolBytesPerRowAlignmentRequirement", number_i(64));
+	put(d, "BufferPoolPlaneAlignmentRequirement", number_i(64));
+	return d;
+}
+
+/* Default VideoOutputConfigurations["Metadata"] dictionary matching H16ISP CopyMetadataOutputFeatureConfiguration. */
+static CFMutableDictionaryRef
+default_metadata_config(void)
+{
+	static const char *const thumb_keys[] = {
+		"LTMThumbnailConfiguration", "PreLTMThumbnailConfiguration", "PostColorProcessingThumbnailConfiguration",
+	};
+	static const char *const mask_keys[] = {
+		"HumanFullBodiesMaskConfiguration", "HumanHairMaskConfiguration", "HumanSkinsMaskConfiguration",
+		"SkyMaskConfiguration", "FocusSegmentationMaskConfiguration", "LightSourceMaskConfiguration",
+		"WeightSegmentMapConfiguration",
+	};
+	CFMutableDictionaryRef m = new_dict();
+
+	for (size_t i = 0; i < sizeof(thumb_keys) / sizeof(thumb_keys[0]); i++) {
+		put(m, thumb_keys[i], make_metadata_feature_cfg(512, 384, PF_420F));
+	}
+	for (size_t i = 0; i < sizeof(mask_keys) / sizeof(mask_keys[0]); i++) {
+		put(m, mask_keys[i], make_metadata_feature_cfg(512, 384, PF_L008));
+	}
+	return m;
+}
+
+static void
+copy_dict_entry(const void *key, const void *value, void *context)
+{
+	CFDictionarySetValue((CFMutableDictionaryRef)context, key, value);
+}
+
+/*
+ * Merges a caller-supplied VideoOutputConfigurations["Metadata"] update into `dst`, keeping prior feature
+ * configurations and filling in default Width/Height/PixelFormat/alignment keys when the caller omits them
+ * (BWMultiStreamCameraSourceNode reads back LTMThumbnailConfiguration and *MaskConfiguration immediately after set).
+ */
+static void
+merge_metadata_config(CFMutableDictionaryRef dst, CFDictionaryRef src)
+{
+	CFIndex n = CFDictionaryGetCount(src);
+	const void **keys = calloc((size_t)n + 1, sizeof(void *));
+	const void **values = calloc((size_t)n + 1, sizeof(void *));
+
+	if (keys == NULL || values == NULL) {
+		free(keys);
+		free(values);
+		return;
+	}
+	CFDictionaryGetKeysAndValues(src, keys, values);
+	for (CFIndex i = 0; i < n; i++) {
+		CFStringRef k = keys[i];
+		CFTypeRef v = values[i];
+
+		if (CFGetTypeID(k) == CFStringGetTypeID() && v != NULL && CFGetTypeID(v) == CFDictionaryGetTypeID() &&
+		    (is_thumbnail_config_key(k) || is_mask_config_key(k))) {
+			CFTypeRef prev = CFDictionaryGetValue(dst, k);
+			CFMutableDictionaryRef merged = prev != NULL && CFGetTypeID(prev) == CFDictionaryGetTypeID() ?
+			    CFDictionaryCreateMutableCopy(NULL, 0, prev) :
+			    make_metadata_feature_cfg(512, 384, is_mask_config_key(k) ? PF_L008 : PF_420F);
+
+			CFDictionaryApplyFunction(v, copy_dict_entry, merged);
+			if (!CFDictionaryContainsKey(merged, CFSTR("Width"))) {
+				put(merged, "Width", number_i(512));
+			}
+			if (!CFDictionaryContainsKey(merged, CFSTR("Height"))) {
+				put(merged, "Height", number_i(384));
+			}
+			if (!CFDictionaryContainsKey(merged, CFSTR("PixelFormat"))) {
+				put(merged, "PixelFormat", number_i((int)(is_mask_config_key(k) ? PF_L008 : PF_420F)));
+			}
+			if (!CFDictionaryContainsKey(merged, CFSTR("BufferPoolBytesPerRowAlignmentRequirement"))) {
+				put(merged, "BufferPoolBytesPerRowAlignmentRequirement", number_i(64));
+			}
+			if (!CFDictionaryContainsKey(merged, CFSTR("BufferPoolPlaneAlignmentRequirement"))) {
+				put(merged, "BufferPoolPlaneAlignmentRequirement", number_i(64));
+			}
+			CFDictionarySetValue(dst, k, merged);
+			CFRelease(merged);
+		} else if (v != NULL) {
+			CFDictionarySetValue(dst, k, v);
+		}
+	}
+	free(keys);
+	free(values);
+}
+
+/*
+ * Applies a torch brightness request (0 = off, 1..=1000 = on) to the host bridge via the kernel camera driver.
+ * While this stream's worker holds the single kernel client, the update is queued for the worker's open reader;
+ * otherwise (e.g. Control Center Flashlight with no active camera stream) a transient reader sends the command.
+ */
+static void
+stream_apply_torch(struct stream *s, uint32_t level_milli)
+{
+	static bool said_unsupported;
+	int e = 0;
+
+	if (level_milli > 1000u) {
+		level_milli = 1000u;
+	}
+	pthread_mutex_lock(&lifecycle_lock);
+	if (active_stream != NULL && stream_of(active_stream) == s && atomic_load(&s->running)) {
+		atomic_store(&s->pending_torch_milli, level_milli);
+		atomic_store(&s->torch_dirty, true);
+		pthread_mutex_unlock(&lifecycle_lock);
+		return;
+	}
+	oneios_camera_reader tmp;
+	e = oneios_camera_reader_open(&tmp, NULL);
+	if (e == 0) {
+		e = oneios_camera_reader_set_torch(&tmp, s->camera->role, level_milli);
+		oneios_camera_reader_close(&tmp);
+	}
+	pthread_mutex_unlock(&lifecycle_lock);
+	if (e == 0) {
+		oneios_camera_say("stream %s: torch %u/1000", s->camera->name, level_milli);
+	} else if (e == -EINVAL) {
+		if (!said_unsupported) {
+			said_unsupported = true;
+			oneios_camera_say("stream %s: torch command not supported by running kernel (EINVAL)", s->camera->name);
+		}
+	} else {
+		oneios_camera_say("stream %s: torch %u/1000 failed: %s", s->camera->name, level_milli, strerror(-e));
+	}
+}
+
 static OSStatus
 stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
 {
@@ -1012,13 +1252,28 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 	if (key_is(key, "PortType")) {
 		value = CFRetain(s->port);
 	} else if (key_is(key, "ModuleInfo")) {
-		/* CMCapture reads the sensor ID out of it (+[FigCaptureCameraParameters sensorIDStringFromModuleInfo:]: "0x%04x" of
-		 * kFigCapturePropertyValue_SensorID) and finds the camera's tables by port type and that string; without it every
-		 * named format failed ("Unexpected sensor ID ((null)) found for PortTypeBack", phone 2026-11-23). */
+		/* CMCapture reads sensorID (+[FigCaptureCameraParameters sensorIDStringFromModuleInfo:]: "0x%04x" of
+		 * kFigCapturePropertyValue_SensorID) to locate tuning tables, and FigMotionProcessingUtilities.c:1893
+		 * (GetFocalLengthParametersFromArrayUsingModuleInfo, called from BWFigVideoCaptureStream init ->
+		 * FigMotionGetGravityFactor) asserts lensIDcf && actuatorIDcf && integratorIDcf (else err=-12783, aborting
+		 * graph build and spinning Camera.app in session recovery). Passing 0 for the module IDs satisfies the assert
+		 * and lets FigMotionGetGravityFactor fall back to the default FocalLengthCharacterization entry. */
+		static const char *const module_names[5] = {
+			"ModuleLensID", "ModuleActuatorID", "ModuleIntegratorID", "ModuleFocusID", "ModuleIRFilterID"
+		};
 		CFMutableDictionaryRef m = new_dict();
 		CFNumberRef id = number_i(s->sensor_id);
+		CFNumberRef zero = number_i(0);
 
 		CFDictionarySetValue(m, md_sensor_id != NULL ? md_sensor_id : CFSTR("sensorID"), id);
+		for (int i = 0; i < 5; i++) {
+			CFStringRef k = md_module_keys[i] != NULL ? CFRetain(md_module_keys[i]) :
+			    CFStringCreateWithCString(NULL, module_names[i], kCFStringEncodingUTF8);
+
+			CFDictionarySetValue(m, k, zero);
+			CFRelease(k);
+		}
+		CFRelease(zero);
 		CFRelease(id);
 		value = m;
 	} else if (key_is(key, "WhiteBalanceGain")) {
@@ -1052,14 +1307,33 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 		value = number_f(s->max_fps);
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
-	} else if (key_is(key, "TorchLevel") || key_is(key, "ExposureBias")) {
+	} else if (key_is(key, "TorchLevel")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_f(s->torch_level);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "TorchActive")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->torch_level > 0.0 ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "TorchBeamWidth")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_f(s->torch_beam_width);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "ExposureBias")) {
 		value = number_f(0);
 	} else if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled")) {
-		/* Read back by the graph while it builds (HakiOS: a failed read tears the graph down). */
+		/* Read back by the graph while it builds (HakiOS: a failed read tears the graph down). Includes both
+		 * rendered video outputs (PrimaryScaler/SecondaryScaler/StillImage/IntermediateTap) and extra outputs
+		 * such as Metadata (LTMThumbnailConfiguration, semantic mask configurations). */
 		bool configs = key_is(key, "VideoOutputConfigurations");
 		CFMutableDictionaryRef d = new_dict();
 
 		pthread_mutex_lock(&s->lock);
+		if (configs && s->extra_configs != NULL) {
+			CFDictionaryApplyFunction(s->extra_configs, copy_dict_entry, d);
+		} else if (!configs && s->extra_enabled != NULL) {
+			CFDictionaryApplyFunction(s->extra_enabled, copy_dict_entry, d);
+		}
 		for (int i = 0; i < OUTPUTS; i++) {
 			CFStringRef name = CFStringCreateWithCString(NULL, output_names[i], kCFStringEncodingUTF8);
 
@@ -1093,10 +1367,24 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 
 		value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);
 		CFRelease(srgb);
-	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation") || key_is(key, "FlashMode")) {
+	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation")) {
 		value = number_i(0);
-	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "HighCurrentTorchEnabled") ||
-	    key_is(key, "DeferAdditionOfAttachments")) {
+	} else if (key_is(key, "FlashMode")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_i(s->flash_mode);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "LowCurrentTorchEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->low_current_torch ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "HighCurrentTorchEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->high_current_torch ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "FaceDetectionConfiguration")) {
+		value = new_dict();
+	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "DeferAdditionOfAttachments") ||
+	    key_is(key, "LTMThumbnailMetadataEnabled") || key_is(key, "DeliverLTMThumbnailMetadataOnStreamingOutputs")) {
 		value = CFRetain(kCFBooleanFalse);
 	} else {
 		say_once("stream: no answer for", key, NULL);
@@ -1132,6 +1420,51 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 		say_once("stream: set", key, value);
 		return 0;
 	}
+	if (key_is(key, "TorchLevel")) {
+		double level = number_of(value, 0.0);
+		uint32_t milli;
+
+		if (level < 0.0) {
+			level = 0.0;
+		} else if (level > 1.0) {
+			level = 1.0;
+		}
+		milli = level <= 0.0 ? 0u : (uint32_t)(level * 1000.0 + 0.5);
+		if (milli > 1000u) {
+			milli = 1000u;
+		}
+		pthread_mutex_lock(&s->lock);
+		s->torch_level = (double)milli / 1000.0;
+		pthread_mutex_unlock(&s->lock);
+		if (!s->camera->front) {
+			stream_apply_torch(s, milli);
+		}
+		return 0;
+	}
+	if (key_is(key, "TorchBeamWidth")) {
+		pthread_mutex_lock(&s->lock);
+		s->torch_beam_width = number_of(value, 0.5);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "LowCurrentTorchEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		s->low_current_torch = number_of(value, 0.0) != 0.0;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "HighCurrentTorchEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		s->high_current_torch = number_of(value, 0.0) != 0.0;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "FlashMode")) {
+		pthread_mutex_lock(&s->lock);
+		s->flash_mode = (int)number_of(value, 0.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
 	if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled") || key_is(key, "VideoOutputHandlers")) {
 		bool configs = key_is(key, "VideoOutputConfigurations"), enabled = key_is(key, "VideoOutputsEnabled");
 		CFIndex n;
@@ -1151,7 +1484,38 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 			struct output *out;
 
 			if (k < 0) {
-				say_once("stream: an output not here:", keys[i], NULL);
+				if (configs && s->extra_configs != NULL && values[i] != NULL &&
+				    CFGetTypeID(values[i]) == CFDictionaryGetTypeID()) {
+					if (key_is(keys[i], "Metadata")) {
+						CFTypeRef prev = CFDictionaryGetValue(s->extra_configs, CFSTR("Metadata"));
+						CFMutableDictionaryRef dst = prev != NULL && CFGetTypeID(prev) == CFDictionaryGetTypeID() ?
+						    CFDictionaryCreateMutableCopy(NULL, 0, prev) : default_metadata_config();
+
+						merge_metadata_config(dst, values[i]);
+						CFDictionarySetValue(s->extra_configs, CFSTR("Metadata"), dst);
+						CFRelease(dst);
+					} else {
+						CFDictionarySetValue(s->extra_configs, keys[i], values[i]);
+					}
+				} else if (enabled && s->extra_enabled != NULL && values[i] != NULL) {
+					CFDictionarySetValue(s->extra_enabled, keys[i], values[i]);
+				} else if (!configs && !enabled && s->extra_handlers != NULL &&
+				    CFGetTypeID(values[i]) == CFDictionaryGetTypeID()) {
+					/* The graph hands the Depth/StillImageIntermediateTap/Metadata taps over as
+					 * {"PixelBufferHandler": block}: keep them. Dropping the graph's registrations desyncs
+					 * the output negotiation and the FrontVirtualWide graph build died -12780
+					 * (BWMultiStreamCameraSourceNode.m:1777, overnight 2026-12-04, 108/108 attempts). */
+					CFTypeRef h = CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler"));
+
+					if (h != NULL) {
+						CFDictionarySetValue(s->extra_handlers, keys[i], h);
+					} else {
+						CFDictionaryRemoveValue(s->extra_handlers, keys[i]);
+					}
+				}
+				if (!passive_output(keys[i])) {
+					say_once("stream: an output not here:", keys[i], NULL);
+				}
 				continue;
 			}
 			out = &s->out[k];
@@ -1341,11 +1705,28 @@ worker(void *context)
 		return NULL;
 	}
 	oneios_camera_say("stream %s: reading frames through %s", s->camera->name, reader.connect ? "AppleH9CamIn" : ONEIOS_CAMERA_DEVICE);
+	/* Apply any torch level set before stream_start (e.g. Camera.app video torch). */
+	if (!s->camera->front) {
+		pthread_mutex_lock(&s->lock);
+		uint32_t init_torch = s->torch_level > 0.0 ? (uint32_t)(s->torch_level * 1000.0 + 0.5) : 0u;
+		pthread_mutex_unlock(&s->lock);
+		if (init_torch > 0u) {
+			(void)oneios_camera_reader_set_torch(&reader, s->camera->role, init_torch);
+		}
+	}
 	while (atomic_load(&s->running)) {
 		struct oneios_camera_frame header;
 		const uint8_t *picture;
 		uint64_t pts_units;
 
+		if (!s->camera->front && atomic_exchange(&s->torch_dirty, false)) {
+			uint32_t lvl = atomic_load(&s->pending_torch_milli);
+			int te = oneios_camera_reader_set_torch(&reader, s->camera->role, lvl);
+
+			if (te == 0) {
+				oneios_camera_say("stream %s: torch %u/1000 (streaming)", s->camera->name, lvl);
+			}
+		}
 		if ((e = oneios_camera_reader_next(&reader, &header, &picture)) != 0) {
 			if (!atomic_load(&s->running)) {
 				break;
@@ -1565,6 +1946,10 @@ stream_finalize(CMBaseObjRef o)
 
 	/* Never post notifications on an object being finalized. */
 	(void)stream_stop_internal(o, false);
+	if (!s->camera->front && s->torch_level > 0.0) {
+		s->torch_level = 0.0;
+		stream_apply_torch(s, 0u);
+	}
 	for (int i = 0; i < OUTPUTS; i++) {
 		if (s->out[i].config) {
 			CFRelease(s->out[i].config);
@@ -1572,6 +1957,15 @@ stream_finalize(CMBaseObjRef o)
 		if (s->out[i].handler) {
 			CFRelease(s->out[i].handler);
 		}
+	}
+	if (s->extra_configs) {
+		CFRelease(s->extra_configs);
+	}
+	if (s->extra_enabled) {
+		CFRelease(s->extra_enabled);
+	}
+	if (s->extra_handlers) {
+		CFRelease(s->extra_handlers);
 	}
 	if (s->formats) {
 		CFRelease(s->formats);
@@ -1618,11 +2012,33 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera)
 	s->min_fps = 2;
 	s->max_fps = 30;
 	s->zoom = 1;
+	s->torch_beam_width = 0.5;
+	s->extra_configs = new_dict();
+	put(s->extra_configs, "Metadata", default_metadata_config());
+	s->extra_enabled = new_dict();
+	s->extra_handlers = new_dict();
 	for (int i = 0; i < OUTPUTS; i++) {
 		s->out[i].name = output_names[i];
 	}
 	s->out[0].enabled = true;       /* PrimaryScaler defaults enabled unless VideoOutputsEnabled turns it off */
 	s->formats = formats_for(camera);
+	/* Depth/StillImageIntermediateTap read back as known, currently-disabled outputs (with default
+	 * configurations sized from the stream's largest format) even before the graph configures them:
+	 * BWMultiStreamCameraSourceNode walks every SupportedOutputs entry while it builds the FrontVirtualWide
+	 * graph, and a read that misses an advertised output tears the graph down (phone overnight 2026-12-04). */
+	const void *v0 = s->formats != NULL && CFArrayGetCount(s->formats) > 0 ? CFArrayGetValueAtIndex(s->formats, 0) : NULL;
+	CFDictionaryRef f0 = v0 != NULL && CFGetTypeID(v0) == CFDictionaryGetTypeID() ? (CFDictionaryRef)v0 : NULL;
+	int dw = int_at(f0, "SensorWidth");
+	int dh = int_at(f0, "SensorHeight");
+
+	if (dw <= 0 || dh <= 0 || dw > 8192 || dh > 8192) {
+		dw = 1024;
+		dh = 768;
+	}
+	put(s->extra_configs, "Depth", make_metadata_feature_cfg(dw, dh, PF_420F));
+	put(s->extra_configs, "StillImageIntermediateTap", make_metadata_feature_cfg(dw, dh, PF_420F));
+	put(s->extra_enabled, "Depth", kCFBooleanFalse);
+	put(s->extra_enabled, "StillImageIntermediateTap", kCFBooleanFalse);
 	s->supported = supported(stream_props, sizeof(stream_props) / sizeof(stream_props[0]));
 	return o;
 }
@@ -1646,7 +2062,7 @@ device_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 		value = CFRetain(CMClockGetHostTimeClock());
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
 		value = CFRetain(d->supported);
-	} else if (key_is(key, "SupportedSynchronizedStreamsGroups")) {
+	} else if (key_is(key, "SupportedSynchronizedStreamsGroups") || key_is(key, "SupportedISPProcessionSessionTypes")) {
 		value = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
 	} else if (key_is(key, "ClientIsActive")) {
 		value = CFRetain(kCFBooleanTrue);

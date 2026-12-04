@@ -182,6 +182,27 @@ fn wonder_vendor_data() {
         set_bssid_filter(64, &AWDL_BSSID).unwrap(),
         b"\x08\x00\x01\x00\x00\x00\x00\x00\x18\x00\x02\x80\x05\x00\x01\x00\x01\x00\x00\x00\x0a\x00\x02\x00\x00\x25\x00\xff\x94\x73\x00\x00"
     );
+    // SET_FEATURES (subcmd 11): FEATURE_ID u32 0 (CH_HOPPING), FEATURE_ENABLE u8 1
+    assert_eq!(
+        set_feature(64, WONDER_FEATURE_CH_HOPPING, true).unwrap(),
+        b"\x08\x00\x01\x00\x00\x00\x00\x00\x05\x00\x02\x00\x01\x00\x00\x00"
+    );
+    assert!(set_feature(15, WONDER_FEATURE_CH_HOPPING, true).is_none());
+    // GET_CAP (subcmd 8) reply
+    let cap_raw = b"\x08\x00\x01\x00\x40\x1f\x00\x00\x05\x00\x02\x00\x01\x00\x00\x00\x05\x00\x03\x00\x00\x00\x00\x00\x05\x00\x04\x00\x01\x00\x00\x00\x05\x00\x05\x00\x01\x00\x00\x00\x05\x00\x06\x00\x02\x00\x00\x00\x05\x00\x07\x00\x00\x00\x00\x00";
+    assert_eq!(
+        caps_reply(cap_raw),
+        Some(WonderCaps {
+            max_frame: 8000,
+            amsdu: true,
+            ampdu: false,
+            ch_hopping: true,
+            tx_status: true,
+            nss: 2,
+            rate_adaptation: false,
+        })
+    );
+    assert_eq!(caps_reply(&[]), None);
     assert!(
         set_frequency(12, 2437).is_none()
             && set_bssid_filter(31, &AWDL_BSSID).is_none()
@@ -601,6 +622,12 @@ fn wonder_session() {
     let (rc, logs) = session(&mut f, &p, &mut r);
     assert!(rc.is_ok() && f.calls().contains("vendor(4) vendor(1) up vendor(5)"));
     assert!(logs.contains("wonder: radio: wiphy 1 (wonder), no SET_FILTER, no SET_FIXED_TX_RATE\n"));
+    // Wonder 1.6+ with SET_FEATURES (subcmd 11): enables CH hopping before IFF_UP to allow STA MCC.
+    let mut f = fake_phone();
+    f.radios.wiphys[1].commands.push(super::super::p2p::VendorCmd { oui: OUI_GOOGLE, subcmd: 11 });
+    let (rc, logs) = session(&mut f, &p, &mut r);
+    assert!(rc.is_ok() && f.calls().contains("vendor(2) vendor(11) up vendor(5)"));
+    assert!(logs.contains("CH hopping feature (allows STA MCC)"));
     let _ = OUI_GOOGLE;
 
     // ---- a signal ends the count; the teardown still runs

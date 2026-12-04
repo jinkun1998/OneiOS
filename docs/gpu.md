@@ -978,6 +978,72 @@ reads `droidvm_virtgpu_submitted()` at the offer), the fix zizhan made in 49dee6
 itself (2.5 item 2; the write-only buffers take its cache maintenance away, not the copy); the plan of a zero-copy
 panel pool is in `docs/s24-fps-heat-camera.md` "The zero-copy panel pool".
 
+### Frame pacing to 120 Hz (opt-in switches, perf-s24u-120fps 2026-12-03, not booted)
+
+The limiter the 2026-12-03 S24 Ultra logs name (out/session-logs/2026-12-03, batches 11/12; runtime 0.1.57 already
+had the batch-13 input/KGSL work): in interactive segments the compositor's frame interval sits at **two** 8.33 ms
+beats (p50 16.8 ms) although every stage of one frame alone fits a beat - the GPU's submission->retired
+3.1/3.7/8.8 ms (p50/p95/max), the helper's answer 1.3-3.7 ms, the render server's CPU 0.5-8 ms in the good segments;
+the best segment (a scroll) still reached only 94.8 fps (p95 25.2 ms, max 109.6). Inside the frame loop, the guest's
+scanout flush is answered only after the display helper confirmed the frame in its layer - the copy's 1.3-3.7 ms is
+paid in every beat - and the guest's vsync tick (the work-loop timer standing in for the panel's vblank) restarted
+its cadence from the late time after every late fire, moving the phase CoreAnimation smooths deadlines over.
+
+Two switches, one boot (both opt-in; the S24 Ultra defaults stay until an A/B boot proves them, the owner's rule of
+2026-11-29):
+
+- `display-ack=send` (xnuhost conf; default `done` = the old behaviour): the guest's direct-path flush is answered as
+  soon as the frame is queued to the display helper (`DisplayBackend::Shm`, while at most `DIRECT_SLOTS - 1` frames are
+  out unconfirmed) or to `xh-drm-copy` (`DisplayBackend::Drm`, while the copy mailbox is empty) — the compositor draws
+  its next frame while the copy runs beside it; falling behind takes the `done` behaviour back
+  (runtime/xnuhost/src/display.rs, `docs/switches.md` "display-ack"). With `sheng-vsync` above 60 Hz it also puts
+  `sheng-vsync-grid=1` on the boot args.
+- `sheng-vsync-grid=1` (guest boot-arg, `staged/display.rs` VSYNC in the display archive): the vsync tick's next
+  beat rejoins the tick's absolute 1/hz grid after a late fire (whole missed beats skipped, no notification burst)
+  and is scheduled before the client notifications go out, so the intervals stay a constant 1/hz apart
+  (kernel/patches/oneios-hosted/display/README.md, "The tick's grid").
+- `gpu-anim-hold-ms=N` (`0..=10000`, default `0` = off; also `ONEIOS_GPU_ANIM_HOLD_MS`): opt-in animation-window GPU
+  residency floor wired to touch activity (`touch_activity`) and foreground app launches (`hint()` entering
+  `Class::Front`). Holds `Level::Top` and the 120 Hz `8333 us` budget across the animation/launch window (e.g.
+  `1500` ms) so spawn-fault stalls (`interval_us > 35 ms`) past the 500 ms touch hold do not double the budget to
+  `16667 us` and step `Top -> Mid -> Governor` mid-animation; steps down normally once the window expires and clears
+  on `display_off` / `quiesce`.
+
+**2026-12-03 FPS-reality audit (`out/session-logs/2026-12-03-addon24446/xnuhost3.log`, runtime `0.1.58-perf0119`):**
+- `display-ack=send` was ignored by that older binary (`ignoring unknown key display-ack`), `sheng-vsync-grid=1` was
+  absent from boot-args, and `9da5d2fd` had only wired `display-ack=send` into `Shm` (`post_locked`), missing the
+  `Drm` (`drm_post`) KMS path S24 Ultra actually boots (fixed here).
+- Across all 12 active `gpu: 10 s level` windows (`frames >= 10`, 3,327 frames): 5/12 windows (41.7%, 1,560 frames;
+  97.8% during pre-touch lock wallpaper) ran `<= 10 ms` (~120 fps), 2/12 (16.7%, 532 frames) ran `10-18 ms`, and 5/12
+  (41.7%, 1,235 frames) ran `> 18 ms` (24-62 ms). Window p50 = `12.77 ms`, p90 = `61.81 ms`, frame-weighted mean =
+  `23.32 ms` (`42.9` effective fps). In `frame: 10 s:`, 0/7 post-touch windows hit `8.4 ms` p50 (app opens: `12.6-16.8 ms`
+  p50, `83.9-134.2 ms` p95; late idle/poster windows: `50.3 ms` p50).
+- Animation slowness is driven by (1) CPU/page-fault saturation during app/poster spawn storms (`725-741%` of `800%`
+  host CPU, `22-43%` vCPU runnable-not-running wait, `551k-933k` faults/30 s, `VM_compressor` + `tasks: trim` pressure),
+  (2) GPU clock-ladder thrashing (`up +87 / down +85`, `missed +81`, `over budget +257`, `mid 7.6-68.9 ms`) as
+  launch-stall intervals > `35 ms` relaxed the budget after 500 ms, and (3) `drm_post` holding the guest flush across
+  the `1.6-5.7 ms` CPU copy. Thermal hit `trapping` (`46.0-47.8 C` case, `95-96 C` SoC) with 0 xnuhost CPU caps
+  (`step 2` = 0, CPU clocks 97-100% of top), so `thermal-cap-dwell-ms` would not change this session.
+
+What the A/B measures: the `frame:` line's interval p50 (16.8 -> 8.4 ms is the target), the helper's answer stage
+(the 10 s `display:` line), `touch -> next flush`, and the guest's `oneios-display-report=10` counters (vsync
+`late=` per 10 s). Parameters the firmware numbers tune (`docs/s24u-firmware-mining.md`):
+
+- The present-answer bound (`DIRECT_SLOTS - 1` unconfirmed, and `DIRECT_TIMEOUT_MS` = 100 ms): the panel's own
+  budget is `mdp-transfer-time-us` 7533 µs at wqhd120hs, and stock's motion-smoothness tolerance for a vsync'd
+  present is `vsyncMove=3 ms, early=1 ms, late=6 ms` (`smomo_setting.xml`) - the send-answer's added present slack
+  (at most one frame) sits inside that window; if the A/B shows a torn or stale band, tighten the bound (fewer
+  unconfirmed) before giving the switch up.
+- The tick's catch-up (how many missed beats are jumped, here unbounded one-way grid snapping): the panel's
+  `qsync-mode-min-refresh-rate` 105 at wqhd120hs says the DDIC fades the LTPO range below 105 only under QSync;
+  while iOS is told a fixed 120 (`sheng-vsync-fixed=1`) the grid has no coarser step to reconcile - a firmware-tuned
+  middle rate (96 hs) exists if a future A/B prefers an idle step-down with the grid kept.
+- Rate headroom by heat: stock's `thermallevel_to_fps.xml` maps thermal levels 1-2 to 144, 3-4 to 120, 5-7 to 90,
+  8-10 to 60 - a mapping for the thermal agent's caps and a ceiling for any future auto-refresh policy (this
+  switch keeps 120 fixed and leaves heat to the thermal bridge).
+
+
+
 ## 3. Tests on the PC
 
 `cd runtime && cargo test -p xnuhost -p drm2kgsl-sys` (also part of `runtime/host-tests.sh` and `runtime/build.sh
@@ -1360,6 +1426,19 @@ Stages of the mount: 1 source found, 2 mounting, 3 mounted, 4 the sealed `AGXMet
 plug-in's `Info.plist` visible too. `oneios-gpu-open` is one line per open of an `AGX*` service, at most 400 per boot. The
 plug-in's progress markers arrive the same way, as open types `0x4147xxxx` answered unsupported by design: `0x6800` entered,
 `0x6801` Turnip found, `0x6802` device made, `0x6803` handed to Metal's discovery, `0x68f1` no Turnip, `0x68f2` no device.
+One Apple open is answered in spite of the refusal (0119, 2026-12-03, the backboardd crash-loop hotfix): the escaped
+device open `0x41476e20..0x41476e23` of the shader-graph compiler — the only refusal a client died on (backboardd's
+`DG::GenerateFunctionDigraph` path took a translation fault on the nil connection, the same instant, every life, until
+runningboardd brought SpringBoard into the loop; `out/session-logs/2026-12-03-sbcrash`). The kernel re-enters the same
+service with the device surface that works (`0x4149`, `AGXDeviceUserClient`) and says so honestly, once per type:
+
+```
+oneios-gpu-open-answer: backboardd[63] AGXAccelerator type 0x41476e23 -> answered as 0x4149 (this bridge's software AGX device surface, AGXDeviceUserClient)
+```
+
+Boot argument `oneios-gpu-open-answer=0` restores the plain refusal. Every other `0x4147xxxx` value keeps its
+by-design unsupported answer (the plug-in reads its own markers back); the audit lives in
+`kernel/patches/oneios-hosted/gpu/tests/test_open_answer.c` (kernel/tests/host.sh).
 
 **Is CoreAnimation drawing on the GPU?** (`gpu/OneiOSAdreno.cpp`, `report`). `oneios-iouc` cannot say: it prints the first
 call of each class and selector only, stops at 600 lines, and every Turnip op goes through one selector with the op in the
@@ -1984,7 +2063,7 @@ scripts/bg.sh metal userland/metal/build.sh      # stage, turnip, plugin, finish
 
 | Piece | Source | Notes |
 |---|---|---|
-| `libvulkan_freedreno.dylib` | `external/mesa-droidvm` cecc0e9 (Droid-VM/mesa, `droidvm`) + the 30 patches listed in Droid-VM-UniXNU `scripts/data/adreno-compiler-inputs.json` (`patches/mesa/`: `turnip-darwin-kmd`, `turnip-darwin-virtgpu`, ...), then this project's `userland/metal/trace-turnip-init.patch`, `turnip-idle-bo-cache.patch` (with `darwin_stats_lock` teardown serialization), `turnip-submit-split.patch` (Droid-VM/UniXNU fb9fb47: a kernel submission ends only where a command buffer begins), `turnip-clear-unused-sp-xs-bases.patch` (Mesa 78fd465c, `CHIP >= A8XX`: clear unused `SP_xS_BASE` registers for gen8 forks), `turnip-a8xx-no-fs-tex-prefetch.patch` (`CHIP.A8XX`: move `has_fs_tex_prefetch = False` to `a8xx_base`, covering Adreno 830 with zero effect on `A7XX`), `turnip-a8xx-bindless-invalidate.patch` (`CHIP >= A8XX`: emit `SP_{GFX,CS}_BINDLESS_INVALIDATE(1)` in `tu6_emit_descriptor_sets`, `tu_init_hw`, and `r3d_common` where A8XX `SP_UPDATE_CNTL` dropped the bindless bits; issue #109, zero effect on `A7XX`), and `turnip-gmem-mutable-swap.patch` (GMEM swap fixup, linear `view->is_mutable`, `tu_copy_image_to_image` `dst_image` fix, `tu_attachment_unpadded`, lazy-BO GMEM preference; appended to the staged list by `ios metal-stage-edit`) | meson cross build, `-Dvulkan-drivers=freedreno -Dfreedreno-kmds=darwin`, release. Its 5633 weak flat-namespace imports are bound to the image itself (`macho-weak-self-binds.py`) |
+| `libvulkan_freedreno.dylib` | `external/mesa-droidvm` cecc0e9 (Droid-VM/mesa, `droidvm`) + the 30 patches listed in Droid-VM-UniXNU `scripts/data/adreno-compiler-inputs.json` (`patches/mesa/`: `turnip-darwin-kmd`, `turnip-darwin-virtgpu`, ...), then this project's 12 patches (`userland/metal/`: `trace-turnip-init.patch`, `turnip-idle-bo-cache.patch`, `turnip-submit-split.patch`, `turnip-clear-unused-sp-xs-bases.patch`, `turnip-a8xx-no-fs-tex-prefetch.patch`, `turnip-a8xx-bindless-invalidate.patch`, `turnip-gmem-mutable-swap.patch` — including disabling `BLIT_EVENT_STORE_AND_CLEAR` on non-mutable swapped linear views — `turnip-darwin-lazy-mappable-and-ro.patch`, `turnip-descriptor-set-align.patch`, `turnip-dynamic-feedback-gmem.patch`, `turnip-a750-sysmem-clear-coherency.patch` — SYSMEM CCU flush before `tu7_emit_subpass_clear` and conditional `FD_CCU_CLEAN_BLIT_CACHE` at `tu6_sysmem_render_end` when `sysmem_blit_dirty` is set — and `turnip-a750-sysmem-prim-mode.patch` — dynamic `FLUSH_PER_OVERLAP` override on `TU_DRAW_STATE_PRIM_MODE_GMEM` for non-raster-order dynamic feedback/input-attachment draws on Adreno 750; appended to the staged list by `ios metal-stage-edit`, 42 patches total) | meson cross build, `-Dvulkan-drivers=freedreno -Dfreedreno-kmds=darwin`, release. Its 5633 weak flat-namespace imports are bound to the image itself (`macho-weak-self-binds.py`) |
 | `libadreno_metal_bridge.a` | `external/metal2vulkan` 624bab3 + NativeMetal `bridge/patches` 0001-0024 (without 0020) + Droid-VM-UniXNU `patches/metal2vulkan` 0011-0038 + this project's `userland/metal/trace-metal-vulkan-init.patch`, `m2v-spare-command-pools.patch` and `m2v-idle-memory.patch` (appended to the bridge script's list by `ios metal-stage-edit`) + `userland/metal/patches/metal2vulkan/` 0101, 0102 and 0110 (staged as 9xxx and appended after those, the Adreno-generic shader-translation fixes of hakios-arm64e-dada and their switch, off without `oneios-m2v-shader-fix=1`; 0103 staged but in no list; `0104…NEEDS-REBASE` stays out, and the Mesa/nativemetal sets stay out as the wrong tree), behind `bridge/NativeMetalBridge.rs` | Rust 1.98.0, target `arm64e-apple-ios`, std built from `rust-src`, fat LTO. No `Cargo.lock` is pinned upstream: the crates are the newest that fit at build time |
 | `NativeAdrenoMetal` | `external/NativeMetal` b0d6a07 (`NativeAdrenoMetalPlugin.mm`, `NativeBridgeMetalFrontend.mm`), `external/AdrenoPM4`, the bridge | The Rust objects' callback imports go through `RustPacBoundary.c`; their indirect branches through its trampolines (`rust-pac-rewrite.py`) |
 

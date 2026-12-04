@@ -1709,8 +1709,11 @@ What was found (dyld-27062 of 24A446, `/usr/lib/dyld` copied out of `os.img`; th
 
 What the patch changes (`bsd/kern/kern_sysctl.c`, all under `XNU_HOSTED`):
 
-- `hosted_dyld_flags_init` (`STARTUP(LOCKDOWN)`: after `vm_commpage_init`, before `bsd_init` starts launchd) writes the
-  commpage's dyld flags with bit 0x200000 and prints `oneios-dyld-flags: commpage dyld flags 0x200000 (...)`.
+- `hosted_dyld_flags_init` (`STARTUP(LOCKDOWN)`: after `vm_commpage_init`, before `bsd_init` starts launchd) ORs
+  `0x200000` into the global `dyld_flags` variable (not only the commpage write — `offline-owner-systemos-mount.patch`
+  later does `dyld_flags |= 8; commpage_update_dyld_flags(dyld_flags)` right before launchd starts, which previously
+  overwrote `0x200000` with `0x8` so launchd mapped `__DATA_CONST` read-only and every process still unnested the shared
+  region), updates the commpage, and prints `oneios-dyld-flags: commpage dyld flags 0x200000 (...)`.
 - `sysctl_dyld_flags` prints `oneios-dyld-flags: launchd set kern.dyld_flags 0x...` at launchd's write (once per launchd
   start) and adds the bit again if that write lacks it (`, 0x200000 added again`).
 - `oneios-dyld-rw-data-const=0`: not done; the commpage line says so (the old way, for a comparison).
@@ -2736,6 +2739,44 @@ DroidVMCpufreq's own `thread groups prefer cluster 0 (E), classes 0x3c8 cluster 
 Checked: `git apply --check` on `oneios_host.c` as 0026 leaves it, and the file compiled with the recorded DEVELOPMENT
 compile command (`-fsyntax-only`, the `HOSTED_OUT=v0155-24b` tree's record). No kernel built; **not booted.**
 
+## 0116-madvise-reusable-skip.patch (2026-12-02)
+
+On hosted XNU, every `madvise(MADV_FREE_REUSABLE)` / `madvise(MADV_FREE)` clears referenced+modified bits in the pmap,
+flushing the host mapping (`task_unmap` + synchronous `order: unmap` + `user TLB word` contention), and `libmalloc`
+immediately touches ~95% of those pages again on the next frame (`fast fills` + `maps by release`). On the Galaxy S24
+Ultra (`s24u-batch2-120hz`, 5888 MiB locked RAM, 2250-2660 MiB `memorystatus_available_pages`, 0 jetsam kills), 30 s of
+swiping triggered 66,209 `madvise` calls (`backboardd` alone: 35,709 x 334 us = 11.93 s), 144,636 `refmod` unmaps,
+134,744 `fast fills`, 18.94 s of `user TLB word` contention, 51.19 s of host `maps by release`, and 7.38 s of
+synchronous `order: unmap`.
+
+**The change** (`osfmk/vm/vm_map.c`, `osfmk/arm64/hosted/hosted_user.c`, under `#if XNU_HOSTED`): when
+`oneios-madv-reusable-skip` (default `1`; `0` restores stock behavior) is enabled, advisory `MADV_FREE_REUSABLE`
+(after `vm_map_range_sh_lock` validates the range) and `MADV_FREE` skip deactivating/unmapping pages when:
+- the range is at most 4 MiB (large explicit reclaims still run),
+- `memorystatus_available_pages >= 1024 MiB`, and
+- if the map's `phys_footprint` ledger has a finite jetsam limit, `balance + bytes < limit / 2` (tight-limit daemons
+  still reclaim normally).
+
+Leaving pages dirty/non-reusable is spec-compliant for both `MADV_FREE_REUSABLE` and `MADV_FREE` with zero data-loss
+risk (pageout compresses dirty pages normally if RAM ever tightens). `oneios-perf` reports skipped counts in
+`oneios-perf:   0116: madvise skipped reusable R free F (oneios-madv-reusable-skip=V)`.
+
+**Phone-booted (Galaxy S24 Ultra `s24u-batch3b-120hz`, 2026-12-02):** `madvise` mean latency dropped from 334 us to
+12-24 us (`79,455-107,816` reusable calls skipped per 30 s), `backboardd` `fills`/`own unmaps` dropped from
+84,843/89,359 to 1,404/2,198 (-98%), `user TLB word` wait dropped from 18.94 s to 0.12-0.59 s (-97%), boot dropped to
+59.4 s, idle SoC dropped to 45.5 C, and Home Screen 120 Hz swipes jumped from 37.5 fps to **55.5-63.0 fps** (`interval
+p50 = 10.5-12.6 ms`).
+
+## 0117: `oneios-malloc-reclaim=NAME[,NAME...]` — opt-in libmalloc deferred reclaim (2026-12-02)
+
+Ported from `DriftCore647/OneiOS-S25-Ultra@2c07baaf`. Even with `0116` skipping `MADV_FREE_REUSABLE` unmaps in the
+kernel, `backboardd` still issues ~58,000 `madvise` syscalls per 30 s (~4 s of host trap overhead at ~70 us/syscall).
+When `oneios-malloc-reclaim=NAME[,NAME...]` is set in boot-args (default empty: nothing added), `exec_extract_strings`
+in `bsd/kern/kern_exec.c` adds `MallocNanoZone=1`, `MallocAllowInternalSecurity=1`, and `MallocDeferredReclaim=1` to
+exact basename matches (preserving any already-present variable), letting `libmalloc`'s xzone batch freed pages in the
+kernel's `vm_reclaim` ring. Logs `oneios-malloc: PATH gets libmalloc's deferred reclaim (N of 3 variables added;
+oneios-malloc-reclaim)`. Host-tested (`kernel/tests/host.sh`); pending phone A/B boot.
+
 ## storage/OneiOSHostedDisk.cpp: the `oneios-disk:` line (2026-11-29)
 
 After `YumikoHayamato/OneiOS` `0432e7df`'s disk counters (its disk part only; its chunk-hash timing has no
@@ -2771,3 +2812,94 @@ Fix:
 
 Host-tested (`kernel/tests/host.sh`, `.github/scripts/check-invariants.sh`), built and prelinked for `24B156`
 (`HOSTED_OUT=laurel272-apfsfix`); **not booted** here.
+
+## 0118-fairplayiokit.patch + fairplay/ (2026-12-03)
+
+The opt-in **FairPlayIOKit bridge** (docs/userland.md 4a "App Store and FairPlay"; folder README has the details).
+The real kext `com.apple.driver.FairPlayIOKit` is FORCE_OUT (obfuscated computed tables); without a
+service of that name fairplayd's IOKit channel had nothing to connect to, and droidvm saw its services hang
+`lockdownd` and the apps behind it. The archive of `fairplay/` (`oneios-tool kernel gen fairplay`,
+`kernel/build-hosted.sh` adds it to the link like keystore) stands the service back up in software — the pattern
+of the software `AppleKeyStore` (`keystore/`, 0022): an `IOService` of class **`FairPlayIOKit`** with a user
+client whose `externalMethod` answers selectors 0-5 as the open/init handshake, answers the **device-identity
+provisioning** surface in software under the RECOVERED wire shapes of the shipped fairplayd.H2 binary
+(`kernel/patches/oneios-hosted/fairplay/ABI-fairplayd.md`: `IOConnectCallStructMethod` only, 209 call sites;
+21 the 552-byte in-place workhorse, 22/23 NULL-input/byref-out queries, 26 the 16-byte control op) — selector
+21 scoped identity sign (the `OFS1` blob: a self-signed, per-device certificate whose root is derived from the
+Data store's identity, bound to a caller scope label and optional request, mode byte 0 basic / 1 full); selector
+22 device identity (the `OFP1` certificate); selector 23 hardware info (the **new** operation the
+AppleMediaServices evidence demands: a 24-byte kind-tagged record, kind in 1..20, `OHW1`, OneiOS's own kind
+allocation); selector 26 device type (the OneiOS code first-word, model prefix in the 16-byte frame); selectors
+7 keyseed and 8 verify identity keep their OneiOS numbers (shapes fitting no recovered frame) — and logs every
+other selector once per selector and process (`oneios-fairplay: selector N from NAME: 0x...`), returning
+`0xe00002c7` "not answered by this service" (**never** `0xE00002BD`/`kIOReturnUnsupported` on any path: a
+lockdownd-style wrapper treats it as reopen). The three entitled user-client spellings
+(`com_apple_driver_FairPlayIOKitUserClient` served by default, `AvpFairPlayUserClient`,
+`com_apple_driver_TestIOKitUserClient`) register as classes sharing the table, per identityd's entitlement list
+(`ABI-identityd-lockdownd.md` §1.1-1.2), and each spelling's open is logged once.
+A start self-test (RFC 4231 HMAC vector, derivations repeat and differ, blob sign/verify and tamper rejection —
+identity, scoped and all twenty hardware-info kinds) starts nothing if it fails; the identity is published in
+the registry (`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
+
+- **Recovered shapes, assignments `[U]`**: the wire shapes 21/22/23/26 are facts from the shipped binaries, but
+  which operation rides each number is OneiOS's own until a staged boot's `oneios-fairplay: selector N from
+  fairplayd` lines map the real per-operation numbers (7/8 keep theirs uncontradicted); the tool mirrors the
+  table (`tools/oneios-tool/crates/oneios-corefp/src/selectors.rs`) and `kernel/tests/host.sh` checks the two
+  agree — and enforces the never-`0xE00002BD` doctrine and the three-leaf registration.
+- **Default off**: `oneios-fairplay=1` starts it (no booted A/B comparison exists yet; an S24 Ultra default is
+  not flipped without one — host.sh enforces the off default).
+- Not a security boundary and **not the real FairPlay**: its purpose is a **working FairPlay channel** (the
+  service is present, opens, and answers the software device-identity surface), not content decryption — the
+  DRM key/attestation operations (content keys, playback licenses, SE attestation, any purchase bypass) need
+  Apple's server-issued keys for a recognized device (no SEP here), so they are not claimed and answer
+  `0xe00002c7`, logged; the device certificate is self-signed, not
+  Apple-issued, and there is no RSA keypair (kernel `rsa.h` is pub-only); the extracted `libCoreFP.so` /
+  `libAMSKit.so` / `libFPDIFor3P.so` (Apple Music Android) are the staged audit artifacts of the mapping, not
+  the crypto (they name the client-side device-identity interface, not the kernel ABI).
+- Host-tested: `kernel/tests/host.sh` (archive in the build list and defconfig force-loads, the call from
+  `oneios_board_late_start`, the gate before allocation **and before the identity crypto**, the off default, the
+  in-series entry, the selector constants, the self-test and the mirrored tool table), `cargo test` of the
+  generator wiring and the `corefp boot` selector report, `tools/oneios-tool/tests/corefp/run.sh` (synthetic
+  fairplay boot-log checks). The archive itself compiles inside a kernel build (`kernel gen fairplay`, the
+  `iokit` record's flags), against the kernel headers; **not booted here**: what a staged boot must show is the
+  start line, the selector map, `OneiOSFairPlayDeviceId` in the registry, and `corefp boot LOG` free of
+  fairplayd's `error = 3` and the lockdownd/accountsd hang.
+
+## 0119-gpu-open-answer-as.patch (2026-12-03, the backboardd crash-loop hotfix)
+
+Apple's shader-graph compiler in `backboardd` (`DG::GenerateFunctionDigraph`, `E5DB::GetE5FunctionInformation`,
+`DG::AddTensorLabel` in the 27.2.1 cache's shapes) opens `AGXAccelerator` with its escaped device type
+`0x41476e2x`, one open type the NativeAdreno bridge never served (`native_adreno_new_user_client` answers every
+type that is not `0x4149`/`0x4148`/the markers with `kIOReturnUnsupported`). The refusal was fatal: the compiler
+ran on the nil connection (x0=0, x1=0x200000003, x2=0x5080001513, the base `0x41476e20` twice in the faulting
+thread's registers) and took a translation fault (`esr=0x9200000f`, far page `managed=-1`, e.g. `0x1f6faebdc`,
+then `0x1e2826bdc` from the re-spawn) **in the same instant as the refusal**, every life of the process
+(`out/session-logs/2026-12-03-sbcrash/xnuhost.log`: refusals 61659.267 pid 63 → exit 61659.267; 61701.611 pid 246
+→ exit 61701.909; re-spawns 246, 318). `runningboardd` then killed SpringBoard and the widget extensions
+(Interactive resistance) and the loop restarted — the reason the phone sat in a backboardd crash loop.
+
+What changed (`iokit/Kernel/IOUserClient.cpp`, in `is_io_service_open_extended` right after the service's
+`newUserClient`): when the service is the accelerator, the open came back `kIOReturnUnsupported` with no client,
+and the type is in the audited range **0x41476e20..0x41476e23** (the low nibble is that one client's
+privilege/channel bits), the kernel re-enters the SAME service with the device surface that already works
+(open type `0x4149`, `AGXDeviceUserClient`) and answers the caller with its result:
+
+- `oneios-gpu-open-answer: backboardd[63] AGXAccelerator type 0x41476e23 -> answered as 0x4149 (this bridge's
+  software AGX device surface, AGXDeviceUserClient)` — once per type per boot; the 0031 `oneios-gpu-open` line
+  then shows the true final answer.
+- `oneios-gpu-open-answer=0` restores the plain refusal.
+- The answer is honest: the caller gets this boot's software AGX device surface (the same full connection the
+  Metal plug-in holds), not Apple's original escaped semantics, which this bridge does not implement.
+
+Audited against every client that died on a refusal (the whole boot log): only `0x41476e23` correlates with a
+death, exactly, both times, with no other refusal nearer than seconds. All the other refusals keep their answers:
+the plug-in's progress markers (their unsupported verdict is DATA — `NativeAdrenoMetalPlugin.mm` branches on it),
+its text rows (0039), IOGPU's type 1 (0111's opt-in surface, tolerated with a warning), and the already-served
+`0x4148`/`0x4149` never reach the hook (`*res` must be exactly unsupported with no client).
+
+Tests: `kernel/tests/host.sh` extracts the marked table fragment out of the patch (`oneios_gpu_open_answer_types_begin/_end`)
+and compiles it against `gpu/tests/test_open_answer.c` — the whole `0x4147xxxx` space walks to exactly the four
+answers, both sides of the range refuse, the coarse stride over all of 32 bits answers nothing stray, and the
+refusal audit of the sbcrash boot stands; the general guarded-hook check covers the new hook. Incremental build
+into the display work's tree: `HOSTED_OUT=s24u-frames120-24a kernel/build-hosted.sh` (joins `sheng-vsync-grid`
+and `display-ack=send` in the same `kernel.kc`).

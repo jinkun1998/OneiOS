@@ -36,11 +36,11 @@ enum { OC_ROLE_NONE = 0, OC_ROLE_WIDE = 1, OC_ROLE_FRONT = 2, OC_ROLE_ULTRAWIDE 
 enum { OC_FMT_NV12 = 1 };                // Y plane, then interleaved CbCr at half size; rows `stride` apart
 enum { OC_FACING_FRONT = 0, OC_FACING_BACK = 1, OC_FACING_EXTERNAL = 2 };
 
-enum { OC_CMD_INFO = 1, OC_CMD_START = 2, OC_CMD_STOP = 3 };
+enum { OC_CMD_INFO = 1, OC_CMD_START = 2, OC_CMD_STOP = 3, OC_CMD_TORCH = 4 };
 struct oc_request {
   uint32_t code;                         // OC_CMD_*
-  uint32_t role;                         // START: OC_ROLE_*
-  uint32_t width, height;                // START: the picture asked for (the nearest the camera has is used)
+  uint32_t role;                         // START / TORCH: OC_ROLE_*
+  uint32_t width, height;                // START: picture asked for; TORCH: width = level in 0..1000 (0 = off)
   uint32_t fps;                          // START: 0 = 30
   uint32_t reserved[3];
 };

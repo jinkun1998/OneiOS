@@ -75,10 +75,20 @@ fn facing_name(facing: i32) -> &'static str {
 }
 
 fn print_camera(index: usize, c: &CamInfo) {
+    let flash = if c.flash_available {
+        if c.flash_max_level > 1 {
+            format!("flash(1..{}) ", c.flash_max_level)
+        } else {
+            "flash ".into()
+        }
+    } else {
+        String::new()
+    };
     let flags = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         if c.logical { "logical " } else { "" },
         if c.hal_buffers { "hal-buffers " } else { "" },
+        flash,
         if c.parent.is_empty() { "" } else { "physical camera of id " },
         c.parent
     );
@@ -183,7 +193,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
     0
 }
 
-const USAGE: &str = "usage: camctl [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | capture | helper PATH-TO-oneios-camera";
+const USAGE: &str = "usage: camctl [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
 struct Options {
     backend: String,
@@ -192,11 +202,36 @@ struct Options {
     raw: Option<String>,
     command: String,
     helper: Option<String>,
+    torch_milli: u32,
     width: i32,
     height: i32,
     fps: i32,
     frames: i32,
     zoom: f64,
+}
+
+fn parse_torch_arg(v: &str) -> Option<u32> {
+    if v.eq_ignore_ascii_case("off") || v == "0" {
+        return Some(0);
+    }
+    if v.eq_ignore_ascii_case("on") {
+        return Some(1000);
+    }
+    if let Ok(pct) = v.parse::<u32>() {
+        if pct <= 100 {
+            return Some(pct * 10);
+        }
+        if pct <= 1000 {
+            return Some(pct);
+        }
+        return None;
+    }
+    let f: f64 = v.parse().ok()?;
+    if (0.0..=1.0).contains(&f) {
+        Some((f * 1000.0).round() as u32)
+    } else {
+        None
+    }
 }
 
 fn options(args: &[String]) -> Option<Options> {
@@ -207,6 +242,7 @@ fn options(args: &[String]) -> Option<Options> {
         raw: None,
         command: String::new(),
         helper: None,
+        torch_milli: 0,
         width: 1280,
         height: 720,
         fps: 30,
@@ -256,6 +292,11 @@ fn options(args: &[String]) -> Option<Options> {
             ("helper", Some(v)) if o.command.is_empty() => {
                 o.command = a.to_owned();
                 o.helper = Some(v.to_owned());
+                i += 1;
+            }
+            ("torch", Some(v)) if o.command.is_empty() => {
+                o.torch_milli = parse_torch_arg(v)?;
+                o.command = a.to_owned();
                 i += 1;
             }
             _ => return None,
@@ -370,6 +411,22 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
         }
         return if core.cameras().is_empty() { 1 } else { 0 };
     }
+    if o.command == "torch" {
+        let role = Role::from_name(&o.which) as u32;
+        return match core.set_torch(role, o.torch_milli) {
+            Ok(()) => {
+                println!("torch: {} ({}/1000)", if o.torch_milli == 0 { "off" } else { "on" }, o.torch_milli);
+                // Keep the requested state on exit when turning torch on via CLI? Core::drop turns off
+                // automatically on session exit; for manual `camctl torch on` testing we leave the LED
+                // alone only while held — or for safety, keep Core::drop's clean turn-off after printing.
+                0
+            }
+            Err(err) => {
+                println!("torch failed: {}", strerror(err));
+                1
+            }
+        };
+    }
     let Some(index) = core.find(&o.which) else {
         println!("no camera '{}' (camctl list shows them)", o.which);
         return 1;
@@ -451,6 +508,13 @@ mod tests {
         assert_eq!(o.command, "capture");
         let o = options(&args("helper /bin/oneios-camera --zoom 3")).unwrap();
         assert!(o.helper.as_deref() == Some("/bin/oneios-camera") && o.zoom == 3.0);
+        let o = options(&args("torch 50")).unwrap();
+        assert!(o.command == "torch" && o.torch_milli == 500);
+        let o = options(&args("torch off")).unwrap();
+        assert!(o.command == "torch" && o.torch_milli == 0);
+        let o = options(&args("torch on")).unwrap();
+        assert!(o.command == "torch" && o.torch_milli == 1000);
+        assert!(options(&args("torch 1500")).is_none());
         assert!(options(&args("")).is_none());
         assert!(options(&args("--size 4000x3000 capture")).is_none());
         assert!(options(&args("--size big capture")).is_none());

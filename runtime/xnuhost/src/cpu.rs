@@ -206,6 +206,8 @@ pub struct Vcpu {
     pub run_kicked_at: AtomicU64,
     /// The uclamp.min this vCPU's own thread carries ([`own_uclamp`], set on that thread only; 0 = Linux's default).
     pub own_uclamp: AtomicU32,
+    /// Counter tick when `own_uclamp` was last raised or refreshed during active execution (2 ms downward hysteresis).
+    pub own_uclamp_at: AtomicU64,
     /// b'E' or b'P' as the CPU plan made it (0: no plan), for the perf lines.
     pub kind: AtomicU8,
     pub perf: Perf,
@@ -238,6 +240,7 @@ impl Vcpu {
             run_seq: AtomicU64::new(0),
             run_kicked_at: AtomicU64::new(0),
             own_uclamp: AtomicU32::new(0),
+            own_uclamp_at: AtomicU64::new(0),
             kind: AtomicU8::new(0),
             perf: Perf::new(),
         }
@@ -336,12 +339,17 @@ impl Upcalls {
 /// Puts a Linux thread (0 = the caller) on the host CPUs of a vCPU. Called by each vCPU thread for itself and for
 /// the iOS thread a vCPU runs, when that vCPU changes.
 pub type PlaceFn = fn(tid: i32, vcpu: usize);
+/// Returns the host CPU affinity bitmask currently assigned to `vcpu` (0 when unknown / no plan). Used by `task.rs`
+/// to skip redundant `sched_setaffinity` syscalls when an iOS thread moves between vCPUs sharing the same cluster mask
+/// and to detect multi-core masks for bounded adaptive hand-off spinning.
+pub type PlaceMaskFn = fn(vcpu: usize) -> u64;
 /// The guest's cpufreq request for a vCPU as a utilisation clamp (uclamp.min, 0-1024; DroidVMCpufreq's SET_PERF).
 /// thread_run gives the iOS thread it releases [`release_floor`] of it: the vCPU thread itself waits while user code
 /// runs, so a clamp on it alone never reached iOS's own code (host-overhead, 2026-11-15).
 pub type UclampFn = fn(vcpu: usize) -> u32;
 
 static PLACE: AtomicUsize = AtomicUsize::new(0);
+static PLACE_MASK: AtomicUsize = AtomicUsize::new(0);
 static UCLAMP: AtomicUsize = AtomicUsize::new(0);
 /// drm2kgsl's vCPU clamp while a constrained queue animates (its patch 0008 calls drm2kgsl_vcpu_uclamp): 0 = none.
 /// Only [`release_floor`] reads it: the frame's threads get it at their release, nothing else (2026-11-23).
@@ -437,14 +445,47 @@ pub const fn hint_class(hint: u32) -> usize {
     }
 }
 
+/// Quantizes a requested `uclamp.min` (`0..=1024`) to 64-unit buckets (Linux's `UCLAMP_BUCKETS = 20` has ~51-unit
+/// buckets). Preserves `0` and `1024` exactly, rounds non-zero values up so floors are never weakened, and eliminates
+/// redundant `sched_setattr` syscalls when XNU's cpufreq oscillates within a single scheduler bucket.
+#[inline]
+pub const fn quantize_uclamp(lo: u32) -> u32 {
+    if lo == 0 {
+        0
+    } else if lo >= 1024 {
+        1024
+    } else {
+        let q = (lo + 63) & !63;
+        if q > 1024 {
+            1024
+        } else {
+            q
+        }
+    }
+}
+
+/// Whether an active (non-idle) vCPU thread carrying `cur` should issue `sched_setattr` for quantized `want`:
+/// upward changes apply immediately; downward changes are held for `hold_ticks` (~2 ms) so alternating UI/default
+/// thread dispatches do not thrash `sched_setattr` every 50 us (`idle()` still drops to `0` immediately).
+#[inline]
+pub const fn should_apply_own_uclamp(cur: u32, want: u32, elapsed_ticks: u64, hold_ticks: u64) -> bool {
+    if want == cur {
+        false
+    } else if want > cur {
+        true
+    } else {
+        elapsed_ticks >= hold_ticks
+    }
+}
+
 /// Sets the uclamp.min of vCPU `v`'s own thread (call it on that thread) when it differs from what the thread carries:
-/// the floor of the work it does now. thread_run gives it the floor of the iOS thread it releases, [`idle`] 0, the guest's
-/// cpufreq request its value. One sched_setattr per change, none otherwise (perf: `vCPU threads N`).
+/// the floor of the work it does now. [`idle`] clears it to 0 immediately; active execution uses
+/// [`own_uclamp_active`] to coalesce fine-grained cpufreq jitter and rapid UI/default dispatch alternation.
 pub fn own_uclamp(v: &Vcpu, lo: u32) {
     if UCLAMP_ALL.load(Relaxed) {
         return; // uclamp-rule=all: the cpufreq device and drm2kgsl set the vCPU thread's clamp, as before 03d85ac
     }
-    let lo = lo.min(1024);
+    let lo = quantize_uclamp(lo);
     if v.own_uclamp.load(Relaxed) == lo {
         return;
     }
@@ -456,11 +497,41 @@ pub fn own_uclamp(v: &Vcpu, lo: u32) {
     v.perf.count(crate::perf::Count::VcpuUclampSets, 1);
 }
 
+/// Active-execution variant of [`own_uclamp`]: quantizes `lo` to 64-unit buckets, applies upward changes immediately,
+/// and holds downward drops for 2 ms (`counter_hz / 500`) so rapid context switches between UI and default/background
+/// threads do not hammer `sched_setattr`.
+pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
+    if UCLAMP_ALL.load(Relaxed) {
+        return;
+    }
+    let want = quantize_uclamp(lo);
+    let cur = v.own_uclamp.load(Relaxed);
+    if want == cur {
+        if want != 0 {
+            v.own_uclamp_at.store(now_ticks, Relaxed);
+        }
+        return;
+    }
+    let hold_ticks = counter_hz() / 500; // 2 ms
+    let elapsed = now_ticks.saturating_sub(v.own_uclamp_at.load(Relaxed));
+    if !should_apply_own_uclamp(cur, want, elapsed, hold_ticks) {
+        return;
+    }
+    own_uclamp(v, want);
+    v.own_uclamp_at.store(now_ticks, Relaxed);
+}
+
 pub fn set_place(f: Option<PlaceFn>) {
     PLACE.store(fn_bits(f), Release);
 }
 pub fn place_hook() -> Option<PlaceFn> {
     bits_fn(PLACE.load(Acquire))
+}
+pub fn set_place_mask(f: Option<PlaceMaskFn>) {
+    PLACE_MASK.store(fn_bits(f), Release);
+}
+pub fn place_mask_for(vcpu: usize) -> u64 {
+    bits_fn::<PlaceMaskFn>(PLACE_MASK.load(Acquire)).map_or(0, |f| f(vcpu))
 }
 pub fn set_uclamp(f: Option<UclampFn>) {
     UCLAMP.store(fn_bits(f), Release);
@@ -865,11 +936,12 @@ mod machine {
         // clamp left from the last thread it ran made each of those wakes ask the host for that thread's clock (the
         // guest's request "keeps its request" while idle, DroidVMCpufreq.c). Its next release or request sets it again.
         own_uclamp(v, 0);
+        if session::stopping() {
+            park_stopping(v);
+        }
         while v.cpu.irq_pending.load(Acquire) == 0 {
             if session::stopping() {
-                // SAFETY: waits for a signal.
-                unsafe { libc::pause() };
-                continue;
+                park_stopping(v);
             }
             // Sleep until woken, but no longer than to the timer's deadline: inside an emulated WFI the timer's
             // signal is blocked, so the deadline is watched here.
@@ -1214,6 +1286,15 @@ mod machine {
         }
         if signo == sig_kick() || signo == sig_timer() {
             let Some(v) = v else { return restore() };
+            if session::stopping() && v.cpu.in_host.load(Relaxed) == 0 {
+                // Safe to park immediately: `in_host == 0` means the vCPU was running guest kernel code and holds no
+                // host Rust locks. Disarm the guest timer flag so nothing re-raises and wait for process exit.
+                v.timer_armed.store(false, Release);
+                loop {
+                    // SAFETY: parks this vCPU until end_session() exits the process.
+                    unsafe { libc::pause() };
+                }
+            }
             if signo == sig_timer() {
                 if v.timer_programming.load(Acquire) {
                     v.timer_signal_pending.store(true, Release);
@@ -1546,6 +1627,55 @@ mod machine {
         Ok(())
     }
 
+    fn park_stopping(v: &Vcpu) -> ! {
+        v.timer_armed.store(false, Release);
+        own_uclamp(v, 0);
+        loop {
+            // SAFETY: parks this vCPU until end_session() exits the process.
+            unsafe { libc::pause() };
+        }
+    }
+
+    /// Clears `GPU_VCPU_BOOST` and resets every started vCPU thread's `uclamp.min` to 0 so no stale animation/GPU
+    /// boost pins host CPU clocks during shutdown or while headless.
+    pub fn clear_gpu_boost() {
+        GPU_VCPU_BOOST.store(0, Relaxed);
+        for v in vcpus() {
+            let tid = v.tid.load(Acquire);
+            if !v.started.load(Acquire) || tid <= 0 {
+                continue;
+            }
+            // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN: policy stays SCHED_OTHER.
+            let _ = crate::task::sched_setattr_uclamp(tid, 0x18 | 0x20, 0, 0);
+            v.own_uclamp.store(0, Relaxed);
+        }
+    }
+
+    /// Halts all started vCPUs during `end_session()`: clears vCPU uclamps, disarms every vCPU's host POSIX timer,
+    /// and kicks running vCPUs/tasks so no vCPU keeps executing guest kernel code while bridges close and disks sync.
+    pub fn stop_all() {
+        clear_gpu_boost();
+        let pid = getpid();
+        for v in vcpus() {
+            if !v.started.load(Acquire) {
+                continue;
+            }
+            v.timer_armed.store(false, Release);
+            v.timer_host_at.store(0, Release);
+            if v.timer.load(Acquire) >= 0 {
+                let _ = settime(v, &ZERO_SPEC);
+            }
+            if v.idle.load(Acquire) != 0 {
+                futex(&v.cpu.irq_pending, libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, 1, None);
+            } else if !crate::task::kick(v) {
+                let tid = v.tid.load(Acquire);
+                if tid > 0 {
+                    tgkill(pid, tid, sig_kick());
+                }
+            }
+        }
+    }
+
     pub fn dump_all() {
         for v in vcpus() {
             if v.started.load(Acquire) {
@@ -1630,6 +1760,19 @@ mod machine {
         Ok(())
     }
     pub fn dump_all() {}
+    pub fn clear_gpu_boost() {
+        GPU_VCPU_BOOST.store(0, Relaxed);
+        for v in vcpus() {
+            v.own_uclamp.store(0, Relaxed);
+        }
+    }
+    pub fn stop_all() {
+        clear_gpu_boost();
+        for v in vcpus() {
+            v.timer_armed.store(false, Release);
+            v.timer_host_at.store(0, Release);
+        }
+    }
     pub fn start(index: usize, _entry: u64, _a0: u64, _a1: u64, _a2: u64) -> Result<(), StartError> {
         if index >= ncpu() {
             return Err(StartError::Invalid);
@@ -1890,5 +2033,29 @@ int main(void)
         assert_eq!(calls, 2);
         assert!(!v.timer_programming.load(Acquire));
         assert!(!v.timer_signal_pending.load(Acquire));
+    }
+
+    #[test]
+    fn stop_all_clears_boost_and_timers() {
+        use super::{init, stop_all, vcpu, GPU_VCPU_BOOST};
+        use std::sync::atomic::Ordering::*;
+
+        let _m = machine();
+        init(2).unwrap();
+        GPU_VCPU_BOOST.store(1024, Relaxed);
+        for i in 0..2 {
+            let v = vcpu(i);
+            v.own_uclamp.store(1024, Relaxed);
+            v.timer_armed.store(true, Release);
+            v.timer_host_at.store(99_999, Release);
+        }
+        stop_all();
+        assert_eq!(GPU_VCPU_BOOST.load(Relaxed), 0);
+        for i in 0..2 {
+            let v = vcpu(i);
+            assert_eq!(v.own_uclamp.load(Relaxed), 0);
+            assert!(!v.timer_armed.load(Acquire));
+            assert_eq!(v.timer_host_at.load(Acquire), 0);
+        }
     }
 }

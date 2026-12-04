@@ -62,6 +62,7 @@ pub unsafe fn oneios_d2k_policy_class_name(_: c_uint) -> *const c_char {
     c"".as_ptr()
 }
 pub unsafe fn drm2kgsl_renderer_hold_stats(_: *mut u64, _: *mut u64) {}
+pub unsafe fn drm2kgsl_renderer_set_tier(_: c_int) {}
 pub unsafe fn drm2kgsl_renderer_set_level(_: c_int) {}
 pub unsafe fn drm2kgsl_renderer_import_stats(
     _: *mut u64,

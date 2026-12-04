@@ -50,6 +50,7 @@ fn scenario(name: &str, body: fn()) {
             | "submit_fence_error_rolls_back_pending"
             | "lowest_clears_vcpu_boost_and_queue_reuse"
             | "idle_releases_vcpu_boost"
+            | "tiered_uclamp_and_l3_constraint"
     );
     if !udmabuf && !policy {
         println!("drm2kgsl on a stand-in KGSL: {name}: skipped (no /dev/udmabuf here: the memory scenarios need it)");
@@ -1067,6 +1068,98 @@ fn idle_releases_vcpu_boost() {
             0,
             "vCPU boost must drop to 0 automatically once the clock hold expires idle"
         );
+        r.gpu.unref(2);
+        r.gpu.unref(1);
+        r.gpu.ctx_destroy(1);
+    });
+}
+
+/// Patch 0015: 3-tier `set_tier(0/1/2)` applies One UI-matched `uclamp.min` (`0 / 384 / 640`, never `1024` by default)
+/// and per-context `KGSL_PROP_L3_PWR_CONSTRAINT` (`kind 3 level 1` on Mid & Top, `kind 2` on Governor) without setting
+/// `PWR_MAX` during Interactive Mid (`tier = 1`).
+#[test]
+fn tiered_uclamp_and_l3_constraint() {
+    scenario("tiered_uclamp_and_l3_constraint", || {
+        let submit_direct = |c: &Context, queue: u32, res: u32, fence: u32| -> Result<(), i32> {
+            c.seqno.set(c.seqno.get() + 1);
+            let mut req = Req::new(7);
+            req.u32(0).u32(queue).u32(1).u32(1).u32(fence);
+            req.u32(1).u32(res).u64(0);
+            req.u32(1).u32(0).u32(0).u32(4).u32(0).u32(0).u64(0);
+            let len = req.0.len() as u32;
+            req.0[4..8].copy_from_slice(&len.to_le_bytes());
+            req.0[8..12].copy_from_slice(&c.seqno.get().to_le_bytes());
+            let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            drm2kgsl_sys::submit(c.id, &words).map_err(|e| -e.0)?;
+            if c.shmem_u32(0) != c.seqno.get() {
+                return Err(-libc::EIO);
+            }
+            Ok(())
+        };
+        let r = renderer(kgsl::A750);
+        let render = r.context_named(1, 1, "xnu:backboardd").unwrap();
+        let q = r.queue_new(&render, 0x8000_0000);
+        assert_ne!(q, 0);
+        assert_eq!(r.guest_buffer(&render, 2, 1, render.slice + (16 << 20), 0x4000, &pages(1 << 20, 0x4000)), Ok(()));
+        stand().constraints.clear();
+        stand().l3_constraints.clear();
+
+        // 1. Touch-down -> Interactive Mid (tier 1): uclamp 384 immediately (before any submit!), L3 on, NO PWR_MAX!
+        drm2kgsl_sys::set_tier(1);
+        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 384, "Mid tier must set uclamp 384 pre-submit");
+        assert!(submit_direct(&render, q, 2, 1).is_ok());
+        {
+            let s = stand();
+            assert!(s.constraints.is_empty(), "Mid tier must NOT set KGSL PWR_MAX (1000 MHz): {:?}", s.constraints);
+            assert!(
+                s.l3_constraints.iter().any(|c| c.context == q && c.kind == 3 && c.level == 1),
+                "Mid tier must enable KGSL_PROP_L3_PWR_CONSTRAINT (kind=3, level=1): {:?}",
+                s.l3_constraints
+            );
+        }
+
+        // 2. Escalate Mid -> Top (tier 2): PWR_MAX on, uclamp 640 (not 1024!).
+        drm2kgsl_sys::set_tier(2);
+        assert!(submit_direct(&render, q, 2, 2).is_ok());
+        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 640, "Top tier default uclamp must be 640");
+        {
+            let s = stand();
+            assert!(
+                s.constraints.iter().any(|c| c.context == q && c.kind == 1 && c.level == 1),
+                "Top tier must set PWR_MAX: {:?}",
+                s.constraints
+            );
+        }
+
+        // 3. Step down Top -> Mid (tier 1): uclamp drops 640 -> 384 immediately; next submit clears PWR_MAX, keeps L3.
+        stand().constraints.clear();
+        stand().l3_constraints.clear();
+        drm2kgsl_sys::set_tier(1);
+        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 384, "Top -> Mid must lower uclamp to 384");
+        assert!(submit_direct(&render, q, 2, 3).is_ok());
+        {
+            let s = stand();
+            assert!(
+                s.constraints.iter().any(|c| c.context == q && c.kind == 0),
+                "Top -> Mid must clear PWR_MAX (kind=0): {:?}",
+                s.constraints
+            );
+            assert!(s.l3_constraints.is_empty(), "L3 constraint stays on without redundant ioctl");
+        }
+
+        // 4. Step down Mid -> Governor (tier 0): uclamp drops to 0 immediately; next submit clears L3 (kind=2).
+        drm2kgsl_sys::set_tier(0);
+        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 0, "Governor tier must clear uclamp to 0");
+        assert!(submit_direct(&render, q, 2, 4).is_ok());
+        {
+            let s = stand();
+            assert!(
+                s.l3_constraints.iter().any(|c| c.context == q && c.kind == 2),
+                "Governor tier must clear L3 constraint (kind=2): {:?}",
+                s.l3_constraints
+            );
+        }
+
         r.gpu.unref(2);
         r.gpu.unref(1);
         r.gpu.ctx_destroy(1);

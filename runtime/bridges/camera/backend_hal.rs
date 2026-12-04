@@ -27,6 +27,12 @@ pub const PROVIDER_GET_ID_LIST: u32 = 2;
 pub const PROVIDER_GET_DEVICE: u32 = 3;
 pub const DEVICE_GET_CHARACTERISTICS: u32 = 0;
 pub const DEVICE_OPEN: u32 = 4;
+/// `ICameraDevice::setTorchMode(boolean on)` (verified from S24U `camx.device-impl.so` vtable).
+pub const DEVICE_SET_TORCH_MODE: u32 = 6;
+/// `ICameraDevice::turnOnTorchWithStrengthLevel(int torchStrength)` (AIDL v1+/Android 13+).
+pub const DEVICE_TURN_ON_TORCH_STRENGTH: u32 = 7;
+/// `ICameraDevice::getTorchStrengthLevel() -> int`.
+pub const DEVICE_GET_TORCH_STRENGTH: u32 = 8;
 pub const SESSION_CLOSE: u32 = 0;
 pub const SESSION_CONFIGURE_STREAMS: u32 = 1;
 pub const SESSION_DEFAULT_SETTINGS: u32 = 2;
@@ -46,6 +52,77 @@ pub const FORMAT_YCBCR_420_888: i32 = 0x23;
 pub const DATASPACE_JFIF: i32 = 0x08c2_0000;
 pub const MAX_BUFFERS: usize = 12;
 const USAGE_CPU_READ_OFTEN: i64 = 3;
+/// Android BufferUsage::CAMERA_OUTPUT / GRALLOC_USAGE_HW_CAMERA_WRITE (1 << 17).
+pub const USAGE_CAMERA_OUTPUT: u64 = 1 << 17;
+
+/// Resolves the AHardwareBuffer format from HalStream.overrideFormat (0 = no override -> YCbCr_420_888).
+pub fn resolve_alloc_format(hal_format: i32) -> u32 {
+    if hal_format > 0 {
+        hal_format as u32
+    } else {
+        FORMAT_YCBCR_420_888 as u32
+    }
+}
+
+/// Whether the active stream uses HAL buffer management (requestStreamBuffers): either the stream's
+/// HalStream.enableHalBufferManager (AIDL v2+) or camera-wide HIDL_DEVICE_3_5.
+pub fn resolve_hal_buffers(hal_stream_enabled: bool, camera_hidl_3_5: bool) -> bool {
+    hal_stream_enabled || camera_hidl_3_5
+}
+
+/// `ICameraDevice::setTorchMode(boolean on)` parcel payload.
+pub fn write_torch_mode(p: &mut impl Parcel, on: bool) {
+    p.write_bool(on);
+}
+
+/// `ICameraDevice::turnOnTorchWithStrengthLevel(int32_t torchStrength)` parcel payload.
+pub fn write_torch_strength(p: &mut impl Parcel, strength: i32) {
+    p.write_i32(strength.max(1));
+}
+
+/// Scales a normalized torch level (`0..=1000` milli-units) into a Linux LED class `brightness` value
+/// (`0` = off, `1..=max_brightness` = on).
+pub fn sysfs_torch_brightness(level_milli: u32, max_brightness: u32) -> u32 {
+    if level_milli == 0 || max_brightness == 0 {
+        return 0;
+    }
+    let clamped = level_milli.min(1000);
+    let scaled = ((u64::from(clamped) * u64::from(max_brightness) + 500) / 1000) as u32;
+    scaled.clamp(1, max_brightness)
+}
+
+/// Linux LED class torch nodes (Qualcomm `pm8350c-flash-led` on S24 Ultra exposes `led:torch_0` .. `led:torch_3`).
+pub const SYSFS_TORCH_LEDS: [&str; 2] = ["/sys/class/leds/led:torch_0", "/sys/class/leds/torch-light0"];
+/// Samsung camera flash sysfs fallback (`0` = off, `1` = torch on).
+pub const SYSFS_SAMSUNG_REAR_FLASH: &str = "/sys/class/camera/flash/rear_flash";
+
+/// Best-effort sysfs torch fallback when AIDL/NDK torch control is unavailable. Returns the sysfs path written
+/// (`Some(path)`) so callers can always restore it to `0` on turn-off or exit.
+pub fn set_sysfs_torch(level_milli: u32, active_path: Option<&str>) -> Option<String> {
+    if level_milli == 0 {
+        if let Some(p) = active_path {
+            let _ = std::fs::write(p, "0\n");
+        }
+        return None;
+    }
+    for dir in SYSFS_TORCH_LEDS {
+        let brightness = format!("{dir}/brightness");
+        let max_path = format!("{dir}/max_brightness");
+        let max = std::fs::read_to_string(&max_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&m| m > 0)
+            .unwrap_or(100);
+        let val = sysfs_torch_brightness(level_milli, max);
+        if std::fs::write(&brightness, format!("{val}\n")).is_ok() {
+            return Some(brightness);
+        }
+    }
+    if std::fs::write(SYSFS_SAMSUNG_REAR_FLASH, "1\n").is_ok() {
+        return Some(SYSFS_SAMSUNG_REAR_FLASH.to_owned());
+    }
+    None
+}
 
 /// The parcel operations the layouts use (libbinder_ndk's AParcel_* of backend_hal.c). Reads give None on a failed
 /// read; writes are not checked (as the C's).
@@ -888,6 +965,12 @@ pub(crate) mod tests {
             HalStream { format: 0x23, producer: 0x100, consumer: 3, max_buffers: 6, hal_buffers: false }
         );
         assert!(hal_stream(true).hal_buffers);
+        assert_eq!(resolve_alloc_format(0), FORMAT_YCBCR_420_888 as u32);
+        assert_eq!(resolve_alloc_format(-1), FORMAT_YCBCR_420_888 as u32);
+        assert_eq!(resolve_alloc_format(0x23), 0x23);
+        assert!(!resolve_hal_buffers(false, false));
+        assert!(resolve_hal_buffers(true, false));
+        assert!(resolve_hal_buffers(false, true));
         assert_eq!(camera_id("device@1.1/internal/0"), "0");
         assert_eq!(camera_id("7"), "7");
     }
@@ -929,5 +1012,26 @@ pub(crate) mod tests {
         let over = discover_provider_instances(&root, Some("vendor/1"));
         assert_eq!(over[0], "android.hardware.camera.provider.ICameraProvider/vendor/1");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn torch_parcels_and_sysfs_scaling() {
+        let mut p = Fake::default();
+        write_torch_mode(&mut p, true);
+        write_torch_mode(&mut p, false);
+        write_torch_strength(&mut p, 4);
+        write_torch_strength(&mut p, 0); // clamped to 1
+        p.rewind();
+        assert_eq!(p.read_bool(), Some(true));
+        assert_eq!(p.read_bool(), Some(false));
+        assert_eq!(p.read_i32(), Some(4));
+        assert_eq!(p.read_i32(), Some(1));
+
+        assert_eq!(sysfs_torch_brightness(0, 500), 0);
+        assert_eq!(sysfs_torch_brightness(1, 500), 1);
+        assert_eq!(sysfs_torch_brightness(500, 500), 250);
+        assert_eq!(sysfs_torch_brightness(1000, 500), 500);
+        assert_eq!(sysfs_torch_brightness(1500, 500), 500);
+        assert_eq!(sysfs_torch_brightness(500, 0), 0);
     }
 }

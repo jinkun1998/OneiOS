@@ -79,10 +79,10 @@ if [ -x "$tool" ]; then
   t=$(mktemp -d)
   cp kernel/device/board.toml kernel/device/configs/oneios_hosted_defconfig "$t/"
   "$tool" kernel hosted-series "$t/board.toml" "$ROOT/kernel/patches/oneios-hosted/series" || fail "hosted-series"
-  entries=(); for name in storage board aes keystore net hid audio gpu display; do entries+=("oneios-tool kernel gen $name"); done
+  entries=(); for name in storage board aes keystore fairplay net hid audio gpu display; do entries+=("oneios-tool kernel gen $name"); done
   "$tool" kernel hosted-archives "$t/board.toml" "$t/oneios_hosted_defconfig" "${entries[@]}" || fail "hosted-archives"
   grep -q "\"$ROOT/kernel/patches/oneios-hosted/series\"\]" "$t/board.toml" || fail "hosted-series: no hosted series in board.toml"
-  [ "$(grep -c '"oneios-tool kernel gen ' "$t/board.toml")" = 9 ] || fail "hosted-archives: not the nine archives"
+  [ "$(grep -c '"oneios-tool kernel gen ' "$t/board.toml")" = 10 ] || fail "hosted-archives: not the ten archives"
   [ "$(tail -1 "$t/oneios_hosted_defconfig")" = CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y ] || fail "hosted-archives: defconfig"
   ! "$tool" kernel hosted-archives "$t/board.toml" "$t/oneios_hosted_defconfig" x 2> /dev/null || fail "hosted-archives took an edited board.toml again"
   rm -rf "$t"
@@ -90,6 +90,67 @@ if [ -x "$tool" ]; then
 else
   echo "skipped: patch series and profile, build record (no $tool: cargo build --release --manifest-path tools/oneios-tool/Cargo.toml)"
 fi
+# Hosted 0118's FairPlayIOKit bridge (kernel/patches/oneios-hosted/fairplay): the archive is in the build list and
+# the defconfig's force-load order; the patch wires oneios_fairplay_start into oneios_board_late_start; the start
+# gate is checked before the service is allocated; the boot default is off (an S24 Ultra default is not flipped
+# without a booted A/B comparison).
+fairplay=kernel/patches/oneios-hosted/fairplay/OneiOSFairPlay.cpp
+p0118=kernel/patches/oneios-hosted/0118-fairplayiokit.patch
+grep -q 'for name in storage board aes keystore fairplay net' kernel/build-hosted.sh ||
+  fail "0118: build-hosted.sh must add the fairplay archive"
+grep -q 'keystore fairplay net hid audio gpu display' kernel/tests/host.sh ||
+  fail "0118: host.sh must add the fairplay archive"
+grep -q 'oneios_fairplay_start();' "$p0118" || fail "0118 must call oneios_fairplay_start from oneios_board_late_start"
+grep -q 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must read oneios-fairplay"
+[ "$(grep -n 'native_fairplay_allocate();' "$fairplay" | cut -d: -f1)" -gt "$(grep -n 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" | cut -d: -f1)" ] ||
+  fail "0118: the gate must be checked before the service is allocated"
+grep -q '^0118-fairplayiokit\.patch$' kernel/patches/oneios-hosted/series || fail "0118 must be listed in kernel/patches/oneios-hosted/series"
+grep -q 'uint32_t enabled = 0;' "$fairplay" || fail "0118: oneios-fairplay must be off by default"
+# The software device-identity surface under the RECOVERED wire shapes (2026-12-03, ABI-fairplayd.md), mirrored
+# in the corefp crate: the selectors it answers (21 the 552-byte in-place workhorse, 22/23 NULL-input/byref-out
+# queries, 26 the 16-byte control op — shapes recovered, semantic assignment ours [U]; 7/8 kept OneiOS numbers),
+# the self-test, the gate-before-crypto order, and the mirrored table's agreement so a remap of either breaks
+# the other instead of drifting.
+sel=tools/oneios-tool/crates/oneios-corefp/src/selectors.rs
+grep -q 'kSelKeySeed        = 7' "$fairplay" && grep -q 'kSelVerifyIdentity = 8' "$fairplay" \
+  && grep -q 'kSelScopedSign     = 21' "$fairplay" && grep -q 'kSelDeviceIdentity = 22' "$fairplay" \
+  && grep -q 'kSelHwInfo         = 23' "$fairplay" && grep -q 'kSelDeviceType     = 26' "$fairplay" ||
+  fail "0118: OneiOSFairPlay.cpp must define kSelKeySeed=7, kSelVerifyIdentity=8, kSelScopedSign=21, kSelDeviceIdentity=22, kSelHwInfo=23, kSelDeviceType=26 (the recovered wire surface)"
+# The reopen-loop doctrine (ABI-identityd-lockdownd.md §2.1): a lockdownd-style struct-method wrapper treats
+# 0xE00002BD as "reopen" — no path in the bridge may return kIOReturnUnsupported (statements only; the
+# prohibition comment itself names it).
+! grep -qE 'return[[:space:]]+kIOReturnUnsupported[[:space:]]*;' "$fairplay" ||
+  fail "0118: the bridge must never return kIOReturnUnsupported (0xE00002BD is the lockdownd reopen trigger)"
+grep -q 'NOT 0xE00002BD' "$fairplay" || fail "0118: the reopen-doctrine comment must be in the source"
+# The three entitled user-client spellings (identityd's entitlement list) register as classes sharing the table.
+grep -q 'AvpFairPlayUserClient' "$fairplay" && grep -q 'com_apple_driver_TestIOKitUserClient' "$fairplay" \
+  && grep -q 'FAIRPLAY_UC_LEAF' "$fairplay" && grep -q '"IOUserClientClass"' "$fairplay" ||
+  fail "0118: all three entitled user-client spellings must register (main + Avp + Test aliases)"
+grep -q 'bool selfTest()' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must have a start self-test"
+grep -q '0xb0,0x34,0x4c,0x61,0xd8,0xdb' "$fairplay" || fail "0118: the self-test must pin the RFC 4231 HMAC-SHA-256 vector"
+grep -q 'HMAC-SHA-256 of "Hi There"' "$fairplay" || fail "0118: the self-test's HMAC comment"
+grep -q 'bool storeRoot\|storeRoot(' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must read the per-device store identity"
+grep -q 'kScopedMagic\|OFS1' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must have the scoped-identity blob (selector 21)"
+grep -q 'kOneiOSDeviceType' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must have the OneiOS device-type constant (selector 26)"
+grep -q 'kHwInfoMagic\|OHW1' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must have the 24-byte kind-tagged hardware-info record (selector 23)"
+gate_line=$(grep -n 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" | head -1 | cut -d: -f1)
+make_line=$(grep -n '|| !selfTest())' "$fairplay" | head -1 | cut -d: -f1)   # the call, not the definition
+[ -n "$gate_line" ] && [ -n "$make_line" ] && [ "$make_line" -gt "$gate_line" ] ||
+  fail "0118: the identity crypto must run only after the enabled gate"
+grep -q 'FairPlayIOKit started in software' "$fairplay" || fail "0118: the start line must say FairPlayIOKit started in software"
+grep -q 'selector 21 scoped identity' "$fairplay" && grep -q '22 device identity' "$fairplay" && grep -q '23 hardware info' "$fairplay" \
+  && grep -q '26 device type' "$fairplay" && grep -q '7 keyseed' "$fairplay" && grep -q '8 verify identity' "$fairplay" ||
+  fail "0118: the start line must list the implemented selectors under the recovered surface"
+# The mirrored Rust table agrees with the kernel (the recovered numbers and the kept ones; the names are the
+# same six, so the tuple greps also pin the pairing).
+grep -q 'pub const SCOPED_SIGN: u32 = 21' "$sel" && grep -q 'pub const DEVICE_IDENTITY: u32 = 22' "$sel" \
+  && grep -q 'pub const HW_INFO: u32 = 23' "$sel" && grep -q 'pub const DEVICE_TYPE: u32 = 26' "$sel" \
+  && grep -q 'pub const KEY_SEED: u32 = 7' "$sel" && grep -q 'pub const VERIFY_IDENTITY: u32 = 8' "$sel" ||
+  fail "0118: selectors.rs must mirror OneiOSFairPlay.cpp's numbers (7,8,21,22,23,26)"
+grep -q '(DEVICE_IDENTITY, "device identity")' "$sel" && grep -q '(KEY_SEED, "keyseed")' "$sel" && grep -q '(VERIFY_IDENTITY, "verify identity")' "$sel" \
+  && grep -q '(DEVICE_TYPE, "device type")' "$sel" && grep -q '(SCOPED_SIGN, "scoped identity sign")' "$sel" ||
+  fail "0118: selectors.rs must mirror OneiOSFairPlay.cpp's names"
+ok "0118: FairPlayIOKit bridge — archive in the build, gate before allocation and crypto, off by default, in the series; recovered wire shapes (21/22/23/26 + kept 7/8), never 0xE00002BD, three UC spellings, self-tested, mirrored in the tool"
 # recount's readers of the current thread assert interrupts off (recount.c: recount_current_thread_time_mach, _times,
 # _usage, _perf_level_usage, _energy_nj). A patch's call of one must mask first: ml_set_interrupts_enabled(FALSE),
 # disable_ints*, hosted_irq_mask() in the 4 lines before it, or "interrupts off" written on the call's line (a caller
@@ -313,6 +374,26 @@ if command -v "${CC:-cc}" > /dev/null; then
   ok "gpu: the accelerator's choice by capset and boot argument, the A56 accelerator's CPU list and open types"
 else
   echo "skipped: gpu choice (no ${CC:-cc})"
+fi
+# 0119's answer table (crash-loop hotfix, 2026-12-03): the escaped device open 0x41476e20..23 of backboardd's
+# shader-graph compiler is answered with the device surface (0x4149), and the audited refusal set (the plug-in's
+# progress markers, the text rows, IOGPU's type 1, the served 0x4148/0x4149) keeps its answers. The table lives in
+# the patch; the test extracts its marked fragment and compiles it against gpu/tests/test_open_answer.c.
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  awk '/oneios_gpu_open_answer_types_begin/{on=1;next} /oneios_gpu_open_answer_types_end/{on=0}
+       on{sub(/^\+/,"");print}' \
+    kernel/patches/oneios-hosted/0119-gpu-open-answer-as.patch > "$t/oneios_gpu_open_answer.h"
+  [ -s "$t/oneios_gpu_open_answer.h" ] || fail "0119: the answer table fragment is empty (markers moved?)"
+  answer=(-std=c11 -O1 -g -Wall -Wextra $werror -include stdint.h -include "$t/oneios_gpu_open_answer.h"
+    kernel/patches/oneios-hosted/gpu/tests/test_open_answer.c -o "$t/test_open_answer")
+  "${CC:-cc}" -fsanitize=address,undefined "${answer[@]}" 2> /dev/null || "${CC:-cc}" "${answer[@]}" || fail "0119 answer table: build"
+  "$t/test_open_answer" || fail "0119 answer table"
+  rm -rf "$t"
+  ok "0119: the escaped device open answered as the device surface, the audited refusals stand"
+else
+  echo "skipped: 0119 answer table (no ${CC:-cc})"
 fi
 # The arm64e kernel's compiler line (kernel/linux/clang-wrapper): the PAC ABI (signed calls, returns, the intrinsics)
 # and function-pointer type discrimination reach cc1 whatever the host clang implies for the triple by itself.

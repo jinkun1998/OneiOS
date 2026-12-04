@@ -2,7 +2,7 @@
 //!
 //!   kernel gen NAME          one board archive of the kernel build: what UniXNU's driver runs between the two kernel
 //!                            passes (board.toml [kernel] archives), in the build tree, with UNIXNU_DEVICE set.
-//!                            NAME: board, storage, aes, keystore, net, hid, audio, codec, gpu, display
+//!                            NAME: board, storage, aes, keystore, fairplay, net, hid, audio, codec, gpu, display
 //!   kernel build-record      the record of a finished VM kernel build (build-linux.sh, build-macos.sh)
 //!   kernel drivers           drivers/ of the repository into liboneiosdrivers.a (--check: compile only)
 //!   kernel compile-command   the compile command the archives are built with, for a record
@@ -27,6 +27,7 @@ pub mod build_oneios_audio;
 pub mod build_oneios_board;
 pub mod build_oneios_codec;
 pub mod build_oneios_display;
+pub mod build_oneios_fairplay;
 pub mod build_oneios_gpu;
 pub mod build_oneios_hid;
 pub mod build_oneios_hosted_storage;
@@ -63,6 +64,8 @@ pub enum Archive {
     Aes,
     /// The key store (liboneioskeystore.a)
     Keystore,
+    /// The FairPlayIOKit bridge (liboneiosfairplay.a)
+    Fairplay,
     /// The Wi-Fi, en0 (liboneiosnet.a)
     Net,
     /// Touch, buttons and the light sensor (liboneioshid.a)
@@ -168,6 +171,7 @@ pub fn main(command: Command) -> i32 {
             Archive::Storage => build_oneios_hosted_storage::main(),
             Archive::Aes => build_oneios_aes::main(),
             Archive::Keystore => build_oneios_keystore::main(),
+            Archive::Fairplay => build_oneios_fairplay::main(),
             Archive::Net => build_oneios_net::main(),
             Archive::Hid => build_oneios_hid::main(),
             Archive::Audio => build_oneios_audio::main(),

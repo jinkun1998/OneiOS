@@ -127,9 +127,9 @@ bool native_hid_input_requested(void);
 }
 
 static uint32_t oneios_hid_log = 1;
-// oneios-hid-buttons-builtin=1 (fix-power-key, 2026-11-14; off by default, not proven): the buttons' event service as an
-// iPhone's built-in buttons (native_hid_live_checkpoint).
-static uint32_t oneios_hid_buttons_builtin = 0;
+// oneios-hid-buttons-builtin=1 (default 1; 0 restores externalKeyboard for A/B): publish the buttons' device, interface
+// and event service as built-in Consumer Control (0x0C, 1) with matching DeviceUsagePairs (native_hid_live_checkpoint).
+static uint32_t oneios_hid_buttons_builtin = 1;
 // oneios-pen=1 (spen, 2026-11-15; off by default until a phone session shows it): the pen digitizer is published when the
 // transport found xnuhost's pen device.
 static uint32_t oneios_pen = 0;
@@ -378,6 +378,27 @@ motionMinute(void)
 	}
 }
 
+static OSArray *
+makeConsumerControlUsagePairs(void)
+{
+	OSArray *pairs = OSArray::withCapacity(1);
+	OSDictionary *pair = OSDictionary::withCapacity(2);
+	OSNumber *page = OSNumber::withNumber((unsigned long long)0x0c, 32);
+	OSNumber *usage = OSNumber::withNumber((unsigned long long)1, 32);
+	const bool ok = pairs && pair && page && usage &&
+	    pair->setObject("DeviceUsagePage", page) &&
+	    pair->setObject("DeviceUsage", usage) &&
+	    pairs->setObject(pair);
+	OSSafeReleaseNULL(page);
+	OSSafeReleaseNULL(usage);
+	OSSafeReleaseNULL(pair);
+	if (!ok) {
+		OSSafeReleaseNULL(pairs);
+		return nullptr;
+	}
+	return pairs;
+}
+
 // Called by each NativeHidInput once a second, on its work loop (its tick).
 //
 // backboardd classifies a digitizer by the event service it opened, not by the HID device below it: it drops a
@@ -393,9 +414,10 @@ native_hid_live_checkpoint(IOService *device)
 	if (!state) {
 		return;
 	}
-	// The pen device is Built-In too; only it has a hover range (staged/hid_pen.rs).
+	// Both touch screen and pen are DisplayIntegrated; only the pen has a hover range (staged/hid_pen.rs).
+	// Do not distinguish touch from buttons by Built-In alone because the buttons device is also Built-In.
 	const bool pen = device->getProperty("MaxHoverHeight") != nullptr;
-	const bool touch = !pen && device->getProperty("Built-In") != nullptr;
+	const bool touch = !pen && device->getProperty("DisplayIntegrated") != nullptr;
 	const char *what = pen ? "pen" : touch ? "touch screen" : "buttons";
 	if (touch) {
 		motionMinute();
@@ -461,23 +483,35 @@ native_hid_live_checkpoint(IOService *device)
 		state->lockKeyDelaySets++;
 		setLockKeyDelay(driver);
 	}
-	// The buttons (oneios-hid-buttons-builtin=1; fix-power-key, docs/hardware.md 5). backboardd lists them as
-	// "eventSource: externalKeyboard; primaryUsagePage: 0x1; primaryUsage: 0x6; transport: Virtual" (the PC boot of
-	// 2026-11-14) and logs each volume press with "source:externalKeyboard ... destinations:<none>": the boot keyboard
-	// collection that holds report 2 makes the service a keyboard that is not built in. An iPhone's buttons are a
-	// built-in Consumer Control service. Built-In and the Consumer Control pair on the event service and its interface,
-	// as for the touch screen; the device's usage pair (1, 6), which the personality matches, stays.
+	// The buttons (oneios-hid-buttons-builtin=1, default 1; fix-power-key, docs/hardware.md 5). Without this,
+	// backboardd lists them as "eventSource: externalKeyboard; primaryUsagePage: 0x1; primaryUsage: 0x6; transport:
+	// Virtual" and SpringBoard registers a phantom external hardware keyboard (BKSHIDKeyboardDevice): the boot keyboard
+	// collection that holds report 2 makes the service conform to Generic Desktop / Keyboard (1, 6). An iPhone's
+	// buttons are a built-in Consumer Control (0x0C, 1) service. Publish Built-In on the device, interface and event
+	// service, and replace PrimaryUsagePage/PrimaryUsage and DeviceUsagePairs on the interface and event service with
+	// Consumer Control (0x0C, 1) once the event driver has attached (the device's own (1, 6) pair, which the personality
+	// matches, stays).
 	if (!touch && !pen && oneios_hid_buttons_builtin && !state->published) {
 		state->published = true;
-		driver->setProperty("Built-In", kOSBooleanTrue);
-		driver->setProperty("PrimaryUsagePage", (unsigned long long)0x0c, 32);
-		driver->setProperty("PrimaryUsage", (unsigned long long)1, 32);
-		if (IORegistryEntry *interface = driver->getParentEntry(gIOServicePlane)) {
-			interface->setProperty("Built-In", kOSBooleanTrue);
-			interface->setProperty("PrimaryUsagePage", (unsigned long long)0x0c, 32);
-			interface->setProperty("PrimaryUsage", (unsigned long long)1, 32);
+		OSArray *pairs = makeConsumerControlUsagePairs();
+		const bool hasPairs = pairs != nullptr;
+		device->setProperty("Built-In", kOSBooleanTrue);
+		IORegistryEntry *interface = driver->getParentEntry(gIOServicePlane);
+		IORegistryEntry *const services[] = {driver, interface};
+		for (IORegistryEntry *service : services) {
+			if (!service) {
+				continue;
+			}
+			service->setProperty("Built-In", kOSBooleanTrue);
+			service->setProperty("PrimaryUsagePage", (unsigned long long)0x0c, 32);
+			service->setProperty("PrimaryUsage", (unsigned long long)1, 32);
+			if (pairs) {
+				service->setProperty("DeviceUsagePairs", pairs);
+			}
 		}
-		IOLog("oneios-hid: buttons: Consumer Control, Built-In published on the event service (oneios-hid-buttons-builtin=1)\n");
+		OSSafeReleaseNULL(pairs);
+		IOLog("oneios-hid: buttons: Consumer Control, Built-In%s published on the event service (oneios-hid-buttons-builtin=1)\n",
+		    hasPairs ? ", DeviceUsagePairs" : "");
 	}
 	if (!oneios_hid_log) {
 		return;

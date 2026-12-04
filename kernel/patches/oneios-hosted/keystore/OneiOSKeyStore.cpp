@@ -163,8 +163,10 @@ bool selfTest()
     return true;
 }
 
-volatile uint32_t gSelectorCount[128];
-volatile uint32_t gSelectorLogged[128];        // 1 the first call was logged, 2 its first failure too
+constexpr unsigned kSelectors = 256;
+volatile uint32_t gSelectorCount[kSelectors];
+volatile uint32_t gSelectorLogged[kSelectors];   // 1 the first call was logged, 2 its first failure too
+volatile uint32_t gHighSelectorLogged;           // rate-limits selectors >= kSelectors
 }  // namespace
 
 // Selectors 10 (wrap) and 11 (unwrap), as libaks calls them: scalars in {keybag handle, class}, the key in and out
@@ -253,8 +255,12 @@ void native_aks_opened(void)
 void native_aks_call(uint32_t selector, int32_t result)
 {
     __atomic_add_fetch(&oneios_keystore_calls, 1, __ATOMIC_RELAXED);
-    if (selector >= 128) {
-        IOLog("oneios-keystore: selector %u: 0x%x\n", selector, (uint32_t)result);
+    if (selector >= kSelectors) {
+        if (__atomic_add_fetch(&gHighSelectorLogged, 1, __ATOMIC_RELAXED) > 8) return;
+        char name[32] = "";
+        proc_selfname(name, sizeof name);
+        IOLog("oneios-keystore: selector %u from %s: 0x%x%s\n", selector, name, (uint32_t)result,
+              result == (int32_t)0xe00002c7 ? " (not answered by this service)" : "");
         return;
     }
     __atomic_add_fetch(&gSelectorCount[selector], 1, __ATOMIC_RELAXED);

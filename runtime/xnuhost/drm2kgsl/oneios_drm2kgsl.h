@@ -18,9 +18,10 @@ int drm2kgsl_renderer_set_guest_blob_chunks(struct virgl_context *ctx, uint64_t 
 int drm2kgsl_renderer_attach_chunks(struct virgl_context *ctx, uint32_t res_id, const int *fds, const uint64_t *sizes, unsigned n);
 // patch 0005: how often the render server's clock hold started, and the keep-alive submissions it made, since the start.
 void drm2kgsl_renderer_hold_stats(uint64_t *holds, uint64_t *keepalives);
-// patch 0008: the GPU's level from xnuhost's policy (oneios_gpu_policy.h). Non-zero: the deadline queues carry KGSL's highest
-// level (PWR_MAX) at their next submission and the clock hold runs to DRM2KGSL_PWR_HOLD_MS after this call. Zero: the
-// governor's (their constraint off at their next submission, the hold stopped now). Once called, 0002-0006's rules are off.
+// patch 0008/0015: the GPU's level from xnuhost's policy (oneios_gpu_policy.h). `set_tier`: 0 = Governor, 1 = Interactive Mid
+// (L3 boost + uclamp 384, no PWR_MAX keep-alives), 2 = Turbo Top (PWR_MAX + L3 boost + keep-alives, uclamp 640).
+// `set_level(top)` is a shorthand for `set_tier(top ? 2 : 0)`. Once called, 0002-0006's rules are off.
+void drm2kgsl_renderer_set_tier(int tier);
 void drm2kgsl_renderer_set_level(int top);
 // patch 0008: a context's class (enum og_class: its queues' KGSL priority when they are made) and, for a background context,
 // whether its queues carry KGSL's lowest level (PWR_MIN) from their next submission.

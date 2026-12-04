@@ -330,7 +330,10 @@ Ask the owner of a file before changing it; tell the lead when you land somethin
   owner trust module + no launch constraints for owner binaries (UniXNU `no-lc`), the launch policy hook, the bindfs addon
   mount with forced root ownership, `owner-dataprotect`, AppleKeyStoreState with no passcode and wrap/unwrap, SoftwareAES,
   the MobileGestalt cache drop and the LaunchServices database drop at boot. droidvm's wallpaper bind mounts name iPad files:
-  drop them. FairPlayIOKit is not in UniXNU's kext roots, so `fairplayd.H2` is disabled; tell me if you add it.
+  drop them. FairPlayIOKit is not in UniXNU's kext roots (the real kext stays FORCE_OUT from `kernel.kc`: obfuscated),
+  and it was once the reason `fairplayd.H2` was disabled; since 2026-11-23 the daemon policy runs fairplayd.H2 (the
+  owner: App Store apps need it) and the opt-in software bridge of `kernel/patches/oneios-hosted/fairplay` (series
+  0118, `oneios-fairplay=1`) stands the `FairPlayIOKit` service back up — see docs/userland.md 4a.
 - 2026-11-10, userland -> booter: @3x is open. iPadOS 27's QuartzCore gives a virtual device's display mode @2x whatever
   `display-scale` says (droidvm `board.toml` text fixups, iPad cache offsets). For the iPhone either the display mode HostDisplay
   publishes carries a preferred scale of 3, or the fixup is found again in the iPhone's `dyld_shared_cache_arm64e` once

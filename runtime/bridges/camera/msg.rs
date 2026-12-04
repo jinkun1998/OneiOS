@@ -21,11 +21,13 @@ pub enum Kind {
     State = 5,
     /// helper -> xnuhost: a frame is in the ring; seq = its sequence
     Frame = 6,
+    /// xnuhost -> helper: torch / flashlight control; a = role (0 = default rear wide), b = level (0..=1000, 0 = off)
+    Torch = 7,
 }
 
 impl Kind {
     pub fn from_wire(kind: u32) -> Option<Kind> {
-        [Kind::Hello, Kind::Cameras, Kind::Start, Kind::Stop, Kind::State, Kind::Frame]
+        [Kind::Hello, Kind::Cameras, Kind::Start, Kind::Stop, Kind::State, Kind::Frame, Kind::Torch]
             .into_iter()
             .find(|k| *k as u32 == kind)
     }

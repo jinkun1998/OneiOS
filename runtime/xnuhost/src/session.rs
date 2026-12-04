@@ -449,6 +449,7 @@ struct Session {
     sensors: Option<std::sync::Arc<onebridges::sensors::Hub>>,
     memory: memory::MemoryWatch,
     bridges: bridges::Bridges,
+    gpu: Option<crate::virtio_gpu::GpuDev>,
     usb: UsbWatch,
     usb_source: Option<Box<dyn PropSource + Send>>,
     usb_last: Option<u64>,
@@ -592,6 +593,7 @@ fn set_switches(config: &Config) {
     crate::gpu3d_kgsl::DOWN_AT_BOTTOM.store(config.gpu_down == GpuDown::Bottom, Ordering::Relaxed);
     crate::gpu3d_kgsl::UI_RB.store(config.gpu_kgsl_ui_rb, Ordering::Relaxed);
     crate::gpu3d_kgsl::OFF_LEVEL.store(config.gpu_off_level, Ordering::Relaxed);
+    crate::gpu3d_kgsl::ANIM_HOLD_MS.store(u64::from(config.gpu_anim_hold_ms), Ordering::Relaxed);
 }
 
 fn hostcalls_vector() -> u64 {
@@ -820,6 +822,7 @@ pub fn main() -> i32 {
         config.scale,
         s.fb.2,
         config.display_format,
+        config.display_ack_send,
     )
     .is_err()
     {
@@ -832,6 +835,21 @@ pub fn main() -> i32 {
     // one), and 0x350 is a field of the chip object it then reads through a null pointer.
     if config::boot_args_hides_vmm_from(&config.boot_args, "bluetoothd") {
         loge!("boot arguments: owner-hide-vmm names bluetoothd: it crashes in a loop that way (docs/hardware.md 4); take it out");
+    }
+    // Batch 12 (SM-S928B, 2026-12-03): hiding the VM from audiomxd makes it skip HapticServerManager /
+    // com.apple.audio.hapticd startup right after reading kern.hv_vmm_present -> 0, leaving CoreHaptics clients
+    // (SpringBoard, MobileSafari, Spotlight, Camera) in 1 s synchronous XPC timeouts (1,104 timeouts vs 0 in Batch 11).
+    if config::boot_args_hides_vmm_from(&config.boot_args, "audiomxd") {
+        loge!(
+            "boot arguments: owner-hide-vmm names audiomxd: audiomxd skips HapticServerManager/com.apple.audio.hapticd \
+             outside a VM, causing CoreHaptics XPC timeouts and UI hangs; take it out"
+        );
+    }
+    if config::boot_args_hides_vmm_from(&config.boot_args, "mediaplaybackd") {
+        loge!(
+            "boot arguments: owner-hide-vmm names mediaplaybackd: Safari picks a Buffered AirPlay PTP media clock \
+             instead of the local speaker and stalls playback (Batch 12); take it out"
+        );
     }
     // bt-transport-override=N replaces the transport-encoding bluetoothd reads. Since 2026-11-23 the guest's Bluetooth
     // driver gives it 10 (in a VM its power init passes only with 10) and the kernel adds BT_HCI_TRANSPORT=H4:POSIX to
@@ -860,6 +878,7 @@ pub fn main() -> i32 {
         return EXIT_SETUP;
     }
     let _ = ARGV.set(argv);
+    *xh_core::thread::lock(&GPU) = s.gpu.take();
     *xh_core::thread::lock(&BRIDGES) = Some(std::mem::take(&mut s.bridges));
     *xh_core::thread::lock(&SESSION) = Some(s);
     run(config)
@@ -869,6 +888,9 @@ pub fn main() -> i32 {
 /// The main loop holds it only around its own ticks, so a stop path on the stop watch finds it free unless the main
 /// thread is blocked in one of those.
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// The virtio-gpu device, apart from `SESSION` so the stop path can always drop GPU clock holds, stop the 3D worker
+/// threads, and destroy KGSL draw contexts even when the main thread holds `SESSION`.
+static GPU: Mutex<Option<crate::virtio_gpu::GpuDev>> = Mutex::new(None);
 /// The bridges, apart from the rest of the session: the stop path closes them (the motor, the backlight, the network
 /// as One UI had them) even while the main thread is blocked in a memory or USB report or the console's copy.
 static BRIDGES: Mutex<Option<bridges::Bridges>> = Mutex::new(None);
@@ -973,6 +995,8 @@ fn end_session() -> i32 {
             unsafe { libc::pause() };
         }
     }
+    // Drop KGSL top-level clock holds and vCPU GPU boosts immediately (non-blocking) before any slow teardown step.
+    crate::gpu3d_kgsl::quiesce();
     let ret = *xh_core::thread::lock(&RET);
     let mut request = stop_request().unwrap_or_default();
     // A return was asked: a guest-initiated restart in the window is iOS finishing its shutdown, not a reboot to re-run
@@ -1048,6 +1072,12 @@ fn end_session() -> i32 {
         }
     }
     step(Step::StopTasksBridges);
+    // Halt vCPUs, disarm POSIX timers, stop virtio-gpu workers, and tear down KGSL contexts BEFORE closing bridges
+    // or syncing disks so neither vCPUs nor GPU workers keep pinning the SoC during shutdown.
+    cpu::stop_all();
+    if let Some(gpu) = xh_core::thread::lock(&GPU).take() {
+        crate::virtio_gpu::shutdown(&gpu);
+    }
     oneencoder::backend_helper::stop(); // the encoder helper, also one that hangs in MediaCodec
     task::shutdown();
     if let Some(mut b) = xh_core::thread::lock(&BRIDGES).take() {

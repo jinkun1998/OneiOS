@@ -328,7 +328,7 @@ fn machine_cameras_and_identity() {
     assert!(u32_of(isp, "camera-rear") == Some(1) && u32_of(isp, "camera-front") == Some(1));
     assert!(isp.get("compatible").is_none() && isp.get("device_type").is_none());
     let cam = ct.find("product/camera").unwrap();
-    assert!(cam.props.len() == 1 && cam.children.is_empty()); // only its name
+    assert!(u32_of(cam, "flash") == Some(1) && cam.props.len() == 2 && cam.children.is_empty()); // name + flash (CAMERA_REAR)
     assert!(str_of(ct.find("product").unwrap(), "unique-model") == Some("OneiOSAP") && CAMERA_MODEL == "OneiOSAP");
     // the identity: another number with the cameras; set in /chosen; the same whatever changes per boot
     let with = machine::identity(&mut ct);

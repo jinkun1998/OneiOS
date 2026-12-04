@@ -109,3 +109,40 @@ pub const LEGACY: &[(&str, &str)] = &[
              "            IOLog(\"oneios-display: refresh range %u..%u Hz%s\\n\",(fixed || locked==1 || oneiosFixed==1)?hz:(least>24 && least<hz)?least:24u,hz,\n",
              "                  (fixed || locked==1 || oneiosFixed==1)?\" (fixed)\":\"\");}\n")),
 ];
+
+/// NativeMobileDisplay's NativeLegacyDisplay.cpp (perf-s24u-120fps, 2026-12-03): the vsync tick's cadence after a late
+/// fire. The work-loop timer stands in for the panel's vblank at `sheng-vsync=HZ` while a client has vsync enabled;
+/// its `vsyncTick` restarted the cadence from the late time (`vsyncNext=now+interval`) after every late fire, so each
+/// host hiccup moved the tick's phase that CoreAnimation smooths its deadlines over, and the next beat drifted by the
+/// whole lateness. Opt-in boot argument `sheng-vsync-grid=1` (OneiOSDisplay.cpp's defaults table, 0 = off; xnuhost's
+/// `display-ack=send` puts it on the boot args with `sheng-vsync` above 60 Hz): the next beat rejoins the tick's
+/// absolute 1/hz grid (whole missed beats are skipped - one notification either way, no burst - and the `late` event
+/// is counted per skipped beat), and it is scheduled before the client notifications go out, so their cost cannot
+/// delay the beat after them. The intervals stay a constant 1/hz apart across a late fire; the timestamps in the
+/// notifications stay the real `mach_absolute_time()`, as before.
+pub const VSYNC: &[(&str, &str)] = &[(
+    concat!(
+        "        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n",
+        "        native_legacy_vsync_observed(1,vsyncHz);\n",
+        "        vsyncNext+=vsyncInterval;\n",
+        "        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}\n",
+        "        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);\n",
+    ),
+    concat!(
+        "        static bool oneiosGridSaved=false;static uint32_t oneiosGrid=0;\n",
+        "        if(!oneiosGridSaved){oneiosGridSaved=true;PE_parse_boot_argn(\"sheng-vsync-grid\",&oneiosGrid,sizeof(oneiosGrid));}\n",
+        "        if(oneiosGrid){   // OneiOS: the tick's absolute 1/hz grid (sheng-vsync-grid=1)\n",
+        "            vsyncNext+=vsyncInterval;\n",
+        "            while(vsyncNext<=now){vsyncNext+=vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}\n",
+        "            vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);   // the next beat is scheduled before the notifications go out\n",
+        "            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n",
+        "            native_legacy_vsync_observed(1,vsyncHz);\n",
+        "        }else{\n",
+        "        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n",
+        "        native_legacy_vsync_observed(1,vsyncHz);\n",
+        "        vsyncNext+=vsyncInterval;\n",
+        "        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}\n",
+        "        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);\n",
+        "        }\n",
+    ),
+)];

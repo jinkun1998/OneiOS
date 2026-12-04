@@ -25,8 +25,103 @@
 //!
 //! The session's logic ([`CodecSession`], [`Layout`]) is over a [`Codec`]: MediaCodec on Android (`ffi`), a fake in the
 //! host tests.
-use crate::backend::{Coding, Polled, Session};
+use crate::backend::{BitrateMode, Coding, EncoderConfig, Polled, Session};
 use std::sync::atomic::{AtomicU8, Ordering};
+
+/// MediaCodecInfo.EncoderCapabilities bitrate modes (`KEY_BITRATE_MODE`).
+pub const BITRATE_MODE_CQ: i32 = 0;
+pub const BITRATE_MODE_VBR: i32 = 1;
+pub const BITRATE_MODE_CBR: i32 = 2;
+
+/// Resolved MediaCodec configuration parameters derived from codec, dimensions, and V4L2 [`EncoderConfig`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaCodecParams {
+    pub fps: i32,
+    /// `i-frame-interval` in seconds (`0` = every frame is an IDR; `>= 1` = IDR every N seconds).
+    pub i_frame_interval_sec: i32,
+    /// `bitrate-mode`: [`BITRATE_MODE_CQ`], [`BITRATE_MODE_VBR`], or [`BITRATE_MODE_CBR`].
+    pub bitrate_mode: i32,
+    /// Target bitrate in bits/sec (`AMEDIAFORMAT_KEY_BIT_RATE`).
+    pub bitrate_bps: i32,
+    /// `quality` (set only when `bitrate_mode == BITRATE_MODE_CQ`).
+    pub quality: Option<i32>,
+    /// `prepend-sps-pps-to-idr-frames` (`1` in streaming mode so receivers recover on any IDR).
+    pub prepend_headers: bool,
+    /// `low-latency` (`1` in streaming mode to minimize encoder buffering delay).
+    pub low_latency: bool,
+    /// `max-bframes` (`Some(0)` in streaming mode for zero reordering latency).
+    pub max_bframes: Option<i32>,
+}
+
+/// Resolution- and framerate-scaled default bitrate (bps) for streaming video when the guest has not set an explicit
+/// `V4L2_CID_MPEG_VIDEO_BITRATE`. Yields ~1.2 Mbps at 480p30, ~3.7 Mbps at 720p30, ~8.3 Mbps at 1080p30, ~16.6 Mbps at
+/// 1080p60, clamped to `[500 kbps, 25 Mbps]`.
+pub fn default_streaming_bitrate(width: u32, height: u32, fps: u32) -> i32 {
+    let bps = u64::from(width) * u64::from(height) * 4 * u64::from(fps.max(1)) / 30;
+    bps.clamp(500_000, 25_000_000) as i32
+}
+
+/// Maps V4L2 [`EncoderConfig`] into concrete MediaCodec parameters, preserving still-image HEVC defaults (CQ quality
+/// 90, `i-frame-interval = 0`) when no streaming controls are set while configuring VBR/CBR, inter-frame GOP, inline
+/// SPS/PPS on IDRs, and zero B-frames for video streaming (AirPlay Mirroring, screen recording, H.264).
+pub fn resolve_codec_params(
+    codec: u32,
+    width: u32,
+    height: u32,
+    config: &EncoderConfig,
+    cq_allowed: bool,
+) -> MediaCodecParams {
+    let fps = if config.fps > 0 { config.fps.clamp(1, 240) as i32 } else { 30 };
+    let streaming = config.is_streaming(codec);
+    let i_frame_interval_sec = match config.gop_frames {
+        Some(0 | 1) => 0,
+        Some(gop) => gop.div_ceil(fps as u32).max(1) as i32,
+        None => {
+            if streaming {
+                2
+            } else {
+                0
+            }
+        }
+    };
+    let bitrate_mode = match config.bitrate_mode {
+        BitrateMode::Cq => {
+            if cq_allowed {
+                BITRATE_MODE_CQ
+            } else {
+                BITRATE_MODE_VBR
+            }
+        }
+        BitrateMode::Vbr => BITRATE_MODE_VBR,
+        BitrateMode::Cbr => BITRATE_MODE_CBR,
+        BitrateMode::Default => {
+            if streaming || !cq_allowed || config.bitrate_bps > 0 {
+                BITRATE_MODE_VBR
+            } else {
+                BITRATE_MODE_CQ
+            }
+        }
+    };
+    let bitrate_bps = if config.bitrate_bps > 0 {
+        config.bitrate_bps.clamp(64_000, 200_000_000) as i32
+    } else if streaming {
+        default_streaming_bitrate(width, height, fps as u32)
+    } else {
+        (u64::from(width) * u64::from(height) * 4).clamp(64_000, i32::MAX as u64) as i32
+    };
+    let quality = (bitrate_mode == BITRATE_MODE_CQ).then_some(90);
+    let prepend_headers = config.prepend_headers.unwrap_or(streaming);
+    MediaCodecParams {
+        fps,
+        i_frame_interval_sec,
+        bitrate_mode,
+        bitrate_bps,
+        quality,
+        prepend_headers,
+        low_latency: streaming,
+        max_bframes: streaming.then_some(0),
+    }
+}
 
 /// AMediaCodecBufferInfo's flags.
 pub const BUFFER_FLAG_KEY_FRAME: u32 = 1;
@@ -96,6 +191,14 @@ pub trait Codec: Send {
     fn dequeue_output(&mut self, info: &mut BufferInfo, timeout_us: i64) -> isize;
     fn output_buffer(&mut self, index: usize) -> Option<&[u8]>;
     fn release_output(&mut self, index: usize);
+    /// Requests an immediate IDR sync frame (`AMediaCodec_setParameters` with `"request-sync" = 1`).
+    fn request_sync(&mut self) -> bool {
+        true
+    }
+    /// Updates the running encoder's target bitrate (`AMediaCodec_setParameters` with `"video-bitrate"`).
+    fn set_bitrate(&mut self, _bitrate_bps: i32) -> bool {
+        true
+    }
 }
 
 /// How a fed frame goes into the codec's input buffer: the frames' samples and size, the codec's samples, size and
@@ -246,7 +349,7 @@ impl<C: Codec> CodecSession<C> {
 }
 
 impl<C: Codec> Session for CodecSession<C> {
-    fn feed(&mut self, frame: &[u8], pts_us: i64, _force_key: bool) -> Result<(), i32> {
+    fn feed(&mut self, frame: &[u8], pts_us: i64, force_key: bool) -> Result<(), i32> {
         if frame.len() < self.layout.frame_bytes() {
             return Err(libc::EINVAL);
         }
@@ -262,7 +365,19 @@ impl<C: Codec> Session for CodecSession<C> {
             self.codec.queue_input(ix, 0, 0, 0);
             return Err(libc::EINVAL);
         }
+        if force_key {
+            let _ = self.codec.request_sync();
+        }
         if self.codec.queue_input(ix, size, pts_us as u64, 0) {
+            Ok(())
+        } else {
+            Err(libc::EIO)
+        }
+    }
+
+    fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), i32> {
+        let bps = bitrate_bps.clamp(64_000, 200_000_000) as i32;
+        if self.codec.set_bitrate(bps) {
             Ok(())
         } else {
             Err(libc::EIO)
@@ -336,10 +451,10 @@ pub use ffi::{caps, Caps, NdkBackend};
 #[cfg(target_os = "android")]
 mod ffi {
     use super::{
-        coded_size, set_open_step, BufferInfo, Codec, CodecSession, Layout, COLOR_FORMAT_NV12, COLOR_FORMAT_P010,
-        HEVC_PROFILE_MAIN10,
+        coded_size, resolve_codec_params, set_open_step, BufferInfo, Codec, CodecSession, Layout, MediaCodecParams,
+        BITRATE_MODE_VBR, COLOR_FORMAT_NV12, COLOR_FORMAT_P010, HEVC_PROFILE_MAIN10,
     };
-    use crate::backend::{Backend, Coding, Session};
+    use crate::backend::{Backend, Coding, EncoderConfig, Session};
     use crate::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_P010};
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::sync::{Mutex, OnceLock};
@@ -354,8 +469,6 @@ mod ffi {
     }
     const AMEDIA_OK: i32 = 0;
     const CONFIGURE_FLAG_ENCODE: u32 = 1;
-    const BITRATE_MODE_CQ: i32 = 0;
-    const BITRATE_MODE_VBR: i32 = 1;
 
     extern "C" {
         static AMEDIAFORMAT_KEY_MIME: *const c_char;
@@ -376,6 +489,7 @@ mod ffi {
         fn AMediaCodec_start(c: *mut AMediaCodec) -> i32;
         fn AMediaCodec_stop(c: *mut AMediaCodec) -> i32;
         fn AMediaCodec_delete(c: *mut AMediaCodec) -> i32;
+        fn AMediaCodec_setParameters(c: *mut AMediaCodec, params: *const AMediaFormat) -> i32;
         fn AMediaCodec_getInputFormat(c: *mut AMediaCodec) -> *mut AMediaFormat;
         fn AMediaCodec_dequeueInputBuffer(c: *mut AMediaCodec, timeout_us: i64) -> isize;
         fn AMediaCodec_getInputBuffer(c: *mut AMediaCodec, idx: usize, size: *mut usize) -> *mut u8;
@@ -620,14 +734,46 @@ mod ffi {
     unsafe impl Send for MediaCodec {}
 
     impl MediaCodec {
-        /// The encoder `name` (else the type's first) of `codec` at width x height with the still-image settings,
-        /// P010 and Main10 for `ten`, at constant quality (`cq`) or a bit rate; and its input rows ("stride",
-        /// "slice-height"; -1 when it does not say).
+        /// Opens the encoder `name` (else the type's first) of `codec` at width x height with `params`, P010 and Main10
+        /// for `ten`, and reads its input rows ("stride", "slice-height"; -1 when it does not say). If optional
+        /// streaming extension keys (`low-latency`, `max-bframes`, `prepend-sps-pps-to-idr-frames`) or CBR are refused
+        /// by a vendor HAL, retries cleanly with plain VBR + GOP + bitrate.
         fn open(
             name: Option<&CStr>,
             codec: u32,
             ten: bool,
-            cq: bool,
+            params: MediaCodecParams,
+            width: u32,
+            height: u32,
+        ) -> Option<(MediaCodec, i32, i32)> {
+            if let Some(opened) = Self::open_once(name, codec, ten, params, width, height) {
+                return Some(opened);
+            }
+            if params.low_latency || params.max_bframes.is_some() || params.bitrate_mode != BITRATE_MODE_VBR {
+                let simpler = MediaCodecParams {
+                    bitrate_mode: if params.quality.is_some() { params.bitrate_mode } else { BITRATE_MODE_VBR },
+                    low_latency: false,
+                    max_bframes: None,
+                    ..params
+                };
+                if simpler != params {
+                    if let Some(opened) = Self::open_once(name, codec, ten, simpler, width, height) {
+                        return Some(opened);
+                    }
+                }
+                if simpler.prepend_headers {
+                    let bare = MediaCodecParams { prepend_headers: false, ..simpler };
+                    return Self::open_once(name, codec, ten, bare, width, height);
+                }
+            }
+            None
+        }
+
+        fn open_once(
+            name: Option<&CStr>,
+            codec: u32,
+            ten: bool,
+            params: MediaCodecParams,
             width: u32,
             height: u32,
         ) -> Option<(MediaCodec, i32, i32)> {
@@ -645,11 +791,22 @@ mod ffi {
                 let (color, profile) =
                     if ten { (COLOR_FORMAT_P010, Some(HEVC_PROFILE_MAIN10)) } else { (COLOR_FORMAT_NV12, None) };
                 let f = format(codec, width, height, Some(color), profile);
-                AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_FRAME_RATE, 30);
-                AMediaFormat_setInt32(f, c"i-frame-interval".as_ptr(), 0); // still: every frame a keyframe
-                AMediaFormat_setInt32(f, c"bitrate-mode".as_ptr(), if cq { BITRATE_MODE_CQ } else { BITRATE_MODE_VBR });
-                AMediaFormat_setInt32(f, c"quality".as_ptr(), 90);
-                AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_BIT_RATE, (width * height * 4) as i32);
+                AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_FRAME_RATE, params.fps);
+                AMediaFormat_setInt32(f, c"i-frame-interval".as_ptr(), params.i_frame_interval_sec);
+                AMediaFormat_setInt32(f, c"bitrate-mode".as_ptr(), params.bitrate_mode);
+                if let Some(quality) = params.quality {
+                    AMediaFormat_setInt32(f, c"quality".as_ptr(), quality);
+                }
+                AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_BIT_RATE, params.bitrate_bps);
+                if params.prepend_headers {
+                    AMediaFormat_setInt32(f, c"prepend-sps-pps-to-idr-frames".as_ptr(), 1);
+                }
+                if params.low_latency {
+                    AMediaFormat_setInt32(f, c"low-latency".as_ptr(), 1);
+                }
+                if let Some(max_bframes) = params.max_bframes {
+                    AMediaFormat_setInt32(f, c"max-bframes".as_ptr(), max_bframes);
+                }
                 set_open_step(3);
                 let rc = AMediaCodec_configure(c, f, std::ptr::null_mut(), std::ptr::null_mut(), CONFIGURE_FLAG_ENCODE);
                 AMediaFormat_delete(f);
@@ -721,6 +878,39 @@ mod ffi {
             // SAFETY: a dequeued output buffer of our codec.
             unsafe { AMediaCodec_releaseOutputBuffer(self.0, index, false) };
         }
+
+        fn request_sync(&mut self) -> bool {
+            // SAFETY: started codec; AMediaFormat created and deleted here; "request-sync" = 1 triggers an immediate
+            // IDR frame on the next queued input buffer (AMediaCodec_setParameters is API 26+).
+            unsafe {
+                let params = AMediaFormat_new();
+                if params.is_null() {
+                    return false;
+                }
+                AMediaFormat_setInt32(params, c"request-sync".as_ptr(), 1);
+                let rc = AMediaCodec_setParameters(self.0, params);
+                AMediaFormat_delete(params);
+                rc == AMEDIA_OK
+            }
+        }
+
+        fn set_bitrate(&mut self, bitrate_bps: i32) -> bool {
+            if bitrate_bps <= 0 {
+                return false;
+            }
+            // SAFETY: started codec; AMediaFormat created and deleted here; "video-bitrate" updates target bitrate
+            // dynamically (AMediaCodec_setParameters is API 26+).
+            unsafe {
+                let params = AMediaFormat_new();
+                if params.is_null() {
+                    return false;
+                }
+                AMediaFormat_setInt32(params, c"video-bitrate".as_ptr(), bitrate_bps);
+                let rc = AMediaCodec_setParameters(self.0, params);
+                AMediaFormat_delete(params);
+                rc == AMEDIA_OK
+            }
+        }
     }
 
     /// The coded sizes MediaCodec refused Main10 at, this process: not tried again.
@@ -739,6 +929,17 @@ mod ffi {
         }
 
         fn open(&self, codec: u32, input: u32, width: u32, height: u32) -> Option<Box<dyn Session>> {
+            self.open_with_config(codec, input, width, height, &EncoderConfig::default())
+        }
+
+        fn open_with_config(
+            &self,
+            codec: u32,
+            input: u32,
+            width: u32,
+            height: u32,
+            config: &EncoderConfig,
+        ) -> Option<Box<dyn Session>> {
             let caps = caps(codec).ok();
             let (cw, ch) = caps.map_or((width, height), |c| c.coded_size(width, height));
             let name = caps.map(|c| c.name.as_c_str()).filter(|n| !n.is_empty());
@@ -753,15 +954,23 @@ mod ffi {
                 && !refused((cw, ch))
                 && caps.is_none_or(|c| c.main10(cw, ch))
             {
-                for cq in [true, false] {
-                    if let Some((c, stride, slice)) = MediaCodec::open(name, codec, true, cq, cw, ch) {
+                let first = resolve_codec_params(codec, cw, ch, config, true);
+                let second = resolve_codec_params(codec, cw, ch, config, false);
+                let attempts: &[MediaCodecParams] = if first == second { &[first] } else { &[first, second] };
+                for &params in attempts {
+                    if let Some((c, stride, slice)) = MediaCodec::open(name, codec, true, params, cw, ch) {
                         let layout = Layout::new(2, 2, width, height, cw, ch).with_rows(stride, slice);
                         return Some(Box::new(CodecSession::new(c, layout, Coding::Main10)));
                     }
                 }
                 main10_refused().lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((cw, ch));
             }
-            let (c, stride, slice) = MediaCodec::open(name, codec, false, true, cw, ch)?;
+            let first = resolve_codec_params(codec, cw, ch, config, true);
+            let second = resolve_codec_params(codec, cw, ch, config, false);
+            let opened = MediaCodec::open(name, codec, false, first, cw, ch).or_else(|| {
+                (second != first).then(|| MediaCodec::open(name, codec, false, second, cw, ch)).flatten()
+            })?;
+            let (c, stride, slice) = opened;
             let layout = Layout::new(if ten { 2 } else { 1 }, 1, width, height, cw, ch).with_rows(stride, slice);
             Some(Box::new(CodecSession::new(c, layout, if ten { Coding::TenAsEight } else { Coding::Eight })))
         }
@@ -778,10 +987,14 @@ mod tests {
         cap: usize,
         inputs: Vec<Vec<u8>>,
         queued: Vec<(usize, usize, u64, u32)>,
+        /// `queued.len()` at each `request_sync()` call, proving sync was requested right before the target frame.
+        sync_requests: Vec<usize>,
+        bitrates: Vec<i32>,
         outputs: Vec<(Vec<u8>, BufferInfo)>,
         released: Vec<usize>,
         busy: bool,
         refuse: bool,
+        refuse_params: bool,
     }
 
     impl Codec for Fake {
@@ -828,6 +1041,14 @@ mod tests {
         fn release_output(&mut self, index: usize) {
             self.released.push(index);
             self.outputs.remove(0);
+        }
+        fn request_sync(&mut self) -> bool {
+            self.sync_requests.push(self.queued.len());
+            !self.refuse_params
+        }
+        fn set_bitrate(&mut self, bitrate_bps: i32) -> bool {
+            self.bitrates.push(bitrate_bps);
+            !self.refuse_params
         }
     }
 
@@ -954,5 +1175,114 @@ mod tests {
         assert_eq!(coded_size(84, 84, (128, 128), (16, 16)), (128, 128));
         assert_eq!(coded_size(130, 98, (96, 96), (16, 8)), (144, 104));
         assert_eq!(coded_size(84, 84, (0, 0), (0, 0)), (84, 84)); // no capabilities: as it is
+    }
+
+    #[test]
+    fn force_key_requests_sync_before_queue_input_and_set_bitrate_forwards() {
+        let layout = Layout::new(1, 1, 2, 2, 2, 2);
+        let mut s = CodecSession::new(Fake { cap: 16, ..Default::default() }, layout, Coding::Eight);
+        // Normal frame: no sync request.
+        assert_eq!(s.feed(&NV12_2X2, 10, false), Ok(()));
+        assert!(s.codec.sync_requests.is_empty());
+        // Forced keyframe: request_sync runs right before frame index 1 is queued.
+        assert_eq!(s.feed(&NV12_2X2, 20, true), Ok(()));
+        assert_eq!(s.codec.sync_requests, [1]);
+        assert_eq!(s.codec.queued.len(), 2);
+        // Invalid frame or busy codec must not emit a stray sync request.
+        assert_eq!(s.feed(&NV12_2X2[..5], 30, true), Err(libc::EINVAL));
+        s.codec.busy = true;
+        assert_eq!(s.feed(&NV12_2X2, 40, true), Err(libc::EAGAIN));
+        assert_eq!(s.codec.sync_requests, [1]);
+        // Dynamic bitrate updates clamp and propagate to the codec.
+        assert_eq!(s.set_bitrate(4_000_000), Ok(()));
+        assert_eq!(s.set_bitrate(100), Ok(()));
+        assert_eq!(s.codec.bitrates, [4_000_000, 64_000]);
+        s.codec.refuse_params = true;
+        assert_eq!(s.set_bitrate(2_000_000), Err(libc::EIO));
+        // Even if setParameters("request-sync") fails softly, the frame itself still queues.
+        s.codec.busy = false;
+        assert_eq!(s.feed(&NV12_2X2, 50, true), Ok(()));
+        assert_eq!(s.codec.sync_requests, [1, 2]);
+    }
+
+    #[test]
+    fn resolve_codec_params_still_hevc_vs_streaming_video() {
+        use crate::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_HEVC};
+
+        // Still-image HEVC default (CMPhoto HEIC): identical to prior CQ-90 all-intra settings.
+        let still = resolve_codec_params(MEDIA_PIXFMT_HEVC, 512, 512, &EncoderConfig::default(), true);
+        assert_eq!(
+            still,
+            MediaCodecParams {
+                fps: 30,
+                i_frame_interval_sec: 0,
+                bitrate_mode: BITRATE_MODE_CQ,
+                bitrate_bps: 512 * 512 * 4,
+                quality: Some(90),
+                prepend_headers: false,
+                low_latency: false,
+                max_bframes: None,
+            }
+        );
+        // Main10 bitrate fallback when CQ is refused keeps all-intra HEVC.
+        let still_vbr = resolve_codec_params(MEDIA_PIXFMT_HEVC, 512, 512, &EncoderConfig::default(), false);
+        assert_eq!(still_vbr.bitrate_mode, BITRATE_MODE_VBR);
+        assert_eq!(still_vbr.i_frame_interval_sec, 0);
+        assert_eq!(still_vbr.quality, None);
+
+        // H.264 default (AirPlay Mirroring / screen recording): VBR, 2 s GOP, inline SPS/PPS, low-latency, 0 B-frames.
+        let h264 = resolve_codec_params(MEDIA_PIXFMT_H264, 1920, 1080, &EncoderConfig::default(), true);
+        assert_eq!(
+            h264,
+            MediaCodecParams {
+                fps: 30,
+                i_frame_interval_sec: 2,
+                bitrate_mode: BITRATE_MODE_VBR,
+                bitrate_bps: 8_294_400,
+                quality: None,
+                prepend_headers: true,
+                low_latency: true,
+                max_bframes: Some(0),
+            }
+        );
+        assert_eq!(default_streaming_bitrate(256, 256, 30), 500_000);
+        assert_eq!(default_streaming_bitrate(3840, 2160, 60), 25_000_000);
+
+        // Explicit streaming HEVC (CBR 6 Mbps, 60 fps, GOP 120 frames = 2 s).
+        let stream_cfg = EncoderConfig {
+            bitrate_bps: 6_000_000,
+            gop_frames: Some(120),
+            fps: 60,
+            bitrate_mode: BitrateMode::Cbr,
+            prepend_headers: None,
+        };
+        let hevc_stream = resolve_codec_params(MEDIA_PIXFMT_HEVC, 1920, 1080, &stream_cfg, true);
+        assert_eq!(
+            hevc_stream,
+            MediaCodecParams {
+                fps: 60,
+                i_frame_interval_sec: 2,
+                bitrate_mode: BITRATE_MODE_CBR,
+                bitrate_bps: 6_000_000,
+                quality: None,
+                prepend_headers: true,
+                low_latency: true,
+                max_bframes: Some(0),
+            }
+        );
+
+        // Explicit all-intra (gop = 0 or 1) or CQ keeps i-frame-interval = 0 and disables streaming mode.
+        let intra = resolve_codec_params(
+            MEDIA_PIXFMT_H264,
+            640,
+            480,
+            &EncoderConfig { gop_frames: Some(1), bitrate_mode: BitrateMode::Cq, ..Default::default() },
+            true,
+        );
+        assert_eq!(intra.i_frame_interval_sec, 0);
+        assert_eq!(intra.bitrate_mode, BITRATE_MODE_CQ);
+        assert_eq!(intra.quality, Some(90));
+        assert!(!intra.low_latency);
+        assert_eq!(intra.max_bframes, None);
     }
 }

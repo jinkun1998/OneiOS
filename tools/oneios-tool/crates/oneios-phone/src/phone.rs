@@ -460,8 +460,11 @@ fn image_replace_script(dir: &str) -> Result<String> {
     let mut script = format!("set -e; cd {STAGE}\n");
     for p in local_files(dir)? {
         plain(&p, "the file name")?;
-        if SIDECARS.contains(&p.as_str()) || is_session_config(&p) {
-            // a sidecar or session config may be new: make its folder, and add its lines to the lists when missing
+        if SIDECARS.contains(&p.as_str()) || is_session_config(&p) || is_overlay_maybe_new(&p) {
+            // a sidecar, session config, or a new overlay file may be new: make its folder, and add its lines to
+            // the lists when missing (the fairplay/sapd patches add overlay/userland/corefp and friends that no
+            // earlier staging has; xnuhost verifies only what it reads, so an unlisted overlay file is not a boot
+            // problem — it just must get onto the phone)
             script += &format!("f=image/{p}\nmkdir -p \"$(dirname \"$f\")\"\n");
             script += &format!("cp {TMP}/{p} \"$f.part\" && chown root:root \"$f.part\" && chmod 0644 \"$f.part\" && mv -f \"$f.part\" \"$f\"\n");
             script += "s=$(sha256sum \"$f\" | cut -d' ' -f1); i=$(stat -c '%d:%i:%s:%Y' \"$f\")\n";
@@ -562,6 +565,17 @@ pub fn manifest_entries(manifest: &json::Value) -> Result<Vec<(String, String, u
 /// that omit them and legacy manifests that still list `overlay/userland/xnuhost.conf`).
 pub fn is_session_config(rel: &str) -> bool {
     matches!(rel, "xnuhost.conf" | "overlay/userland/xnuhost.conf")
+}
+
+/// An `overlay/` file that may be new: a patch (`oneios-tool image fairplay-patch`) legitimately adds a new
+/// directory under the overlay (`overlay/userland/corefp/`) that no earlier staging has. The runtime hands the
+/// whole `overlay/userland` tree to the guest, and xnuhost verifies only the files it reads (`imageset::listed`),
+/// never the whole tree, so an unlisted overlay file is not a boot problem: it only must get onto the phone, like
+/// a sidecar or session config (mkdir -p, and add its lines to image.sha256/image.ids when missing). Files of the
+/// base set directly under `overlay/userland/` (owner-trust.json, boot-contract.json, ...) are not "new": they
+/// must already be staged, as the test below asserts.
+pub fn is_overlay_maybe_new(rel: &str) -> bool {
+    rel == "overlay/userland/corefp" || rel.starts_with("overlay/userland/corefp/")
 }
 
 /// The separate user/session config file in the phone's stage, outside `image/` and `manifest.json`

@@ -353,6 +353,75 @@ pub fn set_bssid_filter(size: usize, bssid: &[u8; 6]) -> Option<Vec<u8>> {
     w.finish().map(<[u8]>::to_vec)
 }
 
+/// Wonder 1.6 `SET_FEATURES` (vendor subcmd 11) feature IDs (`wonder_vendor_cmd_set_features` in Samsung's `wonder.ko` 1.6.4).
+pub const WONDER_FEATURE_CH_HOPPING: u32 = 0;
+pub const WONDER_FEATURE_AMSDU: u32 = 1;
+pub const WONDER_FEATURE_AMPDU: u32 = 2;
+pub const WONDER_FEATURE_RATE_ADAPTATION: u32 = 3;
+
+/// SET_FEATURES (subcmd 11): ATTR_FEATURE_ID (1, u32), ATTR_FEATURE_ENABLE (2, u8).
+///
+/// On Samsung One UI 8 (`qca_cld3_kiwi_v2.ko` + `wonder.ko` 1.6.4), `__wlan_hdd_start_wondertap_intf` refuses same-band
+/// STA MCC (e.g. `wlan0` on 5220 MHz + Wonder on 5745 MHz) with `-EINVAL` (`-22`) unless channel hopping (feature 0)
+/// is enabled before `wonder0` comes up.
+pub fn set_feature(size: usize, feature_id: u32, enable: bool) -> Option<Vec<u8>> {
+    let mut w = nl::Writer::new(size);
+    w.u32(1, feature_id).attr(2, &[u8::from(enable)]);
+    w.finish().map(<[u8]>::to_vec)
+}
+
+/// Parsed reply from Wonder `GET_CAP` (vendor subcmd 8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WonderCaps {
+    pub max_frame: u32,
+    pub amsdu: bool,
+    pub ampdu: bool,
+    pub ch_hopping: bool,
+    pub tx_status: bool,
+    pub nss: u8,
+    pub rate_adaptation: bool,
+}
+
+/// Parse `GET_CAP` (subcmd 8) reply attributes (`wonder_vendor_cmd_get_cap`).
+pub fn caps_reply(data: &[u8]) -> Option<WonderCaps> {
+    let mut caps = WonderCaps::default();
+    let mut seen = false;
+    for (t, d) in nl::attrs(data) {
+        match t {
+            1 if d.len() == 4 => {
+                caps.max_frame = le::u32(d, 0);
+                seen = true;
+            }
+            2 if !d.is_empty() => {
+                caps.amsdu = d[0] != 0;
+                seen = true;
+            }
+            3 if !d.is_empty() => {
+                caps.ampdu = d[0] != 0;
+                seen = true;
+            }
+            4 if !d.is_empty() => {
+                caps.ch_hopping = d[0] != 0;
+                seen = true;
+            }
+            5 if !d.is_empty() => {
+                caps.tx_status = d[0] != 0;
+                seen = true;
+            }
+            6 if !d.is_empty() => {
+                caps.nss = d[0];
+                seen = true;
+            }
+            7 if !d.is_empty() => {
+                caps.rate_adaptation = d[0] != 0;
+                seen = true;
+            }
+            _ => {}
+        }
+    }
+    seen.then_some(caps)
+}
+
 /// GET_IF_MAC_ADDR's reply (the attributes of the reply's VENDOR_DATA): IF_ADDR_MAC_ADDR.
 pub fn mac_reply(data: &[u8]) -> Option<[u8; 6]> {
     nl::attrs(data).find(|(t, d)| *t == 1 && d.len() == 6).map(|(_, d)| d.try_into().expect("6 bytes"))
@@ -520,7 +589,8 @@ pub fn run(ops: &mut dyn WonderOps, p: &WonderParams<'_>, r: &mut WonderResult) 
         return Err(-libc::ENODEV);
     };
     let wiphy = w.wiphy;
-    let (has_filter, has_rate) = (w.has_vendor(OUI_GOOGLE, 2), w.has_vendor(OUI_GOOGLE, 3));
+    let (has_filter, has_rate, has_features) =
+        (w.has_vendor(OUI_GOOGLE, 2), w.has_vendor(OUI_GOOGLE, 3), w.has_vendor(OUI_GOOGLE, 11));
     br_info!(
         "wonder: radio: wiphy {wiphy} ({}){}{}",
         if w.name.is_empty() { "?" } else { &w.name },
@@ -630,6 +700,16 @@ pub fn run(ops: &mut dyn WonderOps, p: &WonderParams<'_>, r: &mut WonderResult) 
                     &set_bssid_filter(64, &AWDL_BSSID).unwrap_or_default(),
                     "BSSID filter 00:25:00:ff:94:73 (AWDL's)",
                 )?;
+            }
+            if has_features {
+                // Wonder 1.6+ on qca_cld3_kiwi_v2 requires CH hopping enabled before IFF_UP to allow same-band STA MCC.
+                let _ = vendor(
+                    ops,
+                    ifindex,
+                    11,
+                    &set_feature(64, WONDER_FEATURE_CH_HOPPING, true).unwrap_or_default(),
+                    "CH hopping feature (allows STA MCC)",
+                );
             }
             let u = ops.set_up(name, true);
             br_log!(

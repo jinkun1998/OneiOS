@@ -19,6 +19,10 @@
 //! intervals under BURST_US count in it (a frame after a pause is no frame rate). The helper's own line
 //! (`oneios-display: 10 s: ...`, control/display.log) has the rest: its read, its buffer wait, its post.
 //!
+//! The helper's answer is when the guest's flush stopped waiting: with `display-ack=send` (the default is `done`),
+//! that is the frame's send to the helper (sub-millisecond), and the helper's copy shows in the 10 s display line
+//! instead ("the helper's copies confirmed after").
+//!
 //! Cost: a lock and a few stores per event (about 2000 a second at most), no allocation, nothing when idle.
 use crate::perf::Hist;
 use std::sync::{Mutex, MutexGuard};

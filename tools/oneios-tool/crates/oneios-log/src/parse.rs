@@ -54,7 +54,9 @@ fn tag_at(text: &str, at: usize) -> bool {
         (i > start).then_some(i)
     };
     if rest.starts_with(b"oneios-") {
-        if let Some(i) = word_then(7, |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+        if let Some(i) = word_then(7, |c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'
+        }) {
             return rest[i..].starts_with(b": ");
         }
     } else if rest.starts_with(b"ONEIOS ") {
@@ -66,7 +68,8 @@ fn tag_at(text: &str, at: usize) -> bool {
             return false; // `sheng-ubt sheng-exc: ...` is one record
         }
         if let Some(i) = word_then(6, |c| c.is_ascii_lowercase()) {
-            return matches!(rest.get(i), Some(b':') | Some(b'[')) || rest[i..].starts_with(b" sheng-exc:");
+            return matches!(rest.get(i), Some(b':') | Some(b'['))
+                || rest[i..].starts_with(b" sheng-exc:");
         }
     }
     false
@@ -79,7 +82,10 @@ pub fn split_joined(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut i = 1;
     while i < bytes.len() {
-        if (bytes[i] == b'o' || bytes[i] == b'O' || bytes[i] == b's') && text.is_char_boundary(i) && tag_at(&text[start..], i - start) {
+        if (bytes[i] == b'o' || bytes[i] == b'O' || bytes[i] == b's')
+            && text.is_char_boundary(i)
+            && tag_at(&text[start..], i - start)
+        {
             out.push(&text[start..i]);
             start = i;
         }
@@ -106,11 +112,24 @@ fn repair_head(text: &str) -> Option<String> {
 fn parse_line(no: usize, raw: &[u8]) -> Vec<Rec> {
     let text = String::from_utf8_lossy(raw);
     let text = text.trim_end_matches(['\r', '\n']);
-    let rec = |time, src, text: &str| Rec { line: no, time, src, text: text.to_string(), appended: false, head_cut: false, tail_cut: false };
+    let rec = |time, src, text: &str| Rec {
+        line: no,
+        time,
+        src,
+        text: text.to_string(),
+        appended: false,
+        head_cut: false,
+        tail_cut: false,
+    };
     let framed = text.strip_prefix('[').and_then(|rest| {
         let close = rest.find(']')?;
         let time: f64 = rest[..close].trim().parse().ok()?;
-        Some((time, rest[close + 1..].strip_prefix(' ').unwrap_or(&rest[close + 1..])))
+        Some((
+            time,
+            rest[close + 1..]
+                .strip_prefix(' ')
+                .unwrap_or(&rest[close + 1..]),
+        ))
     });
     let Some((time, rest)) = framed else {
         return vec![rec(None, Src::Raw, text)];
@@ -154,7 +173,11 @@ pub fn parse(path: &str, data: &[u8]) -> Log {
     if lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
     }
-    let per_line: Vec<Vec<Rec>> = lines.par_iter().enumerate().map(|(i, raw)| parse_line(i + 1, raw)).collect();
+    let per_line: Vec<Vec<Rec>> = lines
+        .par_iter()
+        .enumerate()
+        .map(|(i, raw)| parse_line(i + 1, raw))
+        .collect();
     let mut recs: Vec<Rec> = per_line.into_iter().flatten().collect();
     // A record whose first characters are lost follows one whose end is lost.
     for i in 1..recs.len() {
@@ -162,7 +185,11 @@ pub fn parse(path: &str, data: &[u8]) -> Log {
             recs[i - 1].tail_cut = true;
         }
     }
-    Log { path: path.to_string(), lines: lines.len(), recs }
+    Log {
+        path: path.to_string(),
+        lines: lines.len(),
+        recs,
+    }
 }
 
 pub fn load(path: &Path) -> Result<Log> {
@@ -188,7 +215,8 @@ pub fn boots(log: &Log) -> Vec<Boot> {
     let mut banner = false;
     for (i, r) in log.recs.iter().enumerate() {
         let start_line = matches!(r.src, Src::Host(_))
-            && (r.text.starts_with("xnuhost: session ABI") || r.text.starts_with("the guest asked for a restart"));
+            && (r.text.starts_with("xnuhost: session ABI")
+                || r.text.starts_with("the guest asked for a restart"));
         let is_banner = r.src == Src::Guest && r.text.starts_with("Darwin Kernel Version");
         if (start_line || is_banner) && banner {
             starts.push(i);
@@ -267,7 +295,10 @@ impl<'a> Scan<'a> {
             return None;
         }
         let len = self.number_len();
-        let value = self.text[self.at..self.at + len].trim_start_matches('+').parse::<f64>().ok();
+        let value = self.text[self.at..self.at + len]
+            .trim_start_matches('+')
+            .parse::<f64>()
+            .ok();
         match value {
             Some(v) => {
                 self.at += len;

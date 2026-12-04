@@ -180,10 +180,11 @@ fn levels() {
         frame(&mut p, Class::Render, t, 0, 3500);
     }
     assert!(p.level == Level::Top && p.frames_top == 200 && p.late == 0);
-    // The same frames at 60 Hz fit at the bottom (12 ms of 16.7): the governor's after 8.
+    // At slow idle cadence (20 Hz, 50 ms > SLOW_INTERVAL_US), the budget widens to slow_budget_us (16.7 ms) so 3 ms
+    // TOP / 12 ms Governor frames fit at the governor after 8 frames.
     let mut p = Policy::new(Mode::Deadline);
     for _ in 0..100 {
-        t += 16667 * US;
+        t += 50_000 * US;
         let gpu = if p.level == Level::Top { 3000 } else { 12000 };
         frame(&mut p, Class::Render, t, 0, gpu);
     }
@@ -191,8 +192,8 @@ fn levels() {
         p.level == Level::Governor
             && p.frames_top < 12
             && p.misses == 0
-            && p.interval_us > 16000
-            && p.interval_us < 17000
+            && p.interval_us > 49_000
+            && p.interval_us < 51_000
     );
 
     // After a pause the governor is at its bottom: a frame known to be easy there stays with it (a clock tick), a heavy
@@ -227,7 +228,15 @@ fn levels() {
     let (_, f) = p.frame_start(Class::Render, 32000 * MS, 200);
     assert_eq!(f.budget_us, 1000); // at least 1 ms
     let (_, f) = p.frame_start(Class::Render, 32000 * MS + 10 * MS, 0);
-    assert_eq!(f.budget_us, 10000); // the cadence: 10 ms apart
+    assert_eq!(f.budget_us, 8333); // 10 ms active burst (<= SLOW_INTERVAL_US) keeps 120 Hz budget
+                                   // Sustained slow idle cadence (50 ms apart > SLOW_INTERVAL_US) widens the budget to slow_budget_us (16.7 ms).
+    let mut t_slow = 32000 * MS + 10 * MS;
+    let mut f_slow = Frame::default();
+    for _ in 0..6 {
+        t_slow += 50 * MS;
+        (_, f_slow) = p.frame_start(Class::Render, t_slow, 0);
+    }
+    assert_eq!(f_slow.budget_us, 16667);
 
     // Background contexts never count and never take the top; the lowest level for them once the screen is still
     // 500 ms; the first render-server frame after that gets the top (KGSL keeps the lowest until it expires otherwise).
@@ -900,4 +909,403 @@ fn take_step_down_consumes_top_to_governor_transition() {
     t += 8333 * US;
     let (a, _) = p.frame_start(Class::Render, t, 0);
     assert_eq!(a, Action::None);
+}
+
+/// Active 45-60 fps interactive bursts (`interval_us = 15_000..25_000 <= SLOW_INTERVAL_US`) must keep the 120 Hz
+/// `budget_us = 8333` and stay on `Level::Top` when Governor frames exceed `80% of 8333 us`, preventing a mid-swipe
+/// clock-drop spiral; slow 20 fps idle/still screens (`interval_us = 50_000 > SLOW_INTERVAL_US`) still widen to
+/// `slow_budget_us = 16667` and step down to `Level::Governor`.
+#[test]
+fn mid_swipe_burst_keeps_120hz_budget_and_top_clock() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 64; // x4.0
+    let mut t = 100_000 * MS;
+    // Simulate a 45-60 fps swipe with intervals varying across 15..25 ms and 3.7 ms TOP / 12 ms Governor GPU work.
+    for i in 0..120u64 {
+        let step_us = 15_000 + (i % 6) * 2_000; // 15..25 ms (40..66 fps)
+        t += step_us * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        assert_eq!(
+            f.budget_us, 8333,
+            "active interactive burst (interval {} us) must keep 8333 us 120 Hz budget",
+            p.interval_us
+        );
+        let gpu_us = if f.level == Level::Top { 3700 } else { 12_000 };
+        p.frame_done(&f, gpu_us);
+    }
+    assert_eq!(p.level, Level::Top, "swipe burst must stay at TOP instead of clock-drop spiraling");
+    assert_eq!(p.downs, 0, "3.7 ms TOP frames (7.4 ms at x2 guess > 6.66 ms fit) must never drop to Governor");
+    assert_eq!(p.frames_top, 120);
+
+    // Transition to a slow 20 fps idle screen (50 ms interval > SLOW_INTERVAL_US): budget widens to 16667 us and
+    // frames that fit at Governor (12 ms <= 80% of 16667 = 13.3 ms) step down cleanly to Level::Governor.
+    let mut saw_wide_budget = false;
+    for _ in 0..40 {
+        t += 50_000 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        if f.budget_us == 16667 {
+            saw_wide_budget = true;
+        }
+        let gpu_us = if f.level == Level::Top { 3000 } else { 12_000 };
+        p.frame_done(&f, gpu_us);
+    }
+    assert!(saw_wide_budget, "20 fps idle stream (50 ms interval) must widen budget to slow_budget_us (16667 us)");
+    assert_eq!(p.level, Level::Governor, "20 fps idle stream must step down to Governor");
+    assert_eq!(p.misses, 0, "no governor misses on 20 fps idle stream");
+}
+
+#[test]
+fn quiesce_drops_top_level_immediately() {
+    let mut p = Policy::new(Mode::Deadline);
+    let (a, f) = p.frame_start(Class::Render, 1000 * MS, 0);
+    assert_eq!(a, Action::Top);
+    assert_eq!(p.level, Level::Top);
+    assert_eq!(p.told, Level::Top);
+    p.frame_done(&f, 1000);
+    p.quiesce();
+    assert_eq!(p.level, Level::Governor);
+    assert_eq!(p.told, Level::Governor);
+    assert_eq!(p.easy, 0);
+    assert_eq!(p.fast_at_top, 0);
+}
+
+/// Hardware-agnostic interactive mid-tier clock picker: selects ~63% of top clock from KGSL's descending
+/// `gpu_available_frequencies` (exact match to S24 Ultra `debug.sf.gpu_freq_index = 7` -> 629 MHz, and scales cleanly
+/// to other Adreno frequency tables).
+#[test]
+fn mid_level_picker_matches_s24u_and_other_gpus() {
+    let s24u_text = "1000000000 950000000 903000000 834000000 770000000 720000000 680000000 629000000 \
+                     578000000 500000000 422000000 366000000 310000000 231000000 155000000 80000000\n";
+    let freqs = parse_frequencies(s24u_text);
+    assert_eq!(freqs.len(), 16);
+    let mid = pick_mid_level(&freqs).expect("S24U table must pick an interactive mid-tier level");
+    assert_eq!(mid.pwrlevel_idx, 7, "63% of 1000 MHz must pick S24U index 7 (629 MHz)");
+    assert_eq!(mid.freq_hz, 629_000_000);
+    assert_eq!(mid.top_hz, 1_000_000_000);
+    assert_eq!(mid.bottom_hz, 80_000_000);
+    assert_eq!(mid.mid_x16, 25); // 1000*16/629 = 25.4 -> 25 (x1.56)
+
+    // S25 Ultra-like 1200 MHz table -> picks ~756 MHz (770 MHz index 4).
+    let s25u = [
+        1_200_000_000u64,
+        1_100_000_000,
+        1_000_000_000,
+        900_000_000,
+        770_000_000,
+        680_000_000,
+        550_000_000,
+        400_000_000,
+        260_000_000,
+        160_000_000,
+    ];
+    let mid25 = pick_mid_level(&s25u).expect("S25U table must pick an interactive mid-tier level");
+    assert_eq!(mid25.pwrlevel_idx, 4);
+    assert_eq!(mid25.freq_hz, 770_000_000);
+
+    // Too-short or ascending tables are rejected safely.
+    assert!(pick_mid_level(&[]).is_none());
+    assert!(pick_mid_level(&[1_000_000_000, 80_000_000]).is_none());
+    assert!(pick_mid_level(&[80_000_000, 500_000_000, 1_000_000_000]).is_none());
+}
+
+/// 3-tier `Governor <-> Mid <-> Top` ladder with touch-down pre-boost & 500 ms hysteresis:
+/// 1. Touch-down immediately pre-boosts `Governor -> Mid` (no cold-start lag on opening frames).
+/// 2. Normal 120 Hz swipe frames (4.4 ms at 629 MHz < 6.67 ms fit) stay stably at `Mid` with zero oscillation and zero
+///    `1000 MHz` spikes.
+/// 3. A heavy burst (> 8.33 ms at Mid) escalates `Mid -> Top`, then steps smoothly ONE tier `Top -> Mid` (never
+///    crashing straight to Governor mid-swipe!).
+/// 4. Idle expiry past `TOUCH_HOLD_NS` (500 ms) drops `Mid -> Governor` cleanly so `min_pwrlevel` and `uclamp` restore.
+#[test]
+fn three_tier_touch_preboost_no_oscillation_and_smooth_step_down() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 16 * 1000 / 80; // 200 (S24U 80-1000 MHz)
+    p.configure_mid(25); // 629 MHz (x1.56)
+    let mut t = 10_000 * MS;
+
+    // 1. Touch-down from idle Governor immediately promotes to Mid and suppresses background_min.
+    assert_eq!(p.level, Level::Governor);
+    assert_eq!(p.touch_activity(t), Action::Mid);
+    assert_eq!(p.level, Level::Mid);
+    assert_eq!(p.told, Level::Mid);
+    assert!(!p.background_min(t + 10 * MS), "background_min must stay off during touch hold");
+
+    // 2. Opening & sustained 120 Hz swipe frames (4.4 ms at 629 MHz) stay cleanly at Mid: 0 Top frames, 0 bounces!
+    for i in 0..60u64 {
+        t += 8333 * US;
+        if i % 10 == 0 {
+            assert_eq!(
+                p.touch_activity(t),
+                Action::None,
+                "refreshing touch hold while at Mid emits no redundant action"
+            );
+        }
+        let (a, f) = p.frame_start(Class::Render, t, 0);
+        assert_eq!(a, Action::None, "frame {i}: staying at Mid needs no repeated sysfs/ioctl");
+        assert_eq!(f.level, Level::Mid);
+        assert_eq!(f.budget_us, 8333);
+        p.frame_done(&f, 4400);
+        assert!(p.take_step_down_action().is_none());
+    }
+    assert_eq!(p.level, Level::Mid);
+    assert_eq!(p.frames_mid, 60);
+    assert_eq!(p.frames_top, 0, "4.4 ms Mid frames must never overshoot to 1000 MHz Top");
+    assert_eq!(p.ups, 1, "only the initial touch-down Governor -> Mid transition");
+    assert_eq!(p.downs, 0, "zero mid-swipe drops to Governor");
+
+    // 3. Heavy scene (8.8 ms > 8.33 ms budget at Mid) escalates immediately Mid -> Top.
+    t += 8333 * US;
+    let (_, f) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f.level, Level::Mid);
+    p.frame_done(&f, 8800);
+    assert_eq!(p.level, Level::Top);
+
+    // 4. At Top, fast 2.8 ms frames (at_mid ~4.4 ms <= 6.67 ms fit) step smoothly down ONE tier Top -> Mid!
+    let mut stepped_to_mid = false;
+    for _ in 0..32 {
+        t += 8333 * US;
+        let (a, f) = p.frame_start(Class::Render, t, 0);
+        if f.level == Level::Top {
+            assert_eq!(a, Action::Top);
+            p.frame_done(&f, 2800);
+            if let Some(down) = p.take_step_down_action() {
+                assert_eq!(down, Action::Mid, "Top must step down one tier to Mid, not Governor");
+                stepped_to_mid = true;
+                break;
+            }
+        }
+    }
+    assert!(stepped_to_mid, "sustained fast Top frames must step down smoothly to Mid");
+    assert_eq!(p.level, Level::Mid);
+    assert_eq!(p.told, Level::Mid);
+
+    // 5. While idle before TOUCH_HOLD_NS (500 ms), watchdog does NOT expire; once past 500 ms, it drops Mid -> Governor.
+    let dl = p.next_idle_deadline_ns().expect("Mid must schedule an idle expiry deadline");
+    assert!(p.expire_idle(dl - 1).is_none());
+    assert_eq!(p.level, Level::Mid);
+    assert_eq!(p.expire_idle(dl), Some(Action::Governor));
+    assert_eq!(p.level, Level::Governor);
+    assert_eq!(p.told, Level::Governor);
+    assert!(p.next_idle_deadline_ns().is_none(), "Governor must sleep watchdog indefinitely");
+}
+
+/// Regression test for Batch 11 `mid_x16` deadlock (`at mid 0` across 1,543 `2.1 ms` frames):
+/// A heavy outlier frame at `Mid` (`26 ms`) following a very fast `Top` frame (`700 us`) previously clamped `mid_x16`
+/// to KGSL's full bottom-clock `ratio_x16` (`200 = 12.5x`), permanently pinning `2.5 ms` frames at `Top (1000 MHz)`.
+/// `mid_x16` must stay bounded around hardware `mid_hw_x16` (`25 = 1.56x`, max `40 = 2.5x`), smoothly stepping
+/// `Top -> Mid` on steady `2.5 ms` 120 Hz frames, immediately escalating `Mid -> Top` on a heavy frame, and restoring
+/// `Governor` on idle.
+#[test]
+fn mid_ratio_outlier_cannot_deadlock_top_and_steps_to_mid_on_steady_2500us_frames() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 16 * 1000 / 80; // 200 (S24U 80-1000 MHz)
+    p.configure_mid(25); // 629 MHz (x1.56)
+    let mut t = 10_000 * MS;
+
+    // Seed a very small `top_us` (~700 us) at Top, then step down to Mid and hit a 26 ms outlier spike at Mid.
+    assert_eq!(p.touch_activity(t), Action::Mid);
+    t += 8333 * US;
+    let (_, f) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f.level, Level::Mid);
+    p.frame_done(&f, 9500); // hard miss -> Top
+    assert_eq!(p.level, Level::Top);
+
+    for _ in 0..20 {
+        t += 8333 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        if f.level == Level::Top {
+            p.frame_done(&f, 700);
+            if p.take_step_down_action() == Some(Action::Mid) {
+                break;
+            }
+        }
+    }
+    assert_eq!(p.level, Level::Mid);
+    assert!(p.top_us <= 1000, "top_us should be small (~700 us), got {}", p.top_us);
+
+    // Hit multiple 26 ms outlier frames at Mid (would previously drive `mid_x16` straight to 200 = 12.5x!).
+    for _ in 0..3 {
+        t += 8333 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        if f.level == Level::Mid {
+            p.frame_done(&f, 26_000);
+        }
+    }
+    assert_eq!(p.level, Level::Top, "26 ms Mid outlier must escalate immediately Mid -> Top");
+    assert!(p.mid_x16 <= 40, "mid_x16 must stay bounded near hardware mid_hw_x16 (<= 40 = 2.5x), got {}", p.mid_x16);
+
+    // Now run a steady 2.5 ms 120 Hz workload (with an occasional 5.0 ms blip): must transition Top -> Mid cleanly!
+    let mut entered_mid = false;
+    for i in 0..120u64 {
+        t += 8333 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        let gpu_us = if f.level == Level::Top {
+            if i == 10 {
+                5000
+            } else {
+                2500
+            }
+        } else {
+            3900
+        };
+        p.frame_done(&f, gpu_us);
+        if p.take_step_down_action() == Some(Action::Mid) {
+            entered_mid = true;
+            break;
+        }
+    }
+    assert!(entered_mid, "steady 2.5 ms 120 Hz workload must transition Top -> Mid (mid_x16={})", p.mid_x16);
+    assert_eq!(p.level, Level::Mid);
+
+    // A heavy frame (> 8.33 ms budget) at Mid jumps immediately Mid -> Top.
+    t += 8333 * US;
+    let (_, f) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f.level, Level::Mid);
+    p.frame_done(&f, 9200);
+    assert_eq!(p.level, Level::Top, "heavy frame at Mid must immediately escalate Mid -> Top");
+
+    // Step back to Mid, then verify idle expiry cleanly restores Level::Governor.
+    for _ in 0..100 {
+        t += 8333 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        p.frame_done(&f, 2200);
+        if p.take_step_down_action() == Some(Action::Mid) {
+            break;
+        }
+    }
+    assert_eq!(p.level, Level::Mid);
+    let dl = p.next_idle_deadline_ns().expect("Mid must have idle deadline");
+    assert_eq!(p.expire_idle(dl), Some(Action::Governor));
+    assert_eq!(p.level, Level::Governor);
+}
+
+/// Regression test for Batch 12 GPU clock ping-pong (`[6163]`..`[6244]`):
+/// 1. Transitioning from a slow 10 Hz screen (`interval_us` ~95 ms > `SLOW_INTERVAL_US`) into a 120 Hz burst must
+///    snap `interval_us` down immediately on the first fast frame so `budget_us` is 8333 us instead of staying widened
+///    to 16667 us for 5-7 EMA frames.
+/// 2. A `Governor` miss when `has_mid` is true must back off `mid_down_need` so `Mid <-> Governor` does not ping-pong
+///    every 16 frames, and brief 150 ms inter-swipe pauses (`idle_us <= gap < quiet_us`) must preserve half of the
+///    backoff instead of resetting `down_need` / `mid_down_need` to their minimums.
+#[test]
+fn slow_to_120hz_burst_snaps_budget_and_backs_off_mid_governor_pingpong() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 200; // S24U 80-1000 MHz
+    p.configure_mid(25); // 629 MHz (x1.56)
+    let mut t = 10_000 * MS;
+
+    // 1. Run a slow ~11 Hz screen (90 ms interval, < 100 ms idle_us so !cold): interval_us climbs to ~90 ms.
+    for _ in 0..10 {
+        t += 90_000 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        p.frame_done(&f, 3000);
+    }
+    assert!(p.interval_us > SLOW_INTERVAL_US, "11 Hz screen must exceed SLOW_INTERVAL_US, got {}", p.interval_us);
+
+    // 2. First fast 120 Hz frame (8.33 ms later): must snap interval_us <= SLOW_INTERVAL_US and restore 8333 us budget!
+    t += 8333 * US;
+    let (_, f) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f.budget_us, 8333, "first 120 Hz burst frame after slow screen must get 8333 us budget");
+    assert!(p.interval_us <= SLOW_INTERVAL_US);
+    p.frame_done(&f, 3000);
+
+    // 3. Repeated Governor misses with has_mid must back off mid_down_need (16 -> 32 -> 64) and survive a 150 ms gap.
+    p.level = Level::Governor;
+    p.told = Level::Governor;
+    t += 8333 * US;
+    let (_, f1) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f1.level, Level::Governor);
+    p.frame_done(&f1, 7400); // > 6666 us fit -> promotes to Mid and doubles mid_down_need (16 -> 32)
+    assert_eq!(p.level, Level::Mid);
+    assert_eq!(p.mid_down_need, 32);
+
+    // Force a second miss at Governor -> 32 -> 64.
+    p.level = Level::Governor;
+    p.told = Level::Governor;
+    p.gov_us = 0;
+    t += 8333 * US;
+    let (_, f2) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f2.level, Level::Governor);
+    p.frame_done(&f2, 7400);
+    assert_eq!(p.mid_down_need, 64);
+
+    // Brief 150 ms pause (< quiet_us = 500 ms): keeps half of backoff (64 -> 32), does not wipe to 16.
+    t += 150 * MS;
+    let _ = p.frame_start(Class::Render, t, 0);
+    assert_eq!(p.mid_down_need, 32);
+
+    // Genuine 600 ms quiet pause (>= quiet_us = 500 ms): resets cleanly to 16.
+    t += 600 * MS;
+    let _ = p.frame_start(Class::Render, t, 0);
+    assert_eq!(p.mid_down_need, 16);
+}
+
+/// Opt-in `gpu-anim-hold-ms` animation-window residency floor (default `0` = off):
+/// 1. When `anim_hold_ns == 0`, `anim_activity` is a no-op and `touch_activity` promotes only to `Mid` (today's behaviour).
+/// 2. When `anim_hold_ns = 1500 ms`, both `touch_activity` and `anim_activity` (new `Class::Front` app launch) promote
+///    immediately to `Level::Top`, lock the 120 Hz `8333 us` budget even when a launch-fault stall pushes `interval_us`
+///    above `SLOW_INTERVAL_US (35 ms)` past the 500 ms touch hold, and block `Top -> Mid -> Governor` step-downs until
+///    the 1500 ms window expires.
+/// 3. Once the hold expires, steady fast frames step smoothly down `Top -> Mid -> Governor`, and `display_off`/`quiesce`
+///    clear any active hold immediately.
+#[test]
+fn anim_hold_keeps_top_and_120hz_budget_across_app_launch_stalls_then_steps_down() {
+    let mut off = Policy::new(Mode::Deadline);
+    off.ratio_x16 = 200;
+    off.configure_mid(25);
+    let t0 = 10_000 * MS;
+    assert_eq!(off.anim_activity(t0), Action::None, "default anim_hold_ns=0 is a no-op");
+    assert_eq!(off.touch_activity(t0), Action::Mid, "default touch_activity keeps Mid pre-boost");
+
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 200;
+    p.configure_mid(25);
+    p.anim_hold_ns = 1500 * MS;
+    let mut t = t0;
+
+    // 1. Touch-down immediately promotes Governor -> Top and suppresses background_min.
+    assert_eq!(p.touch_activity(t), Action::Top);
+    assert_eq!(p.level, Level::Top);
+    assert!(!p.background_min(t + 1000 * MS));
+
+    // 2. Simulate app-launch fault stalls (60 ms intervals > SLOW_INTERVAL_US, extending 700 ms past touch_up > 500 ms
+    //    TOUCH_HOLD_NS): budget must stay 8333 us and level must stay Top with zero step-downs!
+    for _ in 0..12 {
+        t += 60 * MS; // 720 ms total > TOUCH_HOLD_NS (500 ms), < anim_hold_ns (1500 ms)
+        let (a, f) = p.frame_start(Class::Render, t, 0);
+        assert_eq!(a, Action::Top);
+        assert_eq!(f.level, Level::Top);
+        assert_eq!(f.budget_us, 8333, "anim hold must keep 120 Hz budget despite interval_us > 35 ms");
+        p.frame_done(&f, 2000);
+        assert!(p.take_step_down_action().is_none(), "must not step down while anim hold is active");
+    }
+    assert!(p.interval_us > SLOW_INTERVAL_US, "launch stalls drove interval_us above SLOW_INTERVAL_US");
+    assert_eq!(p.level, Level::Top);
+    assert_eq!(p.downs, 0);
+
+    // 3. Continue steady 120 Hz frames past the 1500 ms hold expiry: once past anim_hold_until_ns, fast frames must
+    //    step smoothly down Top -> Mid via take_step_down_action().
+    let mut stepped_mid = false;
+    while t < t0 + 1800 * MS {
+        t += 8333 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        p.frame_done(&f, 2000);
+        if p.take_step_down_action() == Some(Action::Mid) {
+            assert!(t >= t0 + 1500 * MS, "must not step down before anim_hold_until_ns");
+            stepped_mid = true;
+            break;
+        }
+    }
+    assert!(stepped_mid, "after anim hold expiry, fast frames must step down Top -> Mid");
+    assert_eq!(p.level, Level::Mid);
+
+    // 4. New foreground app launch (`anim_activity`) from Mid promotes straight back to Top.
+    t += 50 * MS;
+    assert_eq!(p.anim_activity(t), Action::Top);
+    assert_eq!(p.level, Level::Top);
+    assert!(p.in_anim_hold(t + 1000 * MS));
+
+    // 5. display_off clears the active animation hold immediately.
+    let (off_act, _) = p.display_off(t + 100 * MS, true);
+    assert_eq!(off_act, Action::Governor);
+    assert!(!p.in_anim_hold(t + 100 * MS));
+    assert_eq!(p.level, Level::Governor);
 }

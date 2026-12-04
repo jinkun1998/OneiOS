@@ -333,6 +333,9 @@ pub struct Core {
     /// pictures decoded and waiting for a CAPTURE buffer, and the CAPTURE buffers free (index, offset, size)
     ready: VecDeque<(usize, OutInfo)>,
     captures: VecDeque<(u32, u64, u64)>,
+    /// true when a 0-byte EOS output buffer arrived while decoded pictures were still waiting in `ready` for CAPTURE
+    /// buffers: `DecEvent::Eos` is emitted only once `ready` drains completely.
+    eos_pending: bool,
     layout: Option<OutLayout>,
     told: Option<CapLayout>,
     fed: VecDeque<(i64, Instant)>,
@@ -352,6 +355,7 @@ impl Core {
             pending: VecDeque::new(),
             ready: VecDeque::new(),
             captures: VecDeque::new(),
+            eos_pending: false,
             layout: None,
             told: None,
             fed: VecDeque::with_capacity(TIMED),
@@ -389,6 +393,7 @@ impl Core {
     pub fn flushed(&mut self) {
         self.free_inputs.clear();
         self.ready.clear();
+        self.eos_pending = false;
         self.resend = !self.headers.is_empty();
     }
 
@@ -430,7 +435,13 @@ impl Core {
         if info.size == 0 {
             c.release_output(index);
             if info.flags & DEC_FLAG_END_OF_STREAM != 0 {
-                (self.sink)(DecEvent::Eos);
+                if self.ready.is_empty() {
+                    (self.sink)(DecEvent::Eos);
+                } else {
+                    // Hardware decoders (e.g. c2.qti.*.decoder) emit a separate 0-byte EOS output buffer after the
+                    // last picture; hold EOS until every earlier picture in `ready` has been placed in a CAPTURE buffer.
+                    self.eos_pending = true;
+                }
             }
             return;
         }
@@ -482,8 +493,13 @@ impl Core {
             };
             (self.sink)(DecEvent::Frame { index: capture, bytes, pts: info.pts, error, decode_us });
             if info.flags & DEC_FLAG_END_OF_STREAM != 0 {
+                self.eos_pending = false;
                 (self.sink)(DecEvent::Eos);
             }
+        }
+        if self.eos_pending && self.ready.is_empty() {
+            self.eos_pending = false;
+            (self.sink)(DecEvent::Eos);
         }
     }
 }
@@ -889,5 +905,42 @@ mod tests {
         c.run();
         let got: Vec<usize> = c.out.iter().map(|(i, _)| *i).collect();
         assert_eq!(got, vec![0, usize::MAX]);
+    }
+
+    #[test]
+    fn zero_byte_eos_waits_for_queued_ready_pictures() {
+        let mut mem = vec![0u8; 1 << 20];
+        let (s, got) = sink();
+        let mut c = StubCodec::new(64, 32);
+        let mut core = Core::new(MEDIA_PIXFMT_H264, pool(&mut mem), s);
+        let cap = c.layout().capture();
+        core.format_changed(Some(c.layout()));
+        for i in c.first_inputs() {
+            core.input_available(&mut c, i);
+        }
+        core.feed(&mut c, &[1], 10);
+        core.feed(&mut c, &[2], 20);
+        core.feed(&mut c, &[3], 30);
+        c.run();
+        assert_eq!(c.out.len(), 2);
+        // Deliver both decoded pictures with NO CAPTURE buffers queued yet, then a separate 0-byte EOS buffer.
+        while let Some((index, info)) = c.out.pop_front() {
+            core.output_available(&mut c, index, info);
+        }
+        core.output_available(&mut c, 2, OutInfo { offset: 0, size: 0, pts: 0, flags: DEC_FLAG_END_OF_STREAM });
+        // EOS must NOT have been emitted ahead of the two ready pictures.
+        assert_eq!(got.lock().unwrap().len(), 1, "only Format should be emitted before CAPTURE buffers arrive");
+
+        // Supply CAPTURE buffer for picture 1 -> Frame 10 arrives, still no EOS.
+        core.capture(&mut c, 0, 0, cap.bytes());
+        assert_eq!(got.lock().unwrap().len(), 2);
+        assert!(matches!(got.lock().unwrap()[1], DecEvent::Frame { pts: 10, error: false, .. }));
+
+        // Supply CAPTURE buffer for picture 2 -> Frame 20 arrives, followed immediately by EOS.
+        core.capture(&mut c, 1, 65536, cap.bytes());
+        let g = got.lock().unwrap();
+        assert_eq!(g.len(), 4, "expected Format + 2 Frames + Eos, got {g:?}");
+        assert!(matches!(g[2], DecEvent::Frame { pts: 20, error: false, .. }));
+        assert_eq!(g[3], DecEvent::Eos);
     }
 }

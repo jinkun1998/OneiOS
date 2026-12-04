@@ -562,3 +562,28 @@ fn raise_calls_set_spi_only_on_isr_zero_to_nonzero() {
     assert_eq!(d.send(0, &buf, true), Some(4));
     assert_eq!((testing::spi_raised(72), testing::spi_level(72)), (raised + 2, true));
 }
+
+#[test]
+fn push_quiet_and_signal_queue_batch_interrupt() {
+    let reg = Registry::new();
+    let dev = echo(73, &reg);
+    let ram = GuestRam::new(0x20000);
+    let mut d = up(&dev, &ram, 0).unwrap();
+    for i in 0..3usize {
+        d.send(2, &[(ram.pa(0x10000 + i * 8), 8, true)], false);
+    }
+    let raised = testing::spi_raised(73);
+    let mut iov = [Viov::EMPTY; 4];
+    for _ in 0..3 {
+        let (head, _) = dev.pop(2, &mut iov).unwrap();
+        dev.push_quiet(2, head, 8);
+    }
+    // All 3 descriptors are in the used ring, yet no interrupt was raised before signal_queue.
+    assert_eq!(d.used_idx(2), 3);
+    assert_eq!(testing::spi_raised(73), raised);
+    assert_eq!(dev.mmio_read(0x60, 4), 0);
+
+    dev.signal_queue(2);
+    assert_eq!(testing::spi_raised(73), raised + 1);
+    assert_eq!(dev.mmio_read(0x60, 4), ISR_QUEUE as u64);
+}

@@ -102,6 +102,11 @@ oca_command(struct oca_state *s, const struct oneios_camera_command *c)
 			s->restart = s->started;
 		}
 		return 0;
+	case ONEIOS_CAMERA_TORCH:
+		if (c->b > 1000) {
+			return 22;              /* EINVAL */
+		}
+		return 0;
 	default:
 		return 22;
 	}

@@ -58,9 +58,10 @@ fn main() -> ExitCode {
                 println!("  float16 {} storage_read_without_format {} int64 atomics buffer {} shared {} float64 {}",
                     caps.float16, caps.storage_read_without_format, caps.buffer_int64_atomics,
                     caps.shared_int64_atomics, caps.float64);
-                println!("  maximal_reconvergence {} subgroup_uniform_control_flow {} texel_offset_operand {} attachment_reads {} feedback_loop {}",
+                println!("  maximal_reconvergence {} subgroup_uniform_control_flow {} texel_offset_operand {} attachment_reads {} feedback_loop {} feedback_loop_dynamic {} dynamic_rendering_local_read {} rasterization_order_color_access {}",
                     caps.maximal_reconvergence, caps.subgroup_uniform_control_flow, caps.texel_offset_operand,
-                    caps.attachment_reads, caps.feedback_loop);
+                    caps.attachment_reads, caps.feedback_loop, caps.feedback_loop_dynamic,
+                    caps.dynamic_rendering_local_read, caps.rasterization_order_color_access);
                 println!("  indirect command buffers (VK_EXT_device_generated_commands): {}",
                     match caps.indirect_commands { Some(l) => format!("{l:?}"), None => "no: refused (IndirectCommandsKind::Extension)".into() });
                 let exts: Vec<String> = caps.extensions.iter().map(|e| e.to_string_lossy().into_owned()).collect();

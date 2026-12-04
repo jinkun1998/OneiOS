@@ -39,6 +39,10 @@ pub trait Backend: Send {
     ) -> Result<(), i32>;
     /// Closes the camera; returns when no frame callback runs any more.
     fn stop(&mut self);
+    /// Sets the camera's torch / flashlight level (`0` = off, `1..=1000` = brightness in milli-units).
+    fn set_torch(&mut self, _camera: &CamInfo, _level_milli: u32) -> Result<(), i32> {
+        Err(libc::ENOSYS)
+    }
 }
 
 /// The back end of a name (`cam_core_init`): "auto" or none (the NDK while system_server runs, else the provider
@@ -180,6 +184,8 @@ pub struct Core {
     width: i32,
     height: i32,
     fps: i32,
+    torch_level: u32,
+    torch_camera: Option<usize>,
 }
 
 /// What a stream has done since its start.
@@ -219,7 +225,18 @@ impl Core {
             last_ns: 0,
         };
         let stream = Arc::new(Stream { backend: backend.name(), state: Mutex::new(state), on_frame, on_error });
-        Ok(Core { backend, stream, cameras: Vec::new(), running: false, camera: None, width: 0, height: 0, fps: 0 })
+        Ok(Core {
+            backend,
+            stream,
+            cameras: Vec::new(),
+            running: false,
+            camera: None,
+            width: 0,
+            height: 0,
+            fps: 0,
+            torch_level: 0,
+            torch_camera: None,
+        })
     }
 
     /// Lists the cameras and gives them their roles. The count, or the back end's errno.
@@ -303,6 +320,40 @@ impl Core {
         self.running = false;
     }
 
+    /// Sets the rear camera torch / flashlight level (`0` = off, `1..=1000` = brightness in milli-units).
+    /// `role == 0` selects the default rear camera with flash (wide first, else any back camera).
+    pub fn set_torch(&mut self, role: u32, level_milli: u32) -> Result<(), i32> {
+        let level = level_milli.min(1000);
+        let idx = if level == 0 {
+            self.torch_camera
+                .or_else(|| (role != 0).then(|| self.by_role(role)).flatten())
+                .or_else(|| self.default_torch_camera())
+        } else {
+            (role != 0).then(|| self.by_role(role)).flatten().or_else(|| self.default_torch_camera())
+        };
+        let Some(index) = idx else {
+            return if level == 0 { Ok(()) } else { Err(libc::ENODEV) };
+        };
+        let camera = self.cameras[index].clone();
+        self.backend.set_torch(&camera, level)?;
+        self.torch_level = level;
+        self.torch_camera = if level > 0 { Some(index) } else { None };
+        Ok(())
+    }
+
+    fn default_torch_camera(&self) -> Option<usize> {
+        self.cameras
+            .iter()
+            .position(|c| c.role == Role::Wide && c.flash_available)
+            .or_else(|| self.cameras.iter().position(|c| c.role == Role::Wide))
+            .or_else(|| self.cameras.iter().position(|c| c.facing == OC_FACING_BACK && c.flash_available))
+            .or_else(|| self.cameras.iter().position(|c| c.facing == OC_FACING_BACK))
+    }
+
+    pub fn torch_level(&self) -> u32 {
+        self.torch_level
+    }
+
     pub fn running(&self) -> bool {
         self.running
     }
@@ -332,6 +383,9 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        if self.torch_level > 0 {
+            let _ = self.set_torch(0, 0);
+        }
         self.stop();
     }
 }
@@ -378,6 +432,7 @@ pub fn test_picture(y: &mut [u8], cb: &mut [u8], cr: &mut [u8], width: usize, he
 pub struct TestBackend {
     run: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    torch_level: u32,
 }
 
 impl Backend for TestBackend {
@@ -402,6 +457,9 @@ impl Backend for TestBackend {
                 let mut c = CamInfo {
                     facing,
                     orientation,
+                    flash_available: facing == OC_FACING_BACK,
+                    flash_max_level: if facing == OC_FACING_BACK { 5 } else { 0 },
+                    flash_default_level: if facing == OC_FACING_BACK { 3 } else { 0 },
                     focal_mm,
                     physical_w,
                     physical_h,
@@ -472,6 +530,11 @@ impl Backend for TestBackend {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+
+    fn set_torch(&mut self, _camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
+        self.torch_level = level_milli.min(1000);
+        Ok(())
     }
 }
 
@@ -574,5 +637,12 @@ mod tests {
         assert!(f.role == Role::Front as u32 && f.orientation == 270 && is_test_picture(&f, &picture));
         core.stop();
         core.stop(); // twice is harmless
+        assert_eq!(core.torch_level(), 0);
+        assert_eq!(core.set_torch(0, 750), Ok(()));
+        assert_eq!(core.torch_level(), 750);
+        assert_eq!(core.set_torch(Role::Wide as u32, 1500), Ok(()));
+        assert_eq!(core.torch_level(), 1000);
+        assert_eq!(core.set_torch(0, 0), Ok(()));
+        assert_eq!(core.torch_level(), 0);
     }
 }

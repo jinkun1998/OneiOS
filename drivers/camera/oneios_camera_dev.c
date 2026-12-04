@@ -218,6 +218,19 @@ oneios_camera_session_command(const struct oneios_camera_command *command)
 			}
 			e = have ? 0 : ENODEV;
 		}
+	} else if (!e && command->command == ONEIOS_CAMERA_TORCH) {
+		struct oc_request req = {
+			.code = OC_CMD_TORCH,
+			.role = command->a ? command->a : d.state.sensor,
+			.width = command->b,
+		};
+		struct oc_reply reply;
+
+		if (oneios_camera_command(&req, &reply)) {
+			e = EIO;
+		} else {
+			e = (int)reply.status;
+		}
 	}
 	lck_mtx_unlock(&ocd_lock);
 	return e;

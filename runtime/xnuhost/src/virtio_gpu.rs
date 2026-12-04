@@ -14,7 +14,7 @@
 //! commands stay.
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use xh_core::thread::lock;
 
@@ -457,9 +457,382 @@ impl FlushNote {
     }
 }
 
+/// Non-realtime UI utilisation clamp (`uclamp.min = 384`, matching Samsung One UI Hyper `UCLAMP_MIN_BOOST` 350-400 so
+/// copy threads land on fast mid/big cores without pinning them to 3.4 GHz / 95 C; keeping `SCHED_OTHER` and existing
+/// nice/cgroup/namespace). Best-effort: silently ignored on hosts without uclamp (`ENOSYS`/`EINVAL`/`EPERM`).
+fn apply_ui_uclamp() {
+    // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
+    const FLAGS: u64 = 0x08 | 0x10 | 0x20;
+    const UI_UCLAMP_MIN: u32 = 384;
+    while crate::task::sched_setattr_uclamp(0, FLAGS, UI_UCLAMP_MIN, 0) != 0 && xh_core::sys::errno() == libc::EINTR {}
+}
+
+/// Number of horizontal strips for large DRM scanout copies (`xh-drm-copy` + 3 persistent workers `xh-drm-cp1..3`).
+const COPY_STRIPS: usize = 4;
+const COPY_WORKERS: usize = COPY_STRIPS - 1;
+/// Minimum rectangle dimensions to fan out across the 4-strip worker pool; smaller dirty rects stay single-threaded.
+const PARALLEL_MIN_HEIGHT: u32 = 256;
+const PARALLEL_MIN_PIXELS: u64 = 262_144;
+
+/// Copies a horizontal strip `[y0..y1)` (relative to `rect.y`) of a raw-layout scanout (`FMT_BGRX`/`FMT_BGRA` ->
+/// `BGRX8`, or `FMT_RGBA16F` -> `RGBA16F`) from `entries` into `strip_dst` with zero heap allocations.
+///
+/// `strip_dst` starts at destination row `rect.y + y0` (byte offset `(rect.y + y0) * d_stride`) and must cover at
+/// least `(y1 - y0 - 1) * d_stride + (rect.x + rect.w) * bpp` bytes.
+#[allow(clippy::too_many_arguments)]
+fn copy_raw_strip(
+    scan: &Scan,
+    entries: &[Entry],
+    rect: &Rect,
+    y0: u32,
+    y1: u32,
+    d_width: u32,
+    d_stride: u32,
+    bpp: usize,
+    strip_dst: &mut [u8],
+) -> bool {
+    if y0 >= y1 || rect.w == 0 {
+        return true;
+    }
+    let strip_h = y1 - y0;
+    let bpp_u64 = bpp as u64;
+    let Some(row_bytes) = (rect.w as usize).checked_mul(bpp) else {
+        return false;
+    };
+    let row_bytes_u64 = row_bytes as u64;
+
+    // Full-width strip with matching layout and stride: copy all rows in one contiguous pass per guest segment,
+    // including intermediate row padding and omitting the final row's trailing stride padding when `y1 == rect.h`
+    // (which the guest blob may omit; Clysmic590/OneIOS-s25plus e5b1ccdc).
+    if rect.x == 0 && rect.w == d_width && scan.stride == d_stride && (d_stride as u64) >= row_bytes_u64 {
+        let Some(start) = ((rect.y as u64) + (y0 as u64))
+            .checked_mul(scan.stride as u64)
+            .and_then(|v| v.checked_add(scan.offset as u64))
+        else {
+            return false;
+        };
+        let bytes_opt = if y1 < rect.h {
+            (strip_h as u64).checked_mul(scan.stride as u64)
+        } else {
+            (strip_h as u64 - 1).checked_mul(scan.stride as u64).and_then(|v| v.checked_add(row_bytes_u64))
+        };
+        let Some(bytes_u64) = bytes_opt else {
+            return false;
+        };
+        let Ok(bytes) = usize::try_from(bytes_u64) else {
+            return false;
+        };
+        let Some(dst) = strip_dst.get_mut(..bytes) else {
+            return false;
+        };
+        return segments_read(entries, start, dst);
+    }
+
+    // General row-by-row raw path (e.g. scan.stride 5888 != d_stride 5760, or partial rect): seek `entries` once to
+    // the starting segment of row `rect.y + y0`, then walk forward monotonically across rows `y0..y1`.
+    let Some(first_at) = ((rect.y as u64) + (y0 as u64))
+        .checked_mul(scan.stride as u64)
+        .and_then(|v| v.checked_add(scan.offset as u64))
+        .and_then(|v| v.checked_add(rect.x as u64 * bpp_u64))
+    else {
+        return false;
+    };
+    let mut seg = 0usize;
+    let mut seg_start = 0u64;
+    while seg < entries.len() {
+        let Some(seg_end) = seg_start.checked_add(entries[seg].length as u64) else {
+            return false;
+        };
+        if first_at < seg_end {
+            break;
+        }
+        seg_start = seg_end;
+        seg += 1;
+    }
+
+    let d_stride_usize = d_stride as usize;
+    let Some(x_off) = (rect.x as usize).checked_mul(bpp) else {
+        return false;
+    };
+    let scan_stride_u64 = scan.stride as u64;
+
+    for row_idx in 0..strip_h {
+        let Some(mut at) = (row_idx as u64).checked_mul(scan_stride_u64).and_then(|v| first_at.checked_add(v)) else {
+            return false;
+        };
+        let mut left = row_bytes_u64;
+        let Some(mut to) = (row_idx as usize).checked_mul(d_stride_usize).and_then(|v| v.checked_add(x_off)) else {
+            return false;
+        };
+        if to.checked_add(row_bytes).is_none_or(|end| end > strip_dst.len()) {
+            return false;
+        }
+        if at < seg_start {
+            (seg, seg_start) = (0, 0);
+        }
+        while left > 0 {
+            while seg < entries.len() {
+                let Some(seg_end) = seg_start.checked_add(entries[seg].length as u64) else {
+                    return false;
+                };
+                if at < seg_end {
+                    break;
+                }
+                seg_start = seg_end;
+                seg += 1;
+            }
+            if seg >= entries.len() {
+                return false;
+            }
+            let inside = at - seg_start;
+            let n = (entries[seg].length as u64 - inside).min(left);
+            let Some(from) = guest(entries[seg].addr + inside, n) else {
+                return false;
+            };
+            strip_dst[to..to + n as usize].copy_from_slice(from);
+            to += n as usize;
+            at += n;
+            left -= n;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct StripTask {
+    entries_ptr: *const Entry,
+    entries_len: usize,
+    scan: Scan,
+    rect: Rect,
+    y0: u32,
+    y1: u32,
+    d_width: u32,
+    d_stride: u32,
+    dst_ptr: *mut u8,
+    dst_len: usize,
+}
+
+// SAFETY: `StripTask` is dispatched only while the caller holds `CopyPool::call_lock` and blocks on `done_cv` until
+// all workers finish; `entries_ptr..entries_len` is immutably borrowed for the entire dispatch and each strip holds a
+// strictly disjoint writable slice carved from the caller's `Frame` via `split_at_mut`.
+unsafe impl Send for StripTask {}
+
+struct PoolState {
+    gen: u64,
+    tasks: [Option<StripTask>; COPY_WORKERS],
+    remaining: usize,
+    ok: bool,
+}
+
+struct PoolShared {
+    mu: Mutex<PoolState>,
+    start_cv: Condvar,
+    done_cv: Condvar,
+}
+
+struct CopyPool {
+    /// Serializes pool dispatches (already serialized by `d.drm_write` in production; protects concurrent unit tests).
+    call_lock: Mutex<()>,
+    workers: usize,
+    shared: Arc<PoolShared>,
+}
+
+static COPY_POOL: OnceLock<CopyPool> = OnceLock::new();
+
+/// Drains this CPU core's ARM64 write-combining buffer to the outer-shareable domain so non-coherent DMA consumers
+/// (Qualcomm SDE DPU scanout) see every pixel written into `pgprot_writecombine` KMS dumb buffers before
+/// `DRM_IOCTL_MODE_ATOMIC` flips the framebuffer.
+#[inline]
+fn wc_store_barrier() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Pure memory barrier with no stack or flag side effects.
+    unsafe {
+        std::arch::asm!("dsb oshst", options(nostack, preserves_flags));
+    }
+}
+
+fn copy_worker_main(shared: Arc<PoolShared>, idx: usize) {
+    apply_ui_uclamp();
+    let mut seen_gen = 0u64;
+    loop {
+        let task = {
+            let mut st = lock(&shared.mu);
+            while st.gen == seen_gen {
+                st = shared.start_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            seen_gen = st.gen;
+            st.tasks[idx].take()
+        };
+        let Some(task) = task else { continue };
+        struct FinishGuard<'a> {
+            shared: &'a PoolShared,
+            ok: bool,
+        }
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = lock(&self.shared.mu);
+                if !self.ok {
+                    st.ok = false;
+                }
+                st.remaining -= 1;
+                if st.remaining == 0 {
+                    self.shared.done_cv.notify_one();
+                }
+            }
+        }
+        let mut guard = FinishGuard { shared: &shared, ok: false };
+        // SAFETY: caller holds `call_lock` and blocks on `done_cv` until `remaining == 0`, keeping `entries` alive
+        // and immutably borrowed for the duration of `copy_raw_strip`.
+        let entries = unsafe { std::slice::from_raw_parts(task.entries_ptr, task.entries_len) };
+        // SAFETY: `task.dst_ptr..task.dst_len` is a strictly disjoint writable slice carved via `split_at_mut` from
+        // the caller's exclusively borrowed `Frame`, alive until `remaining` reaches 0.
+        let strip_dst = unsafe { std::slice::from_raw_parts_mut(task.dst_ptr, task.dst_len) };
+        guard.ok = copy_raw_strip(
+            &task.scan,
+            entries,
+            &task.rect,
+            task.y0,
+            task.y1,
+            task.d_width,
+            task.d_stride,
+            4,
+            strip_dst,
+        );
+        // Drain this worker core's write-combining buffer before FinishGuard signals completion to `xh-drm-copy`.
+        wc_store_barrier();
+    }
+}
+
+fn copy_pool() -> &'static CopyPool {
+    COPY_POOL.get_or_init(|| {
+        let shared = Arc::new(PoolShared {
+            mu: Mutex::new(PoolState { gen: 0, tasks: [None; COPY_WORKERS], remaining: 0, ok: true }),
+            start_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        let mut workers = 0usize;
+        for idx in 0..COPY_WORKERS {
+            let name = format!("xh-drm-cp{}", idx + 1);
+            let s = shared.clone();
+            if std::thread::Builder::new().name(name).spawn(move || copy_worker_main(s, idx)).is_ok() {
+                workers += 1;
+            } else {
+                break;
+            }
+        }
+        CopyPool { call_lock: Mutex::new(()), workers, shared }
+    })
+}
+
+/// Initializes the DRM copy thread's non-realtime UI `uclamp.min` hint and spawns the persistent `xh-drm-cp1..3`
+/// worker pool once before the first frame arrives.
+pub(crate) fn drm_copy_init() {
+    apply_ui_uclamp();
+    let _ = copy_pool();
+}
+
+/// Parallel 4-strip copy for a large BGRX8 blob scanout rectangle. Returns `None` when parallel fan-out is not
+/// applicable (no workers spawned or malformed narrow stride), so the caller falls back to single-threaded `rows_into`.
+fn blob_rows_bgrx_parallel(scan: &Scan, entries: &[Entry], rect: &Rect, dst: &Frame) -> Option<bool> {
+    let pool = copy_pool();
+    if pool.workers == 0 || rect.h < (pool.workers + 1) as u32 {
+        return None;
+    }
+    let stride = dst.stride as usize;
+    let row_end_off = (rect.x as usize).checked_add(rect.w as usize)?.checked_mul(4)?;
+    if stride < row_end_off {
+        return None;
+    }
+    if entries.is_empty() {
+        return Some(false);
+    }
+
+    let strips = pool.workers + 1;
+    // Compute strictly disjoint row ranges and byte offsets `[start..end)` for every strip before waking workers.
+    let mut bounds = [(0u32, 0u32, 0usize, 0usize); COPY_STRIPS];
+    let mut prev_end = 0usize;
+    for (i, slot) in bounds.iter_mut().enumerate().take(strips) {
+        let y0 = (rect.h as usize * i / strips) as u32;
+        let y1 = (rect.h as usize * (i + 1) / strips) as u32;
+        debug_assert!(y0 < y1);
+        let start_byte = (rect.y as usize).checked_add(y0 as usize)?.checked_mul(stride)?;
+        let end_byte = if y1 < rect.h {
+            (rect.y as usize).checked_add(y1 as usize)?.checked_mul(stride)?
+        } else {
+            (rect.y as usize).checked_add(y1 as usize - 1)?.checked_mul(stride)?.checked_add(row_end_off)?
+        };
+        assert!(start_byte >= prev_end && end_byte >= start_byte, "DRM copy strips must be strictly disjoint");
+        prev_end = end_byte;
+        *slot = (y0, y1, start_byte, end_byte);
+    }
+
+    // SAFETY: caller owns exclusive write access to `dst` (`d.drm_write` in production, exclusive frame in tests);
+    // `split_at_mut` below partitions `px` into strictly disjoint strip slices before any worker runs.
+    let px = unsafe { dst.bytes_mut() };
+    if prev_end > px.len() {
+        return Some(false);
+    }
+
+    let _call = lock(&pool.call_lock);
+
+    let (y0_0, y1_0, s0, e0) = bounds[0];
+    let (_, after_prefix) = px.split_at_mut(s0);
+    let (strip0_dst, mut rest) = after_prefix.split_at_mut(e0 - s0);
+    let mut cur_off = e0;
+
+    let mut worker_tasks = [None; COPY_WORKERS];
+    for w in 0..pool.workers {
+        let (y0, y1, sb, eb) = bounds[w + 1];
+        let skip = sb - cur_off;
+        let (_, after_skip) = rest.split_at_mut(skip);
+        let (strip_slice, tail) = after_skip.split_at_mut(eb - sb);
+        rest = tail;
+        cur_off = eb;
+        worker_tasks[w] = Some(StripTask {
+            entries_ptr: entries.as_ptr(),
+            entries_len: entries.len(),
+            scan: *scan,
+            rect: *rect,
+            y0,
+            y1,
+            d_width: dst.width,
+            d_stride: dst.stride,
+            dst_ptr: strip_slice.as_mut_ptr(),
+            dst_len: strip_slice.len(),
+        });
+    }
+
+    {
+        let mut st = lock(&pool.shared.mu);
+        debug_assert_eq!(st.remaining, 0);
+        st.tasks = worker_tasks;
+        st.remaining = pool.workers;
+        st.ok = true;
+        st.gen = st.gen.wrapping_add(1);
+        pool.shared.start_cv.notify_all();
+    }
+
+    // Strip 0 runs directly on `xh-drm-copy` in parallel with `xh-drm-cp1..3`.
+    let my_ok = copy_raw_strip(scan, entries, rect, y0_0, y1_0, dst.width, dst.stride, 4, strip0_dst);
+    // Drain strip 0's write-combining stores on this core before returning to KMS atomic commit.
+    wc_store_barrier();
+
+    let workers_ok = {
+        let mut st = lock(&pool.shared.mu);
+        while st.remaining > 0 {
+            st = pool.shared.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.ok
+    };
+
+    Some(my_ok && workers_ok)
+}
+
 /// A B,G,R,X/A blob scanout's rectangle `r` (x, y, w, h) from the guest's pages (`entries`; rows of `stride` bytes
 /// from byte `offset`; the scanout `width` x `height`) into `dst` (B,G,R,X 8-bit) at the same coordinates, clipped to
-/// both. For display.rs's DRM copy thread. False: a segment is not guest RAM, or the blob is shorter than the rows.
+/// both. For display.rs's DRM copy thread: fans out large rectangles across the persistent 4-strip copy pool
+/// (`xh-drm-copy` + `xh-drm-cp1..3`), and stays single-threaded for small dirty rects. False: a segment is not guest
+/// RAM, or the blob is shorter than the rows.
 pub(crate) fn blob_rows_bgrx(
     entries: &[Entry],
     offset: u64,
@@ -475,7 +848,13 @@ pub(crate) fn blob_rows_bgrx(
     if w == 0 || h == 0 {
         return true;
     }
-    Gpu::rows_into(&scan, entries, &Rect { x: rect.x, y: rect.y, w, h }, dst, BGRX8) == RESP_OK_NODATA
+    let clipped = Rect { x: rect.x, y: rect.y, w, h };
+    if h >= PARALLEL_MIN_HEIGHT && w as u64 * h as u64 >= PARALLEL_MIN_PIXELS {
+        if let Some(ok) = blob_rows_bgrx_parallel(&scan, entries, &clipped, dst) {
+            return ok;
+        }
+    }
+    Gpu::rows_into(&scan, entries, &clipped, dst, BGRX8) == RESP_OK_NODATA
 }
 
 /// What the command lanes share (C: everything `cmd` guards).
@@ -529,6 +908,13 @@ struct Lanes {
     served: u64,
     reset_requested: bool,
     fast_waiting: u32,
+    /// Active fast-lane wait for a slow-lane resource (`fast_wait_res == 0` falls back to `fast_wait_before`).
+    /// `slow_worker` hands `fast_waiting += 1` back atomically under `lanes` the moment the target resource is
+    /// created (or `slow_done >= fast_wait_before`), preventing `slow_worker` from popping the next unrelated slow
+    /// `create_blob` and grabbing `core` ahead of `worker()`.
+    fast_wait_active: bool,
+    fast_wait_res: u32,
+    fast_wait_before: u64,
     slow: VecDeque<SlowJob>,
     slow_queued: u64,
     slow_done: u64,
@@ -546,6 +932,8 @@ pub struct Gpu {
     slow_cv: Condvar,
     /// bumped at every device reset, under the device's lock
     gen: AtomicU64,
+    /// set by [`shutdown`] so fast/slow worker threads stop accepting commands, tear down contexts, and exit cleanly
+    stopping: AtomicBool,
     /// eventfd: the control queue was kicked (written from the trap handler)
     wake: Option<OwnedFd>,
     dev: OnceLock<Weak<Virtio<Gpu>>>,
@@ -811,6 +1199,9 @@ impl Gpu {
     /// 1440x3120 frame over about 1100 segments of 16 KiB pages.) A half-float scanout is 8 bytes a pixel in the guest.
     fn rows_into(scan: &Scan, entries: &[Entry], rect: &Rect, d: &Frame, dformat: u32) -> u32 {
         let (w, hgt) = (rect.w, rect.h);
+        if w == 0 || hgt == 0 {
+            return RESP_OK_NODATA;
+        }
         let gbpp = format_bpp(scan.format) as u64;
         let dbpp = pixels::bpp(dformat) as usize;
         // SAFETY: the device's lanes (one at a time, under `core`) are the frame's only writer; a DRM buffer's view is
@@ -821,24 +1212,16 @@ impl Gpu {
         // segment; YMGPwcca/OneiOS 8be9ec18). Every other pair goes through convert_to.
         let raw = (scan.format == FMT_RGBA16F && dformat == RGBA16F)
             || ((scan.format == FMT_BGRX || scan.format == FMT_BGRA) && dformat == BGRX8);
-        // Full-width rect with matching layout and stride: copy all rows in one contiguous pass per guest segment,
-        // including intermediate row padding and omitting the last row's trailing stride padding (which the guest blob
-        // may omit; Clysmic590/OneIOS-s25plus e5b1ccdc).
-        if raw
-            && rect.x == 0
-            && w == d.width
-            && w != 0
-            && hgt != 0
-            && scan.stride == d.stride
-            && (d.stride as u64) >= w as u64 * gbpp
-        {
-            let start = scan.offset as u64 + rect.y as u64 * scan.stride as u64;
-            let bytes = (hgt as u64 - 1) * scan.stride as u64 + w as u64 * gbpp;
-            let to = rect.y as usize * d.stride as usize;
-            let Some(dst) = to.checked_add(bytes as usize).and_then(|end| px.get_mut(to..end)) else {
+        if raw {
+            let Some(start_byte) = (rect.y as usize).checked_mul(d.stride as usize) else {
                 return RESP_ERR_INVALID_PARAMETER;
             };
-            return if segments_read(entries, start, dst) { RESP_OK_NODATA } else { RESP_ERR_INVALID_PARAMETER };
+            let Some(strip_dst) = px.get_mut(start_byte..) else {
+                return RESP_ERR_INVALID_PARAMETER;
+            };
+            let ok = copy_raw_strip(scan, entries, rect, 0, hgt, d.width, d.stride, dbpp, strip_dst);
+            wc_store_barrier();
+            return if ok { RESP_OK_NODATA } else { RESP_ERR_INVALID_PARAMETER };
         }
         let (mut seg, mut seg_start) = (0usize, 0u64); // the blob offset at which entries[seg] begins
         for y in 0..hgt {
@@ -863,13 +1246,6 @@ impl Gpu {
                 let Some(from) = guest(entries[seg].addr + inside, n).filter(|_| n & 3 == 0) else {
                     return RESP_ERR_INVALID_PARAMETER;
                 };
-                if raw {
-                    px[to..to + n as usize].copy_from_slice(from);
-                    to += n as usize;
-                    at += n;
-                    left -= n;
-                    continue;
-                }
                 let mut off = 0usize;
                 if have != 0 {
                     off = (gbpp as usize - have).min(n as usize);
@@ -894,6 +1270,7 @@ impl Gpu {
                 left -= n;
             }
         }
+        wc_store_barrier();
         RESP_OK_NODATA
     }
 
@@ -1379,6 +1756,7 @@ impl Gpu {
                         let from = (ry * r.width as usize + rect.x as usize) * bpp;
                         px[to..to + n].copy_from_slice(&r.pixels[from..from + n]);
                     }
+                    wc_store_barrier();
                     let backing = std::mem::take(&mut c.res[i].backing);
                     self.frame_shown(c, &backing, false); // first: session/ready before the helper is told of the frame
                     c.res[i].backing = backing;
@@ -1611,33 +1989,99 @@ fn peek_body_u32(iov: &[Viov]) -> Option<u32> {
     (virtio::read_chain(iov, 0, &mut buf) == HDR + 4).then(|| le::u32(&buf, HDR))
 }
 
+/// Extracts the referenced resource ID from a control-queue command chain when it failed with
+/// `RESP_ERR_INVALID_RESOURCE_ID`, so the fast lane can wake as soon as that specific resource is registered instead
+/// of draining every unrelated slow-lane `create_blob` queued behind it. Returns `None` for create commands or
+/// unrecognized/truncated chains (which fall back to the `slow_done >= before` bound).
+fn missing_resource_id(iov: &[Viov]) -> Option<u32> {
+    let mut buf = [0u8; HDR + 28];
+    let n = virtio::read_chain(iov, 0, &mut buf);
+    if n < HDR {
+        return None;
+    }
+    let h = Hdr::decode(&buf[..HDR]);
+    let body = &buf[HDR..n];
+    let u32_at = |off: usize| (body.len() >= off + 4).then(|| le::u32(body, off));
+    let id = match h.kind {
+        CMD_CTX_ATTACH_RESOURCE
+        | CMD_CTX_DETACH_RESOURCE
+        | CMD_RESOURCE_MAP_BLOB
+        | CMD_RESOURCE_UNMAP_BLOB
+        | CMD_RESOURCE_UNREF
+        | CMD_RESOURCE_ATTACH_BACKING
+        | CMD_RESOURCE_DETACH_BACKING => u32_at(0)?,
+        CMD_RESOURCE_FLUSH => u32_at(16)?,
+        CMD_SET_SCANOUT | CMD_SET_SCANOUT_BLOB => u32_at(20)?,
+        CMD_TRANSFER_TO_HOST_2D => u32_at(24)?,
+        _ => return None,
+    };
+    (id != 0).then_some(id)
+}
+
+/// Extracts the created resource ID from `CMD_RESOURCE_CREATE_BLOB` or `CMD_RESOURCE_CREATE_2D` so `slow_worker` can
+/// hand the `core` baton straight back to a waiting fast-lane command as soon as its target resource is registered.
+fn created_resource_id(iov: &[Viov]) -> Option<u32> {
+    let mut buf = [0u8; HDR + 4];
+    if virtio::read_chain(iov, 0, &mut buf) < HDR + 4 {
+        return None;
+    }
+    let kind = le::u32(&buf, 0);
+    if kind == CMD_RESOURCE_CREATE_BLOB || kind == CMD_RESOURCE_CREATE_2D {
+        let id = le::u32(&buf, HDR);
+        (id != 0).then_some(id)
+    } else {
+        None
+    }
+}
+
 fn slow_worker(dev: Arc<Virtio<Gpu>>) {
     let g = dev.device();
     loop {
         let job = {
             let mut l = lock(&g.lanes);
             loop {
+                if g.stopping.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Some(j) = l.slow.pop_front() {
                     break j;
                 }
                 l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner());
             }
         };
+        if g.stopping.load(Ordering::Acquire) {
+            return;
+        }
         let current = {
             let _d = dev.lock();
             job.gen == g.gen.load(Ordering::Acquire) // a chain from before a reset is the old queue's: dropped
         };
+        let mut created_res = None;
         if current {
             {
                 let mut l = lock(&g.lanes);
                 while l.fast_waiting != 0 {
+                    if g.stopping.load(Ordering::Acquire) {
+                        return;
+                    }
                     l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner()); // the fast lane first
                 }
             }
+            if g.stopping.load(Ordering::Acquire) {
+                return;
+            }
             g.work(job.head, &job.iov, job.gen, false);
+            created_res = created_resource_id(&job.iov);
         }
         let mut l = lock(&g.lanes);
         l.slow_done += 1;
+        if l.fast_wait_active
+            && ((l.fast_wait_res != 0 && created_res == Some(l.fast_wait_res)) || l.slow_done >= l.fast_wait_before)
+        {
+            l.fast_wait_active = false;
+            l.fast_wait_res = 0;
+            l.fast_waiting += 1;
+        }
         g.slow_cv.notify_all();
         g.idle.notify_all();
     }
@@ -1648,10 +2092,16 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
     let wake = g.wake.as_ref().expect("the 3D device's eventfd").as_raw_fd();
     let mut iov = vec![Viov::EMPTY; WORKER_IOV];
     loop {
+        if g.stopping.load(Ordering::Acquire) {
+            break;
+        }
         let mut count = [0u8; 8];
         // SAFETY: reads 8 bytes into ours from our eventfd.
         let r = unsafe { libc::read(wake, count.as_mut_ptr().cast(), 8) };
         if r < 0 && xh_core::sys::errno() != libc::EINTR {
+            break;
+        }
+        if g.stopping.load(Ordering::Acquire) {
             break;
         }
         let (upto, reset) = {
@@ -1665,6 +2115,9 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
             g.teardown(&mut c);
         }
         loop {
+            if g.stopping.load(Ordering::Acquire) {
+                break;
+            }
             let (gen, popped) = {
                 let _d = dev.lock();
                 (g.gen.load(Ordering::Acquire), dev.pop(0, &mut iov))
@@ -1679,24 +2132,60 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                 continue;
             }
             if g.work(head, chain, gen, true).is_none() {
-                g.fast_want(false); // the slow lane's turn, up to this command's place
+                let wanted_res = missing_resource_id(chain);
+                let mut handed_back = false;
                 {
-                    let mut l = lock(&g.lanes);
-                    // The slow lane's commands that came before this one: only this thread queues slow jobs (above), so
-                    // the count read now is the one at this command's place. Read here, not before every fast command
+                    // Strict `core -> lanes` lock order: atomically check if `wanted_res` is already registered before
+                    // yielding `fast_waiting` to `slow_worker`. Read `slow_queued` here, not before every fast command
                     // (a lock and unlock of `lanes` per command saved: YMGPwcca/OneiOS 8be9ec18).
-                    let before = l.slow_queued;
-                    while l.slow_done < before {
-                        l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner());
+                    let c = lock(&g.core);
+                    let already = wanted_res.is_some_and(|id| c.blob(id).is_some() || c.find(id).is_some());
+                    let mut l = lock(&g.lanes);
+                    if already || l.slow_done >= l.slow_queued {
+                        handed_back = true;
+                    } else {
+                        l.fast_wait_active = true;
+                        l.fast_wait_res = wanted_res.unwrap_or(0);
+                        l.fast_wait_before = l.slow_queued;
+                        l.fast_waiting -= 1;
+                        if l.fast_waiting == 0 {
+                            g.slow_cv.notify_all();
+                        }
+                        drop(c); // drop `core` before waiting on `slow_cv`
+                        while l.fast_wait_active {
+                            if g.stopping.load(Ordering::Acquire) {
+                                break;
+                            }
+                            l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if l.fast_wait_active {
+                            l.fast_wait_active = false;
+                            l.fast_wait_res = 0;
+                        } else {
+                            // `slow_worker` already restored `l.fast_waiting += 1` before dropping `lanes`.
+                            handed_back = true;
+                        }
                     }
                 }
-                g.fast_want(true);
+                if !handed_back {
+                    g.fast_want(true);
+                }
+                if g.stopping.load(Ordering::Acquire) {
+                    break;
+                }
                 g.work(head, chain, gen, false);
             }
         }
         g.fast_want(false);
         let mut l = lock(&g.lanes);
         l.served = upto;
+        g.idle.notify_all();
+    }
+    if g.stopping.load(Ordering::Acquire) {
+        let mut c = lock(&g.core);
+        g.teardown(&mut c);
+        drop(c);
+        g.slow_cv.notify_all();
         g.idle.notify_all();
     }
 }
@@ -1728,7 +2217,9 @@ impl virtio::Device for Gpu {
     }
 
     fn kick(&self, _dev: &Virtio<Self>, _queue: u32) {
-        self.wake(false);
+        if !self.stopping.load(Ordering::Acquire) {
+            self.wake(false);
+        }
     }
 }
 
@@ -1807,6 +2298,7 @@ pub fn create_in(
         idle: Condvar::new(),
         slow_cv: Condvar::new(),
         gen: AtomicU64::new(0),
+        stopping: AtomicBool::new(false),
         wake,
         dev: OnceLock::new(),
         done: OnceLock::new(),
@@ -1843,6 +2335,29 @@ pub fn create_in(
         std::thread::Builder::new().spawn(move || slow_worker(d2)).ok()?;
     }
     Some(dev)
+}
+
+/// Stops the 3D device's fast/slow worker threads, drops renderer power holds immediately, and tears down all open
+/// GPU contexts and blobs (non-blocking if a worker is currently stuck inside a host ioctl: that worker runs the
+/// idempotent `teardown()` as soon as it returns).
+pub fn shutdown(dev: &GpuDev) {
+    let g = dev.device();
+    g.stopping.store(true, Ordering::Release);
+    if let Some(b) = g.b.as_deref() {
+        b.shutdown();
+    }
+    {
+        let mut l = lock(&g.lanes);
+        let dropped = l.slow.len() as u64;
+        l.slow.clear();
+        l.slow_done = l.slow_done.saturating_add(dropped);
+    }
+    g.slow_cv.notify_all();
+    g.idle.notify_all();
+    g.wake(false);
+    if let Ok(mut c) = g.core.try_lock() {
+        g.teardown(&mut c);
+    }
 }
 
 /// Test hook: waits until the 3D device's threads have nothing left to do.

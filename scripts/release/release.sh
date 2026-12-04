@@ -413,7 +413,13 @@ cd "$ROOT"
 # --- The notes: the changelog since the last release tag (every commit, linked), and a line only when a lane was left
 # out. The asset list is not repeated here (GitHub lists the assets); the categorised changelog with what was
 # phone-booted vs host-tested is edited in by hand after publishing (CLAUDE.md, "Always include a changelog").
-PREV_TAG=$(git tag --list 'v[0-9]*' --sort=-v:refname | grep -vx "v$VERSION" | head -1 || true)
+# The last release tag is the newest v* tag that exists on origin: this checkout also holds fork tags (v1.0.0, v0.1.65
+# from git fetch <fork>; 2026-12-03 the notes picked v1.0.0 and GitHub refused the 197 KB body).
+PREV_TAG=
+for t in $(git tag --list 'v[0-9]*' --sort=-v:refname | grep -vx "v$VERSION"); do
+  if git ls-remote --exit-code --tags origin "refs/tags/$t" >/dev/null 2>&1; then PREV_TAG=$t; break; fi
+done
+[ -n "$PREV_TAG" ] || echo "release: no v* tag on origin yet: notes only" >&2
 {
   if [ -n "$PREV_TAG" ]; then
     echo "## Changelog since $PREV_TAG"

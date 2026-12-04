@@ -8,6 +8,8 @@
 //! ABS_HAT0X/HAT0Y/HAT1X the magnetic field, 16 per microtesla (only with a magnetometer). The samples come from the
 //! sensor hub (onebridges::sensors), one frame per accelerometer sample.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use onebridges::sensors::{self, Motion};
 use xh_core::virtio::Virtio;
 
@@ -22,6 +24,50 @@ pub const CODES: [u16; 9] = [0, 1, 2, 3, 4, 5, 0x10, 0x11, 0x12];
 /// A frame is 10 events (9 axes, SYN_REPORT): more than this many waiting for the guest's buffers and the new frame is
 /// dropped (counted on the hub's line), so the guest never gets a backlog of stale motion. 6 frames: 120 ms at 50 Hz.
 pub const MAX_WAITING: u32 = 60;
+/// Minimum interval between motion frames sent to the guest (20 ms = 50 Hz). On S24 Ultra (Batch 12), Samsung's SSC
+/// sensor hub delivered 236 Hz (14,172 frames/min, 141,000 virtio-input events/min) onto the same shared virtio-input
+/// IRQ & worker as the touchscreen, causing ~7,000 trapped ArmCpu interrupts per 30 s while iOS only emitted ~60 Hz
+/// reports; capping at 50 Hz matches the guest's consumer rate and cuts ~80% of wasted motion IRQs.
+pub const MIN_INTERVAL_NS: u64 = 20_000_000;
+
+/// Monotonic rate limiter for host sensor-hub motion callbacks (`MIN_INTERVAL_NS` = 50 Hz).
+pub struct RateLimiter {
+    min_interval_ns: u64,
+    last_ns: AtomicU64,
+}
+
+impl RateLimiter {
+    pub const fn new(min_interval_ns: u64) -> Self {
+        Self { min_interval_ns, last_ns: AtomicU64::new(0) }
+    }
+
+    /// True if a frame at `now_ns` (monotonic ns, > 0) should be delivered; updates `last_ns` when allowed.
+    pub fn allow(&self, now_ns: u64) -> bool {
+        if self.min_interval_ns == 0 {
+            return true;
+        }
+        let now = now_ns.max(1);
+        let prev = self.last_ns.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < self.min_interval_ns {
+            return false;
+        }
+        self.last_ns.store(now, Ordering::Relaxed);
+        true
+    }
+
+    /// Sends `m` at explicit monotonic timestamp `now_ns` when allowed by the rate limit and backlog bound.
+    pub fn send_at(&self, dev: &Virtio<Input>, m: &Motion, now_ns: u64) -> bool {
+        if !self.allow(now_ns) {
+            return false;
+        }
+        send(dev, m)
+    }
+
+    /// Sends `m` using the host monotonic clock when allowed by the rate limit and backlog bound.
+    pub fn send(&self, dev: &Virtio<Input>, m: &Motion) -> bool {
+        self.send_at(dev, m, xh_core::time::monotonic_ns())
+    }
+}
 
 /// Names the device and states its axes (before the guest reads its configuration).
 pub fn guest_device(dev: &InputDev, mag: bool) {
@@ -82,5 +128,29 @@ mod tests {
         guest_device(&dev, false);
         assert!(send(&dev, &Motion { have_mag: false, ..m }));
         assert_eq!(virtio_input::backlog(&dev), 7);
+    }
+
+    #[test]
+    fn rate_limiter_caps_high_rate_hub_to_50hz() {
+        let dev = virtio_input::create(0, 0).unwrap();
+        guest_device(&dev, true);
+        let m = Motion {
+            accel: [0.0, 0.0, 9.80665],
+            gyro: [0.0, 0.0, 0.0],
+            mag: [1.0, 2.0, 3.0],
+            have_gyro: true,
+            have_mag: true,
+        };
+        let limiter = RateLimiter::new(MIN_INTERVAL_NS); // 20 ms = 50 Hz
+                                                         // Feed 236 Hz samples (~4.237 ms apart) for 100 ms (24 samples): only 5 fit in 100 ms (0, 21.2, 42.4, 63.6, 84.7 ms).
+        let mut accepted = 0u32;
+        let step_ns = 4_237_288u64;
+        for i in 0..24u64 {
+            if limiter.send_at(&dev, &m, 1_000_000_000 + i * step_ns) {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 5, "236 Hz sensor stream over 100 ms must throttle to 5 frames (~50 Hz)");
+        assert_eq!(virtio_input::backlog(&dev), 50);
     }
 }

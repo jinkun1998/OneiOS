@@ -4,7 +4,7 @@
 //! for a resource know whether it holds it.
 
 use super::device::{device_of, DeviceRef, NmbDevice};
-use super::memory::{NmbBuffer, NmbHeap};
+use super::memory::{MemoryKey, NmbBuffer, NmbHeap};
 use super::shader::{NmbComputePipeline, NmbDepthStencil, NmbRenderPipeline, NmbSampler};
 use super::texture::NmbTexture;
 use super::{boxed, copy_out, e, get, get_mut, guard, raw, release, words};
@@ -31,12 +31,47 @@ pub extern "C" fn nmb_queue_release(queue: *mut NmbQueue) {
     release(queue)
 }
 
-/// What a command buffer's encoders bound, by handle address; `opaque` once one of them made resources resident it cannot name
-/// (useResource, useHeap).
+/// What a command buffer's encoders bound, by underlying memory identity (`MemoryKey`), catching
+/// IOSurface aliases, texture views, textures over buffers, and overlapping heap ranges; `opaque`
+/// once an encoder made a heap resident it cannot enumerate individually (`useHeap`).
 #[derive(Default)]
 pub(crate) struct Used {
-    handles: HashSet<usize>,
+    roots: HashSet<u64>,
+    hosts: Vec<(u64, u64)>,
+    blocks: Vec<(u64, u64, u64)>,
     opaque: bool,
+}
+
+impl Used {
+    fn insert(&mut self, key: MemoryKey) {
+        match key {
+            MemoryKey::Root(id) => {
+                self.roots.insert(id);
+            }
+            MemoryKey::Host { start, end } => {
+                let range = (start, end);
+                if !self.hosts.contains(&range) {
+                    self.hosts.push(range);
+                }
+            }
+            MemoryKey::Block { block, start, end } => {
+                let range = (block, start, end);
+                if !self.blocks.contains(&range) {
+                    self.blocks.push(range);
+                }
+            }
+        }
+    }
+
+    fn contains(&self, key: MemoryKey) -> bool {
+        match key {
+            MemoryKey::Root(id) => self.roots.contains(&id),
+            MemoryKey::Host { start, end } => self.hosts.iter().any(|&(s, e)| s < end && start < e),
+            MemoryKey::Block { block, start, end } => {
+                self.blocks.iter().any(|&(b, s, e)| b == block && s < end && start < e)
+            }
+        }
+    }
 }
 
 pub struct NmbCommandBuffer {
@@ -102,19 +137,19 @@ pub extern "C" fn nmb_command_buffer_release(command_buffer: *mut NmbCommandBuff
     release(command_buffer)
 }
 
-fn uses(command_buffer: *const NmbCommandBuffer, handle: usize) -> Result<i32, String> {
+fn uses(command_buffer: *const NmbCommandBuffer, key: MemoryKey) -> Result<i32, String> {
     let used = get(command_buffer)?.used.lock().unwrap_or_else(|p| p.into_inner());
-    Ok(if used.handles.contains(&handle) { 1 } else if used.opaque { -1 } else { 0 })
+    Ok(if used.contains(key) { 1 } else if used.opaque { -1 } else { 0 })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_uses_buffer(command_buffer: *const NmbCommandBuffer, buffer: *const NmbBuffer) -> i32 {
-    guard(-1, || uses(command_buffer, buffer as usize))
+    guard(-1, || uses(command_buffer, get(buffer)?.key))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_uses_texture(command_buffer: *const NmbCommandBuffer, texture: *const NmbTexture) -> i32 {
-    guard(-1, || uses(command_buffer, texture as usize))
+    guard(-1, || uses(command_buffer, get(texture)?.key))
 }
 
 struct Context(*mut c_void);
@@ -347,10 +382,22 @@ pub struct NmbEncoder {
 }
 
 impl NmbEncoder {
-    fn note(&self, handle: usize) {
-        if handle != 0 {
-            self.used.lock().unwrap_or_else(|p| p.into_inner()).handles.insert(handle);
+    fn note_key(&self, key: MemoryKey) {
+        self.used.lock().unwrap_or_else(|p| p.into_inner()).insert(key);
+    }
+
+    fn note_buffer(&self, buffer: *const NmbBuffer) -> Result<(), String> {
+        if !buffer.is_null() {
+            self.note_key(get(buffer)?.key);
         }
+        Ok(())
+    }
+
+    fn note_texture(&self, texture: *const NmbTexture) -> Result<(), String> {
+        if !texture.is_null() {
+            self.note_key(get(texture)?.key);
+        }
+        Ok(())
     }
 }
 
@@ -419,17 +466,23 @@ pub extern "C" fn nmb_encoder_texture_barrier(encoder_: *mut NmbEncoder) -> bool
 }
 
 fn usage(raw_usage: u64) -> rt::ResourceUsage {
-    let mut u = rt::ResourceUsage::READ;
+    let mut u: Option<rt::ResourceUsage> = None;
+    let mut add = |flag: rt::ResourceUsage| {
+        u = Some(match u {
+            Some(cur) => cur | flag,
+            None => flag,
+        });
+    };
+    if raw_usage & 1 != 0 {
+        add(rt::ResourceUsage::READ);
+    }
     if raw_usage & 2 != 0 {
-        u = rt::ResourceUsage::WRITE;
-        if raw_usage & 1 != 0 {
-            u = rt::ResourceUsage::READ | rt::ResourceUsage::WRITE;
-        }
+        add(rt::ResourceUsage::WRITE);
     }
-    if raw_usage & 4 != 0 && raw_usage & 2 == 0 {
-        u = rt::ResourceUsage::SAMPLE;
+    if raw_usage & 4 != 0 {
+        add(rt::ResourceUsage::SAMPLE);
     }
-    u
+    u.unwrap_or(rt::ResourceUsage::READ)
 }
 
 #[unsafe(no_mangle)]
@@ -437,8 +490,14 @@ pub extern "C" fn nmb_encoder_use_resource(encoder_: *mut NmbEncoder, buffer: *c
                                            _stages: u64) -> bool {
     guard(false, || {
         let enc = encoder(encoder_)?;
-        let resource = if !texture.is_null() { rt::Resource::Texture(&get(texture)?.texture) } else { rt::Resource::Buffer(&get(buffer)?.buffer) };
-        enc.note(if texture.is_null() { buffer as usize } else { texture as usize });
+        let (resource, key) = if !texture.is_null() {
+            let t = get(texture)?;
+            (rt::Resource::Texture(&t.texture), t.key)
+        } else {
+            let b = get(buffer)?;
+            (rt::Resource::Buffer(&b.buffer), b.key)
+        };
+        enc.note_key(key);
         let u = usage(raw_usage);
         match &mut enc.kind {
             Kind::Compute(c) => c.use_resource(resource, u),
@@ -552,7 +611,7 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
         let c = get(command_buffer)?;
         let d = get(descriptor)?;
         let mut pass = rt::RenderPassDescriptor::default();
-        let mut noted = Vec::new();
+        let mut noted: Vec<MemoryKey> = Vec::new();
         for (slot, a) in pass.color_attachments.iter_mut().zip(d.colors.iter()) {
             slot.texture = texture_of(a.texture)?;
             slot.resolve_texture = texture_of(a.resolve_texture)?;
@@ -565,7 +624,12 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
             slot.load_action = load(a.load)?;
             slot.store_action = store(a.store)?;
             slot.clear_color = rt::ClearColor { red: a.clear[0], green: a.clear[1], blue: a.clear[2], alpha: a.clear[3] };
-            noted.extend([a.texture as usize, a.resolve_texture as usize]);
+            if !a.texture.is_null() {
+                noted.push(get(a.texture)?.key);
+            }
+            if !a.resolve_texture.is_null() {
+                noted.push(get(a.resolve_texture)?.key);
+            }
         }
         let depth = &mut pass.depth_attachment;
         depth.texture = texture_of(d.depth.texture)?;
@@ -598,19 +662,24 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
         stencil.load_action = load(d.stencil.load)?;
         stencil.store_action = store(d.stencil.store)?;
         stencil.clear_stencil = d.stencil.clear[0] as u32;
-        noted.extend([d.depth.texture as usize, d.stencil.texture as usize]);
+        for t in [d.depth.texture, d.depth.resolve_texture, d.stencil.texture, d.stencil.resolve_texture] {
+            if !t.is_null() {
+                noted.push(get(t)?.key);
+            }
+        }
         pass.render_target_width = u32_of(d.width, "width")?;
         pass.render_target_height = u32_of(d.height, "height")?;
         pass.render_target_array_length = u32_of(d.array_length, "array length")?;
         pass.default_raster_sample_count = u32_of(d.samples, "samples")?;
         if !d.visibility.is_null() {
-            pass.visibility_result_buffer = Some(get(d.visibility)?.buffer.clone());
-            noted.push(d.visibility as usize);
+            let v = get(d.visibility)?;
+            pass.visibility_result_buffer = Some(v.buffer.clone());
+            noted.push(v.key);
         }
         let kind = Kind::Render(c.cb.render_command_encoder(&pass).map_err(e("render encoder"))?);
         let enc = NmbEncoder { kind, used: c.used.clone() };
-        for h in noted {
-            enc.note(h);
+        for k in noted {
+            enc.note_key(k);
         }
         Ok(boxed(enc))
     })
@@ -674,7 +743,7 @@ fn blit<'a>(encoder_: *mut NmbEncoder) -> Result<&'a mut rt::BlitCommandEncoder,
 pub extern "C" fn nmb_encoder_set_buffer(encoder_: *mut NmbEncoder, stage: u32, buffer: *mut NmbBuffer, offset: u64, index: u32) -> bool {
     guard(false, || {
         let enc = encoder(encoder_)?;
-        enc.note(buffer as usize);
+        enc.note_buffer(buffer)?;
         let b = if buffer.is_null() { None } else { Some(&get(buffer)?.buffer) };
         match (&mut enc.kind, stage) {
             (Kind::Compute(c), COMPUTE) => c.set_buffer(b, offset, index),
@@ -726,7 +795,7 @@ pub unsafe extern "C" fn nmb_encoder_set_bytes(encoder_: *mut NmbEncoder, stage:
 pub extern "C" fn nmb_encoder_set_texture(encoder_: *mut NmbEncoder, stage: u32, texture: *mut NmbTexture, index: u32) -> bool {
     guard(false, || {
         let enc = encoder(encoder_)?;
-        enc.note(texture as usize);
+        enc.note_texture(texture)?;
         let t = if texture.is_null() { None } else { Some(&get(texture)?.texture) };
         match (&mut enc.kind, stage) {
             (Kind::Compute(c), COMPUTE) => c.set_texture(t, index),
@@ -789,7 +858,7 @@ pub extern "C" fn nmb_compute_dispatch(encoder_: *mut NmbEncoder, size: *const u
 pub extern "C" fn nmb_compute_dispatch_indirect(encoder_: *mut NmbEncoder, buffer: *mut NmbBuffer, offset: u64, per_group: *const u64) -> bool {
     guard(false, || {
         let g = triple(per_group, "threadgroup")?;
-        encoder(encoder_)?.note(buffer as usize);
+        encoder(encoder_)?.note_buffer(buffer)?;
         compute(encoder_)?.dispatch_threadgroups_with_indirect_buffer(&get(buffer)?.buffer, offset, g).map_err(e("indirect dispatch"))?;
         Ok(true)
     })
@@ -906,8 +975,8 @@ pub extern "C" fn nmb_render_draw_indirect(encoder_: *mut NmbEncoder, primitive:
     guard(false, || {
         let primitive = raw::<PrimitiveType>(primitive, "primitive")?;
         let enc = encoder(encoder_)?;
-        enc.note(indirect as usize);
-        enc.note(indices as usize);
+        enc.note_buffer(indirect)?;
+        enc.note_buffer(indices)?;
         let indirect = &get(indirect)?.buffer;
         let r = render(encoder_)?;
         if indices.is_null() {
@@ -926,7 +995,7 @@ pub extern "C" fn nmb_render_draw_indirect(encoder_: *mut NmbEncoder, primitive:
 pub extern "C" fn nmb_render_draw_indexed(encoder_: *mut NmbEncoder, primitive: u64, count: u32, index_type: u64, indices: *mut NmbBuffer,
                                           offset: u64, instances: u32, base_vertex: i32, base_instance: u32) -> bool {
     guard(false, || {
-        encoder(encoder_)?.note(indices as usize);
+        encoder(encoder_)?.note_buffer(indices)?;
         let ib = rt::IndexBuffer { buffer: &get(indices)?.buffer, offset, index_type: raw::<IndexType>(index_type, "index type")? };
         render(encoder_)?
             .draw_indexed_primitives(raw::<PrimitiveType>(primitive, "primitive")?, count, ib, instances, base_vertex, base_instance)
@@ -939,7 +1008,7 @@ pub extern "C" fn nmb_render_draw_indexed(encoder_: *mut NmbEncoder, primitive: 
 pub extern "C" fn nmb_render_set_tessellation_factor_buffer(encoder_: *mut NmbEncoder, buffer: *mut NmbBuffer, offset: u64, instance_stride: u64)
                                                             -> bool {
     guard(false, || {
-        encoder(encoder_)?.note(buffer as usize);
+        encoder(encoder_)?.note_buffer(buffer)?;
         let b = if buffer.is_null() { None } else { Some(&get(buffer)?.buffer) };
         render(encoder_)?.set_tessellation_factor_buffer(b, offset, instance_stride).map_err(e("tessellation factor buffer"))?;
         Ok(true)
@@ -969,8 +1038,8 @@ pub extern "C" fn nmb_render_draw_patches(encoder_: *mut NmbEncoder, control_poi
             return Err("metal2vulkan-rt draws no patches with a control point index buffer".into());
         }
         let enc = encoder(encoder_)?;
-        enc.note(patch_index as usize);
-        enc.note(indirect as usize);
+        enc.note_buffer(patch_index)?;
+        enc.note_buffer(indirect)?;
         let pi = if patch_index.is_null() { None } else { Some((&get(patch_index)?.buffer, patch_index_offset)) };
         let r = render(encoder_)?;
         if indirect.is_null() {
@@ -988,8 +1057,8 @@ pub extern "C" fn nmb_blit_copy_buffer(encoder_: *mut NmbEncoder, source: *mut N
                                        destination_offset: u64, size: u64) -> bool {
     guard(false, || {
         let enc = encoder(encoder_)?;
-        enc.note(source as usize);
-        enc.note(destination as usize);
+        enc.note_buffer(source)?;
+        enc.note_buffer(destination)?;
         blit(encoder_)?
             .copy_from_buffer_to_buffer(&get(source)?.buffer, source_offset, &get(destination)?.buffer, destination_offset, size)
             .map_err(e("buffer copy"))?;
@@ -1000,7 +1069,7 @@ pub extern "C" fn nmb_blit_copy_buffer(encoder_: *mut NmbEncoder, source: *mut N
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_blit_fill_buffer(encoder_: *mut NmbEncoder, buffer: *mut NmbBuffer, start: u64, end: u64, value: u8) -> bool {
     guard(false, || {
-        encoder(encoder_)?.note(buffer as usize);
+        encoder(encoder_)?.note_buffer(buffer)?;
         blit(encoder_)?.fill_buffer(&get(buffer)?.buffer, start..end, value).map_err(e("fill"))?;
         Ok(true)
     })
@@ -1026,8 +1095,8 @@ pub extern "C" fn nmb_blit_copy_texture(encoder_: *mut NmbEncoder, source: *mut 
                                         destination_slice: u64, destination_level: u64, destination_origin: *const u64) -> bool {
     guard(false, || {
         let enc = encoder(encoder_)?;
-        enc.note(source as usize);
-        enc.note(destination as usize);
+        enc.note_texture(source)?;
+        enc.note_texture(destination)?;
         blit(encoder_)?
             .copy_from_texture(&get(source)?.texture, place(source_slice, source_level, source_origin)?, triple(extent, "size")?,
                                &get(destination)?.texture, place(destination_slice, destination_level, destination_origin)?)
@@ -1043,8 +1112,8 @@ pub extern "C" fn nmb_blit_buffer_to_texture(encoder_: *mut NmbEncoder, source: 
                                              level: u64, destination_origin: *const u64, options: u64) -> bool {
     guard(false, || {
         let enc = encoder(encoder_)?;
-        enc.note(source as usize);
-        enc.note(destination as usize);
+        enc.note_buffer(source)?;
+        enc.note_texture(destination)?;
         blit(encoder_)?
             .copy_from_buffer_with_options(&get(source)?.buffer, rt::BufferLayout { offset, bytes_per_row, bytes_per_image },
                                            triple(extent, "size")?, &get(destination)?.texture, place(slice, level, destination_origin)?,
@@ -1061,8 +1130,8 @@ pub extern "C" fn nmb_blit_texture_to_buffer(encoder_: *mut NmbEncoder, source: 
                                              bytes_per_row: u64, bytes_per_image: u64, options: u64) -> bool {
     guard(false, || {
         let enc = encoder(encoder_)?;
-        enc.note(source as usize);
-        enc.note(destination as usize);
+        enc.note_texture(source)?;
+        enc.note_buffer(destination)?;
         blit(encoder_)?
             .copy_from_texture_to_buffer_with_options(&get(source)?.texture, place(slice, level, source_origin)?, triple(extent, "size")?,
                                                       &get(destination)?.buffer, rt::BufferLayout { offset, bytes_per_row, bytes_per_image },
@@ -1075,8 +1144,52 @@ pub extern "C" fn nmb_blit_texture_to_buffer(encoder_: *mut NmbEncoder, source: 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_blit_generate_mipmaps(encoder_: *mut NmbEncoder, texture: *mut NmbTexture) -> bool {
     guard(false, || {
-        encoder(encoder_)?.note(texture as usize);
+        encoder(encoder_)?.note_texture(texture)?;
         blit(encoder_)?.generate_mipmaps(&get(texture)?.texture).map_err(e("mipmaps"))?;
         Ok(true)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{usage, Used};
+    use crate::abi::memory::MemoryKey;
+    use metal2vulkan_runtime as rt;
+
+    #[test]
+    fn used_tracks_aliases_across_views_iosurfaces_and_blocks() {
+        let mut used = Used::default();
+        let root = MemoryKey::Root(42);
+        let iosurface_plane0 = MemoryKey::Host { start: 0x1000_0000, end: 0x1001_0000 };
+        let iosurface_whole = MemoryKey::Host { start: 0x1000_0000, end: 0x1002_0000 };
+        let iosurface_other = MemoryKey::Host { start: 0x2000_0000, end: 0x2001_0000 };
+        let heap_buf = MemoryKey::Block { block: 7, start: 0x1000, end: 0x5000 };
+        let heap_alias = MemoryKey::Block { block: 7, start: 0x4000, end: 0x8000 };
+        let heap_disjoint = MemoryKey::Block { block: 7, start: 0x5000, end: 0x9000 };
+        let other_block = MemoryKey::Block { block: 8, start: 0x1000, end: 0x5000 };
+
+        used.insert(root);
+        used.insert(iosurface_plane0);
+        used.insert(heap_buf);
+
+        assert!(used.contains(MemoryKey::Root(42)));
+        assert!(!used.contains(MemoryKey::Root(43)));
+        assert!(used.contains(iosurface_whole));
+        assert!(!used.contains(iosurface_other));
+        assert!(used.contains(heap_alias));
+        assert!(!used.contains(heap_disjoint));
+        assert!(!used.contains(other_block));
+    }
+
+    #[test]
+    fn use_resource_preserves_sample_with_write() {
+        assert_eq!(usage(0), rt::ResourceUsage::READ);
+        assert_eq!(usage(1), rt::ResourceUsage::READ);
+        assert_eq!(usage(2), rt::ResourceUsage::WRITE);
+        assert_eq!(usage(3), rt::ResourceUsage::READ | rt::ResourceUsage::WRITE);
+        assert_eq!(usage(4), rt::ResourceUsage::SAMPLE);
+        assert_eq!(usage(5), rt::ResourceUsage::READ | rt::ResourceUsage::SAMPLE);
+        assert_eq!(usage(6), rt::ResourceUsage::WRITE | rt::ResourceUsage::SAMPLE);
+        assert_eq!(usage(7), rt::ResourceUsage::READ | rt::ResourceUsage::WRITE | rt::ResourceUsage::SAMPLE);
+    }
 }

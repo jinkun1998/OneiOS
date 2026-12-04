@@ -102,6 +102,8 @@ boolean_t oneios_display_boot_arg(const char *name, void *value, int size)
         {"sheng-vsync", 60},                // the refresh tick (work-loop timer) while a client asks for vsync
         {"sheng-vsync-min", 60},            // above 60 Hz the slowest rate reported when sheng-vsync-fixed=0 (staged/display.rs LEGACY)
         {"sheng-vsync-fixed", 1},           // fixed 1/hz range (v0.1.44 vs v0.1.46 A/B: 60..120 Hz VRR caused 100+ ms CoreAnimation frame holds)
+        {"sheng-vsync-grid", 0},            // 1: the vsync tick stays on its absolute 1/hz grid after a late fire (staged/display.rs VSYNC;
+                                            //   xnuhost's display-ack=send passes it with sheng-vsync above 60 Hz)
     };
     if (size != (int)sizeof(uint32_t) || !displayEnabled()) return FALSE;
     for (const auto &entry : defaults) {

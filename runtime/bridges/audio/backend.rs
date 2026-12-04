@@ -6,8 +6,7 @@
 //! which keeps running in a session, and sends back what the microphone records.
 
 use super::proto::{
-    au_message, samples, AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_PCM, AU_PROBE, AU_START, AU_STATE, AU_STOP,
-    AU_TOLD,
+    samples, AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_PCM, AU_PROBE, AU_START, AU_STATE, AU_STOP, AU_TOLD,
 };
 use crate::proto::Wire;
 use std::ffi::CString;
@@ -99,16 +98,18 @@ impl AudioHelper {
     }
 
     fn send(&self, header: AuHeader, pcm: &[i16]) -> Result<(), i32> {
-        let message = au_message(header, pcm);
+        let mut buf = [0u8; AU_HEADER + AU_MAX_FRAMES as usize * 4];
+        let hdr = header.to_bytes();
+        let body_len = (pcm.len() * 2).min(buf.len() - AU_HEADER);
+        buf[..AU_HEADER].copy_from_slice(&hdr);
+        for (dst, s) in buf[AU_HEADER..AU_HEADER + body_len].chunks_exact_mut(2).zip(pcm.iter()) {
+            dst.copy_from_slice(&s.to_le_bytes());
+        }
+        let len = AU_HEADER + body_len;
         // Never block a vCPU on a helper that is behind: a full socket drops the period.
         // SAFETY: a valid buffer of its length.
         let n = unsafe {
-            libc::send(
-                self.fd.as_raw_fd(),
-                message.as_ptr().cast(),
-                message.len(),
-                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-            )
+            libc::send(self.fd.as_raw_fd(), buf.as_ptr().cast(), len, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
         };
         if n < 0 {
             Err(errno())

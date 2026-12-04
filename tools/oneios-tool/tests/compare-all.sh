@@ -14,6 +14,8 @@
 #   phone     tests/phone/run.sh                  none (a stand-in phone; scripts/phone/stage.sh is the reference)
 #   app       tests/app/run.sh                    none (a stand-in OneOS checkout, gradlew, gh and phone)
 #   cycle     tests/cycle/run.sh                  the OneOS fork's checkout (its root script); tmux, zstd
+#   corefp    tests/corefp/run.sh                 none (a synthetic aarch64 object built with the NDK;
+#                                                 the real Apple lib set when inputs/corefp exists; qemu-aarch64)
 #   ksym      tests/ksym/compare.sh               KSYM="KC KERNEL [LOG]" (default: the newest out/kernel/*/kernel.kc
 #                                                 and the xnu.macho its record names); llvm-symbolizer, dsymutil
 #
@@ -23,7 +25,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 export PATH=$HOME/.cargo/bin:$PATH
-parts=${*:-units apfs sym log ioslog prelink phone app cycle}
+parts=${*:-units apfs sym log ioslog prelink phone app cycle corefp}
 [ $# -eq 0 ] && parts="$parts ksym"
 failed="" skipped="" passed=""
 run() {  # run PART COMMAND...
@@ -37,6 +39,7 @@ for part in $parts; do
   phone) run phone "$here/phone/run.sh" ;;
   app) run app "$here/app/run.sh" ;;
   cycle) run cycle "$here/cycle/run.sh" ;;
+  corefp) run corefp "$here/corefp/run.sh" ;;
   units) run units cargo test --release --manifest-path "$root/tools/oneios-tool/Cargo.toml" ;;
   apfs)
     if [ -z "${APFS_IMAGES:-}" ]; then skip apfs "APFS_IMAGES is not set"

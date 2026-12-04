@@ -81,6 +81,9 @@ stage_tool
 #   keystore  The key store (0022-keystore.patch): UniXNU's AppleKeyStoreState with OneiOS's class keys and software
 #             key wrap. launchd and MobileKeyBag look for the AppleKeyStore service; the collection's AppleSEPKeyStore
 #             is left out (no Secure Enclave).
+#   fairplay  The FairPlayIOKit bridge (0118-fairplayiokit.patch): the software IOService of class FairPlayIOKit
+#             (default off, oneios-fairplay=1). The real kext is FORCE_OUT; without a service fairplayd hangs
+#             lockdownd and the apps behind it (droidvm; docs/userland.md 4a). Not the real FairPlay.
 #   net       The Wi-Fi, en0 (no numbered patch: oneios_drivers_start calls oneios_net_start): the Wi-Fi controller and
 #             interface under the collection's original IOEthernetController and IOEthernetInterface
 #             (IONetworking-24A446-v54.json is their layout; the collection keeps Apple's IONetworkingFamily), their
@@ -109,7 +112,7 @@ stage_tool
 # scripts until 2026-11-13 (build-oneios-NAME.py, copied into the device repository); their output is frozen in
 # tools/oneios-tool/tests/kernelgen/golden.
 ENTRIES=()
-for name in storage board aes keystore net hid audio codec gpu display; do
+for name in storage board aes keystore fairplay net hid audio codec gpu display; do
   ENTRIES+=("oneios-tool kernel gen $name")
 done
 # The archives: the committed list ends with the board's own entry; the hosted list takes its place. The defconfig:

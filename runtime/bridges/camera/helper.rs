@@ -198,9 +198,15 @@ pub fn main() -> i32 {
                 core.stop();
                 send_state(channel, &core, 0);
             }
+            Some(Kind::Torch) => {
+                if let Err(e) = core.set_torch(message.a, message.b) {
+                    cam_log!("torch role {} level {}: {}", message.a, message.b, strerror(e));
+                }
+            }
             _ => {}
         }
     }
+    let _ = core.set_torch(0, 0); // never leave the flashlight on when returning to One UI
     core.stop(); // closes the camera: the HAL keeps nothing of ours
     0
 }

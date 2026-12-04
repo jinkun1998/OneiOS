@@ -253,10 +253,8 @@ uses it.
 Built by `kernel/build-hosted.sh` (needs `external/NativeHidInput` at 24f1f3f or later: `scripts/setup/get-references.sh
 NativeHidInput`, after removing an older checkout). Boot arguments: `oneios-pen=1` publishes the pen digitizer when xnuhost has a pen device (default 0, see "Pen"); `oneios-hid=0` starts nothing; `oneios-hid-log=0`
 silences the state lines (the light sensor's wrapper is still installed); `oneios-motion=MASK` publishes the motion devices (default 0, see
-"Motion sensors"); `oneios-als-spu=1` the SPU light sensor (default 0, see "The SPU light sensor"); `oneios-hid-driverkit=1` adds no personalities; `oneios-hid-buttons-builtin=1` (off by default,
-fix-power-key 2026-11-14, not proven) publishes `Built-In` and the Consumer Control pair (0x0C, 1) on the buttons' event
-service and interface, because backboardd lists the buttons as `eventSource: externalKeyboard` (`docs/hardware.md` 5,
-"The power key: a stand-in ..."; log `oneios-hid: buttons: Consumer Control, Built-In published ...`); `droidvm-input=0` leaves xnuhost's input
+"Motion sensors"); `oneios-als-spu=1` the SPU light sensor (default 0, see "The SPU light sensor"); `oneios-hid-driverkit=1` adds no personalities; `oneios-hid-buttons-builtin=1` (default 1 since 2026-12-03; `0` restores `externalKeyboard` for A/B) publishes `Built-In` on the buttons device, interface and event service, and replaces `PrimaryUsagePage`/`PrimaryUsage` and `DeviceUsagePairs` on the interface and event service with Consumer Control `(0x0C, 1)` once `IOHIDEventDriver` attaches, so backboardd classifies the side keys as `eventSource: builtin` instead of `externalKeyboard` / a phantom `BKSHIDKeyboardDevice` (`docs/hardware.md` 5,
+"The power key: a stand-in ..."; log `oneios-hid: buttons: Consumer Control, Built-In, DeviceUsagePairs published on the event service (oneios-hid-buttons-builtin=1)`); `droidvm-input=0` leaves xnuhost's input
 device alone.
 
 Console lines (`guest` lines of xnuhost's log), in the order of a good start:

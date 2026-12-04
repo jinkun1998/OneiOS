@@ -201,7 +201,14 @@ pub fn hold_stats() -> (u64, u64) {
     (holds, keepalives)
 }
 
-/// patch 0008: the GPU's level from xnuhost's policy: the top (true) or the governor's.
+/// patch 0015: 3-tier GPU/CPU level from xnuhost's policy: 0 = Governor, 1 = Interactive Mid (L3 boost + uclamp 384,
+/// no PWR_MAX keep-alives), 2 = Turbo Top (PWR_MAX + L3 boost + keep-alives, uclamp 640).
+pub fn set_tier(tier: u8) {
+    // SAFETY: a plain value (atomics and its own lock in the renderer).
+    unsafe { ffi::drm2kgsl_renderer_set_tier(tier as c_int) }
+}
+
+/// patch 0008: the GPU's level from xnuhost's policy: the top (true -> tier 2) or the governor's (false -> tier 0).
 pub fn set_level(top: bool) {
     // SAFETY: a plain value (atomics and its own lock in the renderer).
     unsafe { ffi::drm2kgsl_renderer_set_level(top as c_int) }

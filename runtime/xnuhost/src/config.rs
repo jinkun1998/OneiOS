@@ -554,6 +554,7 @@ const GIVEN_KEYS: &[&str] = &[
     "encoder-warmup",
     "display-post",
     "display-present",
+    "display-ack",
     "decoder",
     "decoder-codecs",
     "astc",
@@ -561,6 +562,7 @@ const GIVEN_KEYS: &[&str] = &[
     "gpu-down",
     "gpu-kgsl-ui-rb",
     "gpu-off-level",
+    "gpu-anim-hold-ms",
     "stop-loop",
     "uclamp-rule",
     "task-trim",
@@ -800,6 +802,15 @@ pub struct Config {
     /// display-post (apart): the display helper reads and answers each frame while it waits for a buffer and posts
     /// the last (fix/frame-path); serial: it reads no frame until the last is posted (before 2026-11-24)
     pub display_post_serial: bool,
+    /// display-ack (done): when the guest's direct-path scanout flush is answered, i.e. when the compositor may draw
+    /// into its surface again. done: when the helper says the frame is in its layer (2026-11-23; its copy costs the
+    /// answer 1.3-3.7 ms in every logged frame). send: while at most `DIRECT_SLOTS - 1` frames are out unconfirmed,
+    /// the flush is answered as soon as the frame's message is on the helper's socket and its slot is written; the
+    /// helper's later answer is counted only (its copy time), never answered again. With `sheng-vsync` above 60 Hz
+    /// this also puts `sheng-vsync-grid=1` on the boot args (the guest tick stays on its absolute 1/hz grid after a
+    /// late fire instead of restarting its cadence from the late time). The A/B switch for the phone's 120 fps boot
+    /// (out/session-logs/2026-12-03: interval p50 16.8 ms = two 8.33 ms beats while all pipe stages fit in one).
+    pub display_ack_send: bool,
     /// display-present (ahb, 2026-11-25): the helper posts its frames in write-only AHardwareBuffers on a child of the
     /// layer (oneios-display xhd::present, ported from YumikoHayamato/OneiOS cdb297bbf: no CPU cache maintenance of the
     /// whole buffer at each lock and post); window: through the layer's window, as before
@@ -815,6 +826,11 @@ pub struct Config {
     pub gpu_kgsl_ui_rb: bool,
     /// gpu-off-level (1): hold KGSL at its lowest level while iOS's display is off
     pub gpu_off_level: bool,
+    /// gpu-anim-hold-ms (0, off): opt-in animation-window GPU residency floor in ms (0..=10000; also
+    /// `ONEIOS_GPU_ANIM_HOLD_MS`). Holds `Level::Top` and the 120 Hz 8.33 ms budget across touch gestures and new
+    /// foreground app launches (`Class::Front`) so app open/close animations do not step down `Top -> Mid -> Governor`
+    /// after a launch-fault stall (2026-12-03 FPS-reality audit: `addon24446` logged `up +87/down +85`, `over budget +257`).
+    pub gpu_anim_hold_ms: u32,
     /// stop-loop (wait): for the fork's stop loop; xnuhost checks it and names it in the switches line
     pub stop_loop: StopLoop,
     /// uclamp-rule (work): who sets the vCPU threads' clamps and where drm2kgsl's boost goes
@@ -833,6 +849,12 @@ pub struct Config {
     /// thermal-cap= (on by default): at the cell's critical temperature, narrow the vCPUs to fewer host cores.
     /// Set to 0 to keep every core while still reporting the thermal level to iOS (NoNameBuilder/OneiOS 23cb7469).
     pub thermal_cap: bool,
+    /// thermal-cap-dwell-ms= (0, off): once the thermal step stands, a lower one applies only after this long (a
+    /// raise applies at once; `ONEIOS_THERMAL_CAP_DWELL_MS`). The S24 Ultra rides its 48-50 C SLEEPING threshold
+    /// under a load that does not end: the step in at 50.0 C, out under 48.0 C, in again within 30-60 s
+    /// (2026-12-03: 15 in and 12 out across four sessions), each toggle re-placing every vCPU. A dwell of a few
+    /// times the poll keeps the step until the case has settled; opt-in until a phone boot compares the rides.
+    pub thermal_cap_dwell_ms: u32,
     pub selftest: bool,
     /// runtime/bridges devices (network, sound, haptics, Bluetooth, CPU placement); by mode unless given
     pub bridges: bool,
@@ -1110,12 +1132,14 @@ impl Config {
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,
+            display_ack_send: false,
             decoder: Decoder::Auto,
             decoder_codecs: oneencoder::switches::ALL_CODECS,
             gpu_blob_entries: GPU_BLOB_ENTRIES,
             gpu_down: GpuDown::Governor,
             gpu_kgsl_ui_rb: false,
             gpu_off_level: true,
+            gpu_anim_hold_ms: 0,
             stop_loop: StopLoop::Wait,
             uclamp_rule: UclampRule::Work,
             task_trim: true,
@@ -1124,6 +1148,7 @@ impl Config {
             non_pac_emu: NonPacEmu::Auto,
             a64_table: String::new(),
             thermal_cap: true,
+            thermal_cap_dwell_ms: 0,
             selftest: false,
             bridges: true,
             clusters: String::new(),
@@ -1361,12 +1386,20 @@ impl Config {
                     _ => None,
                 })?
             }
+            "display-ack" => {
+                self.display_ack_send = named(match value {
+                    "send" => Some(true),
+                    "done" => Some(false),
+                    _ => None,
+                })?
+            }
             "decoder" => self.decoder = named(Decoder::parse(value))?,
             "decoder-codecs" => self.decoder_codecs = named(oneencoder::switches::parse_codecs(value))?,
             "gpu-blob-entries" => self.gpu_blob_entries = number(value, 16384, i64::from(GPU_BLOB_ENTRIES))?,
             "gpu-down" => self.gpu_down = named(GpuDown::parse(value))?,
             "gpu-kgsl-ui-rb" => self.gpu_kgsl_ui_rb = flag(value)?,
             "gpu-off-level" => self.gpu_off_level = flag(value)?,
+            "gpu-anim-hold-ms" => self.gpu_anim_hold_ms = number(value, 0, 10_000)?,
             "stop-loop" => self.stop_loop = named(StopLoop::parse(value))?,
             "uclamp-rule" => self.uclamp_rule = named(UclampRule::parse(value))?,
             "task-trim" => self.task_trim = flag(value)?,
@@ -1375,6 +1408,7 @@ impl Config {
             "non-pac-emu" => self.non_pac_emu = named(NonPacEmu::parse(value))?,
             "a64-table" => self.a64_table = text(value, 512)?,
             "thermal-cap" => self.thermal_cap = flag(value)?,
+            "thermal-cap-dwell-ms" => self.thermal_cap_dwell_ms = number(value, 0, 600_000)?,
             "ram-tasks-awake" => self.ram_tasks_awake = number(value, 0, 4096)?,
             "ram-task-idle-cost" => self.ram_task_idle_cost = size_below_tib(value)?,
             // hw-backend, hw-backend-<bridge>, hw-backend-fallback (onebridges::hw)
@@ -1680,6 +1714,9 @@ impl Config {
         if self.boot_args.is_empty() {
             self.boot_args = image.boot_args.clone();
         }
+        if self.input_script.is_empty() {
+            self.input_script = image.input_script.clone();
+        }
         if self.width == 0 {
             self.width = image.width;
         }
@@ -1699,6 +1736,7 @@ impl Config {
         take!(self, image, "encoder-warmup", encoder_warmup);
         take!(self, image, "display-post", display_post_serial);
         take!(self, image, "display-present", display_present_ahb);
+        take!(self, image, "display-ack", display_ack_send);
         take!(self, image, "decoder", decoder);
         take!(self, image, "decoder-codecs", decoder_codecs);
         take!(self, image, "astc", astc);
@@ -1706,6 +1744,7 @@ impl Config {
         take!(self, image, "gpu-down", gpu_down);
         take!(self, image, "gpu-kgsl-ui-rb", gpu_kgsl_ui_rb);
         take!(self, image, "gpu-off-level", gpu_off_level);
+        take!(self, image, "gpu-anim-hold-ms", gpu_anim_hold_ms);
         take!(self, image, "stop-loop", stop_loop);
         take!(self, image, "uclamp-rule", uclamp_rule);
         take!(self, image, "task-trim", task_trim);
@@ -1717,6 +1756,7 @@ impl Config {
         if !self.given("thermal-cap") && !image.given("thermal-cap") && device.given("thermal-cap") {
             self.thermal_cap = device.thermal_cap;
         }
+        take!(self, image, "thermal-cap-dwell-ms", thermal_cap_dwell_ms);
         take!(self, image, "cpu-pin", cpu_pin);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
@@ -2583,6 +2623,7 @@ pub fn display_boot_args(
     scale: u32,
     hz: u32,
     format: DisplayFormat,
+    ack_send: bool,
 ) -> Result<(), NoRoom> {
     if format == DisplayFormat::Rgba16f && !has_switch(args, "oneios-display-wide") {
         append_arg(args, size, "oneios-display-wide=1")?;
@@ -2602,6 +2643,13 @@ pub fn display_boot_args(
     // stops submitting frames. Explicit `sheng-vsync-fixed=0` stays opt-in.
     if hz > 60 && !has_switch(args, "sheng-vsync-fixed") {
         append_arg(args, size, "sheng-vsync-fixed=1")?;
+    }
+    // display-ack=send keeps the guest tick on its absolute 1/hz grid (NativeLegacyDisplay's vsyncTick, opt-in there:
+    // the boot argument `sheng-vsync-grid=1`): after a late fire the next beat rejoins the 1/hz grid instead of
+    // restarting the cadence from the late time, so the compositor's deadlines stay a constant 1/hz apart. A value
+    // given on the command line stays.
+    if ack_send && !has_switch(args, "sheng-vsync-grid") {
+        append_arg(args, size, "sheng-vsync-grid=1")?;
     }
     Ok(())
 }
@@ -2886,6 +2934,7 @@ impl Config {
             "encoder-10bit" => self.encoder_10bit.as_str().to_string(),
             "encoder-warmup" => on(self.encoder_warmup),
             "display-post" => (if self.display_post_serial { "serial" } else { "apart" }).to_string(),
+            "display-ack" => (if self.display_ack_send { "send" } else { "done" }).to_string(),
             "display-present" => (if self.display_present_ahb { "ahb" } else { "window" }).to_string(),
             "decoder" => self.decoder.as_str().to_string(),
             "decoder-codecs" => oneencoder::switches::codecs_text(self.decoder_codecs),

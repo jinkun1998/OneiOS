@@ -159,6 +159,149 @@ symptomsd-diag [F, the report of the real root]. In the PC boot of 2026-11-11 no
 the 7 minutes after launchd came up, launchd logged no such line, and backboardd's lookup of
 `com.apple.analyticsd` found no service; whether one of them starts later is [U].
 
+## 4a. App Store and FairPlay (the FairPlayIOKit bridge, `--patch-fairplay`)
+
+What the App Store/FairPlay chain needs on this device, what is already there, and what the FairPlay
+kit of 2026-12-03 does and does not change. Acceptance proxy (docs/plan.md): "one App Store app
+installed from an IPA runs".
+
+**Already there.** `fairplayd.H2` runs since 2026-11-23 (the owner: "App Store apps need it"; daemon
+policy group extra, above) [F, section 4 and the handoff of 2026-11-23]. The kernel's enabling list
+keeps it on for a Data store from an older seed (hosted 0092). The session of 2026-11-23 18:24
+(`out/session-logs/2026-11-23-mac-s1824/`, before any bridge) shows it alive but restarting: 22 distinct
+fairplayd.H2 PIDs in ~7 guest minutes, each re-unnesting the same `0x1e8a00000->0x1eaa00000` DYLD shared
+region, at 17-18 % CPU in the busiest 10 s window — the shape of a daemon that finds no `FairPlayIOKit`
+service and is relaunched, not a happy channel (the unnest is a host-map artifact, not the FairPlay
+channel) [F for the lines; the restart reading is [U]]. The bridge has never booted: there is no
+`oneios-fairplay:` line anywhere in `out/` (checked 2026-12-03), so the selector map below is provisional
+until the first staged boot (kernel/patches/oneios-hosted/fairplay/README.md "The first staged boot").
+
+**The blocker this kit fixes (its IOKit channel, not a Foundation library).** The kernel collection
+carries **no FairPlayIOKit kext** — `com.apple.driver.FairPlayIOKit` is `FORCE_OUT` (obfuscated calls
+through computed tables; kernel/prelink/README.md "Which kexts") [F]. fairplayd looks the service up
+through IOKit and found nothing, and droidvm saw its services hang `lockdownd` and `accountsd` — the
+apps behind them — without it (2026-11-23 handoff; the same shape here [U]).
+`oneios-disable-jobs=` with 0053's three labels and `com.apple.fairplayd.H2` remains the off-switch
+for a boot. It was never about Apple Music's `libCoreFP.so`: that library is Apple Music Android's
+CoreFoundation port — an ARM64 **Android ELF** (BIND_NOW+SYMBOLIC) importing only 31 bionic `@LIBC`
+functions and exporting `JNI_OnLoad` (`oneios-tool corefp deps`, reading the real file) [F] — which
+iOS's dyld cannot load (Mach-O) and which contains no FairPlay key code.
+
+**The kit (2026-12-03).** A hosted **FairPlayIOKit bridge** in the kernel, in the exact shape of the
+software `AppleKeyStore` (keystore/, 0022). Its purpose is a **working FairPlay channel** on this boot:
+fairplayd and the daemons behind it find the service, open it, and carry the software device-identity surface —
+no content decryption, no playback licenses, no purchase bypass (those stay refused; "Honest limits"
+below):
+
+- `kernel/patches/oneios-hosted/fairplay/OneiOSFairPlay.cpp` + series **0118**: an `IOService` of
+  class **`FairPlayIOKit`** (with the `CFBundleIdentifier` property `com.apple.driver.FairPlayIOKit`)
+  in the exact shape of the software `AppleKeyStore` (keystore/0022). Its user client answers selectors
+  0-5 as the open handshake and then the **device-identity provisioning** surface in software, under the
+  RECOVERED wire shapes of the shipped fairplayd.H2 binary (ABI-fairplayd.md: `IOConnectCallStructMethod`
+  only, 209 call sites; selectors 21/22/23/26 spilled as immediates) — the shapes are facts, the semantic
+  assignment of our operations onto them is ours `[U]` until a staged boot maps the real per-operation
+  numbers:
+  - selector **21** (the recovered 552-byte in-place workhorse) scoped identity sign: a self-signed,
+    per-device identity bound to a caller scope label — device root derived from the Data store's identity,
+    so stable across boots and per phone; the `OFS1` blob is written at the frame's head, length by
+    reference (published in the registry as `OneiOSFairPlayDeviceId`/`OneiOSFairPlaySelfSigned`);
+  - selector **22** (recovered NULL-input/byref-out query) device identity: the self-signed `OFP1`
+    certificate, 104 bytes;
+  - selector **23** (recovered NULL-input/byref-out query) hardware info: the **NEW** operation the
+    AppleMediaServices evidence demands — `AMSFairPlayGetHardwareInfo` copies a 24-byte kind-tagged struct,
+    kind in 1..20, and the global FairPlay context refuses to initialize without it. The 24-byte `OHW1`
+    record answers with **OneiOS's own kind allocation** (never an Apple number no evidence names);
+  - selector **26** (recovered 16-byte in-place control op) device type: the OneiOS device-type code as the
+    first word (first-word compatible with the bare-`uint32` `AMSFairPlayGetDeviceType` consumer), model
+    prefix when a full frame is offered — OneiOS's own enum, never an Apple type code
+    (`OneiOSFairPlayDeviceType(Model)` in the registry);
+  - selectors **7** keyseed and **8** verify identity: the OneiOS numbers are kept [U] — their shapes (a
+    32-byte per-device per-label key out; a whole presented blob in for verification) fit none of the
+    recovered frames and no recovered immediate contradicts the small numbers;
+  - every other selector `0xe00002c7` "not answered by this service", logged once per selector and
+    process (`oneios-fairplay: selector N from NAME: 0x...`) so the channel completes instead of
+    hanging and the boot log maps what remains (the first table's provisional 6/9/10 are retired there —
+    the bridge never booted, so no client ever used them). **Never `0xE00002BD`** on any path: a
+    lockdownd-style struct-method wrapper treats it as reopen (ABI-identityd-lockdownd.md §2.1), so shape
+    mismatches answer `kIOReturnBadArgument`/`kIOReturnNoSpace` and the happy-path handshake (0-5)
+    succeeds unconditionally. A start self-test (RFC 4231 HMAC vector, derivation
+    determinism, blob sign/verify, tamper rejection — identity blob, scoped blob and all twenty
+    hardware-info kinds) starts nothing if it fails. All **three entitled user-client spellings** register
+    as classes sharing the table (`com_apple_driver_FairPlayIOKitUserClient` served by default,
+    `AvpFairPlayUserClient`, `com_apple_driver_TestIOKitUserClient` — identityd is entitled to all three
+    and forks on `kern.hv_vmm_present` toward the AVP spelling; which one a client drove is logged once per
+    spelling). Where the scoped-sign shape comes from: Apple's own Android client produces its FairPlay
+    device identity in software with **no Secure Enclave and no platform keychain** — a self-contained
+    local FPDI library self-signs device-local material with a bag-configured session, and the result
+    rides Apple requests as `X-Apple-FPDISignature` (kernel/patches/oneios-hosted/fairplay/README.md "What
+    Apple Music does on Android", from the 7.1.0-beta bundle);
+- `oneios-tool kernel gen fairplay` (the archive, force-loaded like keystore), wired into
+  `kernel/build-hosted.sh`; **default off — `oneios-fairplay=1` starts it** (no booted A/B
+  comparison exists yet; an S24 Ultra default is not flipped without one; `kernel/tests/host.sh`
+  enforces the off default and that the gate precedes the identity crypto).
+- **Honest limits — a working channel, not content decryption.** This is not a security boundary and not the
+  real FairPlay. The goal is that fairplayd and the daemons behind it find `FairPlayIOKit`, open it, and carry
+  the software device-identity surface (device identity, keyseed, verify, device type) — the channel works
+  instead of hanging or restart-looping. **No content decryption, no playback-license emulation, no App Store
+  purchase bypass**: the DRM key/attestation operations (content keys, playback licenses, the SEP/attestation)
+  need Apple's server-issued keys for a recognized device — per-device key material sealed in a Secure Enclave
+  this phone has no path to — so they are not claimed and answer `0xe00002c7`, logged. The device certificate
+  is self-signed, not Apple-issued, and there is no RSA keypair (kernel `rsa.h` is pub-only).
+
+**How the tooling installs it.** Local materials only, opt-in, default image byte-for-byte unchanged:
+
+- kernel: build with the fairplay archive (series 0118; or the standalone kernel build that
+  `image fairplay-patch --kernel` verifies).
+- `scripts/image/build.sh --patch-fairplay` (make-image) and `oneios-tool image fairplay-patch SET`
+  (an **already-built** set, in place): verify the local materials, inject
+  `overlay/userland/corefp` (the overlay files the runtime hands to the guest —
+  docs/image-format.md section 6) and the seed tree's `/private/var/oneios/corefp`, and with
+  `--kernel /path/kernel.kc` verify + stage the fairplay kernel beside the set and print the phone
+  swap commands (the repo's documented kernel-swap step; the old kernel's sha256 is kept in
+  `phone sums`). Not a release payload; no S24 Ultra default changes.
+- `oneios-tool corefp boot LOG` is the acceptance proxy between boots: from a text log of a staged
+  boot (`phone log --save FILE`, a pulled ioslog.txt) it counts the chain — fairplayd spawn lines,
+  fairplayd `error = 3`, `Hang detected` on lockdownd/accountsd, `AMSErrorDomain` (Code=205: no
+  storefront/network), itunescloudd and amsengagementd — and it reports the bridge's own
+  `oneios-fairplay: selector N from NAME: 0x...` lines as the **selector map** (the software
+  surface's names when it is one of ours, else "not answered"). What a staged boot must show for the
+  bridge: `oneios-fairplay: FairPlayIOKit started in software: ...`, then the selector lines (which of
+  the recovered surface's selectors 21/22/23/26 + 7/8 fairplayd reaches and what else it asks), and the report free
+  of fairplayd's `error = 3` and the lockdownd/accountsd hang.
+- Everything above is host-tested (2026-12-03: `cargo test`, `kernel/tests/host.sh` incl. the 0118
+  invariants for the selectors, self-test and mirrored table, `tools/oneios-tool/tests/corefp/run.sh`,
+  on the real cores from Apple Music 7.1.0-beta (`inputs/corefp`, git-ignored) and a fake already-built
+  set, plus a synthetic fairplay boot-log check); the kernel archive itself compiles inside a kernel build
+  (`kernel gen fairplay`, the
+  `iokit` record's flags) and **nothing is booted on a phone yet** [F]. The .so stays in git-ignored
+  `inputs/`/`out/`; only the tooling and these docs are in git.
+
+### 4b. The storefront-signing kit (`sapd`, `--patch-sapd`)
+
+Administered **beside** the FairPlayIOKit bridge above: the kernel bridge keeps fairplayd's IOKit channel
+complete, and `sapd` (docs/sapd.md) makes the `X-Apple-ActionSignature` the App Store / Weather chain's
+requests must carry, by running Apple's x86-64 CoreFP under Unicorn **on the phone**. On the boot it
+listens on `127.0.0.1:8099` (loopback only) and answers `POST /sign`, so storefront / catalog / Today /
+Weather browse as content **without an Apple ID**. It is a OneiOS-native port (Rust, `tools/sapd`, built
+by `scripts/sapd/build.sh` into `out/sapd`) of ipatool v2.7.0's SAP engine; hakios's `inject_mescal.m` /
+`inject_store.c` (built from a pinned hakios commit) hook the AMS Mescal classes in the store/AMS
+daemons and delegate signing to sapd, falling back to the phone's own path when sapd is absent.
+
+- `scripts/image/build.sh --patch-sapd` and `oneios-tool image sapd-patch` / `scripts/image/sapd-stage.sh`
+  stage it (opt-in, local materials only, default image unchanged): a `oneios-init` service
+  (`oneios/services.d/sapd.conf` + `enabled/sapd`) under `/private/var/oneios` starts `sapd-ios` at boot;
+  the binary, the four Apple files (under `sapd-home`, read-only) and the dylibs land in the seed tree /
+  overlay; the inject library is added to the store daemons through the launchd cache (`--os-root`) via
+  `EnvironmentVariables: DYLD_INSERT_LIBRARIES` (opt-in, not a default).
+- **Boundary (docs/sapd.md): sapd signs; it does not decrypt or bypass.** The signature has no Secure
+  Enclave and no Apple-issued per-device key; Apple's servers decide what it may buy. Content/install/
+  streaming stay server-gated. This is the design, not a secret.
+- Host-tested (2026-12-03): the Rust unit tests, the four pinned assets fetched + SHA-256 verified, and a
+  **real signature against Apple's servers** (`scripts/sapd/host-test.sh`) — a 501-byte
+  `X-Apple-ActionSignature`. The iOS cross-link and the inject dylib need the SDK/ld64/ldid (docs/sapd.md
+  "The build"); nothing is booted on a phone yet [F]. Nothing of Apple's is committed (out/ is
+  git-ignored).
+
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 
 Everything they publish at 27.0.1 is iPad17,3 (J820AP). Checked against the iPhone18,2 device tree of the

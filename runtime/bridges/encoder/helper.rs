@@ -28,7 +28,7 @@ use crate::backend_stub::StubBackend;
 use crate::decoder::{DecEvent, DecodeBackend, DecodeSink, Decoder, PoolMem, StubDecodeBackend};
 use crate::link::*;
 use crate::pod::Pod;
-use crate::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
+use crate::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_P010};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
@@ -390,7 +390,8 @@ fn warm_up(link: Link) {
     };
     let listed = start.elapsed().as_millis();
     let (w, h) = caps(MEDIA_PIXFMT_HEVC).map_or((96, 96), |c| c.coded_size(96, 96));
-    let opened = crate::backend_ndk::NdkBackend.open(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, w, h).is_some();
+    let opened =
+        crate::backend_ndk::NdkBackend.open(MEDIA_PIXFMT_HEVC, crate::proto::MEDIA_PIXFMT_NV12, w, h).is_some();
     say(
         &link,
         !opened,
@@ -404,6 +405,8 @@ fn warm_up(link: Link) {
 
 /// The helper's main: its exit code.
 pub fn main() -> i32 {
+    // SAFETY: plain prctl(2): this process gets SIGTERM when xnuhost ends.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
     let fd = std::env::args().nth(1).map_or(3, |a| a.trim().parse().unwrap_or(0));
     // encoder-10bit= and encoder-warmup= of xnuhost (docs/switches.md): its words after the fd
     let words: Vec<String> = std::env::args().skip(2).collect();
@@ -449,12 +452,13 @@ pub fn main() -> i32 {
         let decoder = decoders.iter().position(|(id, _)| *id == m.session);
         match (m.type_, slot) {
             (ENC_MSG_OPEN, _) => {
-                // the input format: the payload's u32 (none: NV12)
-                let input =
-                    payload.get(..4).map_or(MEDIA_PIXFMT_NV12, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                // the input format + optional EncoderConfig (legacy 4-byte payload decodes to default config)
+                let (input, config) = EncOpenPayload::decode(&payload);
                 let what = describe(m.a, input, m.b, m.c);
                 let start = watch.begin(what.clone());
-                let enc = (sessions.len() < HELPER_SESSIONS).then(|| backend.open(m.a, input, m.b, m.c)).flatten();
+                let enc = (sessions.len() < HELPER_SESSIONS)
+                    .then(|| backend.open_with_config(m.a, input, m.b, m.c, &config))
+                    .flatten();
                 watch.end();
                 let took = start.elapsed().as_millis();
                 if took >= u128::from(WATCH_MS[0]) {
@@ -471,6 +475,10 @@ pub fn main() -> i32 {
                 let enc = &mut sessions[i].1;
                 let _ = enc.feed(&payload, m.pts, m.a & 1 != 0);
                 after_feed(&link, m.session, enc.as_mut(), &mut coded); // whatever came out
+            }
+            (ENC_MSG_SET_BITRATE, Some(i)) => {
+                let enc = &mut sessions[i].1;
+                let _ = enc.set_bitrate(m.a);
             }
             (ENC_MSG_DRAIN, Some(i)) => {
                 let enc = &mut sessions[i].1;

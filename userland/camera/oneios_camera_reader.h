@@ -15,6 +15,11 @@
 #include <stdint.h>
 #include "oneios_camera_abi.h"
 
+/* Torch control command (a = role [0 = rear wide], b = level in 0..=1000 milli-units, 0 = off). */
+#ifndef ONEIOS_CAMERA_TORCH
+#define ONEIOS_CAMERA_TORCH 7u
+#endif
+
 typedef struct {
 	int fd;                         /* the node, or -1 */
 	unsigned connect;               /* the user client (io_connect_t), or 0 */
@@ -32,6 +37,8 @@ int  oneios_camera_reader_open(oneios_camera_reader *r, const char *path);
 void oneios_camera_reader_close(oneios_camera_reader *r);
 /* Which camera (ONEIOS_CAMERA_WIDE ...) and what picture; fps 0 = 30. The camera starts with the next read. */
 int  oneios_camera_reader_select(oneios_camera_reader *r, uint32_t sensor, uint32_t width, uint32_t height, uint32_t fps);
+/* Sets the rear camera torch / flashlight level (0 = off, 1..=1000 = on; role 0 = default rear wide). */
+int  oneios_camera_reader_set_torch(oneios_camera_reader *r, uint32_t role, uint32_t level_milli);
 /*
  * Reads the newest frame (waits as the node does). 0 with *header and the picture at *picture (in the
  * reader's own memory, good until the next call); -EAGAIN when no frame came in time; -errno.

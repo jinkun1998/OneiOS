@@ -168,6 +168,17 @@ pub const TABLE: &[HostDevice] = &[
         takeover: false,
     },
     HostDevice {
+        name: "galaxy-s23",
+        label: "Galaxy S23 (SM-S911, SM8550)",
+        models: &["SM-S911"],
+        devices: &["dm1q"],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
+        config: &["panel-fallback=1080x2340@120"],
+        env: &[],
+        takeover: false,
+    },
+    HostDevice {
         name: "galaxy-zfold4",
         label: "Galaxy Z Fold4 (SM-F936, SM8475)",
         models: &["SM-F936"],
@@ -340,6 +351,11 @@ mod tests {
         assert_eq!(name(&facts("SM-S942B", "m1s", "s5e9965", "s5e9965")), "galaxy-s26-exynos");
         assert_eq!(name(&facts("", "m1s", "", "")), "galaxy-s26-exynos");
         assert_eq!(name(&facts("SM-A566E", "a56x", "s5e8855", "s5e8855")), "galaxy-a56");
+        // The Galaxy S23 (issue #111): SM-S911, dm1q, SM8550, kalama — by model, codename, SoC and platform.
+        assert_eq!(name(&facts("SM-S911B", "dm1q", "kalama", "SM8550")), "galaxy-s23");
+        assert_eq!(name(&facts("", "dm1q", "", "")), "galaxy-s23");
+        assert_eq!(name(&facts("SM-S911U", "", "", "SM8550")), "galaxy-s23");
+        assert_eq!(name(&facts("", "", "kalama", "")), "galaxy-s23");
         // Xiaomi Mi A3 (laurel_sprout, SM6125 / trinket): model, codename with empty ro.soc.model, SoC, and platform.
         assert_eq!(name(&facts("Mi A3", "laurel_sprout", "trinket", "SM6125")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "laurel_sprout", "trinket", "")), "xiaomi-mi-a3");
@@ -373,6 +389,8 @@ mod tests {
         assert_eq!(line(&f), "host: galaxy-s25-plus (Galaxy S25+ (SM-S936, SM8750)), matched by ro.product.model=SM-S936B; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3");
         let f = parse("ro.product.model=SM-S948B\nro.soc.model=SM8850\n");
         assert!(line(&f).ends_with("defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1"));
+        let f = parse("ro.product.model=SM-S911B\nro.product.device=dm1q\nro.board.platform=kalama\nro.soc.model=SM8550\n");
+        assert_eq!(line(&f), "host: galaxy-s23 (Galaxy S23 (SM-S911, SM8550)), matched by ro.product.model=SM-S911B; defaults: panel-fallback=1080x2340@120");
         let f = parse("ro.product.model=SM-F936B\nro.product.device=q4q\nro.board.platform=taro\nro.soc.model=SM8475\n");
         assert_eq!(line(&f), "host: galaxy-zfold4 (Galaxy Z Fold4 (SM-F936, SM8475)), matched by ro.product.model=SM-F936B; defaults: panel-fallback=1812x2176@120, return-graceful-ms=4000, pen=auto, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3");
         let f = parse("ro.product.model=Pixel 11 Pro\nro.soc.model=Tensor G5\nsoc0.soc_id=519\ndt=google,zuma,\n");

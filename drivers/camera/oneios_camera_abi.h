@@ -74,6 +74,7 @@ enum {
 	ONEIOS_CAMERA_FOCUS = 4,        /* ignored */
 	ONEIOS_CAMERA_MODE = 5,         /* ignored */
 	ONEIOS_CAMERA_FORMAT = 6,       /* a: width, b: height, c: frames a second (0: 30); at most 1920 x 1080 */
+	ONEIOS_CAMERA_TORCH = 7,        /* a: camera role (0 = selected), b: torch level 0..1000 (0 = off) */
 };
 
 struct oneios_camera_command {

@@ -29,7 +29,7 @@
 //! The sessions' MMAP'd buffers come from the shared media pool, first fit ([`Alloc`]; until 2026-11-24 each of two
 //! sessions had a fixed half). A buffer that will not fit is refused at REQBUFS and VideoToolbox keeps its software
 //! codec.
-use crate::backend::{input_format, Backend, Coding, Session, Wakeup};
+use crate::backend::{input_format, Backend, BitrateMode, Coding, EncoderConfig, Session, Wakeup};
 use crate::decoder::{CapLayout, DecEvent, DecodeBackend, DecodeSink, Decoder};
 use crate::pod::Pod;
 use crate::proto::*;
@@ -130,6 +130,10 @@ struct MediaSession {
     width: u32,
     height: u32,
     input: u32,
+    /// V4L2 encoder controls (S_CTRL / S_EXT_CTRLS / S_PARM) applied at open and dynamically while running.
+    enc_config: EncoderConfig,
+    /// Pending `V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME` button control for the next queued OUTPUT frame.
+    force_key: bool,
     output_on: bool,
     capture_on: bool,
     draining: bool,
@@ -551,7 +555,8 @@ impl MediaDevice {
             return;
         }
         let input = if s.input == 0 { MEDIA_PIXFMT_NV12 } else { s.input };
-        s.enc = self.backend.open(s.codec, input, s.width, s.height);
+        let config = s.enc_config;
+        s.enc = self.backend.open_with_config(s.codec, input, s.width, s.height, &config);
         if let Some(enc) = s.enc.as_mut() {
             let wake = Arc::clone(&self.wake);
             let wakeup: Wakeup = Arc::new(move || wake.wake());
@@ -571,7 +576,19 @@ impl MediaDevice {
                 // which path codes it, once a session (2026-11-23)
                 // and whether the worker waits for its units or asks every 1 ms (2026-11-25)
                 let looks = if wakes { "" } else { "; asked every 1 ms (the backend cannot wake the worker)" };
-                logi!("encoder: session {id}: {name} {w}x{h} on {}: {}{looks}", self.backend.name(), coding.text());
+                let stream_cfg = if config != EncoderConfig::default() {
+                    format!(
+                        " [bitrate={} bps, gop={:?}, fps={}, mode={:?}]",
+                        config.bitrate_bps, config.gop_frames, config.fps, config.bitrate_mode
+                    )
+                } else {
+                    String::new()
+                };
+                logi!(
+                    "encoder: session {id}: {name} {w}x{h} on {}: {}{stream_cfg}{looks}",
+                    self.backend.name(),
+                    coding.text()
+                );
             }
         }
     }
@@ -728,6 +745,83 @@ impl MediaDevice {
         let made = bufs.len() as u32;
         *st.sessions[slot].buffers(kind).unwrap() = bufs;
         Ok(made)
+    }
+
+    /// Applies one V4L2 stateful encoder control (`S_CTRL` / `S_EXT_CTRLS`, or validates it when `dry_run`).
+    fn apply_encoder_ctrl(s: &mut MediaSession, id: u32, value: i32, dry_run: bool) -> Result<(), u32> {
+        match id {
+            MEDIA_CID_MPEG_VIDEO_BITRATE => {
+                if value < 0 {
+                    return Err(libc::EINVAL as u32);
+                }
+                if !dry_run {
+                    let bps = value as u32;
+                    s.enc_config.bitrate_bps = bps;
+                    if bps > 0 {
+                        if let Some(enc) = s.enc.as_mut() {
+                            let _ = enc.set_bitrate(bps);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            MEDIA_CID_MPEG_VIDEO_BITRATE_MODE => {
+                let mode = match value as u32 {
+                    MEDIA_MPEG_VIDEO_BITRATE_MODE_VBR => BitrateMode::Vbr,
+                    MEDIA_MPEG_VIDEO_BITRATE_MODE_CBR => BitrateMode::Cbr,
+                    MEDIA_MPEG_VIDEO_BITRATE_MODE_CQ => BitrateMode::Cq,
+                    _ => return Err(libc::EINVAL as u32),
+                };
+                if !dry_run {
+                    s.enc_config.bitrate_mode = mode;
+                }
+                Ok(())
+            }
+            MEDIA_CID_MPEG_VIDEO_GOP_SIZE | MEDIA_CID_MPEG_VIDEO_H264_I_PERIOD => {
+                if value < 0 {
+                    return Err(libc::EINVAL as u32);
+                }
+                if !dry_run {
+                    s.enc_config.gop_frames = Some(value as u32);
+                }
+                Ok(())
+            }
+            MEDIA_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER => {
+                if !dry_run {
+                    s.enc_config.prepend_headers = Some(value != 0);
+                }
+                Ok(())
+            }
+            MEDIA_CID_MPEG_VIDEO_FORCE_KEY_FRAME => {
+                if !dry_run {
+                    s.force_key = true;
+                }
+                Ok(())
+            }
+            MEDIA_CID_MPEG_VIDEO_B_FRAMES
+            | MEDIA_CID_MPEG_VIDEO_BITRATE_PEAK
+            | MEDIA_CID_MPEG_VIDEO_HEADER_MODE
+            | MEDIA_CID_MPEG_VIDEO_H264_PROFILE
+            | MEDIA_CID_MPEG_VIDEO_H264_LEVEL => Ok(()),
+            _ => Err(libc::EINVAL as u32),
+        }
+    }
+
+    fn read_encoder_ctrl(s: &MediaSession, id: u32) -> Option<i32> {
+        match id {
+            MEDIA_CID_MPEG_VIDEO_BITRATE => Some(s.enc_config.bitrate_bps as i32),
+            MEDIA_CID_MPEG_VIDEO_BITRATE_MODE => Some(match s.enc_config.bitrate_mode {
+                BitrateMode::Cbr => MEDIA_MPEG_VIDEO_BITRATE_MODE_CBR as i32,
+                BitrateMode::Cq => MEDIA_MPEG_VIDEO_BITRATE_MODE_CQ as i32,
+                BitrateMode::Default | BitrateMode::Vbr => MEDIA_MPEG_VIDEO_BITRATE_MODE_VBR as i32,
+            }),
+            MEDIA_CID_MPEG_VIDEO_GOP_SIZE | MEDIA_CID_MPEG_VIDEO_H264_I_PERIOD => {
+                Some(s.enc_config.gop_frames.unwrap_or(0) as i32)
+            }
+            MEDIA_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER => Some(i32::from(s.enc_config.prepend_headers.unwrap_or(false))),
+            MEDIA_CID_MPEG_VIDEO_B_FRAMES => Some(0),
+            _ => None,
+        }
     }
 
     /// IOCTL on a session: `nr` the _IOC_NR, `payload` the structure the guest sent (`len` valid bytes), changed in
@@ -907,7 +1001,112 @@ impl MediaDevice {
                 payload[44..48].copy_from_slice(&format.to_le_bytes());
                 0
             }
-            MEDIA_VIDIOC_G_FMT | MEDIA_VIDIOC_G_CTRL => 0, // not needed by the encoder path
+            MEDIA_VIDIOC_S_CTRL if !decoder => {
+                if len < std::mem::size_of::<MediaV4l2Control>() {
+                    return libc::EINVAL as u32;
+                }
+                let c = MediaV4l2Control::read_from(payload);
+                match Self::apply_encoder_ctrl(&mut st.sessions[slot], c.id, c.value, false) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
+            }
+            MEDIA_VIDIOC_G_CTRL if !decoder => {
+                if len >= std::mem::size_of::<MediaV4l2Control>() {
+                    let mut c = MediaV4l2Control::read_from(payload);
+                    if let Some(v) = Self::read_encoder_ctrl(&st.sessions[slot], c.id) {
+                        c.value = v;
+                        c.write_to(payload);
+                    }
+                }
+                0
+            }
+            MEDIA_VIDIOC_S_EXT_CTRLS | MEDIA_VIDIOC_TRY_EXT_CTRLS if !decoder => {
+                let hdr_len = std::mem::size_of::<MediaV4l2ExtControls>();
+                if len < hdr_len {
+                    return libc::EINVAL as u32;
+                }
+                let mut hdr = MediaV4l2ExtControls::read_from(payload);
+                let count = hdr.count as usize;
+                let need = count.checked_mul(MEDIA_V4L2_EXT_CONTROL_BYTES).and_then(|n| hdr_len.checked_add(n));
+                if !need.is_some_and(|n| n <= len) {
+                    return libc::EINVAL as u32;
+                }
+                let dry_run = nr == MEDIA_VIDIOC_TRY_EXT_CTRLS;
+                for i in 0..count {
+                    let off = hdr_len + i * MEDIA_V4L2_EXT_CONTROL_BYTES;
+                    let id = le::u32(payload, off);
+                    let value = le::u32(payload, off + 12) as i32;
+                    if let Err(e) = Self::apply_encoder_ctrl(&mut st.sessions[slot], id, value, dry_run) {
+                        hdr.error_idx = i as u32;
+                        hdr.write_to(payload);
+                        return e;
+                    }
+                }
+                0
+            }
+            MEDIA_VIDIOC_G_EXT_CTRLS if !decoder => {
+                let hdr_len = std::mem::size_of::<MediaV4l2ExtControls>();
+                if len < hdr_len {
+                    return libc::EINVAL as u32;
+                }
+                let mut hdr = MediaV4l2ExtControls::read_from(payload);
+                let count = hdr.count as usize;
+                let need = count.checked_mul(MEDIA_V4L2_EXT_CONTROL_BYTES).and_then(|n| hdr_len.checked_add(n));
+                if !need.is_some_and(|n| n <= len) {
+                    return libc::EINVAL as u32;
+                }
+                for i in 0..count {
+                    let off = hdr_len + i * MEDIA_V4L2_EXT_CONTROL_BYTES;
+                    let id = le::u32(payload, off);
+                    match Self::read_encoder_ctrl(&st.sessions[slot], id) {
+                        Some(v) => payload[off + 12..off + 16].copy_from_slice(&v.to_le_bytes()),
+                        None => {
+                            hdr.error_idx = i as u32;
+                            hdr.write_to(payload);
+                            return libc::EINVAL as u32;
+                        }
+                    }
+                }
+                0
+            }
+            MEDIA_VIDIOC_S_PARM if !decoder => {
+                if len < std::mem::size_of::<MediaV4l2StreamParm>() {
+                    return libc::EINVAL as u32;
+                }
+                let mut p = MediaV4l2StreamParm::read_from(payload);
+                if p.type_ != MEDIA_BUF_TYPE_VIDEO_OUTPUT_MPLANE && p.type_ != MEDIA_BUF_TYPE_VIDEO_CAPTURE_MPLANE {
+                    return libc::EINVAL as u32;
+                }
+                let s = &mut st.sessions[slot];
+                if p.timeperframe_num > 0 && p.timeperframe_den > 0 {
+                    let num = u64::from(p.timeperframe_num);
+                    let den = u64::from(p.timeperframe_den);
+                    s.enc_config.fps = ((den + num / 2) / num).clamp(1, 240) as u32;
+                } else {
+                    p.timeperframe_num = 1;
+                    p.timeperframe_den = if s.enc_config.fps > 0 { s.enc_config.fps } else { 30 };
+                }
+                p.capability = MEDIA_CAP_TIMEPERFRAME;
+                p.write_to(payload);
+                0
+            }
+            MEDIA_VIDIOC_G_PARM if !decoder => {
+                if len < std::mem::size_of::<MediaV4l2StreamParm>() {
+                    return libc::EINVAL as u32;
+                }
+                let mut p = MediaV4l2StreamParm::read_from(payload);
+                if p.type_ != MEDIA_BUF_TYPE_VIDEO_OUTPUT_MPLANE && p.type_ != MEDIA_BUF_TYPE_VIDEO_CAPTURE_MPLANE {
+                    return libc::EINVAL as u32;
+                }
+                let fps = st.sessions[slot].enc_config.fps;
+                p.capability = MEDIA_CAP_TIMEPERFRAME;
+                p.timeperframe_num = 1;
+                p.timeperframe_den = if fps > 0 { fps } else { 30 };
+                p.write_to(payload);
+                0
+            }
+            MEDIA_VIDIOC_G_FMT => 0, // not needed by the encoder path
             _ => libc::ENOTTY as u32,
         }
     }
@@ -921,11 +1120,12 @@ impl MediaDevice {
                 return libc::EINVAL as u32;
             };
             let used = u64::from(b.plane.bytesused);
+            let force_key = s.force_key || (b.flags & MEDIA_BUF_FLAG_KEYFRAME != 0);
             let rc = match self.pool.at(buf.offset, used) {
                 Some(at) => {
                     // SAFETY: a queued OUTPUT buffer inside the pool: the guest does not touch it until DQBUF.
                     let nv12 = unsafe { std::slice::from_raw_parts(at, used as usize) };
-                    enc.feed(nv12, b.sec * 1_000_000, false)
+                    enc.feed(nv12, b.sec * 1_000_000, force_key)
                 }
                 None => Err(libc::EINVAL),
             };
@@ -933,6 +1133,7 @@ impl MediaDevice {
                 st.stats.errors += 1;
                 return e as u32;
             }
+            s.force_key = false;
             st.stats.frames_in += 1;
             // MediaCodec copies the input; the OUTPUT buffer is free again at once.
             push_dqbuf(st, slot, MEDIA_BUF_TYPE_VIDEO_OUTPUT_MPLANE, index, 0, 0, b.sec);
@@ -1178,7 +1379,7 @@ impl MediaDevice {
             MEDIA_CMD_IOCTL if cmd_len >= 16 => {
                 let slot = st.sessions.iter().position(|s| s.used && s.id == le::u32(&cmd, 8));
                 let nr = le::u32(&cmd, 12);
-                let mut scratch = [0u8; std::mem::size_of::<MediaV4l2Format>()];
+                let mut scratch = [0u8; 1024];
                 let len = reads.get(1).map_or(0, |out| out.read_at(0, &mut scratch));
                 let back = writes.get(1).map_or(0, |inp| (inp.len() as usize).min(scratch.len()));
                 let code = match slot {

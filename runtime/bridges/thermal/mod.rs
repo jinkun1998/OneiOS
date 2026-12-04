@@ -308,6 +308,23 @@ pub fn cap_for(s: &State) -> u32 {
     }
 }
 
+/// The cap after the dwell (`thermal-cap-dwell-ms`, 0: off, today's behaviour). A raise applies at once (cooling later
+/// is never wrong); a drop applies only once the last applied cap has stood `dwell_ms` — until then the previous cap
+/// stays. The S24 Ultra rides its 48-50 C sleep threshold under a load that does not end: SLEEPING in at 50.0 C (the
+/// step pins the vCPUs to the E cores and the slow P domain, SoC 95 -> 61 C in one poll), out again under 48.0 C, the
+/// workload crowds back on the cores it lost and the case is back at 50.0 C within 30-60 s (2026-12-03 sessions:
+/// 15 SLEEPING-in and 12 out in four logs, periods of 60-90 s). Each toggle re-places every vCPU
+/// (`thermal_step`, `PLACE_EPOCH`), and the crowding it is meant to relieve is itself reload when it flips. The dwell
+/// keeps the step until the case has settled below its hysteresis for `dwell_ms` of polls; iOS still sees every level
+/// at once (only the host's own step is held).
+pub fn dwell_cap(dwell_ms: u32, applied: u32, ms_applied: u64, wanted: u32) -> u32 {
+    if dwell_ms == 0 || wanted >= applied || ms_applied >= u64::from(dwell_ms) {
+        wanted
+    } else {
+        applied
+    }
+}
+
 pub fn level_name(level: u32) -> &'static str {
     match level {
         NOMINAL => "nominal",

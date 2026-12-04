@@ -11,7 +11,72 @@
 //! 10-bit pictures (2026-11-23): the guest sends iOS's 10-bit surfaces (x420, xf20) as P010. A backend codes them as
 //! HEVC Main10 when its encoder offers Main10 at that size, and else as 8-bit (each sample's high byte, NV12): the
 //! session says which ([`Coding`]).
-use crate::proto::{MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
+use crate::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
+
+/// Rate control mode for an encoder session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BitrateMode {
+    /// Backend default: constant quality (CQ) for still-image HEVC, variable bitrate (VBR) for streaming video.
+    #[default]
+    Default = 0,
+    /// Variable bitrate (`V4L2_MPEG_VIDEO_BITRATE_MODE_VBR`, MediaCodec `BITRATE_MODE_VBR = 1`).
+    Vbr = 1,
+    /// Constant bitrate (`V4L2_MPEG_VIDEO_BITRATE_MODE_CBR`, MediaCodec `BITRATE_MODE_CBR = 2`).
+    Cbr = 2,
+    /// Constant quality (`V4L2_MPEG_VIDEO_BITRATE_MODE_CQ`, MediaCodec `BITRATE_MODE_CQ = 0`).
+    Cq = 3,
+}
+
+impl BitrateMode {
+    pub fn from_u32(v: u32) -> BitrateMode {
+        match v {
+            1 => BitrateMode::Vbr,
+            2 => BitrateMode::Cbr,
+            3 => BitrateMode::Cq,
+            _ => BitrateMode::Default,
+        }
+    }
+}
+
+/// Optional encoder configuration carried from V4L2 controls (`S_CTRL`, `S_EXT_CTRLS`, `S_PARM`) into the backend
+/// when an encoder session opens. [`EncoderConfig::default`] keeps still-image HEVC behavior unchanged (CQ quality 90,
+/// `i-frame-interval = 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncoderConfig {
+    /// Target bitrate in bits/sec (`V4L2_CID_MPEG_VIDEO_BITRATE`), 0 = backend default.
+    pub bitrate_bps: u32,
+    /// Keyframe interval in frames (`V4L2_CID_MPEG_VIDEO_GOP_SIZE` / `V4L2_CID_MPEG_VIDEO_H264_I_PERIOD`).
+    /// `None` = backend default; `Some(0)` or `Some(1)` = all-intra (`i-frame-interval = 0`); `Some(n)` = GOP of `n`
+    /// frames.
+    pub gop_frames: Option<u32>,
+    /// Frames per second (`VIDIOC_S_PARM` `timeperframe`), 0 = backend default (30).
+    pub fps: u32,
+    /// Rate control mode (`V4L2_CID_MPEG_VIDEO_BITRATE_MODE`).
+    pub bitrate_mode: BitrateMode,
+    /// Prepend VPS/SPS/PPS before every IDR (`V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER`); `None` enables it
+    /// automatically in streaming mode so AirPlay/WebRTC receivers recover on any IDR.
+    pub prepend_headers: Option<bool>,
+}
+
+impl EncoderConfig {
+    /// Whether this session should configure MediaCodec for real-time video streaming (VBR/CBR rate control,
+    /// inter-frame GOP, `"prepend-sps-pps-to-idr-frames" = 1`, low-latency / zero B-frames) rather than still-image
+    /// HEIC encoding (CQ quality 90, `i-frame-interval = 0`).
+    ///
+    /// Activates when streaming controls are set (`Vbr`/`Cbr`, explicit `bitrate_bps`, `gop_frames > 1`, or `fps > 0`),
+    /// or for H.264 by default (CMPhoto uses HEVC for HEIC stills; H.264 is used for AirPlay Mirroring, screen
+    /// recording, and video calls), unless the caller explicitly requests constant quality or all-intra (`gop <= 1`).
+    pub fn is_streaming(&self, codec: u32) -> bool {
+        if self.bitrate_mode == BitrateMode::Cq || matches!(self.gop_frames, Some(0 | 1)) {
+            return false;
+        }
+        matches!(self.bitrate_mode, BitrateMode::Vbr | BitrateMode::Cbr)
+            || self.bitrate_bps > 0
+            || self.gop_frames.is_some_and(|g| g > 1)
+            || self.fps > 0
+            || codec == MEDIA_PIXFMT_H264
+    }
+}
 
 /// What a poll gave: `bytes` of one coded access unit (0: none ready yet), whether it is a keyframe, its pts, and
 /// whether the last buffer has come out after a drain.
@@ -79,6 +144,10 @@ pub trait Session: Send {
         let _ = wake;
         false
     }
+    /// Updates the running session's target bitrate in bits/sec (e.g. `V4L2_CID_MPEG_VIDEO_BITRATE` mid-stream).
+    fn set_bitrate(&mut self, _bitrate_bps: u32) -> Result<(), i32> {
+        Ok(())
+    }
 }
 
 /// A backend (`br_encoder_backend`).
@@ -87,6 +156,19 @@ pub trait Backend: Send + Sync {
     /// A session for `codec` (MEDIA_PIXFMT_HEVC or MEDIA_PIXFMT_H264) at width x height, its input tightly packed
     /// `input` (MEDIA_PIXFMT_NV12 or MEDIA_PIXFMT_P010); None when it is refused.
     fn open(&self, codec: u32, input: u32, width: u32, height: u32) -> Option<Box<dyn Session>>;
+    /// Like [`Self::open`], passing V4L2 encoder controls (bitrate, GOP, framerate, bitrate mode). Backends that do not
+    /// override this fall back to [`Self::open`].
+    fn open_with_config(
+        &self,
+        codec: u32,
+        input: u32,
+        width: u32,
+        height: u32,
+        config: &EncoderConfig,
+    ) -> Option<Box<dyn Session>> {
+        let _ = config;
+        self.open(codec, input, width, height)
+    }
     /// A guest opened a virtio-media session (a vCPU calls it): the backend may get ready for an encoder's open (the
     /// helper backend starts its helper, which loads MediaCodec then). Never waits long.
     fn prepare(&self) {}

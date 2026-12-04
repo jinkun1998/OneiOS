@@ -289,6 +289,12 @@ fn virtio_device() {
     let (pa, n) = g.wait_frame().expect("wide frame arrives after camera switch");
     assert!(n > OC_FRAME_DATA);
     assert_eq!(frame_at(pa).role, OC_ROLE_WIDE);
+    // Torch control over Queue 0 (on, off, and reset cleanup).
+    let (len, reply) =
+        g.command(&OcRequest { code: OC_CMD_TORCH, role: OC_ROLE_WIDE, width: 750, ..Default::default() });
+    assert!(len == Some(8) && reply.status == 0);
+    let (len, reply) = g.command(&OcRequest { code: OC_CMD_TORCH, role: 0, width: 0, ..Default::default() });
+    assert!(len == Some(8) && reply.status == 0);
     // A guest that resets the device with the camera on: the camera is stopped.
     g.driver.write(0x70, 0);
     nap(150);

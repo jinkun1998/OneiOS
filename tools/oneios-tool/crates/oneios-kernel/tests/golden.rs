@@ -81,6 +81,36 @@ fn the_edit_lists_write_what_the_python_functions_wrote() {
     assert!(build_oneios_gpu::staged_accelerator_text(made_up("accelerator").repeat(2)).is_err());
     assert_eq!(build_oneios_display::staged_text(made_up("display")).unwrap(), expected("display"));
     assert_eq!(build_oneios_display::staged_scanout(made_up("display_scanout")).unwrap(), expected("display_scanout"));
+    assert_eq!(build_oneios_display::staged_vsync(made_up("display_vsync")).unwrap(), expected("display_vsync"));
+}
+
+/// The display's vsync tick grid (staged/display.rs VSYNC, perf-s24u-120fps) fits the pinned NativeMobileDisplay:
+/// its tick's cadence lines exactly once, and the staged tick keeps both cadences (the grid opt-in and the old one)
+/// behind the one boot argument. Skipped where external/ is not checked out, as the codec's is.
+#[test]
+fn the_vsync_tick_edit_fits_the_pinned_source() {
+    let source = repo().join("external/NativeMobileDisplay/NativeLegacyDisplay.cpp");
+    if !source.exists() {
+        eprintln!("external/NativeMobileDisplay is not here: the vsync tick's edit was checked on the synthetic source only");
+        return;
+    }
+    let made = std::fs::read_to_string(&source).unwrap();
+    assert_eq!(
+        made.matches("native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);").count(),
+        1,
+        "the tick's notify once in the pinned NativeLegacyDisplay.cpp"
+    );
+    let staged = build_oneios_display::staged_vsync(made).unwrap();
+    assert!(staged.contains("PE_parse_boot_argn(\"sheng-vsync-grid\""), "the boot argument read once");
+    assert!(staged.contains("while(vsyncNext<=now){vsyncNext+=vsyncInterval;"), "the absolute grid kept");
+    assert!(staged.contains("}else{\n        native_legacy_vsync_notify"), "the old cadence kept as the else");
+    // The else branch keeps the stock cadence lines (so the anchor is inside the staged text too): the transform is
+    // for the pinned source only and is applied once by the build, so this asserts the shape, not idempotence.
+    assert_eq!(
+        staged.matches("native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);").count(),
+        2,
+        "the notification once per cadence"
+    );
 }
 
 #[test]

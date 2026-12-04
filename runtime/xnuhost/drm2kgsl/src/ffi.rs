@@ -34,6 +34,7 @@ extern "C" {
     pub fn oneios_d2k_policy_class_name(cls: c_uint) -> *const c_char;
 
     pub fn drm2kgsl_renderer_hold_stats(holds: *mut u64, keepalives: *mut u64);
+    pub fn drm2kgsl_renderer_set_tier(tier: c_int);
     pub fn drm2kgsl_renderer_set_level(top: c_int);
     pub fn drm2kgsl_renderer_import_stats(
         imports: *mut u64,

@@ -668,6 +668,7 @@ mod ffi {
         target: *mut ACameraOutputTarget,
         request: *mut ACaptureRequest,
         session: *mut ACameraCaptureSession,
+        torch_sysfs: Option<String>,
     }
 
     // SAFETY: the NDK's camera objects may be used from any thread; the back end is used by one thread at a time
@@ -685,6 +686,7 @@ mod ffi {
                 target: null_mut(),
                 request: null_mut(),
                 session: null_mut(),
+                torch_sysfs: None,
             }
         }
     }
@@ -1040,6 +1042,32 @@ mod ffi {
                 cam_log!("{line}");
             }
             self.teardown();
+        }
+
+        fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
+            let level = level_milli.min(1000);
+            if level == 0 {
+                if let Some(path) = self.torch_sysfs.take() {
+                    crate::backend_hal::set_sysfs_torch(0, Some(&path));
+                    cam_log!("ndk: camera {} torch off", camera.id);
+                    return Ok(());
+                }
+                return Ok(());
+            }
+            if let Some(path) = crate::backend_hal::set_sysfs_torch(level, self.torch_sysfs.as_deref()) {
+                cam_log!("ndk: camera {} torch {level}/1000 via sysfs {path}", camera.id);
+                self.torch_sysfs = Some(path);
+                return Ok(());
+            }
+            Err(libc::ENOSYS)
+        }
+    }
+
+    impl Drop for NdkBackend {
+        fn drop(&mut self) {
+            if let Some(path) = self.torch_sysfs.take() {
+                crate::backend_hal::set_sysfs_torch(0, Some(&path));
+            }
         }
     }
 }

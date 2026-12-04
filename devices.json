@@ -1,0 +1,197 @@
+{
+  "devices": [
+    {
+      "devices": [
+        "e3q"
+      ],
+      "label": "Galaxy S24 Ultra (SM-S928, SM8650)",
+      "models": [
+        "SM-S928"
+      ],
+      "name": "galaxy-s24-ultra",
+      "platforms": [
+        "pineapple"
+      ],
+      "socs": [
+        "SM8650"
+      ],
+      "takeover": true
+    },
+    {
+      "devices": [
+        "pa3q"
+      ],
+      "label": "Galaxy S25 Ultra (SM-S938, SM8750)",
+      "models": [
+        "SM-S938"
+      ],
+      "name": "galaxy-s25-ultra",
+      "platforms": [
+        "sun"
+      ],
+      "socs": [
+        "SM8750"
+      ],
+      "takeover": false
+    },
+    {
+      "devices": [
+        "pa1q"
+      ],
+      "label": "Galaxy S25 (SM-S931, SM8750)",
+      "models": [
+        "SM-S931"
+      ],
+      "name": "galaxy-s25",
+      "platforms": [
+        "sun"
+      ],
+      "socs": [
+        "SM8750"
+      ],
+      "takeover": false
+    },
+    {
+      "devices": [
+        "pa2q"
+      ],
+      "label": "Galaxy S25+ (SM-S936, SM8750)",
+      "models": [
+        "SM-S936"
+      ],
+      "name": "galaxy-s25-plus",
+      "platforms": [
+        "sun"
+      ],
+      "socs": [
+        "SM8750"
+      ],
+      "takeover": false
+    },
+    {
+      "devices": [
+        "m3q"
+      ],
+      "label": "Galaxy S26 Ultra (SM-S948, SM8850)",
+      "models": [
+        "SM-S948"
+      ],
+      "name": "galaxy-s26-ultra",
+      "platforms": [
+        "canoe"
+      ],
+      "socs": [
+        "SM8850"
+      ],
+      "takeover": true
+    },
+    {
+      "devices": [
+        "m1q"
+      ],
+      "label": "Galaxy S26 (SM-S942 / SM-S941 / SC-51G, SM8850)",
+      "models": [
+        "SM-S942",
+        "SM-S941",
+        "SC-51G",
+        "SCG36"
+      ],
+      "name": "galaxy-s26",
+      "platforms": [
+        "canoe"
+      ],
+      "socs": [
+        "SM8850"
+      ],
+      "takeover": false
+    },
+    {
+      "devices": [
+        "m1s"
+      ],
+      "label": "Galaxy S26 (SM-S942 / SM-S941, s5e9965)",
+      "models": [
+        "SM-S942",
+        "SM-S941"
+      ],
+      "name": "galaxy-s26-exynos",
+      "platforms": [
+        "s5e9965",
+        "erd9965"
+      ],
+      "socs": [
+        "s5e9965"
+      ],
+      "takeover": false
+    },
+    {
+      "devices": [
+        "a56x"
+      ],
+      "label": "Galaxy A56 (SM-A566, Exynos 1580)",
+      "models": [
+        "SM-A566"
+      ],
+      "name": "galaxy-a56",
+      "platforms": [
+        "s5e8855"
+      ],
+      "socs": [
+        "s5e8855"
+      ],
+      "takeover": false
+    },
+    {
+      "devices": [
+        "laurel_sprout"
+      ],
+      "label": "Xiaomi Mi A3 (laurel_sprout, SM6125)",
+      "models": [
+        "Mi A3"
+      ],
+      "name": "xiaomi-mi-a3",
+      "platforms": [
+        "trinket"
+      ],
+      "socs": [
+        "SM6125",
+        "Trinket"
+      ],
+      "takeover": false
+    },
+    {
+      "devices": [
+        "dm1q"
+      ],
+      "label": "Galaxy S23 (SM-S911, SM8550)",
+      "models": [
+        "SM-S911"
+      ],
+      "name": "galaxy-s23",
+      "platforms": [
+        "kalama"
+      ],
+      "socs": [
+        "SM8550"
+      ],
+      "takeover": false
+    },
+    {
+      "devices": [
+        "q4q"
+      ],
+      "label": "Galaxy Z Fold4 (SM-F936, SM8475)",
+      "models": [
+        "SM-F936"
+      ],
+      "name": "galaxy-zfold4",
+      "platforms": [
+        "taro"
+      ],
+      "socs": [
+        "SM8475"
+      ],
+      "takeover": true
+    }
+  ]
+}

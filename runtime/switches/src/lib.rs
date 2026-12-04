@@ -341,6 +341,19 @@ pub const SWITCHES: &[Switch] = &[
              (falls back by itself where the phone lacks them). window: through the layer's window, as before.",
         )
     },
+    Switch {
+        part: "display",
+        ..text(
+            conf("display-ack", Kind::Choice(&["done", "send"]), "done", Some("send")),
+            "Display",
+            "When a frame is answered",
+            "done: the guest's frame is answered after the display helper (shm) or copy thread (drm) finishes copying \
+             it (1.3-5.7 ms of the 8.33 ms 120 Hz beat). send: while the helper has under 3 frames out unconfirmed or \
+             the drm copy mailbox is empty, it is answered at enqueue so the copy runs beside the guest's next frame \
+             (falling behind takes the done way back); the guest's vsync tick also stays on its absolute 1/hz grid \
+             (sheng-vsync-grid=1). The 120 fps A/B switch.",
+        )
+    },
     text(
         conf("decoder", Kind::Choice(&["auto", "off"]), "auto", Some("off")),
         "Video",
@@ -916,6 +929,8 @@ pub const KEYS: &[Key] = &[
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),
+    int("thermal-cap-dwell-ms", 0, 600000),
+    int("gpu-anim-hold-ms", 0, 10000),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
     key("host-device", Kind::Text { max_len: 32 }),

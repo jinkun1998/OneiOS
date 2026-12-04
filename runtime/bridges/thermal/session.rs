@@ -3,7 +3,8 @@
 //! is the host's own protection and does not wait for the guest), its two listeners, the load line.
 
 use super::{
-    deci_text, decide, from_hal, level_name, parse_limits, Clocks, HostLoad, Limits, Raw, Sensors, State, TrebleZones,
+    deci_text, decide, dwell_cap, from_hal, level_name, parse_limits, Clocks, HostLoad, Limits, Raw, Sensors, State,
+    TrebleZones,
 };
 use super::{BY_BATTERY, BY_SKIN, BY_SOC, LOAD_MS, POLL_MS, SOC_SAMPLES_MAX, UNKNOWN};
 use crate::hal::{self, Temperature};
@@ -40,6 +41,9 @@ pub struct Options {
     /// The critical cell step is off whatever the environment says (xnuhost's `thermal-cap=0`, the default): the
     /// level still goes to iOS, the CPU keeps every core. See [`cap_for`].
     pub cap_off: bool,
+    /// 0: none (today). `thermal-cap-dwell-ms`: once the step stands, a lower one applies only after this long (a
+    /// raise applies at once); see [`super::dwell_cap`] and the S24 Ultra's threshold ride it stops.
+    pub cap_dwell_ms: u32,
 }
 
 impl Options {
@@ -47,6 +51,7 @@ impl Options {
     pub fn from_env() -> Options {
         Options {
             soc_trips: std::env::var("ONEIOS_THERMAL_SOC_TRIPS").is_ok_and(|v| v == "1"),
+            cap_dwell_ms: cap_dwell_from_env(),
             environment: true,
             ..Options::default()
         }
@@ -78,6 +83,23 @@ fn limits_from_env(l: &mut Limits) {
     }
 }
 
+/// `ONEIOS_THERMAL_CAP_DWELL_MS`: the cap dwell in milliseconds, 0 (or unset): none, 1 to 600000. A bad value keeps
+/// the default and says so.
+fn cap_dwell_from_env() -> u32 {
+    const MAX: u32 = 600_000;
+    match std::env::var("ONEIOS_THERMAL_CAP_DWELL_MS") {
+        Err(_) => 0,
+        Ok(n) if n.is_empty() => 0,
+        Ok(n) => match n.parse::<u32>() {
+            Ok(v) if !n.starts_with('+') && v <= MAX => v,
+            _ => {
+                br_error!("thermal: ONEIOS_THERMAL_CAP_DWELL_MS=\"{n}\" is not 0 to {MAX} ms: no dwell");
+                0
+            }
+        },
+    }
+}
+
 /// Where the readings come from.
 enum Source {
     Files,
@@ -101,6 +123,9 @@ struct Run {
     sent: State,
     sent_ms: u64,
     cap_told: u32,
+    /// The cap as applied, and since when (`cap_dwell_ms`): a lower cap waits, a raise is at once.
+    cap_eff: u32,
+    cap_eff_ms: u64,
     /// The last load sample.
     load: HostLoad,
     /// The last clocks sample (the "thermal: N s clocks:" line, with the load line).
@@ -118,6 +143,7 @@ struct Shared {
     limits: Limits,
     poll: Duration,
     cap_off: bool,
+    cap_dwell_ms: u32,
     load_ms: u32,
     run: Mutex<Run>,
     wake: Condvar,
@@ -250,12 +276,23 @@ impl Shared {
             }
             self.step(&mut run);
             self.load_tick(&mut run);
+            let now = monotonic_ms();
+            // The dwell (`cap_dwell_ms`): the cap the session runs under. A raise, and every cap when the dwell is
+            // off: `run.now.cap` as the rules decided it; a drop: the previous cap until it has stood long enough
+            // (`dwell_cap`), so the pin does not flap with the case riding its threshold.
+            let eff = dwell_cap(self.cap_dwell_ms, run.cap_eff, now.saturating_sub(run.cap_eff_ms), run.now.cap);
+            if eff != run.now.cap {
+                run.now.cap = eff;
+            }
+            if eff != run.cap_eff {
+                run.cap_eff = eff;
+                run.cap_eff_ms = now;
+            }
             let state = run.now.clone();
             let cap_fn = if run.cap_told != state.cap { run.cap_fn.clone() } else { None };
             if cap_fn.is_some() {
                 run.cap_told = state.cap;
             }
-            let now = monotonic_ms();
             let since = u32::try_from(now.saturating_sub(run.sent_ms)).unwrap_or(u32::MAX);
             let mut report_fn = None;
             if run.report_fn.is_some() && run.sent.changed(&state, since) {
@@ -363,6 +400,13 @@ impl Thermal {
             }
         };
         let cap_off = o.cap_off || (o.environment && std::env::var("ONEIOS_THERMAL_CAP").is_ok_and(|v| v == "0"));
+        let cap_dwell_ms = if o.cap_dwell_ms != 0 {
+            o.cap_dwell_ms
+        } else if o.environment {
+            cap_dwell_from_env()
+        } else {
+            0
+        };
         let poll_ms = if o.poll_ms != 0 { o.poll_ms } else { POLL_MS };
         let load_ms = if o.load_ms != 0 { o.load_ms } else { LOAD_MS };
         let load = HostLoad::read(&sensors.root);
@@ -374,6 +418,7 @@ impl Thermal {
             limits,
             poll: Duration::from_millis(poll_ms.into()),
             cap_off,
+            cap_dwell_ms,
             load_ms,
             run: Mutex::new(Run { load, clocks, ..empty_run() }),
             wake: Condvar::new(),
@@ -387,6 +432,8 @@ impl Thermal {
             }
             run.sent = run.now.clone();
             run.sent_ms = monotonic_ms();
+            run.cap_eff = run.now.cap;
+            run.cap_eff_ms = run.sent_ms;
             raw
         };
         let shared = Arc::new(shared);
@@ -402,8 +449,13 @@ impl Thermal {
             (level_name(run.now.level), run.case_from)
         };
         let zone = if raw.soc_zone.is_empty() { "-" } else { &raw.soc_zone };
-        let cap_note =
-            if cap_off { "; thermal-cap=0 (ONEIOS_THERMAL_CAP=0): xnuhost does not hold itself back" } else { "" };
+        let cap_note = if cap_off {
+            "; thermal-cap=0 (ONEIOS_THERMAL_CAP=0): xnuhost does not hold itself back".to_owned()
+        } else if cap_dwell_ms != 0 {
+            format!("; the cap's dwell {cap_dwell_ms} ms (thermal-cap-dwell-ms)")
+        } else {
+            String::new()
+        };
         let (skin, soc, battery) = (deci_text(raw.skin), deci_text(raw.soc), deci_text(raw.battery));
         match &s.source {
             Source::Hal(h) => br_info!(
@@ -486,6 +538,8 @@ fn empty_run() -> Run {
         sent: State::default(),
         sent_ms: 0,
         cap_told: 0,
+        cap_eff: 0,
+        cap_eff_ms: 0,
         load: HostLoad::default(),
         clocks: Clocks::default(),
         hal_failed: false,

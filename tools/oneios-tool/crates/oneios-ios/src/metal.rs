@@ -91,6 +91,14 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 a.push(Value::String("patches/mesa/turnip-gmem-mutable-swap.patch".into()));
                 // userland/metal/turnip-darwin-lazy-mappable-and-ro.patch: lazy BLOB_FLAG_MAPPABLE on BoAlloc, "map"/"idl"/"act" GEM_SET_NAME hints, MSM_BO_GPU_READONLY propagation.
                 a.push(Value::String("patches/mesa/turnip-darwin-lazy-mappable-and-ro.patch".into()));
+                // userland/metal/turnip-descriptor-set-align.patch (Mesa cd38201d): 64-byte bindless descriptor-set alignment + alloc_high=false on reset.
+                a.push(Value::String("patches/mesa/turnip-descriptor-set-align.patch".into()));
+                // userland/metal/turnip-dynamic-feedback-gmem.patch: prevent tu6_draw_common early exit skipping dynamic feedback-loop disable_gmem on Adreno 750.
+                a.push(Value::String("patches/mesa/turnip-dynamic-feedback-gmem.patch".into()));
+                // userland/metal/turnip-a750-sysmem-clear-coherency.patch: Adreno 750 has_generic_clear SYSMEM CCU flush + conditional BLIT cache clean.
+                a.push(Value::String("patches/mesa/turnip-a750-sysmem-clear-coherency.patch".into()));
+                // userland/metal/turnip-a750-sysmem-prim-mode.patch: Adreno 750 dynamic FLUSH_PER_OVERLAP override on dynamic feedback / input-attachment draws.
+                a.push(Value::String("patches/mesa/turnip-a750-sysmem-prim-mode.patch".into()));
             }
             _ => bail!("{}: no list \"patches\"", pins.display()),
         },

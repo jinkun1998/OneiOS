@@ -88,6 +88,10 @@ enum Tool {
     /// xnuhost's switch catalog (docs/switches.md) for the OneOS app's Switches screen; --json, --runtime DIR
     /// (README "switches")
     Switches(oneios_conf::SwitchesCli),
+    /// The supported OneiOS host phones (runtime/bridges/hw/host_device.rs, the source of truth) as lib/devices.json,
+    /// for the OneOS app's device-support check and the switch's host-row warning; --json, --runtime DIR (README
+    /// "devices")
+    Devices(oneios_phone::DevicesCli),
     /// An image's xnuhost.conf: show, check, set, unset, write, restore (README "conf")
     Conf {
         #[command(subcommand)]
@@ -97,6 +101,11 @@ enum Tool {
     A64 {
         #[command(subcommand)]
         command: oneios_a64::Command,
+    },
+    /// Apple's libCoreFP.so (Apple Music for Android) on Linux: unpack, deps, run (the bootstrap stub under qemu-aarch64; README "corefp")
+    Corefp {
+        #[command(subcommand)]
+        command: oneios_corefp::Command,
     },
 }
 
@@ -149,6 +158,16 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("tweaks") {
         std::process::exit(oneios_tweaks::run(&args[3..]));
     }
+    // `image fairplay-patch` (oneios-corefp): patch an already-built image set with the extracted
+    // Apple Music CoreFP canary, local materials only (README "corefp": the App Store/FairPlay story)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("fairplay-patch") {
+        std::process::exit(oneios_corefp::patch::main(&args[3..]));
+    }
+    // `image sapd-patch` (oneios-sapd): stage the opt-in storefront-signing service (sapd) and the
+    // hakios Mescal inject library into an already-built set (docs/sapd.md)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("sapd-patch") {
+        std::process::exit(oneios_sapd::main(&args[3..]));
+    }
     // `image a56-gpu-place` (oneios-imagebuild a56gpu): the Galaxy A56's GPU plug-ins for a staged iOS 16.5 set, for the
     // app's root script at Update the kernel (docs/a56-gpu.md 6)
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("a56-gpu-place") {
@@ -178,8 +197,10 @@ fn main() {
             Tool::Json { command } => oneios_json::main(command),
             Tool::Ios { command } => oneios_ios::main(command),
             Tool::Switches(cli) => oneios_conf::switches_main(cli),
+            Tool::Devices(cli) => oneios_phone::devices_main(cli),
             Tool::Conf { command } => oneios_conf::main(command),
             Tool::A64 { command } => oneios_a64::main(command),
+            Tool::Corefp { command } => oneios_corefp::main(command),
         },
         Err(e) if !e.use_stderr() => {
             let _ = e.print();

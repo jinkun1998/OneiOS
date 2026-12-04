@@ -1010,6 +1010,15 @@ fn boot_argument_helpers() {
     assert_eq!(g.len() - 15, 108);
     assert_eq!(boot_args_hide_vmm_add(&mut g, 200, "cameracaptured"), Ok(true));
     assert_eq!(boot_args_hide_vmm_add(&mut g, 200, "anotherprocess"), Err(NoRoom));
+    // Safe Wi-Fi + AirPlay + Camera set (wifip2pd,airplayd,cameracaptured) fits comfortably without audiomxd/bluetoothd.
+    let mut safe = String::from("-v");
+    for name in ["wifip2pd", "airplayd", "cameracaptured"] {
+        assert_eq!(boot_args_hide_vmm_add(&mut safe, 256, name), Ok(true));
+    }
+    assert_eq!(safe, "-v owner-hide-vmm=wifip2pd,airplayd,cameracaptured");
+    assert!(boot_args_hides_vmm_from(&safe, "airplayd"));
+    assert!(!boot_args_hides_vmm_from(&safe, "audiomxd"));
+    assert!(boot_args_hides_vmm_from("owner-hide-vmm=wifip2pd,audiomxd,airplayd", "audiomxd"));
     // camera-vm=: hide by default, show; nothing else
     let mut c = Config::new();
     assert_eq!(c.camera_vm, CameraVm::Hide);
@@ -1047,34 +1056,41 @@ fn boot_argument_helpers() {
     assert_eq!(view_boot_args(&mut String::new(), 20, 12 << 30, 4 << 30), Err(NoRoom)); // no room
                                                                                         // the display driver's switches on the kernel's command line: added once, a given value stays
     let mut a = "-v debug=0x8".to_owned();
-    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "-v debug=0x8 offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-fixed=1");
-    assert!(display_boot_args(&mut a, 128, 2, 60, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 2, 60, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "-v debug=0x8 offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-fixed=1");
     let mut a = "sheng-vsync=90 not-sheng-vsync=1".to_owned();
-    assert!(display_boot_args(&mut a, 128, 2, 120, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 2, 120, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "sheng-vsync=90 not-sheng-vsync=1 offline-legacy-unit-scale=2 sheng-vsync-fixed=1");
     // 60 Hz does not add sheng-vsync-fixed; an explicit sheng-vsync-fixed=0 opts into the 60..120 Hz range
     let mut a = String::new();
-    assert!(display_boot_args(&mut a, 128, 3, 60, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 3, 60, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "offline-legacy-unit-scale=3 sheng-vsync=60");
     let mut a = "sheng-vsync-fixed=0".to_owned();
-    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "sheng-vsync-fixed=0 offline-legacy-unit-scale=3 sheng-vsync=120");
     let mut a = "sheng-vsync-fixed=1".to_owned();
-    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "sheng-vsync-fixed=1 offline-legacy-unit-scale=3 sheng-vsync=120");
     let mut a = String::new();
-    assert!(display_boot_args(&mut a, 128, 2, 120, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 2, 120, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "offline-legacy-unit-scale=2 sheng-vsync=120 sheng-vsync-fixed=1");
-    assert!(display_boot_args(&mut a, 64, 2, 120, DisplayFormat::Bgrx8).is_ok());
-    assert_eq!(display_boot_args(&mut String::new(), 60, 2, 120, DisplayFormat::Bgrx8), Err(NoRoom)); // no room
-                                                                                                      // a half-float frame: the guest is told to hand its half-float surfaces over as they are; a given value stays
+    assert!(display_boot_args(&mut a, 64, 2, 120, DisplayFormat::Bgrx8, false).is_ok());
+    assert_eq!(display_boot_args(&mut String::new(), 60, 2, 120, DisplayFormat::Bgrx8, false), Err(NoRoom)); // no room
+                                                                                                             // display-ack=send: the guest's tick stays on its 1/hz grid; a given value stays
     let mut a = String::new();
-    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Rgba16f).is_ok());
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8, true).is_ok());
+    assert_eq!(a, "offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-fixed=1 sheng-vsync-grid=1");
+    let mut a = "sheng-vsync-grid=0".to_owned();
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8, true).is_ok());
+    assert_eq!(a, "sheng-vsync-grid=0 offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-fixed=1");
+    // a half-float frame: the guest is told to hand its half-float surfaces over as they are; a given value stays
+    let mut a = String::new();
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Rgba16f, false).is_ok());
     assert_eq!(a, "oneios-display-wide=1 offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-fixed=1");
     let mut a = "oneios-display-wide=0".to_owned();
-    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Rgba16f).is_ok());
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Rgba16f, false).is_ok());
     assert_eq!(a, "oneios-display-wide=0 offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-fixed=1");
 }
 
@@ -1116,6 +1132,11 @@ fn display_mode() {
     assert!(r.set("thermal-cap", "0").is_ok() && !r.thermal_cap);
     assert!(r.set("thermal-cap", "1").is_ok() && r.thermal_cap);
     assert!(r.set("thermal-cap", "sometimes").is_err());
+    assert_eq!(c.gpu_anim_hold_ms, 0, "gpu-anim-hold-ms defaults to 0 (S24 Ultra unchanged)");
+    assert!(r.set("gpu-anim-hold-ms", "1500").is_ok() && r.gpu_anim_hold_ms == 1500);
+    assert!(r.set("gpu-anim-hold-ms", "0").is_ok() && r.gpu_anim_hold_ms == 0);
+    assert!(r.set("gpu-anim-hold-ms", "10001").is_err());
+    assert!(r.set("gpu-anim-hold-ms", "-1").is_err());
     assert_eq!(c.display_mode(None), pm(1440, 3120, 120)); // nothing readable: the S24 Ultra's
     assert_eq!(c.display_mode(Some(&pm(1260, 2800, 144))), pm(1260, 2800, 144)); // another panel: its own
     assert_eq!(c.display_mode(Some(&pm(1260, 2800, 0))).hz, 120); // a mode without a rate
@@ -1739,6 +1760,7 @@ fn the_switches() {
     assert!(c.decoder == Decoder::Auto && c.decoder_codecs == 0xf);
     assert!(c.gpu_blob_entries == 65532 && c.stop_loop == StopLoop::Wait);
     assert!(!c.display_post_serial);
+    assert!(!c.display_ack_send, "display-ack=done by default");
     assert!(c.timer_coalesce);
     assert!(c.memory_class == MemoryClass::Off && !c.brightness_hold_off && c.haptic_min_intensity == 0);
     for (k, v) in [
@@ -1758,6 +1780,7 @@ fn the_switches() {
         ("uclamp-rule", "all"),
         ("display-post", "serial"),
         ("display-present", "window"),
+        ("display-ack", "send"),
         ("timer-coalesce", "0"),
         ("astc", "0"),
         ("memory-class", "auto"),
@@ -1767,6 +1790,7 @@ fn the_switches() {
         assert!(c.set(k, v).is_ok(), "{k}={v}");
     }
     assert!(c.display_post_serial && !c.display_present_ahb);
+    assert!(c.display_ack_send);
     assert!(c.memory_class == MemoryClass::Auto && c.brightness_hold_off && c.haptic_min_intensity == 150);
     assert!(Config::default().display_present_ahb, "display-present=ahb by default");
     for (k, v) in [
@@ -1786,6 +1810,7 @@ fn the_switches() {
         ("display-post", "1"),
         ("display-present", "1"),
         ("timer-coalesce", "sometimes"),
+        ("display-ack", "later"),
         ("astc", "on"),
         ("memory-class", "5"),
         ("memory-class", ""),
@@ -1808,7 +1833,9 @@ fn the_switches() {
     let line = c.switches_line();
     assert!(line.contains(" wifi-joined-scan=plain ") && line.contains(" gpu-blob-entries=16384 "), "{line}");
     assert!(
-        line.contains(" display-post=serial display-present=window decoder=off decoder-codecs=vp9,av1 astc=0 "),
+        line.contains(
+            " display-post=serial display-present=window display-ack=send decoder=off decoder-codecs=vp9,av1 astc=0 "
+        ),
         "{line}"
     );
     assert!(line.contains(" memory-class=auto brightness-hold-off=1 haptic-min-intensity=150 "), "{line}");
@@ -1857,7 +1884,7 @@ fn the_switches() {
     assert!(
         line.ends_with(
             "not at the default: stop-loop timer-coalesce uclamp-rule gpu-down gpu-kgsl-ui-rb gpu-off-level gpu-blob-entries wifi-ring-wait wifi-send-wait \
-             wifi-buffers wifi-joined-scan encoder-10bit encoder-warmup display-post display-present decoder decoder-codecs astc \
+             wifi-buffers wifi-joined-scan encoder-10bit encoder-warmup display-post display-present display-ack decoder decoder-codecs astc \
              memory-class brightness-hold-off haptic-min-intensity \
              oneios-wifi-rssi oneios-telemetry-jobs oneios-pool-cut oneios-pressure-big oneios-disable-allowed \
              oneios-nested-exact oneios-upgrade-flush oneios-fill-fast-fault oneios-audio-rt oneios-audio-curve \
@@ -2783,6 +2810,52 @@ fn ram_fit_device_table_overrides_and_s24u_invariance() {
     assert_eq!(s24.ram_tasks_awake, RAM_TASKS_AWAKE);
     assert_eq!(s24.ram_task_cost, RAM_TASK_COST);
     assert_eq!(s24.ram_session_reserve, RAM_SESSION_RESERVE_LOCKED);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn input_script_merged_from_user_config_and_cli_override() {
+    let dir = testdir("input-script-conf");
+    let image = image_set(&dir, "image");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let user_dir = dir.join("config");
+    fs::create_dir_all(&user_dir).unwrap();
+    let user_conf = user_dir.join("xnuhost.conf");
+
+    // 1. `<stage>/config/xnuhost.conf` sets `input-script=`, which must merge into `Config::input_script`.
+    write(&user_conf, "input-script=/data/local/tmp/oneios/config/bench.script\n");
+    let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
+    assert_eq!(c.input_script, "/data/local/tmp/oneios/config/bench.script");
+
+    // 2. CLI `--input-script` overrides `<stage>/config/xnuhost.conf`.
+    let c = run(&[
+        "--image",
+        &image,
+        "--data",
+        data.to_str().unwrap(),
+        "--ram",
+        "4G",
+        "--input-script",
+        "/cli/override.script",
+    ])
+    .unwrap();
+    assert_eq!(c.input_script, "/cli/override.script");
+
+    // 3. CLI `--set input-script=...` also overrides `<stage>/config/xnuhost.conf`.
+    let c = run(&[
+        "--image",
+        &image,
+        "--data",
+        data.to_str().unwrap(),
+        "--ram",
+        "4G",
+        "--set",
+        "input-script=/cli/set.script",
+    ])
+    .unwrap();
+    assert_eq!(c.input_script, "/cli/set.script");
 
     let _ = fs::remove_dir_all(&dir);
 }

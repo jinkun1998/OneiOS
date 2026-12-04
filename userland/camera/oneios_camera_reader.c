@@ -136,6 +136,15 @@ oneios_camera_reader_select(oneios_camera_reader *r, uint32_t sensor, uint32_t w
 	return e ? e : command(r, ONEIOS_CAMERA_FORMAT, width, height, fps);
 }
 
+int
+oneios_camera_reader_set_torch(oneios_camera_reader *r, uint32_t role, uint32_t level_milli)
+{
+	if (level_milli > 1000u) {
+		level_milli = 1000u;
+	}
+	return command(r, ONEIOS_CAMERA_TORCH, role, level_milli, 0);
+}
+
 unsigned
 oneios_camera_reader_cameras(oneios_camera_reader *r, struct oc_camera *out, unsigned max)
 {

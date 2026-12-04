@@ -16,8 +16,8 @@
 use super::p2p::{OUI_GOOGLE, WONDER_IFNAME};
 use super::proto::{self, *};
 use super::wonder::{
-    freq_ok, mac_reply, radiotap_rx, radiotap_tx, set_bssid_filter, set_fixed_tx_rate, set_frequency, set_regulatory,
-    AwdlKind, WonderOps, AWDL_BSSID,
+    caps_reply, freq_ok, mac_reply, radiotap_rx, radiotap_tx, set_bssid_filter, set_feature, set_fixed_tx_rate,
+    set_frequency, set_regulatory, AwdlKind, WonderOps, AWDL_BSSID, WONDER_FEATURE_CH_HOPPING,
 };
 use crate::hal::binder::{last_errno, strerror};
 use crate::proto::wire::Wire;
@@ -26,6 +26,7 @@ use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use xh_core::thread::lock;
 
 const CMD_QUEUE_MAX: usize = 128;
@@ -80,10 +81,21 @@ struct Active {
     guest_awdl_mac: [u8; 6],
     last_tsf_us: u64,
     tune_err_logged: u32,
-    tx_frames: u64,
+    tx_action: u64,
+    tx_data: u64,
     tx_errors: u64,
-    rx_frames: u64,
+    rx_action: u64,
+    rx_data: u64,
+    rx_unicast_data: u64,
     rx_dropped: u64,
+    retunes: u64,
+    retune_errors: u64,
+    last_stats_at: Instant,
+    last_stats_tx_action: u64,
+    last_stats_tx_data: u64,
+    last_stats_rx_action: u64,
+    last_stats_rx_data: u64,
+    last_stats_rx_unicast_data: u64,
 }
 
 /// Pure, synchronous Wonder 1.5 AWDL session over [`WonderOps`]. Teardown is guaranteed on [`disable`] and [`Drop`].
@@ -93,6 +105,28 @@ pub struct AwdlSession<O: WonderOps> {
     name: String,
     guest_mac: [u8; 6],
     active: Option<Active>,
+}
+
+/// Ordered fallback AWDL social channels if Wonder's `set_up(true)` refuses `requested` with `-EINVAL` (e.g.
+/// Wonder 1.5 without `SET_FEATURES` in same-band STA MCC, or a regulatory domain disallowing channel 149):
+///   1. `sta_freq` if it is itself an AWDL social channel (SCC: zero MCC with `wlan0`),
+///   2. `2437 MHz` (ch 6, 2.4 GHz: cross-band DBS with 5 GHz `wlan0` and legal worldwide),
+///   3. `5220 MHz` (ch 44: legal in EU/JP where ch 149 is disallowed),
+///   4. `5745 MHz` (ch 149).
+fn fallback_freqs(requested: u16, sta_freq: u32) -> Vec<u16> {
+    let mut out = Vec::with_capacity(3);
+    let mut push = |f: u16| {
+        if f != requested && !out.contains(&f) {
+            out.push(f);
+        }
+    };
+    if freq_ok(sta_freq) {
+        push(sta_freq as u16);
+    }
+    push(2437);
+    push(5220);
+    push(5745);
+    out
 }
 
 impl<O: WonderOps> AwdlSession<O> {
@@ -192,12 +226,16 @@ impl<O: WonderOps> AwdlSession<O> {
             br_error!("awdl: radios not read: {}", strerror(*rc));
         })?;
         let Some(w) = radios.wonder() else {
+            br_error!("awdl: Wonder radio not present");
             return Err(-libc::ENODEV);
         };
         let wiphy = w.wiphy;
         let has_filter = w.has_vendor(OUI_GOOGLE, 2);
         let has_rate = w.has_vendor(OUI_GOOGLE, 3);
+        let has_get_cap = w.has_vendor(OUI_GOOGLE, 8);
+        let has_features = w.has_vendor(OUI_GOOGLE, 11);
         if ![1, 4, 5].iter().all(|s| w.has_vendor(OUI_GOOGLE, *s)) {
+            br_error!("awdl: Wonder wiphy {wiphy} lacks required vendor commands 1/4/5");
             return Err(-libc::EOPNOTSUPP);
         }
 
@@ -207,7 +245,9 @@ impl<O: WonderOps> AwdlSession<O> {
         {
             br_info!("awdl: removing stale {} (index {})", old.name, old.ifindex);
             let _ = self.ops.set_up(&old.name, false);
-            self.ops.del_iface(old.ifindex)?;
+            self.ops.del_iface(old.ifindex).inspect_err(|e| {
+                br_error!("awdl: failed removing stale {}: {}", old.name, strerror(*e));
+            })?;
             radios = self.ops.radios()?;
             if radios.wonder().is_none() {
                 return Err(-libc::ENODEV);
@@ -221,6 +261,7 @@ impl<O: WonderOps> AwdlSession<O> {
             br_error!("awdl: {} not present", self.station);
             return Err(-libc::ENODEV);
         };
+        let sta_freq = sta.freq_mhz;
 
         // Always use the station radio's own regulatory domain so Wonder's init never alters One UI's country.
         let cc2: [u8; 2] = self
@@ -231,30 +272,128 @@ impl<O: WonderOps> AwdlSession<O> {
                 let b = c.as_bytes();
                 (b.len() >= 2 && b[0].is_ascii_uppercase() && b[1].is_ascii_uppercase()).then_some([b[0], b[1]])
             })
-            .unwrap_or(*b"US");
+            .unwrap_or_else(|| {
+                br_info!("awdl: station country unknown; falling back to US");
+                *b"US"
+            });
 
-        let ifindex = self.ops.new_monitor(wiphy, &self.name)?;
+        let ifindex = self.ops.new_monitor(wiphy, &self.name).inspect_err(|e| {
+            br_error!("awdl: new_monitor {} on wiphy {wiphy} failed: {}", self.name, strerror(*e));
+        })?;
         let mut up = false;
         let mut handle = None;
 
         let setup = (|| -> Result<Active, i32> {
-            self.ops.vendor(ifindex, 4, &set_regulatory(64, &cc2).unwrap_or_default())?;
-            self.ops.vendor(ifindex, 1, &set_frequency(64, u32::from(freq_mhz)).unwrap_or_default())?;
+            self.ops.vendor(ifindex, 4, &set_regulatory(64, &cc2).unwrap_or_default()).inspect_err(|e| {
+                br_error!("awdl: SET_REGULATORY {}{} failed: {}", cc2[0] as char, cc2[1] as char, strerror(*e));
+            })?;
+            self.ops.vendor(ifindex, 1, &set_frequency(64, u32::from(freq_mhz)).unwrap_or_default()).inspect_err(
+                |e| {
+                    br_error!("awdl: SET_FREQUENCY {freq_mhz} MHz failed: {}", strerror(*e));
+                },
+            )?;
             if has_rate {
-                self.ops.vendor(ifindex, 3, &set_fixed_tx_rate(64).unwrap_or_default())?;
+                self.ops.vendor(ifindex, 3, &set_fixed_tx_rate(64).unwrap_or_default()).inspect_err(|e| {
+                    br_error!("awdl: SET_FIXED_TX_RATE failed: {}", strerror(*e));
+                })?;
             }
             if has_filter {
-                self.ops.vendor(ifindex, 2, &set_bssid_filter(64, &AWDL_BSSID).unwrap_or_default())?;
+                self.ops.vendor(ifindex, 2, &set_bssid_filter(64, &AWDL_BSSID).unwrap_or_default()).inspect_err(
+                    |e| {
+                        br_error!("awdl: SET_FILTER failed: {}", strerror(*e));
+                    },
+                )?;
             }
-            self.ops.set_up(&self.name, true)?;
+            if has_get_cap {
+                if let Some(c) = self.ops.vendor(ifindex, 8, &[]).ok().and_then(|r| caps_reply(&r)) {
+                    br_info!(
+                        "awdl: Wonder caps: ch_hop={} ra={} amsdu={} ampdu={} nss={} max={}B",
+                        u8::from(c.ch_hopping),
+                        u8::from(c.rate_adaptation),
+                        u8::from(c.amsdu),
+                        u8::from(c.ampdu),
+                        c.nss,
+                        c.max_frame
+                    );
+                }
+            }
+            if has_features {
+                // On Samsung One UI 8 (`qca_cld3_kiwi_v2.ko` + `wonder.ko` 1.6.4), `__wlan_hdd_start_wondertap_intf`
+                // rejects same-band STA MCC (e.g. `wlan0` on 5220 MHz + Wonder on 5745 MHz) with `-EINVAL` (`-22`)
+                // unless CH hopping (feature 0) is enabled before `IFF_UP`.
+                if let Err(e) =
+                    self.ops.vendor(ifindex, 11, &set_feature(64, WONDER_FEATURE_CH_HOPPING, true).unwrap_or_default())
+                {
+                    br_info!("awdl: SET_FEATURES(CH_HOPPING=1) rejected ({}); continuing", strerror(e));
+                }
+            }
+
+            let mut active_freq = freq_mhz;
+            match self.ops.set_up(&self.name, true) {
+                Ok(()) => {}
+                Err(e) if e == -libc::EINVAL => {
+                    br_error!(
+                        "awdl: Wonder {} up on {} MHz (sta {} MHz, country {}{}) failed: {}; trying fallback channels",
+                        self.name,
+                        freq_mhz,
+                        sta_freq,
+                        cc2[0] as char,
+                        cc2[1] as char,
+                        strerror(e)
+                    );
+                    let mut last_err = e;
+                    let mut brought_up = false;
+                    for fb in fallback_freqs(freq_mhz, sta_freq) {
+                        if let Err(fe) =
+                            self.ops.vendor(ifindex, 1, &set_frequency(64, u32::from(fb)).unwrap_or_default())
+                        {
+                            br_error!("awdl: fallback SET_FREQUENCY {fb} MHz failed: {}", strerror(fe));
+                            continue;
+                        }
+                        match self.ops.set_up(&self.name, true) {
+                            Ok(()) => {
+                                active_freq = fb;
+                                brought_up = true;
+                                break;
+                            }
+                            Err(ue) => {
+                                br_error!(
+                                    "awdl: fallback Wonder {} up on {fb} MHz failed: {}",
+                                    self.name,
+                                    strerror(ue)
+                                );
+                                last_err = ue;
+                            }
+                        }
+                    }
+                    if !brought_up {
+                        return Err(last_err);
+                    }
+                }
+                Err(e) => {
+                    br_error!(
+                        "awdl: Wonder {} up on {} MHz (sta {} MHz, country {}{}) failed: {}",
+                        self.name,
+                        freq_mhz,
+                        sta_freq,
+                        cc2[0] as char,
+                        cc2[1] as char,
+                        strerror(e)
+                    );
+                    return Err(e);
+                }
+            }
             up = true;
             let vdev_mac = self.ops.vendor(ifindex, 5, &[]).ok().and_then(|r| mac_reply(&r)).unwrap_or([0; 6]);
-            let h = self.ops.open_frames(ifindex)?;
+            let h = self.ops.open_frames(ifindex).inspect_err(|e| {
+                br_error!("awdl: AF_PACKET open on {} failed: {}", self.name, strerror(*e));
+            })?;
             handle = Some(h);
             br_info!(
-                "awdl: Wonder {} up on {} MHz (country {}{}, vdev {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+                "awdl: Wonder {} up on {} MHz (sta {} MHz, country {}{}, vdev {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
                 self.name,
-                freq_mhz,
+                active_freq,
+                sta_freq,
                 cc2[0] as char,
                 cc2[1] as char,
                 vdev_mac[0],
@@ -268,15 +407,26 @@ impl<O: WonderOps> AwdlSession<O> {
                 ifindex,
                 handle: h,
                 up: true,
-                freq_mhz,
+                freq_mhz: active_freq,
                 vdev_mac,
                 guest_awdl_mac: if valid_unicast_mac(guest_awdl_mac) { guest_awdl_mac } else { [0; 6] },
                 last_tsf_us: 0,
                 tune_err_logged: 0,
-                tx_frames: 0,
+                tx_action: 0,
+                tx_data: 0,
                 tx_errors: 0,
-                rx_frames: 0,
+                rx_action: 0,
+                rx_data: 0,
+                rx_unicast_data: 0,
                 rx_dropped: 0,
+                retunes: 0,
+                retune_errors: 0,
+                last_stats_at: Instant::now(),
+                last_stats_tx_action: 0,
+                last_stats_tx_data: 0,
+                last_stats_rx_action: 0,
+                last_stats_rx_data: 0,
+                last_stats_rx_unicast_data: 0,
             })
         })();
 
@@ -304,11 +454,68 @@ impl<O: WonderOps> AwdlSession<O> {
             return Ok(());
         }
         let ifindex = a.ifindex;
-        self.ops.vendor(ifindex, 1, &set_frequency(64, u32::from(freq_mhz)).unwrap_or_default())?;
-        if let Some(a) = self.active.as_mut() {
-            a.freq_mhz = freq_mhz;
+        match self.ops.vendor(ifindex, 1, &set_frequency(64, u32::from(freq_mhz)).unwrap_or_default()) {
+            Ok(_) => {
+                if let Some(a) = self.active.as_mut() {
+                    a.freq_mhz = freq_mhz;
+                    a.retunes += 1;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(a) = self.active.as_mut() {
+                    a.retune_errors += 1;
+                }
+                Err(e)
+            }
         }
-        Ok(())
+    }
+
+    fn maybe_log_stats(&mut self) {
+        let Some(a) = self.active.as_mut() else {
+            return;
+        };
+        if a.last_stats_at.elapsed() < Duration::from_secs(60) {
+            return;
+        }
+        let dtx_act = a.tx_action.saturating_sub(a.last_stats_tx_action);
+        let dtx_data = a.tx_data.saturating_sub(a.last_stats_tx_data);
+        let drx_act = a.rx_action.saturating_sub(a.last_stats_rx_action);
+        let drx_data = a.rx_data.saturating_sub(a.last_stats_rx_data);
+        let drx_ucast = a.rx_unicast_data.saturating_sub(a.last_stats_rx_unicast_data);
+        a.last_stats_at = Instant::now();
+        a.last_stats_tx_action = a.tx_action;
+        a.last_stats_tx_data = a.tx_data;
+        a.last_stats_rx_action = a.rx_action;
+        a.last_stats_rx_data = a.rx_data;
+        a.last_stats_rx_unicast_data = a.rx_unicast_data;
+        br_info!(
+            "awdl: 60 s: freq {} MHz, tx act {} data {} (total {}/{}, err {}), rx act {} data {} unicast {} (total {}/{}/{}, drop {}), retunes {} (err {})",
+            a.freq_mhz,
+            dtx_act,
+            dtx_data,
+            a.tx_action,
+            a.tx_data,
+            a.tx_errors,
+            drx_act,
+            drx_data,
+            drx_ucast,
+            a.rx_action,
+            a.rx_data,
+            a.rx_unicast_data,
+            a.rx_dropped,
+            a.retunes,
+            a.retune_errors
+        );
+    }
+
+    fn log_tune_error(&mut self, what: &str, freq_mhz: u16, err: i32) {
+        if let Some(a) = self.active.as_mut() {
+            if a.tune_err_logged < 4 {
+                a.tune_err_logged += 1;
+                br_error!("awdl: {what} to {freq_mhz} MHz failed: {}", strerror(err));
+            }
+        }
     }
 
     /// Transmit one guest raw 802.11 AWDL frame over Wonder, retuning channel first if requested.
@@ -320,12 +527,7 @@ impl<O: WonderOps> AwdlSession<O> {
             let need_tune = self.active.as_ref().is_some_and(|a| a.freq_mhz != hdr.freq_mhz);
             if need_tune {
                 if let Err(e) = self.set_channel(hdr.freq_mhz) {
-                    if let Some(a) = self.active.as_mut() {
-                        if a.tune_err_logged < 4 {
-                            a.tune_err_logged += 1;
-                            br_error!("awdl: tx retune to {} MHz failed: {}", hdr.freq_mhz, strerror(e));
-                        }
-                    }
+                    self.log_tune_error("tx retune", hdr.freq_mhz, e);
                 }
             }
         }
@@ -339,11 +541,16 @@ impl<O: WonderOps> AwdlSession<O> {
             }
         }
         let handle = a.handle;
+        let is_data = ((mpdu[0] >> 2) & 3) == 2;
         let rt = radiotap_tx(mpdu);
         match self.ops.send_frame(handle, &rt) {
             Ok(()) => {
                 if let Some(a) = self.active.as_mut() {
-                    a.tx_frames += 1;
+                    if is_data {
+                        a.tx_data += 1;
+                    } else {
+                        a.tx_action += 1;
+                    }
                 }
                 Ok(())
             }
@@ -410,7 +617,14 @@ impl<O: WonderOps> AwdlSession<O> {
             pad: 0,
         };
         let hdr_bytes = hdr.to_bytes();
-        a.rx_frames += 1;
+        if rx.frame.kind == AwdlKind::Data {
+            a.rx_data += 1;
+            if rx.mpdu.len() >= 10 && (rx.mpdu[4] & 1) == 0 {
+                a.rx_unicast_data += 1;
+            }
+        } else {
+            a.rx_action += 1;
+        }
         proto::frame(&self.guest_mac, &OW_ADDRESS, OW_AWDL_RX, &[&hdr_bytes, rx.mpdu])
     }
 
@@ -436,12 +650,17 @@ impl<O: WonderOps> AwdlSession<O> {
             }
             let _ = self.ops.del_iface(a.ifindex);
             br_info!(
-                "awdl: Wonder {} closed (tx {} err {}, rx {} drop {})",
+                "awdl: Wonder {} closed (tx act {} data {} err {}, rx act {} data {} unicast {} drop {}, retunes {} err {})",
                 self.name,
-                a.tx_frames,
+                a.tx_action,
+                a.tx_data,
                 a.tx_errors,
-                a.rx_frames,
-                a.rx_dropped
+                a.rx_action,
+                a.rx_data,
+                a.rx_unicast_data,
+                a.rx_dropped,
+                a.retunes,
+                a.retune_errors
             );
         }
         OwAwdlState::default()
@@ -611,7 +830,7 @@ fn worker_loop<O, F>(
                         OW_AWDL_CHANNEL => {
                             if let (Some(s), Some(ch)) = (session.as_mut(), OwAwdlChannel::parse(payload)) {
                                 if let Err(e) = s.set_channel(ch.freq_mhz) {
-                                    br_error!("awdl: set_channel {} MHz failed: {}", ch.freq_mhz, strerror(e));
+                                    s.log_tune_error("set_channel", ch.freq_mhz, e);
                                 }
                             }
                         }
@@ -668,6 +887,9 @@ fn worker_loop<O, F>(
                 }
             }
         }
+        if let Some(s) = session.as_mut() {
+            s.maybe_log_stats();
+        }
     }
     if let Some(s) = session.as_mut() {
         let _ = s.disable();
@@ -686,7 +908,12 @@ mod tests {
     #[derive(Default)]
     struct MockWonder {
         has_wonder: bool,
+        has_wonder16: bool,
         busy: bool,
+        sta_freq: u32,
+        reject_same_band_mcc_without_ch_hop: bool,
+        ch_hop_enabled: bool,
+        pending_freq: u32,
         country: String,
         vdev_mac: [u8; 6],
         monitor_created: bool,
@@ -703,6 +930,7 @@ mod tests {
         fn with_wonder() -> Self {
             Self {
                 has_wonder: true,
+                sta_freq: 5180,
                 country: "US".into(),
                 vdev_mac: [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
                 ..Default::default()
@@ -720,13 +948,18 @@ mod tests {
                 ifindex: 10,
                 wiphy: 0,
                 iftype: T_STA,
-                freq_mhz: 5180,
+                freq_mhz: self.sta_freq,
                 mac: [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc],
             });
             if self.has_wonder {
                 let mut w = Caps { have_wiphy: true, wiphy: 1, name: "wonder".into(), ..Default::default() };
                 for s in 1..=5 {
                     w.commands.push(VendorCmd { oui: OUI_GOOGLE, subcmd: s });
+                }
+                if self.has_wonder16 {
+                    for s in [6, 7, 8, 9, 10, 11, 15] {
+                        w.commands.push(VendorCmd { oui: OUI_GOOGLE, subcmd: s });
+                    }
                 }
                 r.wiphys.push(w);
                 if self.busy {
@@ -772,6 +1005,12 @@ mod tests {
 
         fn set_up(&mut self, name: &str, up: bool) -> Result<(), i32> {
             self.calls.push(format!("set_up:{name}:{up}"));
+            if up && self.reject_same_band_mcc_without_ch_hop && !self.ch_hop_enabled {
+                let same_band = (self.sta_freq >= 5000) == (self.pending_freq >= 5000);
+                if self.sta_freq != 0 && self.pending_freq != self.sta_freq && same_band {
+                    return Err(-libc::EINVAL);
+                }
+            }
             self.monitor_up = up;
             Ok(())
         }
@@ -780,7 +1019,24 @@ mod tests {
             self.calls.push(format!("vendor:{subcmd}"));
             if subcmd == 1 && data.len() >= 8 {
                 let freq = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                self.pending_freq = freq;
                 self.freq_history.push(freq);
+            }
+            if subcmd == 11 && data.len() >= 16 {
+                // ATTR_FEATURE_ID (1, u32) = 0 (CH_HOPPING), ATTR_FEATURE_ENABLE (2, u8)
+                let feat = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                if feat == WONDER_FEATURE_CH_HOPPING {
+                    self.ch_hop_enabled = data[12] != 0;
+                }
+            }
+            if subcmd == 8 {
+                // GET_CAP reply: max_frame=8000, amsdu=1, ampdu=0, ch_hop=1, tx_status=1, nss=2, ra=0
+                return Ok(vec![
+                    0x08, 0x00, 0x01, 0x00, 0x40, 0x1f, 0x00, 0x00, 0x05, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00,
+                    0x05, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00,
+                    0x05, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x05, 0x00, 0x06, 0x00, 0x02, 0x00, 0x00, 0x00,
+                    0x05, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ]);
             }
             if subcmd == 5 {
                 let mut reply = vec![0x0a, 0x00, 0x01, 0x00];
@@ -1037,5 +1293,88 @@ mod tests {
         let (_, dp) = parse_guest_control(&done).unwrap();
         let parsed = OwAwdlTxDone::parse(dp).unwrap();
         assert_eq!((parsed.token, parsed.outcome), (0x5678, OW_AWDL_TX_FAILED));
+    }
+
+    #[test]
+    fn wonder16_enables_ch_hopping_for_sta_mcc() {
+        // Reproduces Galaxy S24 Ultra One UI 8 (`qca_cld3_kiwi_v2.ko` + `wonder.ko` 1.6.4):
+        // wlan0 on 5220 MHz + Wonder on 5745 MHz fails with -EINVAL unless SET_FEATURES(CH_HOPPING=1) is sent before IFF_UP.
+        let mut mock = MockWonder::with_wonder();
+        mock.has_wonder16 = true;
+        mock.sta_freq = 5220;
+        mock.reject_same_band_mcc_without_ch_hop = true;
+        mock.country = "IN".into();
+
+        let mut s = AwdlSession::new(mock, "wlan0", [2; 6]);
+        let st = s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5745, ..Default::default() });
+        assert_eq!(st.running, 1);
+        assert_eq!(st.error, 0);
+        assert_eq!(st.freq_mhz, 5745);
+        assert!(s.ops().ch_hop_enabled);
+        assert_eq!(s.ops().freq_history, vec![5745]);
+        assert!(s.ops().calls.iter().any(|c| c == "vendor:11"));
+    }
+
+    #[test]
+    fn wonder15_mcc_einval_falls_back_to_scc_then_dbs() {
+        // Without SET_FEATURES (Wonder 1.5), same-band STA MCC on 5745 MHz returns -EINVAL.
+        // When wlan0 is on AWDL social channel 5220 MHz, fallback picks 5220 MHz (SCC) first.
+        let mut mock = MockWonder::with_wonder();
+        mock.sta_freq = 5220;
+        mock.reject_same_band_mcc_without_ch_hop = true;
+        let mut s = AwdlSession::new(mock, "wlan0", [2; 6]);
+        let st = s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5745, ..Default::default() });
+        assert_eq!(st.running, 1);
+        assert_eq!(st.error, 0);
+        assert_eq!(st.freq_mhz, 5220);
+        assert_eq!(s.ops().freq_history, vec![5745, 5220]);
+
+        // When wlan0 is on a non-AWDL 5 GHz channel (5180 MHz), fallback picks 2437 MHz (cross-band DBS).
+        let mut mock2 = MockWonder::with_wonder();
+        mock2.sta_freq = 5180;
+        mock2.reject_same_band_mcc_without_ch_hop = true;
+        let mut s2 = AwdlSession::new(mock2, "wlan0", [2; 6]);
+        let st2 = s2.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5745, ..Default::default() });
+        assert_eq!(st2.running, 1);
+        assert_eq!(st2.error, 0);
+        assert_eq!(st2.freq_mhz, 2437);
+        assert_eq!(s2.ops().freq_history, vec![5745, 2437]);
+    }
+
+    #[test]
+    fn stats_split_action_data_and_unicast_rx() {
+        let guest_eth_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let guest_awdl_mac = [0x02, 0x66, 0x55, 0x44, 0x33, 0x22];
+        let peer_mac = [0x02, 0x99, 0x88, 0x77, 0x66, 0x55];
+        let mut s = AwdlSession::new(MockWonder::with_wonder(), "wlan0", guest_eth_mac);
+        let st = s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5745, mac: guest_awdl_mac, pad: 0 });
+        assert_eq!(st.running, 1);
+
+        // TX 1 action + 1 data.
+        let mut action = [0u8; 48];
+        action[0] = 0xd0;
+        action[4..10].copy_from_slice(&[0xff; 6]);
+        action[10..16].copy_from_slice(&guest_awdl_mac);
+        action[16..22].copy_from_slice(&AWDL_BSSID);
+        assert!(s.tx(&OwAwdlTx { freq_mhz: 5745, flags: 1, stay_us: 0 }, &action).is_ok());
+        let data = make_unicast_awdl_data(peer_mac, guest_awdl_mac, 1, 64);
+        assert!(s.tx(&OwAwdlTx { freq_mhz: 5745, flags: 0, stay_us: 0 }, &data).is_ok());
+
+        // RX 1 action + 1 multicast data + 1 unicast data.
+        let mut buf = [0u8; 256];
+        s.ops_mut().rx_queue.push_back(make_radiotap_awdl(1000, 5745, -50, false, peer_mac, false));
+        let mut mcast_rx = make_radiotap_awdl(2000, 5745, -50, false, peer_mac, true);
+        mcast_rx[24 + 4..24 + 10].copy_from_slice(&[0x33, 0x33, 0x00, 0x00, 0x00, 0xfb]);
+        s.ops_mut().rx_queue.push_back(mcast_rx);
+        let mut ucast_rx = make_radiotap_awdl(3000, 5745, -50, false, peer_mac, true);
+        ucast_rx[24 + 4..24 + 10].copy_from_slice(&st.mac);
+        s.ops_mut().rx_queue.push_back(ucast_rx);
+
+        for _ in 0..3 {
+            assert!(s.recv_once(0, &mut buf).unwrap().is_some());
+        }
+        let a = s.active.as_ref().unwrap();
+        assert_eq!((a.tx_action, a.tx_data), (1, 1));
+        assert_eq!((a.rx_action, a.rx_data, a.rx_unicast_data), (1, 2, 1));
     }
 }

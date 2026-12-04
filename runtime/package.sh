@@ -16,6 +16,8 @@
 #                          SurfaceControl layer that bin/oneios-display runs with app_process)
 #   lib/switches.json      xnuhost's switch catalog (`oneios-tool switches --json`, step 1d), which the OneOS app's
 #                          Switches screen reads with bin/oneios-tool switches --runtime DIR
+#   lib/devices.json       the supported OneiOS host phones (`oneios-tool devices --json`, step 1e), from the host
+#                          table (runtime/bridges/hw/host_device.rs), which the OneOS app's device-support check reads
 #   scripts/               runtime/scripts/* (session helpers), when there are any
 #   kernel/                the XNU built by kernel/ (out/kernel/current, or KERNEL_DIR), with its build record; another
 #                          iOS build's in kernel/<build>/ (KERNEL_MORE_DIRS, step 3a: iOS 27.2.1's 24B156)
@@ -198,6 +200,17 @@ chmod 0644 "$STAGE"/lib/profiles/*.toml
 "$ONEIOS_TOOL" switches --json --runtime "$STAGE" > /dev/null ||
   { echo "package: lib/switches.json does not read back" >&2; exit 1; }
 chmod 0644 "$STAGE/lib/switches.json"
+
+# 1e. The supported OneiOS host phones (runtime/bridges/hw/host_device.rs, the source of truth) as lib/devices.json,
+# written by this tree's oneios-tool (`oneios-tool devices --json`): the OneOS app's device-support check and the
+# switch's host-row warning can read it with `bin/oneios-tool devices --json`, so a phone added to the host table is
+# in the manifest with no other change. The repo also commits the same manifest at its root as `devices.json` (the
+# oneios-phone guard test keeps it in step) for the app's fetch from raw.githubusercontent.com before any runtime is
+# staged; this step stays generated from the tree, so a package always carries its own tree's table.
+# offered with no app edit (tools/oneios-tool/README.md, "devices"; docs/hardware.md 7h).
+"$ONEIOS_TOOL" devices --json > "$STAGE/lib/devices.json" ||
+  { echo "package: oneios-tool devices --json failed" >&2; exit 1; }
+chmod 0644 "$STAGE/lib/devices.json"
 
 # 2. Scripts (0755 when they have a #! line).
 if [ -d "$ROOT/runtime/scripts" ] && [ -n "$(ls -A "$ROOT/runtime/scripts")" ]; then

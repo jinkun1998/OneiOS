@@ -96,11 +96,15 @@ int main(void)
       CHECK(fd && CMVideoFormatDescriptionGetDimensions(fd).height == 3024);
     }
     CHECK(prop(stream, "PixelSize") != NULL && prop(stream, "Clock") != NULL && prop(stream, "SupportedPropertiesDictionary") != NULL);
+    // ModuleInfo: sensorID plus module IDs required by FigMotionGetGravityFactor / BWFigVideoCaptureStream init
+    NSDictionary *mi = (__bridge_transfer NSDictionary *)prop(stream, "ModuleInfo");
+    CHECK(mi && mi[@"sensorID"] != nil && mi[@"ModuleLensID"] != nil && mi[@"ModuleActuatorID"] != nil &&
+          mi[@"ModuleIntegratorID"] != nil && mi[@"ModuleFocusID"] != nil && mi[@"ModuleIRFilterID"] != nil);
     // WhiteBalanceGain: listed (CMCapture asks it with requireSupported) and 1.0 each in 4.12 fixed point
     NSDictionary *wb = (__bridge_transfer NSDictionary *)prop(stream, "WhiteBalanceGain");
     CHECK(wb && [wb[@"RedGain"] intValue] == 4096 && [wb[@"GreenGain"] intValue] == 4096 && [wb[@"BlueGain"] intValue] == 4096);
     NSDictionary *supported = (__bridge NSDictionary *)prop(stream, "SupportedPropertiesDictionary");
-    CHECK(supported[@"WhiteBalanceGain"] != nil);
+    CHECK(supported[@"WhiteBalanceGain"] != nil && supported[@"ModuleInfo"] != nil && supported[@"Manufacturer"] != nil);
     CHECK(prop(stream, "NoSuchProperty") == NULL);
     CHECK(prop(device, "SupportedPropertiesDictionary") != NULL);
 

@@ -222,6 +222,11 @@ impl Camera {
         self.shared.send(&Msg::new(Kind::Stop))
     }
 
+    /// Asks the helper to set the rear camera torch / flashlight level (`0` = off, `1..=1000` = on).
+    pub fn set_torch(&self, role: u32, level_milli: u32) -> Result<(), i32> {
+        self.shared.send(&Msg { a: role, b: level_milli.min(1000), ..Msg::new(Kind::Torch) })
+    }
+
     /// True when the ring holds an unread frame matching `role` (discarding stale frames from a prior camera).
     pub fn has_new_for_role(&self, role: u32) -> bool {
         let mut state = self.shared.lock();

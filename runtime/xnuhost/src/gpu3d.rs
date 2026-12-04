@@ -86,6 +86,8 @@ pub trait Gpu3d: Send + Sync {
     fn hint(&self, _ctx: u32, _hint: [u8; 3]) {}
     /// Set by the device before the first context.
     fn set_retire(&self, retire: Retire);
+    /// Quiesces renderer power holds / clock boosts on session teardown (non-blocking).
+    fn shutdown(&self) {}
 }
 
 /// A log line of the renderer: level 0 error, 1 info, 2 debug.

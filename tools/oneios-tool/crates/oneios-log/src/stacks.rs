@@ -83,7 +83,15 @@ pub fn parse_thread(text: &str, cut: bool, line: usize) -> Option<ThreadRec> {
     let tid = s.hex("] thread ")?;
     let state = s.hex(" state ")? as u32;
     let rest = s.rest().strip_prefix(':')?;
-    Some(ThreadRec { proc_name: text[..open].to_string(), pid, tid, state, addrs: addresses(rest, cut), cut, line })
+    Some(ThreadRec {
+        proc_name: text[..open].to_string(),
+        pid,
+        tid,
+        state,
+        addrs: addresses(rest, cut),
+        cut,
+        line,
+    })
 }
 
 fn name_pid(text: &str) -> Option<(String, u32, &str)> {
@@ -106,11 +114,25 @@ pub fn collect(recs: &[Rec]) -> BootStacks {
             let mut s = Scan::new(text);
             let header = s.num("").filter(|_| s.rest().starts_with(" thread(s) of "));
             if let Some(count) = header {
-                let names = s.rest().trim_start_matches(" thread(s) of ").trim().to_string();
-                out.samples.push(Sample { time: r.time, line: r.line, header: Some((count as u32, names)), threads: Vec::new() });
+                let names = s
+                    .rest()
+                    .trim_start_matches(" thread(s) of ")
+                    .trim()
+                    .to_string();
+                out.samples.push(Sample {
+                    time: r.time,
+                    line: r.line,
+                    header: Some((count as u32, names)),
+                    threads: Vec::new(),
+                });
             } else if let Some(thread) = parse_thread(text, r.tail_cut, r.line) {
                 if out.samples.is_empty() || gap {
-                    out.samples.push(Sample { time: r.time, line: r.line, header: None, threads: Vec::new() });
+                    out.samples.push(Sample {
+                        time: r.time,
+                        line: r.line,
+                        header: None,
+                        threads: Vec::new(),
+                    });
                 }
                 if let Some(sample) = out.samples.last_mut() {
                     sample.threads.push(thread);
@@ -119,13 +141,19 @@ pub fn collect(recs: &[Rec]) -> BootStacks {
                 out.unparsed.push(r.line);
             }
             last_time = r.time.or(last_time);
-        } else if let Some(at) = r.text.find(" triggered unnest of range 0x").filter(|_| r.text.contains("DYLD shared region")) {
+        } else if let Some(at) = r
+            .text
+            .find(" triggered unnest of range 0x")
+            .filter(|_| r.text.contains("DYLD shared region"))
+        {
             if let Some(start) = Scan::new(&r.text[at..]).hex(" triggered unnest of range ") {
                 let e = out.unnest.entry(start).or_insert((0, r.line));
                 e.0 += 1;
             }
         } else if let Some(text) = r.text.strip_prefix("sheng-ubt sheng-exc: ") {
-            let Some(exc) = out.exceptions.last_mut() else { continue };
+            let Some(exc) = out.exceptions.last_mut() else {
+                continue;
+            };
             let mut s = Scan::new(text);
             if text.starts_with('#') {
                 match s.hex("ret=") {
@@ -134,7 +162,9 @@ pub fn collect(recs: &[Rec]) -> BootStacks {
                 }
             }
         } else if let Some(text) = r.text.strip_prefix("sheng-exc: ") {
-            if let Some((name, pid, rest)) = name_pid(text).filter(|x| x.2.starts_with(" exception ")) {
+            if let Some((name, pid, rest)) =
+                name_pid(text).filter(|x| x.2.starts_with(" exception "))
+            {
                 out.exceptions.push(Exception {
                     time: r.time,
                     line: r.line,
@@ -165,8 +195,21 @@ pub fn collect(recs: &[Rec]) -> BootStacks {
 
 /// The scheduler state bits of a thread (osfmk/kern/thread.h).
 pub fn state_text(state: u32) -> String {
-    let names = [(0x01, "wait"), (0x02, "suspended"), (0x04, "run"), (0x08, "uninterruptible"), (0x10, "terminate"), (0x20, "terminate2"), (0x40, "wait-report"), (0x80, "idle")];
-    let parts: Vec<&str> = names.iter().filter(|(bit, _)| state & bit != 0).map(|(_, n)| *n).collect();
+    let names = [
+        (0x01, "wait"),
+        (0x02, "suspended"),
+        (0x04, "run"),
+        (0x08, "uninterruptible"),
+        (0x10, "terminate"),
+        (0x20, "terminate2"),
+        (0x40, "wait-report"),
+        (0x80, "idle"),
+    ];
+    let parts: Vec<&str> = names
+        .iter()
+        .filter(|(bit, _)| state & bit != 0)
+        .map(|(_, n)| *n)
+        .collect();
     if parts.is_empty() {
         format!("{state:#x}")
     } else {
@@ -204,12 +247,24 @@ fn frame(out: &mut String, index: Option<&Index>, slide: Option<u64>, addr: u64,
         None => writeln!(out, "{indent}{addr:#x}"),
         // dsc.py's line, also for an address below the slide (a negative unslid address).
         Some(None) => match slide {
-            Some(slide) if addr >= slide => writeln!(out, "{indent}{addr:#x}  (not in a cache image; unslid {:#x})", addr - slide),
-            Some(slide) => writeln!(out, "{indent}{addr:#x}  (not in a cache image; unslid -{:#x})", slide - addr),
+            Some(slide) if addr >= slide => writeln!(
+                out,
+                "{indent}{addr:#x}  (not in a cache image; unslid {:#x})",
+                addr - slide
+            ),
+            Some(slide) => writeln!(
+                out,
+                "{indent}{addr:#x}  (not in a cache image; unslid -{:#x})",
+                slide - addr
+            ),
             None => writeln!(out, "{indent}{addr:#x}  (not in a cache image)"),
         },
         Some(Some(n)) => match n.symbol {
-            Some((symbol, offset)) => writeln!(out, "{indent}{addr:#x}  {}  {symbol} + {offset:#x}", n.image),
+            Some((symbol, offset)) => writeln!(
+                out,
+                "{indent}{addr:#x}  {}  {symbol} + {offset:#x}",
+                n.image
+            ),
             None => writeln!(out, "{indent}{addr:#x}  {}  ?", n.image),
         },
     };
@@ -218,7 +273,12 @@ fn frame(out: &mut String, index: Option<&Index>, slide: Option<u64>, addr: u64,
 /// The first named symbols of a stack, for a one-line summary.
 fn top_symbols(index: Option<&Index>, slide: Option<u64>, addrs: &[u64], count: usize) -> String {
     let (Some(index), Some(slide)) = (index, slide) else {
-        return addrs.iter().take(count).map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" <- ");
+        return addrs
+            .iter()
+            .take(count)
+            .map(|a| format!("{a:#x}"))
+            .collect::<Vec<_>>()
+            .join(" <- ");
     };
     let mut names = Vec::new();
     for &a in addrs {
@@ -226,7 +286,10 @@ fn top_symbols(index: Option<&Index>, slide: Option<u64>, addrs: &[u64], count: 
             break;
         }
         match a.checked_sub(slide).and_then(|u| index.name(u)) {
-            Some(n) => names.push(n.symbol.map_or_else(|| format!("{}:?", n.image), |s| s.0.to_string())),
+            Some(n) => names.push(
+                n.symbol
+                    .map_or_else(|| format!("{}:?", n.image), |s| s.0.to_string()),
+            ),
             None => names.push(format!("{a:#x}")),
         }
     }
@@ -244,7 +307,11 @@ fn sample_label(i: usize, s: &Sample, line: usize) -> String {
 /// addresses), the one that puts the start of the cache's data in the range the kernel unnested, when that is one
 /// slide: the note says so.
 pub fn boot_slide(index: &Index, stacks: &BootStacks) -> Option<(Slide, Option<String>)> {
-    let mut addrs: Vec<u64> = stacks.samples.iter().flat_map(|s| s.threads.iter().flat_map(|t| t.addrs.iter().copied())).collect();
+    let mut addrs: Vec<u64> = stacks
+        .samples
+        .iter()
+        .flat_map(|s| s.threads.iter().flat_map(|t| t.addrs.iter().copied()))
+        .collect();
     for e in &stacks.exceptions {
         addrs.extend(e.lr);
         addrs.extend(e.rets.iter().copied());
@@ -258,8 +325,14 @@ pub fn boot_slide(index: &Index, stacks: &BootStacks) -> Option<(Slide, Option<S
         return None;
     }
     let mut note = None;
-    let unnest = stacks.unnest.iter().max_by_key(|(_, (count, _))| *count).map(|(start, (_, line))| (*start, *line));
-    if let (true, Some((start, line)), Some(data)) = (found.ties > 1, unnest, index.first_writable()) {
+    let unnest = stacks
+        .unnest
+        .iter()
+        .max_by_key(|(_, (count, _))| *count)
+        .map(|(start, (_, line))| (*start, *line));
+    if let (true, Some((start, line)), Some(data)) =
+        (found.ties > 1, unnest, index.first_writable())
+    {
         let fits: Vec<u64> = scores
             .iter()
             .enumerate()
@@ -269,7 +342,9 @@ pub fn boot_slide(index: &Index, stacks: &BootStacks) -> Option<(Slide, Option<S
             .collect();
         if let [one] = fits[..] {
             found.slide = one;
-            note = Some(format!("this one puts the cache's data in the unnest range {start:#x} of line {line}"));
+            note = Some(format!(
+                "this one puts the cache's data in the unnest range {start:#x} of line {line}"
+            ));
         }
     }
     Some((found, note))
@@ -285,8 +360,23 @@ pub fn report(log: &Log, index: Option<&Index>, o: &Options) -> String {
     out
 }
 
-fn boot_report(out: &mut String, b: usize, boot: &Boot, stacks: &BootStacks, index: Option<&Index>, o: &Options) {
-    let _ = write!(out, "boot {} (lines {}-{}): {} sample(s), {} exception(s)", b + 1, boot.first_line, boot.last_line, stacks.samples.len(), stacks.exceptions.len());
+fn boot_report(
+    out: &mut String,
+    b: usize,
+    boot: &Boot,
+    stacks: &BootStacks,
+    index: Option<&Index>,
+    o: &Options,
+) {
+    let _ = write!(
+        out,
+        "boot {} (lines {}-{}): {} sample(s), {} exception(s)",
+        b + 1,
+        boot.first_line,
+        boot.last_line,
+        stacks.samples.len(),
+        stacks.exceptions.len()
+    );
     let slide = match (o.slide, index) {
         (Some(slide), _) => {
             let _ = writeln!(out, "; slide {slide:#x} (given)");
@@ -294,11 +384,19 @@ fn boot_report(out: &mut String, b: usize, boot: &Boot, stacks: &BootStacks, ind
         }
         (None, Some(index)) => match boot_slide(index, stacks) {
             Some((found, note)) => {
-                let _ = write!(out, "; slide {:#x} ({} of {} distinct addresses follow a call", found.slide, found.score, found.inside);
+                let _ = write!(
+                    out,
+                    "; slide {:#x} ({} of {} distinct addresses follow a call",
+                    found.slide, found.score, found.inside
+                );
                 let _ = match (found.ties > 1, note) {
                     (false, _) => writeln!(out, ")"),
-                    (true, Some(note)) => writeln!(out, "; {} slides fit as well: {note})", found.ties),
-                    (true, None) => writeln!(out, "; {} slides fit as well: NOT reliable)", found.ties),
+                    (true, Some(note)) => {
+                        writeln!(out, "; {} slides fit as well: {note})", found.ties)
+                    }
+                    (true, None) => {
+                        writeln!(out, "; {} slides fit as well: NOT reliable)", found.ties)
+                    }
                 };
                 Some(found.slide)
             }
@@ -324,12 +422,19 @@ fn boot_report(out: &mut String, b: usize, boot: &Boot, stacks: &BootStacks, ind
             if !wanted(&t.proc_name, Some(t.tid)) {
                 continue;
             }
-            let slot = threads.entry((t.proc_name.clone(), t.pid, t.tid)).or_insert_with(|| vec![None; stacks.samples.len()]);
+            let slot = threads
+                .entry((t.proc_name.clone(), t.pid, t.tid))
+                .or_insert_with(|| vec![None; stacks.samples.len()]);
             slot[i] = Some(t);
         }
     }
     for (i, sample) in stacks.samples.iter().enumerate() {
-        let _ = write!(out, "  {}: {} thread(s) read", sample_label(i, sample, sample.line), sample.threads.len());
+        let _ = write!(
+            out,
+            "  {}: {} thread(s) read",
+            sample_label(i, sample, sample.line),
+            sample.threads.len()
+        );
         let _ = match &sample.header {
             Some((count, names)) => writeln!(out, " of the {count} of {names}"),
             None => writeln!(out, " (its header line is not in the log)"),
@@ -339,7 +444,11 @@ fn boot_report(out: &mut String, b: usize, boot: &Boot, stacks: &BootStacks, ind
     let mut changed = Vec::new();
     let mut once = Vec::new();
     for ((name, pid, tid), slots) in &threads {
-        let present: Vec<(usize, &ThreadRec)> = slots.iter().enumerate().filter_map(|(i, t)| t.map(|t| (i, t))).collect();
+        let present: Vec<(usize, &ThreadRec)> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.map(|t| (i, t)))
+            .collect();
         // Runs of the same stack.
         let mut runs: Vec<(usize, usize, &ThreadRec)> = Vec::new(); // (first sample, last sample, the longest record)
         for &(i, t) in &present {
@@ -355,7 +464,9 @@ fn boot_report(out: &mut String, b: usize, boot: &Boot, stacks: &BootStacks, ind
         }
         let label = format!("{name}[{pid}] thread {tid:#x}");
         let longest = runs.iter().map(|r| r.2).max_by_key(|t| t.addrs.len());
-        let top = longest.map(|t| top_symbols(index, slide, &t.addrs, 4)).unwrap_or_default();
+        let top = longest
+            .map(|t| top_symbols(index, slide, &t.addrs, 4))
+            .unwrap_or_default();
         let entry = (label.clone(), present.len(), runs.len(), top);
         if present.len() < 2 {
             once.push(entry);
@@ -367,17 +478,30 @@ fn boot_report(out: &mut String, b: usize, boot: &Boot, stacks: &BootStacks, ind
         if o.summary_only {
             continue;
         }
-        let _ = writeln!(out, "\n== {label}: in {} of {} sample(s), {} stack(s)", present.len(), stacks.samples.len(), runs.len());
+        let _ = writeln!(
+            out,
+            "\n== {label}: in {} of {} sample(s), {} stack(s)",
+            present.len(),
+            stacks.samples.len(),
+            runs.len()
+        );
         let mut at = 0; // index in `present`
         for &(first, last, shown) in &runs {
-            let in_run: Vec<&(usize, &ThreadRec)> = present[at..].iter().take_while(|(i, _)| *i <= last).collect();
+            let in_run: Vec<&(usize, &ThreadRec)> = present[at..]
+                .iter()
+                .take_while(|(i, _)| *i <= last)
+                .collect();
             at += in_run.len();
             let mut states: Vec<u32> = in_run.iter().map(|(_, t)| t.state).collect();
             states.dedup();
             let states: Vec<String> = states.iter().map(|&s| state_text(s)).collect();
             let missing = (last - first + 1) - in_run.len();
             let first_line = in_run.first().map_or(shown.line, |(_, t)| t.line);
-            let _ = write!(out, "  {}", sample_label(first, &stacks.samples[first], first_line));
+            let _ = write!(
+                out,
+                "  {}",
+                sample_label(first, &stacks.samples[first], first_line)
+            );
             if last > first {
                 let _ = match last - first {
                     1 => write!(out, "; sample {}: same", last + 1),
@@ -402,35 +526,67 @@ fn boot_report(out: &mut String, b: usize, boot: &Boot, stacks: &BootStacks, ind
         }
     }
 
-    let shown: Vec<&Exception> = stacks.exceptions.iter().filter(|e| wanted(&e.proc_name, None) && o.thread.is_none()).collect();
+    let shown: Vec<&Exception> = stacks
+        .exceptions
+        .iter()
+        .filter(|e| wanted(&e.proc_name, None) && o.thread.is_none())
+        .collect();
     if !shown.is_empty() && !o.summary_only {
         let _ = writeln!(out, "\n== exceptions (sheng-exc)");
         for e in &shown {
             let time = e.time.map_or(String::new(), |t| format!("{t:.3} s, "));
-            let _ = writeln!(out, "  {}[{}] ({time}line {}): {}", e.proc_name, e.pid, e.line, e.what);
+            let _ = writeln!(
+                out,
+                "  {}[{}] ({time}line {}): {}",
+                e.proc_name, e.pid, e.line, e.what
+            );
             let field = |v: Option<u64>| v.map_or("-".to_string(), |v| format!("{v:#x}"));
-            let _ = writeln!(out, "    pc {} lr {} far {} esr {}", field(e.pc), field(e.lr), field(e.far), field(e.esr));
+            let _ = writeln!(
+                out,
+                "    pc {} lr {} far {} esr {}",
+                field(e.pc),
+                field(e.lr),
+                field(e.far),
+                field(e.esr)
+            );
             for addr in e.pc.into_iter().chain(e.lr).chain(e.rets.iter().copied()) {
                 frame(out, index, slide, addr, "    ");
             }
         }
     }
 
-    let _ = writeln!(out, "\nsummary of boot {}: {} sample(s), {} thread(s), {} exception(s)", b + 1, stacks.samples.len(), threads.len(), shown.len());
+    let _ = writeln!(
+        out,
+        "\nsummary of boot {}: {} sample(s), {} thread(s), {} exception(s)",
+        b + 1,
+        stacks.samples.len(),
+        threads.len(),
+        shown.len()
+    );
     let mut list = |title: &str, entries: &[(String, usize, usize, String)], with_runs: bool| {
         let _ = writeln!(out, "  {title}: {}", entries.len());
         for (label, present, runs, top) in entries {
-            let runs = if with_runs { format!(", {runs} stacks") } else { String::new() };
+            let runs = if with_runs {
+                format!(", {runs} stacks")
+            } else {
+                String::new()
+            };
             let _ = writeln!(out, "    {label}  ({present} samples{runs})  {top}");
         }
     };
-    list("never changed (the same stack in every sample that has the thread, 2 or more)", &stuck, false);
+    list(
+        "never changed (the same stack in every sample that has the thread, 2 or more)",
+        &stuck,
+        false,
+    );
     list("changed", &changed, true);
     list("in one sample only", &once, false);
     if !shown.is_empty() {
         let mut by_what: BTreeMap<(String, String), usize> = BTreeMap::new();
         for e in &shown {
-            *by_what.entry((e.proc_name.clone(), e.what.clone())).or_default() += 1;
+            *by_what
+                .entry((e.proc_name.clone(), e.what.clone()))
+                .or_default() += 1;
         }
         let _ = writeln!(out, "  exceptions:");
         for ((name, what), n) in by_what {
@@ -438,7 +594,12 @@ fn boot_report(out: &mut String, b: usize, boot: &Boot, stacks: &BootStacks, ind
         }
     }
     if !stacks.unparsed.is_empty() {
-        let _ = writeln!(out, "  unparsed: {} backtrace line(s), the first at line {}", stacks.unparsed.len(), stacks.unparsed[0]);
+        let _ = writeln!(
+            out,
+            "  unparsed: {} backtrace line(s), the first at line {}",
+            stacks.unparsed.len(),
+            stacks.unparsed[0]
+        );
     }
     let _ = writeln!(out);
 }

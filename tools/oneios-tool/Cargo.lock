@@ -1258,6 +1258,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneios-corefp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "apk-info-zip",
+ "clap",
+ "oneios-common",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "oneios-image"
 version = "0.1.0"
 dependencies = [
@@ -1457,6 +1468,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneios-sapd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "oneios-common",
+ "oneios-tweaks",
+]
+
+[[package]]
 name = "oneios-serve"
 version = "0.1.0"
 dependencies = [
@@ -1518,6 +1538,7 @@ dependencies = [
  "oneios-a64",
  "oneios-common",
  "oneios-conf",
+ "oneios-corefp",
  "oneios-image",
  "oneios-imagebuild",
  "oneios-ios",
@@ -1529,6 +1550,7 @@ dependencies = [
  "oneios-package",
  "oneios-phone",
  "oneios-prelink",
+ "oneios-sapd",
  "oneios-serve",
  "oneios-sym",
  "oneios-testkit",

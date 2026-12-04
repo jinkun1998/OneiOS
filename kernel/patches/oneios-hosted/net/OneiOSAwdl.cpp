@@ -76,6 +76,7 @@ IOLock *gLock;     // protects core, facade, event ring, peer state and host bri
 IOLock *gSend;     // serialises awdl0 ifOutput (taken before gLock)
 int gCapable = -1; // -1 waiting for host OW_AWDL_CAPS, 0 off, 1 on
 int gAwdlActive;   // atomic 0/1 mirror of gHostRunning for lock-free Bluetooth coex queries
+uint32_t gProbeEnabled; // boot-arg oneios-awdl-probe=1 enables awdl_core TCP/data probe lines
 bool gBootDisabled;
 bool gStackReady;
 bool gCoreInitialized;
@@ -85,7 +86,7 @@ uint8_t gStationMac[6];
 char gCountry[3] = "US";
 uint16_t gInfraFreq;
 
-// Host Wonder 1.5 state (OW_AWDL_CAPS / OW_AWDL_STATE)
+// Host Wonder 1.5/1.6 state (OW_AWDL_CAPS / OW_AWDL_STATE)
 ow_awdl_caps gHostCaps;
 bool gHostRunning;
 bool gStartPending;
@@ -95,10 +96,14 @@ uint16_t gActiveFreq;
 struct awdl_core *gCore;
 a80211_awdl gFacade;
 awdl_tsf_clock gClock;
+oneios_awdl_tsf_map gTsfMap;
+uint64_t gLastStatsNs;
+struct awdl_stats gLastStats;
 
 thread_call_t gTimer, gDeferred, gCreate, gDownCreate;
 ifnet_t gIf;
-uint8_t gMac[6];
+uint8_t gMac[6];    // awdl0's guest MAC (owned by wifip2pd via VIRTUAL_IF_CREATE / SIOCSIFLLADDR)
+uint8_t gAirMac[6]; // Wonder PASSTHRU vdev MAC used on-air by awdl_core (NAT'd to gMac at awdl0 boundary)
 unsigned gUnit;
 char gName[16];
 bool gCreating;
@@ -129,6 +134,50 @@ uint64_t hostNs()
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns;
+}
+
+bool validUnicastMac(const uint8_t m[6])
+{
+    static const uint8_t zero[6] = {};
+    return memcmp(m, zero, 6) != 0 && (m[0] & 1u) == 0;
+}
+
+const uint8_t *airMacLocked()
+{
+    return (gHostRunning && validUnicastMac(gAirMac)) ? gAirMac : gMac;
+}
+
+void logStatsLocked(const char *reason)
+{
+    if (!gCore)
+        return;
+    const struct awdl_stats *s = awdl_core_stats(gCore);
+    if (!s)
+        return;
+    if (!s->af_rx && !s->af_tx && !s->data_rx && !s->data_tx && !s->data_bad && !s->data_drop && !s->tx_refused)
+        return;
+    IOLog("ONEIOS AWDL: stats (%s): af_rx=%u af_tx=%u data_rx=%u data_tx=%u data_bad=%u data_drop=%u tx_refused=%u\n",
+          reason, s->af_rx, s->af_tx, s->data_rx, s->data_tx, s->data_bad, s->data_drop, s->tx_refused);
+    gLastStats = *s;
+    gLastStatsNs = hostNs();
+}
+
+void maybeLogStatsLocked()
+{
+    if (!gCore || !gHostRunning)
+        return;
+    const uint64_t ns = hostNs();
+    if (gLastStatsNs && ns - gLastStatsNs < 60000000000ULL)
+        return;
+    const struct awdl_stats *s = awdl_core_stats(gCore);
+    if (!s)
+        return;
+    gLastStatsNs = ns;
+    if (s->af_rx == gLastStats.af_rx && s->af_tx == gLastStats.af_tx && s->data_rx == gLastStats.data_rx &&
+        s->data_tx == gLastStats.data_tx && s->data_bad == gLastStats.data_bad &&
+        s->data_drop == gLastStats.data_drop && s->tx_refused == gLastStats.tx_refused)
+        return;
+    logStatsLocked("60s");
 }
 
 uint64_t nowTsf()
@@ -352,13 +401,21 @@ void hostDeliver(void *, const uint8_t *eth, size_t length)
 {
     if (!gIf || length < ETHER_HDR_LEN)
         return;
-    mbuf_t m = oneios_awdl_input_packet(eth, length);
+    const uint8_t *pkt = eth;
+    const uint8_t *airMac = airMacLocked();
+    if (memcmp(gMac, airMac, ETHER_ADDR_LEN) != 0 && length <= AWDL_MAX_FRAME) {
+        static uint8_t rxBuf[AWDL_MAX_FRAME]; // serialised under gLock
+        memcpy(rxBuf, eth, length);
+        (void)oneios_awdl_nat_rx(rxBuf, length, gMac, airMac);
+        pkt = rxBuf;
+    }
+    mbuf_t m = oneios_awdl_input_packet(pkt, length);
     if (!m) {
         ifnet_stat_increment_in(gIf, 0, 0, 1);
         return;
     }
     mbuf_pkthdr_setrcvif(m, gIf);
-    const auto *source = gPeerWork ? awdl_core_find(gCore, eth + ETHER_ADDR_LEN) : nullptr;
+    const auto *source = gPeerWork ? awdl_core_find(gCore, pkt + ETHER_ADDR_LEN) : nullptr;
     if (source && source->reachable) {
         for (unsigned i = 0; i < AWDL_MAX_PEERS; ++i) {
             if (awdl_core_peer(gCore, i) != source)
@@ -386,6 +443,13 @@ void hostDeliver(void *, const uint8_t *eth, size_t length)
 
 void hostLog(void *, const char *line)
 {
+    IOLog("ONEIOS AWDL: %s\n", line);
+}
+
+void hostProbe(void *, const char *line)
+{
+    if (!gProbeEnabled || !line)
+        return;
     IOLog("ONEIOS AWDL: %s\n", line);
 }
 
@@ -506,6 +570,7 @@ void timerFired(thread_call_param_t, thread_call_param_t)
 {
     IOLockLock(gLock);
     rearm();
+    maybeLogStatsLocked();
     IOLockUnlock(gLock);
     drain();
 }
@@ -545,8 +610,10 @@ void opStop(void *)
 {
     if (gTimer)
         thread_call_cancel(gTimer);
-    if (gCore)
+    if (gCore) {
+        logStatsLocked("stop");
         switch_awdl_core_radio_ready(gCore, 0);
+    }
     if (gHostRunning || gStartPending) {
         ow_awdl_enable en = {};
         en.enable = 0;
@@ -558,6 +625,10 @@ void opStop(void *)
     gStartPending = false;
     gHostError = 0;
     gActiveFreq = 0;
+    memcpy(gAirMac, gMac, ETHER_ADDR_LEN);
+    if (gCore)
+        awdl_core_set_addr(gCore, gMac);
+    oneios_awdl_tsf_map_reset(&gTsfMap);
     gPeerWork = true;
     if (gDeferred)
         thread_call_enter(gDeferred);
@@ -584,6 +655,7 @@ errno_t ifOutput(ifnet_t ifp, mbuf_t m)
     IOLockLock(gLock);
     if (ifp == gIf && !gAddressChanging && length >= ETHER_HDR_LEN && length <= sizeof frame - 64 && gCore &&
         !mbuf_copydata(m, 0, length, frame)) {
+        (void)oneios_awdl_nat_tx(frame, length, gMac, airMacLocked());
         r = awdl_core_output(gCore, frame, length, nowTsf());
         rearm();
     }
@@ -655,13 +727,15 @@ errno_t changeAddress(ifnet_t ifp, const uint8_t *mac)
     errno_t error = 0;
     const bool changed = memcmp(mac, gMac, ETHER_ADDR_LEN) != 0;
     mbuf_t oldInput = nullptr;
+    IOService *svc = nullptr;
     if (ifp != gIf) {
         error = ENXIO;
     } else if (gAddressChanging) {
         error = EBUSY;
     } else if (changed) {
         gAddressChanging = true;
-        if (gCore)
+        // Keep awdl_core on Wonder's hardware vdev MAC while Wonder is running; NAT maps gMac <-> gAirMac.
+        if (gCore && !gHostRunning)
             awdl_core_set_addr(gCore, mac);
         oldInput = gInputHead;
         gInputHead = gInputTail = nullptr;
@@ -680,13 +754,27 @@ errno_t changeAddress(ifnet_t ifp, const uint8_t *mac)
     IOLockLock(gLock);
     gAddressChanging = false;
     if (ifp == gIf) {
-        if (!error)
+        if (!error) {
             memcpy(gMac, mac, ETHER_ADDR_LEN);
-        else if (gCore)
+            if (!gHostRunning)
+                memcpy(gAirMac, gMac, ETHER_ADDR_LEN);
+            if (gService) {
+                svc = gService;
+                svc->retain();
+            }
+        } else if (gCore && !gHostRunning) {
             awdl_core_set_addr(gCore, gMac);
+        }
         rearm();
     }
     IOLockUnlock(gLock);
+    if (svc) {
+        if (OSData *macProp = OSData::withBytes(mac, ETHER_ADDR_LEN)) {
+            svc->setProperty("IOMACAddress", macProp);
+            macProp->release();
+        }
+        svc->release();
+    }
     drain();
     return error;
 }
@@ -1178,6 +1266,8 @@ void initCoreLocked()
     host.peer = hostPeer;
     host.deliver = hostDeliver;
     host.log = hostLog;
+    if (gProbeEnabled)
+        host.probe = hostProbe;
     awdl_core_init(gCore, &host, &cfg);
     switch_awdl_core_set_channels(gCore, socialMaskFromHost(gHostCaps.channels_mask), nowTsf());
     switch_awdl_core_radio_ready(gCore, 0);
@@ -1190,11 +1280,13 @@ extern "C" void oneios_awdl_init(const uint8_t mac[6], const char country[2])
 {
     uint32_t enabled = 1;
     PE_parse_boot_argn("oneios-awdl", &enabled, sizeof enabled);
+    PE_parse_boot_argn("oneios-awdl-probe", &gProbeEnabled, sizeof gProbeEnabled);
     memcpy(gStationMac, mac, 6);
     memcpy(gMac, mac, 6);
-    // Derive a locally administered AWDL address from wlan0's MAC until Wonder reports GET_IF_MAC_ADDR or wifip2pd
-    // sets one via SIOCSIFLLADDR.
+    // Derive a locally administered AWDL address from wlan0's MAC until wifip2pd sets one via VIRTUAL_IF_CREATE or
+    // SIOCSIFLLADDR.
     gMac[0] = static_cast<uint8_t>((gMac[0] | 0x02u) & ~0x01u);
+    memcpy(gAirMac, gMac, 6);
     if (country && country[0] >= 'A' && country[0] <= 'Z' && country[1] >= 'A' && country[1] <= 'Z') {
         gCountry[0] = country[0];
         gCountry[1] = country[1];
@@ -1283,49 +1375,52 @@ extern "C" void oneios_awdl_host_state(const struct ow_awdl_state *st)
 {
     if (!st || !gLock)
         return;
-    uint8_t newMac[6] = {};
-    bool updateLladdr = false;
-    ifnet_t ifp = nullptr;
     mbuf_t oldInput = nullptr;
 
     IOLockLock(gLock);
     gStartPending = false;
     gHostError = st->error;
+    const bool wasRunning = gHostRunning;
     gHostRunning = st->running != 0 && st->error == 0;
     __atomic_store_n(&gAwdlActive, gHostRunning ? 1 : 0, __ATOMIC_RELEASE);
+    if (!gHostRunning || !wasRunning)
+        oneios_awdl_tsf_map_reset(&gTsfMap);
     if (st->freq_mhz)
         gActiveFreq = st->freq_mhz;
-    if (st->tsf_us)
-        awdl_tsf_clock_anchor(&gClock, st->tsf_us, hostNs());
+    if (gHostRunning && st->tsf_us)
+        (void)oneios_awdl_tsf_map_sample(&gTsfMap, &gClock, st->tsf_us, hostNs());
 
     if (gHostRunning) {
-        static const uint8_t zero[6] = {};
-        if (memcmp(st->mac, zero, 6) && !(st->mac[0] & 1u) && memcmp(st->mac, gMac, 6)) {
-            memcpy(newMac, st->mac, 6);
-            memcpy(gMac, st->mac, 6);
-            if (gCore)
-                awdl_core_set_addr(gCore, gMac);
+        // Adopt Wonder's hardware PASSTHRU vdev MAC ONLY for over-the-air awdl_core frames (so WCN7851 auto-ACKs
+        // unicast frames). Never overwrite awdl0's lladdr/IPv6 behind wifip2pd's back — wifip2pd enforces its own
+        // MAC/IPv6 and resets awdl0's link-local on mismatch, which drops incoming peer TCP packets. Instead,
+        // oneios_awdl_nat_{tx,rx} statelessly translates gMac <-> gAirMac and their EUI-64 link-locals at awdl0.
+        const uint8_t *wantAir = validUnicastMac(st->mac) ? st->mac : gMac;
+        if (memcmp(wantAir, gAirMac, ETHER_ADDR_LEN) != 0) {
+            memcpy(gAirMac, wantAir, ETHER_ADDR_LEN);
             oldInput = gInputHead;
             gInputHead = gInputTail = nullptr;
-            if (gFacade.core)
-                switch_a80211_awdl_refresh(&gFacade);
-            if (gIf && !ifnet_reference(gIf)) {
-                ifp = gIf;
-                updateLladdr = true;
-            }
         }
         if (gCore) {
+            awdl_core_set_addr(gCore, gAirMac);
             switch_awdl_core_radio_ready(gCore, 1);
             awdl_core_set_infra(gCore, gInfraFreq, nowTsf());
         }
         if (gFacade.core && gFacade.enabled)
             (void)switch_a80211_awdl_resume(&gFacade, nowTsf());
         rearm();
-        IOLog("ONEIOS AWDL: Wonder active on %u MHz (vdev %02x:%02x:%02x:%02x:%02x:%02x)\n",
-              gActiveFreq, gMac[0], gMac[1], gMac[2], gMac[3], gMac[4], gMac[5]);
+        gLastStatsNs = hostNs();
+        IOLog("ONEIOS AWDL: Wonder active on %u MHz (vdev %02x:%02x:%02x:%02x:%02x:%02x, awdl0 %02x:%02x:%02x:%02x:%02x:%02x%s)\n",
+              gActiveFreq, gAirMac[0], gAirMac[1], gAirMac[2], gAirMac[3], gAirMac[4], gAirMac[5], gMac[0], gMac[1],
+              gMac[2], gMac[3], gMac[4], gMac[5], memcmp(gAirMac, gMac, ETHER_ADDR_LEN) ? ", link-local NAT" : "");
     } else {
-        if (gCore)
+        if (gCore) {
+            if (wasRunning)
+                logStatsLocked("host-stop");
             switch_awdl_core_radio_ready(gCore, 0);
+            memcpy(gAirMac, gMac, ETHER_ADDR_LEN);
+            awdl_core_set_addr(gCore, gMac);
+        }
         if (gFacade.core)
             switch_a80211_awdl_suspend(&gFacade);
         if (st->error)
@@ -1335,10 +1430,6 @@ extern "C" void oneios_awdl_host_state(const struct ow_awdl_state *st)
 
     if (oldInput)
         mbuf_freem_list(oldInput);
-    if (updateLladdr && ifp) {
-        (void)ifnet_set_lladdr(ifp, newMac, 6);
-        ifnet_release(ifp);
-    }
     drain();
 }
 
@@ -1348,11 +1439,9 @@ extern "C" void oneios_awdl_host_tx_done(const struct ow_awdl_tx_done *done)
         return;
     IOLockLock(gLock);
     if (gCore && gHostRunning && awdl_core_running(gCore)) {
-        const uint64_t ns = hostNs();
-        if (done->tsf_us)
-            awdl_tsf_clock_anchor(&gClock, done->tsf_us, ns);
+        // Never anchor gClock from done->tsf_us: xnuhost populates it from the last RX frame's radiotap TSFT, which
+        // can be seconds stale and lives in WCN7851's hardware TSF epoch rather than guest mach_absolute_time().
         const uint64_t now = nowTsf();
-        const uint64_t tsf = done->tsf_us ? done->tsf_us : now;
         enum switch_awdl_tx_outcome outcome = SWITCH_AWDL_TX_FAILED;
         switch (done->outcome) {
         case OW_AWDL_TX_ACKED:
@@ -1371,7 +1460,7 @@ extern "C" void oneios_awdl_host_tx_done(const struct ow_awdl_tx_done *done)
             outcome = SWITCH_AWDL_TX_FAILED;
             break;
         }
-        switch_awdl_core_tx_done(gCore, done->token, outcome, tsf, now);
+        switch_awdl_core_tx_done(gCore, done->token, outcome, now, now);
         switch_awdl_core_tx_ready(gCore, now);
         rearm();
     }
@@ -1386,10 +1475,11 @@ extern "C" void oneios_awdl_host_rx(const struct ow_awdl_rx *rx, const uint8_t *
     IOLockLock(gLock);
     if (gCore && gHostRunning && awdl_core_running(gCore)) {
         const uint64_t ns = hostNs();
-        if ((rx->flags & OW_AWDL_RX_HAS_TSF) && rx->tsf_us)
-            awdl_tsf_clock_anchor(&gClock, rx->tsf_us, ns);
+        const uint64_t rxTsf = ((rx->flags & OW_AWDL_RX_HAS_TSF) && rx->tsf_us)
+                                   ? oneios_awdl_tsf_map_sample(&gTsfMap, &gClock, rx->tsf_us, ns)
+                                   : nowTsf();
         const struct awdl_rx_meta meta = {
-            (rx->flags & OW_AWDL_RX_HAS_TSF) && rx->tsf_us ? rx->tsf_us : nowTsf(),
+            rxTsf,
             rx->freq_mhz ? rx->freq_mhz : gActiveFreq,
             (rx->flags & OW_AWDL_RX_HAS_RSSI) ? rx->rssi_dbm : static_cast<int8_t>(-60),
         };
@@ -1423,6 +1513,7 @@ extern "C" int oneios_awdl_vif_create(void *payload, size_t length)
         static const uint8_t zero[6] = {};
         if (memcmp(r->mac, zero, 6))
             memcpy(gMac, r->mac, 6);
+        memcpy(gAirMac, gMac, 6);
         awdl_core_set_addr(gCore, gMac);
         uint8_t caps[12] = {0x4c, 0x46, 0x0a, 0, 0x01}; // en0 caps plus bit 32 (AWDL)
         const a80211_awdl_ops ops = {nullptr, opStart, opStop, opPost, opLog, opActive};

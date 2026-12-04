@@ -120,6 +120,10 @@ impl CameraDevice {
                 self.state.borrow_mut().started = false;
                 reply.status = self.camera.stop().err().unwrap_or(0) as u32;
             }
+            OC_CMD_TORCH => {
+                let level = request.width.min(1000);
+                reply.status = self.camera.set_torch(request.role, level).err().unwrap_or(0) as u32;
+            }
             _ => reply.status = libc::ENOTSUP as u32,
         }
         (reply, written)
@@ -166,6 +170,7 @@ impl Device for CameraDevice {
 
     fn reset(&self, _dev: &CameraVirtio) {
         let mut s = self.state.borrow_mut();
+        let _ = self.camera.set_torch(0, 0); // never leave the flashlight on across a guest reset
         if s.started {
             let _ = self.camera.stop(); // a guest that restarts leaves no camera open
         }

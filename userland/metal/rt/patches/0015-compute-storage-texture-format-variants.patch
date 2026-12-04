@@ -203,7 +203,16 @@ index 810b539..4069d7f 100644
                  let plain = translating(&core, || {
                      translator.kernel_inputs_read(function, &inputs, &budget, entries)
                  })
-@@ -2419,19 +2476,31 @@ impl PipelineInner {
+@@ -2391,7 +2448,8 @@ impl ComputePipelineState {
+             inner: Arc::new(PipelineInner {
+                 compiled: Arc::new(compiled),
+                 numbered: Numbered::default(),
+                 source: None,
++                format_slots: 0,
+             }),
+         })
+     }
+@@ -2419,19 +2477,31 @@ impl PipelineInner {
      /// Err: the translator's errors of its lowering, as the state's creation reports them;
      /// [`Gap::KernelInput`] of a constexpr sampler where it samples one the state's module does
      /// not.

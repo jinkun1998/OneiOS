@@ -72,6 +72,23 @@ not run on the phone. Whether the Camera app then opens the back or the front ca
 (`Attempted to change to mode Portrait with an unsupported device (BackWide). Auto device for both positions
 unsupported`), is not known.
 
+**2026-12-03 (`s24u-batch6-120hz/ioslog/ioslog.txt`, `s24u-batch11-all/xnuhost-camera.log`, iOS 27.2.1 `24B156`,
+`session-mode=takeover`): Camera.app built a 3-connection graph, aborted with `err=-12783` before `stream_start()`,
+and spun at 226% (`cameracaptured`) + 154% (`Camera`) + 56% (`logd`) CPU showing a black viewfinder.**
+- **Cause [F, batch6 ioslog + 24A446/24B156 CMCapture]:** `BWFigVideoCaptureStream` init (line 647) calls
+  `FigMotionGetGravityFactor` (`FigMotionProcessingUtilities.c:301`) -> `GetFocalLengthParametersFromArrayUsingModuleInfo`
+  (`FigMotionProcessingUtilities.c:1893`), which looks up `ModuleLensID`, `ModuleActuatorID`, and `ModuleIntegratorID`
+  in the stream's `ModuleInfo` dictionary and asserts `lensIDcf && actuatorIDcf && integratorIDcf` (`err=-12783`).
+  `OneiOSCaptureDevice.c` only populated `sensorID`, so every graph build failed during `FigCaptureSourceActivate`
+  before `stream_start()` (and `OC_CMD_START` to `oneios-camera`) was ever reached, and `CAMCaptureEngine` retried
+  session recovery every ~30 ms in an infinite loop.
+- **Fix (built and host-tested on Linux, not yet phone-booted):** `OneiOSCaptureDevice.c` now populates `ModuleLensID`,
+  `ModuleActuatorID`, `ModuleIntegratorID`, `ModuleFocusID`, and `ModuleIRFilterID` (`0`, resolved from `CMCaptureCore`
+  `kFigCapturePropertyValue_Module*` with string fallbacks) in `ModuleInfo`, allowing
+  `GetFocalLengthParametersFromArrayUsingModuleInfo` to succeed and `FigMotionGetGravityFactor` to fall back cleanly to
+  the default `FocalLengthCharacterization` entry; also lists `ModelID`, `LocalizedName`, and `Manufacturer` (already
+  answered by `stream_copy_property`) in `SupportedPropertiesDictionary`.
+
 ## Where the camera broke (iOS's own log, sessions of 2026-11-12)
 
 iOS's capture stack never touched our camera. Every start of `cameracaptured` (21 a session) logged, in order:
@@ -189,14 +206,14 @@ formats) fails 41 of 49, the three devices with their bases none.
 
 | File | What |
 |---|---|
-| `OneiOSCaptureDevice.c` | `H9ISPCaptureDeviceCreate`: a FigCaptureDevice (CMCaptureDevice's class) with a stream for each of the back wide and the front camera that the kernel lists (cached across `-EBUSY` so a second device creation never drops the front camera). Each stream's formats are the device's own `CMCapture.framework/V54/AVCaptureSession.plist` stream formats (`FigCaptureStreamFormats` of every device on the stream's port: "Back Camera"; "Front Ultra Wide Camera", "Front Virtual Camera" and "Front Ultra Wide Metadata Camera", each with its `deviceInfoBase` file; read at the first create, every key kept, companions made as CMCapture makes them, so that each AVCaptureDevice format of those files resolves). The HakiOS property set, `ModuleInfo` and `WhiteBalanceGain`. Serializes the single active kernel stream across all device instances (`lifecycle_lock`), checks `IOSurfaceIsInUse()` via `oneios_camera_pool.c` before writing recycled pool buffers, clears stale attachments (`CVBufferRemoveAllAttachments`), keeps strictly monotonic host-time PTS, scales into `420f`, `420v`, `x420`, `x422`, `xf20`, `xf22` and `BGRA` pools, and invokes `PixelBufferHandler` without holding `s->lock` |
+| `OneiOSCaptureDevice.c` | `H9ISPCaptureDeviceCreate`: a FigCaptureDevice (CMCaptureDevice's class) with a stream for each of the back wide and the front camera that the kernel lists (cached across `-EBUSY` so a second device creation never drops the front camera). Each stream's formats are the device's own `CMCapture.framework/V54/AVCaptureSession.plist` stream formats (`FigCaptureStreamFormats` of every device on the stream's port: "Back Camera"; "Front Ultra Wide Camera", "Front Virtual Camera" and "Front Ultra Wide Metadata Camera", each with its `deviceInfoBase` file; read at the first create, every key kept, companions made as CMCapture makes them, so that each AVCaptureDevice format of those files resolves). Publishes `PrimaryScaler`, `SecondaryScaler`, `StillImage`, `IntermediateTap`, `StillImageIntermediateTap`, `Depth`, and `Metadata` (`LTMThumbnail`, `PreLTMThumbnail`, `PostColorProcessingThumbnail`, `'L008'` semantic masks) in `SupportedOutputs`, preserves and returns all `VideoOutputConfigurations` / `VideoOutputsEnabled` keys (merging `Metadata` feature configs with H16ISP-compatible defaults, keeping the graphs' `PixelBufferHandler` blocks of the passive `Depth`/`StillImageIntermediateTap`/`Metadata` taps in `extra_handlers`; the passive outputs read back configured-when-set and disabled-by-default, sized from the stream's largest format), serves `ModuleInfo`, `WhiteBalanceGain`, and Torch/Flashlight properties (`TorchLevel`, `TorchActive`, `TorchBeamWidth`, `LowCurrentTorchEnabled`, `HighCurrentTorchEnabled`, `FlashMode`, forwarding `TorchLevel` via `ONEIOS_CAMERA_TORCH` both while streaming and standalone). Serializes the single active kernel stream across all device instances (`lifecycle_lock`), checks `IOSurfaceIsInUse()` via `oneios_camera_pool.c` before writing recycled pool buffers, clears stale attachments (`CVBufferRemoveAllAttachments`), keeps strictly monotonic host-time PTS, scales into `420f`, `420v`, `x420`, `x422`, `xf20`, `xf22` and `BGRA` pools, and invokes `PixelBufferHandler` without holding `s->lock` |
 | `oneios_camera_pool.c`, `.h` | plain C: pool acquisition that skips in-use IOSurfaces (never evicting in-use held slots and dropping frames cleanly when all pool buffers are busy) and strictly monotonic PTS calculation |
 | `oneios_camera_formats.c`, `.h` | plain C: what a named stream format of the plist asks for, the keys of our stream format made from it, CMCapture 24A446's rule for "this format is that name" (`csu_resolveFormatIndexForNamedStreamFormat`, "How CMCapture picks a stream format" below), its companion table (`ocf_companion_rule`, "How CMCapture builds a companion") and `WhiteBalanceGain`'s fixed point |
 | `oneios_camera_scale.c` | plain C: the kernel's NV12 frame scaled into `420f`/`420v`, `x420`/`x422` (10-bit video range), `xf20`/`xf22` (10-bit full range) or `BGRA` buffers using 1:1 `memcpy` fast paths, stack LUTs, exact zero-division DDA stepping and 16.16 fixed-point YUV->BGRA |
 | `OneiOSCamera.c`, `.h` | the log (`ONEIOS CAMERA: ios: <process>[pid]: ...` to the unified log, `/dev/console` and `/private/var/oneios/log/camera.log`, each where the sandbox lets it), the off switch, a line when it is loaded |
-| `oneios_camera_reader.c`, `.h` | the kernel's frames: AppleH9CamIn's user client (`-DONEIOS_CAMERA_IOKIT`, the iOS build) or `/dev/oneios-camera`; checks each header; copies the NV12 planes |
+| `oneios_camera_reader.c`, `.h` | the kernel's frames and torch control: AppleH9CamIn's user client (`-DONEIOS_CAMERA_IOKIT`, the iOS build) or `/dev/oneios-camera`; sends `ONEIOS_CAMERA_SENSOR`, `ONEIOS_CAMERA_FORMAT`, and `ONEIOS_CAMERA_TORCH`; checks each header; copies the NV12 planes |
 | `build.sh` | `out/userland/camera/H9ISP.mediacapture` and `cdhashes.txt` (links `IOSurface` alongside `CoreFoundation`, `CoreMedia`, `CoreVideo`, `IOKit`) |
-| `tests/host.sh` | CI: the reader against stand-ins (26 checks, honoring `TMPDIR`), the formats, scalers and pool lifecycle (`tests/test_formats.c`, 126 checks: V54's named formats and companions, front device info bases, white balance gain, `420f`/`420v`/`x420`/`x422`/`xf20`/`xf22`/`BGRA` 1:1 and DDA scaling, invalid input guards, `IOSurfaceIsInUse` skipping, non-eviction of in-use held buffers, and monotonic PTS), then `host-mac.sh` |
+| `tests/host.sh` | CI: the reader against stand-ins (28 checks including `ONEIOS_CAMERA_TORCH`, honoring `TMPDIR`), the formats, scalers and pool lifecycle (`tests/test_formats.c`, 126 checks: V54's named formats and companions, front device info bases, white balance gain, `420f`/`420v`/`x420`/`x422`/`xf20`/`xf22`/`BGRA` 1:1 and DDA scaling, invalid input guards, `IOSurfaceIsInUse` skipping, non-eviction of in-use held buffers, and monotonic PTS), then `host-mac.sh` |
 | `tests/host-mac.sh`, `test_device_mac.m` | on a Mac, our create function under macOS 27's own CMCapture: the device is of `FigCaptureDeviceGetClassID`'s class; the stream answers (port, formats from a stand-in plist, pixel size, clock, supported properties); **macOS's `BWFigCaptureDeviceVendor` makes a `BWFigCaptureDevice` over ours with our function**; a frame from a stand-in node reaches the PrimaryScaler's handler, scaled into the test's pool (35 checks; since 2026-11-23 also a `deviceInfoBase` stand-in, an FES companion and `WhiteBalanceGain`, 40 checks: written on Linux, **not run**, it needs the Mac) |
 
 What the property names are worth: they are HakiOS's (iOS 16). (2026-11-25: the stream's output and handler names are iOS 27's
@@ -225,6 +242,12 @@ userland/camera/build.sh          # -> out/userland/camera/H9ISP.mediacapture, c
   shows that folder instead of the seed's. With a rebuilt Metal plug-in too, one sidecar holds both: `oneios-tool ios
   addon OUT --metal out/userland/NativeAdrenoMetal.bundle --camera out/userland/camera`, then `phone addon OUT`.
   `phone addon --remove` goes back to the seed's plug-ins. The kernel must have 0090.
+- **`phone addon` REPLACES the whole sidecar** (2026-12-03 lesson, live: a camera-only stage left the boot with
+  `0 of the Metal plug-in`, `NativeAdrenoMetal.clients "*": not written`, no Metal at all until a combined sidecar went
+  on). When the currently-staged sidecar has a Metal plug-in, never stage a camera-only `H9ISP.gpuaddon`: build the
+  COMBINED one (the `--metal` command above; 0.1.57's bundle: `out/release-local/0.1.57/guest-24B156/NativeAdrenoMetal.bundle`)
+  and check at the next boot: `oneios-camera-addon: … 5 of the Metal plug-in (addons/)` and
+  `oneios-gpu-plugin: … library validation of NativeAdrenoMetal: error 0`.
 - The kernel must have AppleH9CamIn and hosted 0056 (one kernel build has both).
 - Off without a rebuild: the boot argument `oneios-camera-plugin=0` (no AppleH9CamIn, no mount), or the file
   `/private/var/oneios/camera/off` (the plug-in makes no device).

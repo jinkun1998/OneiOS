@@ -107,6 +107,8 @@ fn cpu() {
     assert!(plan.v[2].max_khz == 3398400 && plan.v[3].max_khz == 3148800);
     let plan = CpuPlan::make(&t, 4, false).unwrap();
     assert!(plan.n_e == 1 && plan.n_p == 3 && plan.v[0].kind == E && plan.v[1].kind == P);
+    let plan7 = CpuPlan::make(&t, 7, false).unwrap();
+    assert!(plan7.n_e == 1 && plan7.n_p == 6);
     let plan = CpuPlan::make(&t, 1, false).unwrap();
     assert!(plan.n_e == 0 && plan.v[0].kind == P);
     assert!(CpuPlan::make(&t, 9, false).is_none() && CpuPlan::make(&t, 0, false).is_none());
@@ -226,6 +228,11 @@ fn cpu() {
     assert!(plan.n_e == 4 && plan.n_p == 4 && plan.affinity(0) == 0x0f && plan.affinity(4) == 0xf0);
     let plan4 = CpuPlan::make(&t, 4, false).unwrap();
     assert!(plan4.n_e == 1 && plan4.n_p == 3 && plan4.affinity(0) == 0x0f && plan4.affinity(1) == 0xf0);
+    let plan6 = CpuPlan::make(&t, 6, false).unwrap();
+    assert!(plan6.n_e == 2 && plan6.n_p == 4);
+    let plan7 = CpuPlan::make(&t, 7, false).unwrap();
+    assert!(plan7.n_e == 3 && plan7.n_p == 4 && plan7.affinity(0) == 0x0f && plan7.affinity(3) == 0xf0);
+    assert_eq!(plan7.v.iter().map(|v| v.host_cpu).collect::<Vec<_>>(), vec![0, 1, 2, 4, 5, 6, 7]);
     assert_eq!(t.core_ctl_mask(), 0);
     // Qualcomm core_ctl isolating idle P cores (enable=1, min_cpus=2 < max_cpus=4 on cpu4): whole P domain 0xf0.
     tmp.put("mia3/devices/system/cpu/cpu4/core_ctl/enable", "1\n");

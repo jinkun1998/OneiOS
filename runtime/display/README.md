@@ -149,7 +149,10 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
 - **The first post waits for `session/ready` (since 2026-11-15).** With `--session DIR` the helper posts nothing
   until `DIR/ready` exists (`hold_first`): xnuhost makes it at the guest's first frame of its own that is not
   all black, or `ready-content-wait` seconds (120) after its first black one (`docs/booter.md` 2.8, "the ready
-  rule"). Until then the layer is up but has no buffer, so the OneOS boot screen under it stays on the panel. The
+  rule"). Until then the layer is up but has no buffer, so the OneOS boot screen under it stays on the panel. While
+  held, direct frames are drained and answered immediately with `DONE_UNCHANGED` so early boot flushes do not wait for
+  xnuhost's 100 ms direct-frame timeout (`not answered within 100 ms`); `DIR/ready` is re-checked right after draining
+  so the first ready frame snapshots and posts at once instead of waiting for another wake. The
   flushes that come meanwhile add up to the damage (the first post is the whole frame anyway); the helper looks for
   the file at every flush and every 250 ms between them, and only until its first post. Before this the helper
   posted the empty memfd (black) at once, a second after `layer up`, then the console's and backboardd's black

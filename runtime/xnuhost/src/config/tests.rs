@@ -2859,3 +2859,43 @@ fn input_script_merged_from_user_config_and_cli_override() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn default_ncpu_recovers_core_ctl_isolated_core() {
+    let dir = testdir("default-ncpu-core-ctl");
+    for i in 0..8 {
+        let cpu = dir.join(format!("devices/system/cpu/cpu{i}"));
+        fs::create_dir_all(cpu.join("cpufreq")).unwrap();
+        write(cpu.join("cpu_capacity"), if i < 4 { "400\n" } else { "1024\n" });
+        write(cpu.join("cpufreq/cpuinfo_max_freq"), if i < 4 { "2016000\n" } else { "3187200\n" });
+        write(
+            cpu.join("cpufreq/related_cpus"),
+            if i < 4 {
+                "0 1 2 3\n"
+            } else if i < 7 {
+                "4 5 6\n"
+            } else {
+                "7\n"
+            },
+        );
+    }
+    let root = dir.to_str().unwrap();
+    let t_no_ctl = onebridges::cpu::Topology::read(root).unwrap();
+    assert_eq!(default_ncpu(7, Some(&t_no_ctl)), 7);
+
+    let ctl = dir.join("devices/system/cpu/cpu7/core_ctl");
+    fs::create_dir_all(&ctl).unwrap();
+    write(ctl.join("enable"), "1\n");
+    write(ctl.join("min_cpus"), "1\n");
+    write(ctl.join("max_cpus"), "1\n");
+    let t_inactive = onebridges::cpu::Topology::read(root).unwrap();
+    assert_eq!(default_ncpu(7, Some(&t_inactive)), 7);
+
+    write(ctl.join("min_cpus"), "0\n");
+    let t_ctl = onebridges::cpu::Topology::read(root).unwrap();
+    assert_eq!(default_ncpu(7, Some(&t_ctl)), 8);
+    assert_eq!(default_ncpu(8, Some(&t_ctl)), 8);
+    assert_eq!(default_ncpu(4, None), 4);
+
+    let _ = fs::remove_dir_all(&dir);
+}

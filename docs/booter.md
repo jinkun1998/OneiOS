@@ -1385,7 +1385,13 @@ with its CPUs and the `cpufreq/boost` switch (`cpu: xnuhost's cpuset /..., CPUs 
 - **Each vCPU is described as its own core** (`CpuPlan::make`, `runtime/bridges/cpu/topology.rs`): cpu-pin puts the rank-th vCPU of a kind on the
   rank-th CPU of the kind's mask, in CPU order (vCPU *i* on CPU *i* on the S24 Ultra), and the vCPU's clock table,
   capacity and caches are now that core's. Before, every P vCPU was described as the fastest core of its kind (six X4s),
-  and a frequency request of a vCPU on an A720 was sized against the X4's table.
+  and a frequency request of a vCPU on an A720 was sized against the X4's table. When Qualcomm `core_ctl` isolates an
+  idle prime core at startup (e.g. SM8475 / Galaxy Z Fold4), `std::thread::available_parallelism()` reports `N - 1`
+  even though the cpuset allows all `N` cores; `Config::new()` (`default_ncpu` in `runtime/xnuhost/src/config.rs`)
+  therefore recovers the present host core count when `core_ctl_mask() != 0`, and `CpuPlan::make` clamps `n_e` to at
+  least `nvcpu - np` while host E cores remain available so P vCPUs never outnumber host P cores with idle E cores
+  left unused (e.g. `7` vCPUs on `4 E + 4 P` gives `3 E + 4 P`, while S24 Ultra `2 E + 6 P` stays `1 E + 6 P` at `7`
+  and `2 E + 6 P` at `8`).
 - **The X4's top**: the guest's `DroidVMCpufreq: ... 480000-3052800 kHz (cpu7)` on the phone was the table of
   `scaling_available_frequencies`, which leaves out boost frequencies (Linux lists `CPUFREQ_BOOST_FREQ` entries in
   `scaling_boost_frequencies`; Qualcomm's cpufreq-hw marks the X4's 3.39 GHz that way [inference: not seen on this

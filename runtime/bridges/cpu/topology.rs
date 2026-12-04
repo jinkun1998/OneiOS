@@ -419,15 +419,16 @@ impl CpuPlan {
         let mask = |list: &[usize]| list.iter().fold(0u64, |m, &c| m | 1 << c);
         let (e_mask, p_mask) = (mask(&e_list), mask(&p_list));
         let (ne, np) = (e_list.len(), p_list.len());
-        // How many E vCPUs: all the host's when every core gets a vCPU; otherwise one in four, at least one (the boot
-        // CPU of an iPhone is an E core and XNU's AMP scheduler wants both kinds), none when the host has no little
-        // cores or there is one vCPU.
+        // How many E vCPUs: all the host's when every core gets a vCPU; otherwise at least one in four (the boot
+        // CPU of an iPhone is an E core and XNU's AMP scheduler wants both kinds), and at least enough that P vCPUs do
+        // not outnumber the host's P cores while E cores sit idle (e.g. 7 vCPUs on 4 E + 4 P -> 3 E + 4 P instead of
+        // 1 E + 6 P); none when the host has no little cores or there is one vCPU.
         let n_e = if ne == 0 || nvcpu == 1 {
             0
         } else if nvcpu >= ne + np {
             ne
         } else {
-            (nvcpu / 4).max(1).min(ne)
+            (nvcpu / 4).max(1).max(nvcpu.saturating_sub(np)).min(ne)
         };
         let n_p = nvcpu - n_e;
         let one_to_one = pin && n_e <= ne && n_p <= np;

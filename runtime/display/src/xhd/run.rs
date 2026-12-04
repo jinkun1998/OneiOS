@@ -377,7 +377,16 @@ fn read_loop(
             if ready_count > 0 {
                 held_flushes += 1;
             }
-            continue;
+            if super::hold_first(ready.map(|p| p.as_path())) {
+                // Reply immediately so early boot flushes do not stall xnuhost for 100 ms each while the boot splash
+                // intentionally stays up waiting for session/ready.
+                answer(fd, direct, DONE_UNCHANGED);
+                continue;
+            }
+            let mut s = pipe.lock();
+            if s.held.is_none() {
+                s.held = Some(((sys::now_us() - hold_start) as f64 / 1e6, held_flushes));
+            }
         }
         if pending.w == 0 && direct.pending.is_none() {
             continue;

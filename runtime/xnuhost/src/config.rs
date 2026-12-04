@@ -1016,11 +1016,25 @@ fn panel_fallback(value: &str) -> Option<PanelMode> {
     (width > 0 && height > 0 && width <= 16384 && height <= 16384).then_some(PanelMode { width, height, hz })
 }
 
+fn default_ncpu(avail: usize, host: Option<&onebridges::cpu::Topology>) -> u32 {
+    let mut cores = avail;
+    // On Qualcomm SoCs with active core_ctl isolation (e.g. SM8475 / Fold4), an idle prime core can be isolated at
+    // startup so std::thread::available_parallelism() reports N-1 even though the cpuset allows all N cores.
+    if let Some(t) = host.filter(|t| t.core_ctl_mask() != 0) {
+        let present = t.cpu.iter().filter(|c| c.present).count();
+        if present > cores {
+            cores = present;
+        }
+    }
+    cores.clamp(1, MAX_CPUS) as u32
+}
+
 impl Config {
     /// xh_config_defaults.
     pub fn new() -> Self {
         // One vCPU per core of the host, up to the 8 the phone has (the bridges give them its cluster types).
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let ncpu = default_ncpu(avail, onebridges::cpu::Topology::read("/sys").as_ref());
         Config {
             given: BTreeSet::new(),
             unsupported_mode: None,
@@ -1035,7 +1049,7 @@ impl Config {
             identity: String::new(),
             boot_args: String::new(),
             boot_args_add: String::new(),
-            ncpu: cores.clamp(1, MAX_CPUS) as u32,
+            ncpu,
             ram_bytes: 0, // ram=auto
             ram_view: 0,
             ram_percent: RAM_AUTO_PERCENT,

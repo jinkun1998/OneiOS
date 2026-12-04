@@ -1464,3 +1464,43 @@ fn test_present_timeout_falls_back_to_window() {
         done(None);
     }
 }
+
+/// While waiting for SESSION/ready (`hold_first`), held direct frames are still answered promptly (`DONE_UNCHANGED`)
+/// instead of stalling xnuhost for 100 ms per early boot flush; once SESSION/ready exists, it is re-checked after
+/// draining so the next ready frame posts at once.
+#[test]
+fn test_hold_answers_direct_frames() {
+    let dir = TempDir::new("hold-direct");
+    let ready = dir.0.join("ready");
+    let (mut g, helper, frame) = run_guest();
+    let layer = std::sync::Arc::new(FakeLayer::new(3, 0, usize::MAX, RW, RH));
+    let l = layer.clone();
+    let ready_arg = Some(ready.clone());
+    let poster = std::thread::spawn(move || {
+        let mut d = Direct::new();
+        run::run(helper.as_fd(), &frame, &mut d, &*l, BUFFER_BGRA_8888, DATASPACE_SRGB, ready_arg, None, &|| false)
+    });
+    for k in 1..=2 {
+        let sent = g.send(k);
+        let (flags, _) = g.done(k, sent);
+        assert_eq!(flags, DONE_UNCHANGED, "held frame {k} must answer with DONE_UNCHANGED");
+    }
+    assert!(layer.posted().is_empty(), "held frames must not post before SESSION/ready");
+
+    std::fs::write(&ready, "ready\n").unwrap();
+    let sent = g.send(3);
+    let (flags, _) = g.done(3, sent);
+    assert_eq!(flags, 0, "first ready frame must snapshot and answer with 0");
+    let want = run_pattern(3, g.bytes);
+    let mut shown = false;
+    for _ in 0..100 {
+        if layer.posted().last() == Some(&want) {
+            shown = true;
+            break;
+        }
+        sys::nap_ms(10);
+    }
+    assert!(shown, "first ready frame posted once SESSION/ready exists");
+    drop(g);
+    assert_eq!(poster.join().unwrap(), run::End::Closed);
+}

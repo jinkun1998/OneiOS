@@ -642,3 +642,5 @@
 # true, even if hostsubtype is CPU_SUBTYPE_ARM64_V8 (39-bit user VA) or execfeatures lacks CPU_SUBTYPE_PTRAUTH_ABI.
 # Fixes EBADARCH (86) on /sbin/newfs_apfs in iOS 27.2.1 (24B91034) on Galaxy Z Fold4. Not booted yet.
 0116-arm64e-grade-hosted.patch
+# 0117 (2026-12-02): log the exact branch and CPU type/subtype when exec or Mach-O loading returns EBADARCH / LOAD_BADARCH under XNU_HOSTED.
+0117-ebadarch-diag.patch

@@ -531,21 +531,37 @@ impl RealKgsl {
         gpuaddr == Ok(addr)
     }
 
-    /// Fallback floor probe for 5.10+ GKI kernels where `mmap(0x1000)` allocates top-down near `svm_hi`.
-    /// Picks the largest contiguous `[lo, svm_hi)` window that has no `ENOMEM` aperture hole.
-    fn probe_svm_window_floor(&self, flags: u32, svm_hi: u64) -> Option<u64> {
-        const CANDIDATES: [u64; 6] =
+    /// Fallback window probe for 5.10+ GKI kernels where `mmap(0x1000)` allocates top-down near `svm_hi`
+    /// or 39-bit VA hosts where `svm_hi` sits above the usable SVM range.
+    /// Picks the largest contiguous `[lo, hi)` window (>= `MIN_SVM_VA_SIZE`) that has no `ENOMEM` aperture hole.
+    fn probe_svm_window_bounds(&self, flags: u32, svm_hi: u64) -> Option<(u64, u64)> {
+        const LO_CANDIDATES: [u64; 6] =
             [0x10_0000_0000, 0x8_0000_0000, 0x1_0000_0000, 0x4000_0000, 0x1000_0000, 0x100_0000];
-        for lo in CANDIDATES {
-            if lo >= svm_hi || svm_hi - lo < MIN_SVM_VA_SIZE {
-                continue;
-            }
-            let mid = ((lo + svm_hi) / 2) & !0xfff;
-            if self.probe_svm_fixed(lo, flags)
-                && self.probe_svm_fixed(lo + MIN_SVM_VA_SIZE, flags)
-                && self.probe_svm_fixed(mid, flags)
-            {
-                return Some(lo);
+        const HI_CANDIDATES: [u64; 8] = [
+            0, // placeholder for svm_hi
+            0x38_0000_0000,
+            0x30_0000_0000,
+            0x20_0000_0000,
+            0x10_0000_0000,
+            0x8_0000_0000,
+            0x4_0000_0000,
+            0x1_0000_0000,
+        ];
+        for (idx, &raw_hi) in HI_CANDIDATES.iter().enumerate() {
+            let hi = if idx == 0 { svm_hi } else { raw_hi.min(svm_hi) };
+            for lo in LO_CANDIDATES {
+                if lo >= hi || hi - lo < MIN_SVM_VA_SIZE {
+                    continue;
+                }
+                let mid = ((lo + hi) / 2) & !0xfff;
+                let top = (hi - 4096) & !0xfff;
+                if self.probe_svm_fixed(lo, flags)
+                    && self.probe_svm_fixed(lo + MIN_SVM_VA_SIZE, flags)
+                    && self.probe_svm_fixed(mid, flags)
+                    && self.probe_svm_fixed(top, flags)
+                {
+                    return Some((lo, hi));
+                }
             }
         }
         None
@@ -596,11 +612,12 @@ impl KgslDev for RealKgsl {
         let cache_flag = if use_writeback { KGSL_CACHEMODE_WRITEBACK } else { KGSL_CACHEMODE_WRITECOMBINE }
             | if use_iocoherent { ioc_flag } else { 0 };
         let svm_flags = KGSL_MEMFLAGS_USE_CPU_MAP | cache_flag;
-        let svm_hi = self.probe_svm_high(svm_flags).map_err(|e| format!("KGSL SVM high-bound probe failed: {e}"))?;
+        let mut svm_hi = self.probe_svm_high(svm_flags).map_err(|e| format!("KGSL SVM high-bound probe failed: {e}"))?;
 
         if svm_hi <= svm_lo || svm_hi - svm_lo < MIN_SVM_VA_SIZE {
-            if let Some(floor) = self.probe_svm_window_floor(svm_flags, svm_hi) {
-                svm_lo = floor;
+            if let Some((lo, hi)) = self.probe_svm_window_bounds(svm_flags, svm_hi) {
+                svm_lo = lo;
+                svm_hi = hi;
             }
         }
 

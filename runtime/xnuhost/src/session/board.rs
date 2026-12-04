@@ -809,6 +809,7 @@ impl Session {
             machine.gpu_pool_size = pool_bytes;
         }
         machine.chip_id = chip_id(&config.data);
+        machine.display_width = fb_width;
 
         // The bridges. Each one whose Linux side is missing says so and is left out; nothing else changes.
         self.bridges = Bridges::start(

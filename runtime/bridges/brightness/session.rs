@@ -74,6 +74,8 @@ pub struct Options {
     pub als_external: Option<String>,
     /// Samsung, Treble; Unset: the process's hw-backend
     pub backend: Backend,
+    /// Preferred backlight class device name (e.g. "panel1-backlight" on a folded device), checked first.
+    pub panel_name: Option<String>,
     pub trace: Option<TraceFn>,
 }
 
@@ -98,6 +100,7 @@ impl Options {
             no_touch_off: env_u32("ONEIOS_TSP_OFF", 1) == 0,
             pen_ic: env_u32("ONEIOS_PEN_IC", 0) == 1,
             hold_off: env_u32("ONEIOS_BRIGHTNESS_HOLD_OFF", 0) == 1,
+            panel_name: std::env::var("ONEIOS_BRIGHT_PANEL").ok().filter(|v| !v.is_empty()),
             ..Options::default()
         }
     }
@@ -387,7 +390,8 @@ impl Bright {
         let dir = o.backlight_dir.clone().unwrap_or_else(|| "/sys/class/backlight".into());
         info.backend = hw::select(Bridge::Backlight, o.backend);
         let mut treble = info.backend == Backend::Treble;
-        let mut found = if treble { panel_find_named(&dir) } else { panel_find(&dir) };
+        let pref = o.panel_name.as_deref();
+        let mut found = if treble { panel_find_named(&dir, pref) } else { panel_find(&dir, pref) };
         if found.is_err() && treble {
             let what = format!(
                 "no backlight class device panel0-backlight, panel1-backlight, backlight, lcd-backlight or panel with \
@@ -399,7 +403,7 @@ impl Bright {
             }
             treble = false; // hw-backend-fallback=1: the samsung form, all of it
             info.backend = Backend::Samsung;
-            found = panel_find(&dir);
+            found = panel_find(&dir, pref);
         }
         let mut file = None;
         let mut panel_error = io::Error::from_raw_os_error(libc::ENOENT);
@@ -895,8 +899,11 @@ fn panel_at(dir: &Path, name: &str) -> Option<(PathBuf, u32)> {
     (max != 0).then(|| (dir.join(name).join("brightness"), max))
 }
 
-/// Samsung's panel first ("panel"), then Qualcomm's name, then whatever is there.
-fn panel_find(dir: &Path) -> io::Result<(PathBuf, u32)> {
+/// Samsung's panel first ("panel"), then Qualcomm's name, then whatever is there; `preferred` overrides the order.
+fn panel_find(dir: &Path, preferred: Option<&str>) -> io::Result<(PathBuf, u32)> {
+    if let Some(found) = preferred.and_then(|name| panel_at(dir, name)) {
+        return Ok(found);
+    }
     if let Some(found) = ["panel", "panel0-backlight"].iter().find_map(|name| panel_at(dir, name)) {
         return Ok(found);
     }
@@ -911,7 +918,10 @@ fn panel_find(dir: &Path) -> io::Result<(PathBuf, u32)> {
 /// The treble backend's lookup: the standard class device names first, then extra standard Treble/SoC names, then
 /// (when `dir` is a `.../backlight` class folder) the standard AOSP Lights HAL LED path `../leds/lcd-backlight`.
 /// Named files only; no folder is ever listed.
-fn panel_find_named(dir: &Path) -> io::Result<(PathBuf, u32)> {
+fn panel_find_named(dir: &Path, preferred: Option<&str>) -> io::Result<(PathBuf, u32)> {
+    if let Some(found) = preferred.and_then(|name| panel_at(dir, name)) {
+        return Ok(found);
+    }
     if let Some(found) =
         TREBLE_NAMES.iter().chain(crate::hw::treble::TREBLE_BACKLIGHT_EXTRA.iter()).find_map(|name| panel_at(dir, name))
     {

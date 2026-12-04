@@ -1,0 +1,86 @@
+0117 (2026-12-02): log the exact branch and CPU type/subtype when exec or Mach-O loading
+returns EBADARCH / LOAD_BADARCH under XNU_HOSTED.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1951,6 +1951,9 @@
+ 	 */
+ 	if ((mach_header->magic == MH_CIGAM) ||
+ 	    (mach_header->magic == MH_CIGAM_64)) {
++#if XNU_HOSTED
++		printf("oneios: EBADARCH @ kern_exec.c:%d magic=0x%x\n", __LINE__, mach_header->magic);
++#endif
+ 		error = EBADARCH;
+ 		goto bad;
+ 	}
+@@ -1970,6 +1973,11 @@
+ 		/* Fat header previously had an idea about this thin file */
+ 		if (imgp->ip_origcputype != mach_header->cputype ||
+ 		    imgp->ip_origcpusubtype != mach_header->cpusubtype) {
++#if XNU_HOSTED
++			printf("oneios: EBADARCH @ kern_exec.c:%d orig=(0x%x,0x%x) hdr=(0x%x,0x%x)\n",
++			    __LINE__, imgp->ip_origcputype, imgp->ip_origcpusubtype,
++			    mach_header->cputype, mach_header->cpusubtype);
++#endif
+ 			error = EBADARCH;
+ 			goto bad;
+ 		}
+@@ -2017,6 +2025,10 @@
+ grade:
+ 	if (!grade_binary(imgp->ip_origcputype, imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK,
+ 	    imgp->ip_origcpusubtype & CPU_SUBTYPE_MASK, TRUE)) {
++#if XNU_HOSTED
++		printf("oneios: EBADARCH @ kern_exec.c:%d grade_binary=0 cpu=(0x%x,0x%x) host_sub=0x%x\n",
++		    __LINE__, imgp->ip_origcputype, imgp->ip_origcpusubtype, cpu_subtype());
++#endif
+ 		error = EBADARCH;
+ 		goto bad;
+ 	}
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -1315,12 +1315,20 @@
+ 	 */
+ 	if (((cpu_type_t)(header->cputype & ~CPU_ARCH_MASK) != (cpu_type() & ~CPU_ARCH_MASK))
+ 	    ) {
++#if XNU_HOSTED
++		printf("oneios: LOAD_BADARCH @ mach_loader.c:%d hdr_cpu=0x%x host_cpu=0x%x\n",
++		    __LINE__, header->cputype, cpu_type());
++#endif
+ 		return LOAD_BADARCH;
+ 	}
+ 
+ 	if (!grade_binary(header->cputype,
+ 	    header->cpusubtype & ~CPU_SUBTYPE_MASK,
+ 	    header->cpusubtype & CPU_SUBTYPE_MASK, TRUE)) {
++#if XNU_HOSTED
++		printf("oneios: LOAD_BADARCH @ mach_loader.c:%d grade_binary=0 cpu=(0x%x,0x%x) host_sub=0x%x\n",
++		    __LINE__, header->cputype, header->cpusubtype, cpu_subtype());
++#endif
+ 		return LOAD_BADARCH;
+ 	}
+ 
+@@ -4249,6 +4257,10 @@
+ 		 * refuse to load it because of this check.
+ 		 */
+ 		if ((cpu_type_t)header->mach_header.cputype != cputype) {
++#if XNU_HOSTED
++			printf("oneios: LOAD_BADARCH @ mach_loader.c:%d dylinker hdr_cpu=0x%x want=0x%x\n",
++			    __LINE__, header->mach_header.cputype, cputype);
++#endif
+ 			error = LOAD_BADARCH;
+ 			goto bad2;
+ 		}
+--- a/bsd/kern/mach_fat.c
++++ b/bsd/kern/mach_fat.c
+@@ -138,6 +138,11 @@
+ 	 *	Return our results.
+ 	 */
+ 	if (best_arch == NULL) {
++#if XNU_HOSTED
++		extern void printf(const char *, ...);
++		printf("oneios: LOAD_BADARCH @ mach_fat.c:%d best_arch=NULL nfat=%d mask=0x%x req=(0x%x,0x%x) host_sub=0x%x\n",
++		    __LINE__, OSSwapBigToHostInt32(((struct fat_header *)data_ptr)->nfat_arch), mask_bits, req_cpu_type, req_subcpu_type, cpu_subtype());
++#endif
+ 		lret = LOAD_BADARCH;
+ 	} else {
+ 		archret->cputype        =

@@ -17,14 +17,44 @@ lacks CPU_SUBTYPE_PTRAUTH_ABI. Fixes EBADARCH (86) on /sbin/newfs_apfs in iOS 27
  	}
  #endif /* XNU_TARGET_OS_IOS || XNU_TARGET_OS_XR */
  
-@@ -138,6 +142,10 @@
+@@ -138,6 +142,11 @@
  		switch (hostsubtype) {
  		case CPU_SUBTYPE_ARM64_V8:
  			switch (execsubtype) {
 +#if XNU_HOSTED
 +			case CPU_SUBTYPE_ARM64E:
++			case 12:
 +				return hosted_arm64e_slices_on() ? 11 : 0;
 +#endif
  			case CPU_SUBTYPE_ARM64_V8:
  				return 10;
  			case CPU_SUBTYPE_ARM64_ALL:
+@@ -155,11 +164,28 @@
+ 		case CPU_SUBTYPE_ARM64E:
+ 			switch (execsubtype) {
+ 			case CPU_SUBTYPE_ARM64E:
++#if XNU_HOSTED
++			case 12:
++#endif
+ 				return grade_arm64e_binary(execfeatures);
+ 			case CPU_SUBTYPE_ARM64_V8:
+ 				return 10;
+ 			case CPU_SUBTYPE_ARM64_ALL:
+ 				return 9;
+ 			}
++			break;
++#if XNU_HOSTED
++		default:
++			switch (execsubtype) {
++			case CPU_SUBTYPE_ARM64E:
++			case 12:
++				return hosted_arm64e_slices_on() ? 11 : 0;
++			case CPU_SUBTYPE_ARM64_V8:
++				return 10;
++			case CPU_SUBTYPE_ARM64_ALL:
++				return 9;
++			}
++			break;
++#endif
+ 		} /* switch (hostsubtype) */
+ 		break;

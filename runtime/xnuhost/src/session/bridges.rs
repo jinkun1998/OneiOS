@@ -622,6 +622,15 @@ impl Bridges {
         if pen_ic {
             bright.pen_ic = true; // the host's pen given to the guest (ONEIOS_PEN_IC=1)
         }
+        // On the Galaxy Z Fold4, panel0-backlight is the inner folding display (1812x2176) and panel1-backlight is
+        // the cover display (904x2316); pick panel1-backlight when booted folded on the cover display.
+        if bright.panel_name.is_none()
+            && config.host.as_ref().is_some_and(|h| h.0.name == "galaxy-zfold4")
+            && machine.display_width > 0
+            && machine.display_width < 1200
+        {
+            bright.panel_name = Some("panel1-backlight".into());
+        }
         // The light: the sensor hub's front sensor when it has one (sensors=auto|ssc); with sensors=ssc and none, no light
         // at all (the rear one gives 0 lux on the S24); else the rear evdev sensor as before.
         let hub_light = sensors.as_ref().is_some_and(|(h, _)| h.has(SensorKind::Light));

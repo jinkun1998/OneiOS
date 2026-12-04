@@ -795,7 +795,7 @@ fn wait_readable(fd: BorrowedFd<'_>, timeout_ms: i32) -> usize {
 // session without a helper shows nothing anyway, and must still boot. A helper that connected but reports nothing keeps
 // its connection and gets the hello all the same.
 const HELPER_CONNECT_MS: i32 = 10000;
-const HELPER_REPORT_MS: i32 = 8000; // under the 10 s a helper waits for the hello
+const HELPER_REPORT_MS: i32 = 15000; // under the 20 s a helper waits for the hello
 
 /// The helper's report: the panel's mode and flags, and its connection (kept even without a report).
 fn helper_report(listen: Option<&OwnedFd>, first: &mut Option<OwnedFd>) -> Option<(PanelMode, u32)> {
@@ -2147,6 +2147,13 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
                 let treble = c.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
                     == onebridges::hw::Backend::Treble;
                 let native = panel_native(treble);
+                let native = native.map(|mut p| {
+                    let fb = c.panel_fallback();
+                    if fb.height > fb.width && p.width == fb.height && p.height == fb.width {
+                        std::mem::swap(&mut p.width, &mut p.height);
+                    }
+                    p
+                });
                 (native, false, native.is_some())
             }
         }

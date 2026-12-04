@@ -279,7 +279,7 @@ pub extern "C" fn Java_OneiOSDisplay_nHello(
     if let Err(e) = xhd::send_panel(c.fd.as_fd(), width as u32, height as u32, hz as u32, flags) {
         eprintln!("oneios-display: the panel's mode could not be sent: {e}");
     }
-    match xhd::recv_hello(c.fd.as_fd(), 10000) {
+    match xhd::recv_hello(c.fd.as_fd(), 20000) {
         Ok(frame) => {
             c.frame = Some(frame);
             JNI_TRUE

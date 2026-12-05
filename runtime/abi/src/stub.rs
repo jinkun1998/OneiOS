@@ -63,7 +63,8 @@ pub struct XsConfig {
     /// Non-zero when xnuhost runs in ARMv8.0 software PAC/LSE/RCpc emulation mode (`non-pac-emu`); enables the
     /// in-stub `SIGILL` fast path inside `xs_handler` (0 on hardware-PAC hosts such as Galaxy S24 Ultra).
     pub non_pac_emu: u32,
-    pub _pad_emu: u32,
+    /// Non-zero when the host lacks ARMv9.4 `FEAT_CSSC`; enables hot-site reporting and CMODX `B` I-cache guard in `xs_handler`.
+    pub v95_cssc_patch: u32,
     pub filter: [XsFilterInsn; XS_FILTER_MAX],
 }
 
@@ -129,6 +130,15 @@ pub struct XsTrapPage {
     pub emu_stub_last_pc: u64,
     pub emu_stub_last_insn: u32,
     pub _pad_emu_stub: u32,
+    /// the stub: in-process ARMv9.4/9.5 (`FEAT_PAuth_LR`, `FEAT_CPA`, `FEAT_CSSC`) `SIGILL` hit counters and last
+    /// trapped `(pc, insn)` sample, read on the 60 s `v95:` line when `v95_guest_seen` is true.
+    pub emu_stub_v95_pauth: u64,
+    pub emu_stub_v95_cpa: u64,
+    pub emu_stub_v95_cssc: u64,
+    pub emu_stub_v95_last_pc: u64,
+    pub emu_stub_v95_last_insn: u32,
+    pub emu_stub_v95_cssc_req_insn: u32,
+    pub emu_stub_v95_cssc_req_pc: u64,
     pub trap: XhTrap,
     pub state: XhUserState,
 }
@@ -366,9 +376,14 @@ pub unsafe fn copy_state(mut to: *mut u8, mut from: *const u8, mut n: usize) {
     }
 }
 
+pub const V95_NONE: u8 = 0;
+pub const V95_PAUTH: u8 = 1;
+pub const V95_CPA: u8 = 2;
+pub const V95_CSSC: u8 = 3;
+
 /// Emulates ARMv9.4/9.5 instructions unsupported on ARMv8/ARMv9.0 hosts (`FEAT_PAuth_LR`, `FEAT_CPA`, `FEAT_CSSC`)
-/// cleanly with zero panic paths so the task stub can invoke it in-process on `SIGILL`.
-pub fn emulate_v95(regs: &mut [u64; 31], sp: &mut u64, pc: &mut u64, w: u32) -> bool {
+/// cleanly with zero panic paths so the task stub can invoke it in-process on `SIGILL`. Returns `V95_*` class.
+pub fn emulate_v95_kind(regs: &mut [u64; 31], sp: &mut u64, pc: &mut u64, w: u32) -> u8 {
     let get_r = |r: usize| -> u64 {
         if r < 31 {
             // SAFETY: `r < 31` and `regs` has length 31.
@@ -394,14 +409,14 @@ pub fn emulate_v95(regs: &mut [u64; 31], sp: &mut u64, pc: &mut u64, w: u32) -> 
     // autiasppc #imm / autibsppc #imm
     {
         *pc = pc.wrapping_add(4);
-        return true;
+        return V95_PAUTH;
     }
 
     // 2. FEAT_PAuth_LR authenticating returns -> branch to X30 (LR).
     //    Exclude Rm == 31 on the register form (0xd65f_0bff / 0xd65f_0fff are native ARMv8.3 retaa/retab).
     if (w & 0xffc0_001f) == 0x5500_001f || ((w & 0xffff_fbe0) == 0xd65f_0be0 && (w & 31) != 31) {
         *pc = get_r(30);
-        return true;
+        return V95_PAUTH;
     }
 
     // 3. FEAT_CPA ADDPT / SUBPT (Rn/Rd = 31 refers to SP; Rm = 31 is XZR).
@@ -421,7 +436,7 @@ pub fn emulate_v95(regs: &mut [u64; 31], sp: &mut u64, pc: &mut u64, w: u32) -> 
             set_r(regs, rd, res);
         }
         *pc = pc.wrapping_add(4);
-        return true;
+        return V95_CPA;
     }
 
     // 4. FEAT_CPA MADDPT / MSUBPT (Rn/Rm/Ra/Rd = 31 refers to XZR).
@@ -436,7 +451,7 @@ pub fn emulate_v95(regs: &mut [u64; 31], sp: &mut u64, pc: &mut u64, w: u32) -> 
         let res = if is_sub != 0 { val_a.wrapping_sub(prod) } else { val_a.wrapping_add(prod) };
         set_r(regs, rd, res);
         *pc = pc.wrapping_add(4);
-        return true;
+        return V95_CPA;
     }
 
     // 5. FEAT_CSSC 2-source SMAX / UMAX / SMIN / UMIN.
@@ -492,7 +507,7 @@ pub fn emulate_v95(regs: &mut [u64; 31], sp: &mut u64, pc: &mut u64, w: u32) -> 
         };
         set_r(regs, rd, res);
         *pc = pc.wrapping_add(4);
-        return true;
+        return V95_CSSC;
     }
 
     // 6. FEAT_CSSC immediate SMAX / UMAX / SMIN / UMIN (signed simm8 for SMAX/SMIN, unsigned uimm8 for UMAX/UMIN).
@@ -543,7 +558,7 @@ pub fn emulate_v95(regs: &mut [u64; 31], sp: &mut u64, pc: &mut u64, w: u32) -> 
         };
         set_r(regs, rd, res);
         *pc = pc.wrapping_add(4);
-        return true;
+        return V95_CSSC;
     }
 
     // 7. FEAT_CSSC 1-source CTZ / CNT / ABS.
@@ -576,10 +591,224 @@ pub fn emulate_v95(regs: &mut [u64; 31], sp: &mut u64, pc: &mut u64, w: u32) -> 
         };
         set_r(regs, rd, res);
         *pc = pc.wrapping_add(4);
-        return true;
+        return V95_CSSC;
     }
 
-    false
+    V95_NONE
+}
+
+/// Emulates ARMv9.4/9.5 instructions unsupported on ARMv8/ARMv9.0 hosts (`FEAT_PAuth_LR`, `FEAT_CPA`, `FEAT_CSSC`)
+/// cleanly with zero panic paths so the task stub can invoke it in-process on `SIGILL`.
+pub fn emulate_v95(regs: &mut [u64; 31], sp: &mut u64, pc: &mut u64, w: u32) -> bool {
+    emulate_v95_kind(regs, sp, pc, w) != V95_NONE
+}
+
+/// Encodes an unconditional ARM64 PC-relative branch `B to` from `from` (`None` if unaligned or outside +-128 MiB).
+#[inline]
+pub const fn enc_b_pc(from: u64, to: u64) -> Option<u32> {
+    if (from & 3) != 0 || (to & 3) != 0 {
+        return None;
+    }
+    let Some(delta) = (to as i64).checked_sub(from as i64) else {
+        return None;
+    };
+    if delta < -(1i64 << 27) || delta >= (1i64 << 27) {
+        return None;
+    }
+    Some(0x1400_0000u32 | (((delta >> 2) as u32) & 0x03ff_ffff))
+}
+
+/// Emits a self-contained ARMv8.0 stub at `stub_pc` returning to `ret_pc` for any user-space `FEAT_CSSC` instruction
+/// (`SMAX`/`UMAX`/`SMIN`/`UMIN` reg and imm8, `CTZ`, `ABS`, `CNT`, plus `B ret_pc` for `Rd == XZR/WZR`). Preserves all
+/// GPRs, `NZCV`, and Darwin's 128-byte leaf red zone (`sub sp, sp, #144`). Zero panic paths (`no_std` stub safe).
+/// Returns the number of emitted 32-bit words (`0` if unsupported or `ret_pc` is outside +-128 MiB).
+pub fn emit_v95_cssc_stub_user(insn: u32, stub_pc: u64, ret_pc: u64, out: &mut [u32; 24]) -> usize {
+    if (stub_pc & 3) != 0 || (ret_pc & 3) != 0 {
+        return 0;
+    }
+    let mut len = 0usize;
+    let push = |out: &mut [u32; 24], len: &mut usize, w: u32| -> bool {
+        if *len < 24 {
+            // SAFETY: `*len < 24` and `out` has fixed length 24; pointer write avoids panic paths in the no_std stub.
+            unsafe { *out.as_mut_ptr().add(*len) = w };
+            *len += 1;
+            true
+        } else {
+            false
+        }
+    };
+    let finish = |out: &mut [u32; 24], len: &mut usize| -> usize {
+        let here = stub_pc.wrapping_add((*len as u64) * 4);
+        let Some(br) = enc_b_pc(here, ret_pc) else {
+            return 0;
+        };
+        if push(out, len, br) {
+            *len
+        } else {
+            0
+        }
+    };
+
+    let rd = insn & 31;
+    if rd == 31 {
+        let is_cssc = (insn & 0x7fe0_f000) == 0x1ac0_6000
+            || (insn & 0x7ff0_0000) == 0x11c0_0000
+            || (insn & 0x7fff_fc00) == 0x5ac0_1800
+            || (insn & 0x7fff_fc00) == 0x5ac0_1c00
+            || (insn & 0x7fff_fc00) == 0x5ac0_2000;
+        if !is_cssc {
+            return 0;
+        }
+        return finish(out, &mut len);
+    }
+
+    // 1. CSSC CTZ -> RBIT + CLZ (zero spill, zero stack, zero NZCV touch).
+    if (insn & 0x7fff_fc00) == 0x5ac0_1800 {
+        let x = (insn >> 31) != 0;
+        let rn = (insn >> 5) & 31;
+        let _ = push(out, &mut len, (if x { 0xdac0_0000 } else { 0x5ac0_0000 }) | (rn << 5) | rd);
+        let _ = push(out, &mut len, (if x { 0xdac0_1000 } else { 0x5ac0_1000 }) | (rd << 5) | rd);
+        return finish(out, &mut len);
+    }
+
+    let pick = |avoid: u32, need: usize| -> Option<[u32; 2]> {
+        const PREF: [u32; 28] =
+            [9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+        let mut sc = [0u32; 2];
+        let mut k = 0usize;
+        let mut i = 0usize;
+        while i < PREF.len() && k < need {
+            // SAFETY: `i < PREF.len()`.
+            let r = unsafe { *PREF.as_ptr().add(i) };
+            if (avoid & (1u32 << r)) == 0 {
+                sc[k] = r;
+                k += 1;
+            }
+            i += 1;
+        }
+        (k == need).then_some(sc)
+    };
+    let mask = |r: u32| -> u32 {
+        if r < 31 {
+            1u32 << r
+        } else {
+            0
+        }
+    };
+    let avoid_base = mask(rd) | (1u32 << 18) | (1u32 << 29) | (1u32 << 30);
+    let cond_for = |op: u32| -> u32 {
+        match op {
+            0 => 0xa, // GE (SMAX)
+            1 => 0x2, // HS (UMAX)
+            2 => 0xd, // LE (SMIN)
+            _ => 0x9, // LS (UMIN)
+        }
+    };
+    let save_regs = |out: &mut [u32; 24], len: &mut usize, r0: u32, r1: u32, pair: bool| {
+        // Drop SP past Darwin's 128-byte leaf red zone before writing spilled scratch registers.
+        let _ = push(out, len, 0xd102_43ff); // sub sp, sp, #144
+        let _ = push(out, len, if pair { 0xa900_03e0 | (r1 << 10) | r0 } else { 0xf900_03e0 | r0 });
+    };
+    let restore_regs = |out: &mut [u32; 24], len: &mut usize, r0: u32, r1: u32, pair: bool| {
+        let _ = push(out, len, if pair { 0xa940_03e0 | (r1 << 10) | r0 } else { 0xf940_03e0 | r0 });
+        let _ = push(out, len, 0x9102_43ff); // add sp, sp, #144
+    };
+    let enc_cmp =
+        |x: bool, rn: u32, rm: u32| -> u32 { (if x { 0xeb00_001f } else { 0x6b00_001f }) | (rm << 16) | (rn << 5) };
+    let enc_csel = |x: bool, d: u32, n: u32, m: u32, cond: u32| -> u32 {
+        (if x { 0x9a80_0000 } else { 0x1a80_0000 }) | (m << 16) | (cond << 12) | (n << 5) | d
+    };
+    let enc_mov = |x: bool, d: u32, m: u32| -> u32 { (if x { 0xaa00_03e0 } else { 0x2a00_03e0 }) | (m << 16) | d };
+
+    // 2. CSSC 2-source SMAX / UMAX / SMIN / UMIN.
+    if (insn & 0x7fe0_f000) == 0x1ac0_6000 {
+        let x = (insn >> 31) != 0;
+        let rm = (insn >> 16) & 31;
+        let op = (insn >> 10) & 3;
+        let rn = (insn >> 5) & 31;
+        let Some(sc) = pick(avoid_base | mask(rn) | mask(rm), 1) else {
+            return 0;
+        };
+        let nz = sc[0];
+        save_regs(out, &mut len, nz, 0, false);
+        let _ = push(out, &mut len, 0xd53b_4200 | nz); // mrs nz, nzcv
+        let _ = push(out, &mut len, enc_cmp(x, rn, rm));
+        let _ = push(out, &mut len, enc_csel(x, rd, rn, rm, cond_for(op)));
+        let _ = push(out, &mut len, 0xd51b_4200 | nz); // msr nzcv, nz
+        restore_regs(out, &mut len, nz, 0, false);
+        return finish(out, &mut len);
+    }
+
+    // 3. CSSC immediate SMAX / UMAX / SMIN / UMIN.
+    if (insn & 0x7ff0_0000) == 0x11c0_0000 {
+        let x = (insn >> 31) != 0;
+        let op = (insn >> 18) & 3;
+        let uimm8 = (insn >> 10) & 0xff;
+        let simm8 = uimm8 as u8 as i8;
+        let rn = (insn >> 5) & 31;
+        let Some(sc) = pick(avoid_base | mask(rn), 2) else {
+            return 0;
+        };
+        let (nz, imm_r) = (sc[0], sc[1]);
+        save_regs(out, &mut len, nz, imm_r, true);
+        let _ = push(out, &mut len, 0xd53b_4200 | nz); // mrs nz, nzcv
+        if (op == 0 || op == 2) && simm8 < 0 {
+            let inv = (!(simm8 as i32) as u32) & 0xff;
+            let _ = push(out, &mut len, (if x { 0x9280_0000 } else { 0x1280_0000 }) | (inv << 5) | imm_r);
+        } else {
+            let _ = push(out, &mut len, (if x { 0xd280_0000 } else { 0x5280_0000 }) | (uimm8 << 5) | imm_r);
+        }
+        let _ = push(out, &mut len, enc_cmp(x, rn, imm_r));
+        let _ = push(out, &mut len, enc_csel(x, rd, rn, imm_r, cond_for(op)));
+        let _ = push(out, &mut len, 0xd51b_4200 | nz); // msr nzcv, nz
+        restore_regs(out, &mut len, nz, imm_r, true);
+        return finish(out, &mut len);
+    }
+
+    // 4. CSSC ABS -> SUB neg, XZR, Rn; CMP Rn, XZR; CSEL Rd, neg, Rn, MI.
+    if (insn & 0x7fff_fc00) == 0x5ac0_2000 {
+        let x = (insn >> 31) != 0;
+        let rn = (insn >> 5) & 31;
+        let Some(sc) = pick(avoid_base | mask(rn), 2) else {
+            return 0;
+        };
+        let (nz, neg_r) = (sc[0], sc[1]);
+        save_regs(out, &mut len, nz, neg_r, true);
+        let _ = push(out, &mut len, 0xd53b_4200 | nz); // mrs nz, nzcv
+        let _ = push(out, &mut len, (if x { 0xcb00_03e0 } else { 0x4b00_03e0 }) | (rn << 16) | neg_r);
+        let _ = push(out, &mut len, enc_cmp(x, rn, 31));
+        let _ = push(out, &mut len, enc_csel(x, rd, neg_r, rn, 0x4)); // MI
+        let _ = push(out, &mut len, 0xd51b_4200 | nz); // msr nzcv, nz
+        restore_regs(out, &mut len, nz, neg_r, true);
+        return finish(out, &mut len);
+    }
+
+    // 5. CSSC CNT -> scalar Kernighan popcount loop (handles Rd == Rn and Rn == 31, preserves NZCV).
+    if (insn & 0x7fff_fc00) == 0x5ac0_1c00 {
+        let x = (insn >> 31) != 0;
+        let rn = (insn >> 5) & 31;
+        let Some(sc) = pick(avoid_base | mask(rn), 2) else {
+            return 0;
+        };
+        let (a, b) = (sc[0], sc[1]);
+        save_regs(out, &mut len, a, b, true);
+        let _ = push(out, &mut len, enc_mov(x, a, rn));
+        let _ = push(out, &mut len, 0xd280_0000 | rd); // movz xd, #0
+        let cbz_idx = len;
+        let _ = push(out, &mut len, 0);
+        let _ = push(out, &mut len, 0xd100_0400 | (a << 5) | b); // sub xb, xa, #1
+        let _ = push(out, &mut len, 0x8a00_0000 | (b << 16) | (a << 5) | a); // and xa, xa, xb
+        let _ = push(out, &mut len, 0x9100_0400 | (rd << 5) | rd); // add xd, xd, #1
+        let back_delta = (cbz_idx as i32) - (len as i32);
+        let _ = push(out, &mut len, 0x1400_0000u32 | ((back_delta as u32) & 0x03ff_ffff));
+        let cbz_off = (len - cbz_idx) as u32;
+        // SAFETY: `cbz_idx < len < 24`.
+        unsafe { *out.as_mut_ptr().add(cbz_idx) = 0xb400_0000 | ((cbz_off & 0x7_ffff) << 5) | a };
+        restore_regs(out, &mut len, a, b, true);
+        return finish(out, &mut len);
+    }
+
+    0
 }
 
 const _: () = assert!(core::mem::size_of::<XsTrapPage>() as u64 <= XS_OPS_OFF, "the trap page is one 4 KiB page");
@@ -963,6 +1192,63 @@ mod tests {
         // EL0 sysregs, native ARMv8.3 retaa/retab, and ordinary instructions are not swallowed.
         for insn in [0xd538_e100, 0xd518_e100, 0xd65f_0bff, 0xd65f_0fff, 0xd503_201f, 0x8b00_0000] {
             assert!(!emulate_v95(&mut regs, &mut sp, &mut pc, insn), "insn {insn:#010x} must not match");
+            assert_eq!(emulate_v95_kind(&mut regs, &mut sp, &mut pc, insn), V95_NONE);
         }
+        assert_eq!(emulate_v95_kind(&mut regs, &mut sp, &mut pc, 0xdac1_a7fe), V95_PAUTH);
+        assert_eq!(emulate_v95_kind(&mut regs, &mut sp, &mut pc, 0x9a08_2f1a), V95_CPA);
+        assert_eq!(emulate_v95_kind(&mut regs, &mut sp, &mut pc, 0x9ad3_6d08), V95_CSSC);
+    }
+
+    #[test]
+    fn emit_v95_cssc_stub_user_covers_all_forms_redzone_and_range() {
+        let stub_pc = 0x1_c3d8_0000u64;
+        let ret_pc = 0x1_c3d9_0004u64;
+        let mut out = [0u32; 24];
+
+        // 1. All 5 CSSC forms emit non-zero length <= 24 ending with B ret_pc.
+        for insn in [
+            0x9ad3_6d08u32, // umin x8, x8, x19
+            0x1ac2_6020u32, // smax w0, w1, w2
+            0x91c3_fc20u32, // smax x0, x1, #-1
+            0x11c4_0908u32, // umax w8, w8, #2
+            0x5ac0_1820u32, // ctz w0, w1
+            0xdac0_1820u32, // ctz x0, x1
+            0x5ac0_2020u32, // abs w0, w1
+            0xdac0_23e0u32, // abs x0, xzr
+            0x5ac0_1c21u32, // cnt w1, w1
+            0xdac0_1c20u32, // cnt x0, x1
+        ] {
+            let n = emit_v95_cssc_stub_user(insn, stub_pc, ret_pc, &mut out);
+            assert!((3..=24).contains(&n), "len={n} for {insn:#010x}");
+            let tail_pc = stub_pc + ((n as u64) - 1) * 4;
+            assert_eq!(out[n - 1], enc_b_pc(tail_pc, ret_pc).unwrap());
+        }
+
+        // 2. Non-CTZ stubs drop SP by 144 (past 128-byte Darwin red zone) and restore by 144 before B ret_pc.
+        let n_umin = emit_v95_cssc_stub_user(0x9ad3_6d08, stub_pc, ret_pc, &mut out);
+        assert_eq!(out[0], 0xd102_43ff); // sub sp, sp, #144
+        assert_eq!(out[n_umin - 2], 0x9102_43ff); // add sp, sp, #144
+
+        // 3. Negative immediate uses MOVN; positive uses MOVZ.
+        let n_neg = emit_v95_cssc_stub_user(0x11c2_0020, stub_pc, ret_pc, &mut out);
+        assert!(out[..n_neg].iter().any(|&w| (w & 0x7f80_0000) == 0x1280_0000));
+        let n_pos = emit_v95_cssc_stub_user(0x11c4_0908, stub_pc, ret_pc, &mut out);
+        assert!(out[..n_pos].iter().any(|&w| (w & 0x7f80_0000) == 0x5280_0000));
+
+        // 4. CTZ uses 3 words (rbit, clz, b) with no stack adjustment.
+        let n_ctz = emit_v95_cssc_stub_user(0x5ac0_1820, stub_pc, ret_pc, &mut out);
+        assert_eq!(n_ctz, 3);
+        assert_eq!(out[0], 0x5ac0_0020);
+        assert_eq!(out[1], 0x5ac0_1000);
+
+        // 5. Rd == 31 (XZR/WZR) emits 1-word B ret_pc; rd == rn CNT works cleanly.
+        assert_eq!(emit_v95_cssc_stub_user(0x9ad3_6d1f, stub_pc, ret_pc, &mut out), 1);
+        assert_eq!(out[0], enc_b_pc(stub_pc, ret_pc).unwrap());
+        let n_cnt = emit_v95_cssc_stub_user(0xdac0_1d29, stub_pc, ret_pc, &mut out); // cnt x9, x9
+        assert!(n_cnt > 8);
+
+        // 6. Out-of-range ret_pc (> +-128 MiB) and non-CSSC insns return 0.
+        assert_eq!(emit_v95_cssc_stub_user(0x9ad3_6d08, stub_pc, stub_pc + (130 << 20), &mut out), 0);
+        assert_eq!(emit_v95_cssc_stub_user(0xd503_201f, stub_pc, ret_pc, &mut out), 0);
     }
 }

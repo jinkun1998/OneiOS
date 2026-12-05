@@ -739,6 +739,18 @@ Host tests: `page_hash_sees_every_byte_and_is_never_zero`,
 `a_cpu_write_during_a_submit_survives_the_write_back_of_pages_the_gpu_did_not_write`,
 `unchanged_pages_are_neither_uploaded_nor_written_back`.
 
+**Fold4 SM8475 / Adreno 730 race fixes & NEON XXH3 hashing (2026-12-05; phone-booted on `SM-F936B`, 26/26 on-device
+`gpu3d_kgsl_svm::tests` passed).**
+- Fixed 3 `ENOMEM` retired-VA / `ctx_destroy` teardown races in `runtime/xnuhost/src/gpu3d_kgsl_svm.rs` where retiring or
+  destroying a context could leave SVM VA allocations unfreed or race with ongoing submissions.
+- Replaced scalar `crc32cx` hashing with NEON XXH3 (`page_hash_neon`), coalesced contiguous sync entries
+  (`coalesce_entries`), added a contiguous `svm.ptr` fast path in `sync_svm_to_guest_range`, added next-entry
+  prefetching, raised `CHUNK_BYTES` to `256 KiB`, and tuned `sync_worker_count()` to `4..=6` (`6` on SM8475).
+- Measured on Galaxy Z Fold4 (`SM-F936B`, `v0.1.57-fold4.3`, `513.5 s` session): `0` `ENOMEM` errors, `0`
+  `buffers refused for host memory`, fence mean `8.7–13.0 ms` (`up 10.1–12.3 ms`, `dl 6.6–7.1 ms`), sustained `22–34`
+  guest frames/s (`display` helper copy mean `8.1–8.8 ms`), and two isolated late `GPU page fault` events (`slice 32` at
+  `0x1fd4dd4c80` and `slice 31` at `0x1f895cba80`) cleanly refused/respawned without host crash or kernel panic.
+
 **The repeated GPU page faults at fixed addresses (2026-12-01; root cause not found, containment host-tested, not
 booted).** With the change above staged, the console again showed `GPU PAGE FAULT` five times (673.39 s to 682.0 s)
 at exactly the first reset's addresses:

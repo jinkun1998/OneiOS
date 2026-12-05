@@ -214,6 +214,8 @@ mod calls {
         let words = unsafe { std::slice::from_raw_parts_mut(text as *mut u32, (size / 4) as usize) };
         if crate::arm64_emu::is_active() {
             crate::arm64_emu::user_text_fixup(text as u64, words)
+        } else if crate::arm64_emu::v95_user_lowering_needed() {
+            crate::arm64_emu::user_text_fixup_v95(text as u64, words)
         } else {
             xh_core::insn::text_fixup(words)
         }

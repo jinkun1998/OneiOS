@@ -605,6 +605,26 @@ pub fn set_affinity(tid: i32, mask: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Reads Linux thread `tid`'s (0 = caller) current CPU affinity mask (CPUs 0..64).
+pub fn get_affinity(tid: i32) -> io::Result<u64> {
+    // SAFETY: an all-zero cpu_set_t is a valid out buffer for sched_getaffinity.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a valid cpu_set_t of its size.
+    if unsafe { libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let limit = 64usize.min(libc::CPU_SETSIZE as usize);
+    let mut mask = 0u64;
+    for cpu in 0..limit {
+        // SAFETY: `cpu < limit <= CPU_SETSIZE` inside `set`.
+        if unsafe { libc::CPU_ISSET(cpu, &set) } {
+            mask |= 1u64 << cpu;
+        }
+    }
+    Ok(mask)
+}
+
 // ---- the virtual cpufreq device -----------------------------------------------------------------
 /// The window of one vCPU: xnuhost registers [base, base + nvcpu * WINDOW) and forwards accesses here.
 pub const CPUFREQ_WINDOW: u64 = 0x1000;

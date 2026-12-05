@@ -193,6 +193,9 @@ pub fn stats_log() {
     if let Some(line) = crate::arm64_emu::format_summary() {
         xh_core::logi!("{}", line);
     }
+    if let Some(line) = crate::arm64_emu::format_v95_summary() {
+        xh_core::logi!("{}", line);
+    }
     let (one_word, lse_stubs) = crate::arm64_emu::kernel_patch_counts();
     if one_word != 0 || lse_stubs != 0 {
         xh_core::logi!(

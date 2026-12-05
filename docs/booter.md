@@ -924,10 +924,20 @@ and traps. The header stays C (the kernel's machine layer includes it unchanged)
 `runtime/abi/tests/headers.rs` checks against the header: every constant, every struct's size and every field's offset.
 The task stub's ABI (`stub_abi.h` in the C, the trap page, the deferred queue, the fault rules) has no C header any more:
 it is `runtime/abi/src/stub.rs`, shared by the stub and xnuhost. On `SIGILL`, both `runtime/xnuhost/stub/src/main.rs` (for
-booted tasks) and `runtime/xnuhost/src/cpu.rs` (kernel vCPU `SIGILL` handler fallback after
-`crate::arm64_emu::emulate_kernel`) call `xnuhost_abi::stub::emulate_v95` (`runtime/abi/src/stub.rs`) to emulate
-unsupported ARMv9.4/9.5 instructions (`FEAT_PAuth_LR`, `FEAT_CPA`, `FEAT_CSSC`) without panicking (host unit-tested
-and built; not yet phone-booted).
+booted tasks) and `runtime/xnuhost/src/cpu.rs` (kernel vCPU `SIGILL` handler fallback via
+`crate::arm64_emu::emulate_kernel_v95`) call `xnuhost_abi::stub::emulate_v95` (`runtime/abi/src/stub.rs`) to emulate
+unsupported ARMv9.4/9.5 instructions (`FEAT_PAuth_LR`, `FEAT_CPA`, `FEAT_CSSC`) without panicking. For non-CSSC
+hosts running iOS 27.2+ (`SM-F936B` / Adreno 730, phone-booted 2026-12-05), `insn::text_fixup_v95` (`runtime/core/src/insn.rs`)
+lowers `FEAT_CSSC`, `FEAT_CPA`, and `FEAT_PAuth_LR` sites statically on executable pages using `PACM`/`PACIBSP`/`PACIASP`
+span proving, multipage and same-page epilogue lowering, and pure-zero tail-page preference in dyld shared-cache headers
+while leaving Mach-O header/load-command bytes intact. Any remaining unlowered `FEAT_CSSC` traps in the stub send lazy
+`emu_stub_v95_cssc_req_pc`/`emu_stub_v95_cssc_req_insn` requests to `arm64_emu::try_patch_user_cssc_site`
+(`runtime/xnuhost/src/arm64_emu.rs`), which learns the shared-cache slide (`pa_to_unslid`), replays deferred sites up to
+`V95_CSSC_DEFERRED_CAP = 4096`, uses slack slots for live trampolines, and pairs with broadened stale I-cache
+self-healing in `stub/src/main.rs` plus the 60 s `v95:` counter summary (`arm64_emu::format_v95_delta`). For
+non-identity device trees such as `iPhone19,4` (`V68AP`), `runtime/loader/src/machine.rs` also adds
+`Machine::target_sub_type` and `Machine::large_format_phone` (`iPhone Duo` `/product` properties, tested in
+`loader` `duo_large_format_identity_sets_v68_product_and_changes_hash`).
 
 ### 2.4 Interrupts and the timer
 
@@ -1391,7 +1401,9 @@ with its CPUs and the `cpufreq/boost` switch (`cpu: xnuhost's cpuset /..., CPUs 
   therefore recovers the present host core count when `core_ctl_mask() != 0`, and `CpuPlan::make` clamps `n_e` to at
   least `nvcpu - np` while host E cores remain available so P vCPUs never outnumber host P cores with idle E cores
   left unused (e.g. `7` vCPUs on `4 E + 4 P` gives `3 E + 4 P`, while S24 Ultra `2 E + 6 P` stays `1 E + 6 P` at `7`
-  and `2 E + 6 P` at `8`).
+  and `2 E + 6 P` at `8`). `bridges::core_ctl_tick()` (`runtime/xnuhost/src/session/bridges.rs`) +
+  `topology::get_affinity()` periodically inspect and refresh vCPU thread affinities while `core_ctl` isolates or
+  un-isolates cores (`cpu: core_ctl: 60 s: +N affinity refreshes`).
 - **The X4's top**: the guest's `DroidVMCpufreq: ... 480000-3052800 kHz (cpu7)` on the phone was the table of
   `scaling_available_frequencies`, which leaves out boost frequencies (Linux lists `CPUFREQ_BOOST_FREQ` entries in
   `scaling_boost_frequencies`; Qualcomm's cpufreq-hw marks the X4's 3.39 GHz that way [inference: not seen on this

@@ -272,6 +272,336 @@ pub fn non_pac_one_word_page_safe(w: u32) -> Option<u32> {
     None
 }
 
+/// Exact 1-for-1 ARMv8.0 / ARMv8.3 replacement word for an ARMv9.4/9.5 instruction (`FEAT_PAuth_LR`, `FEAT_CPA`,
+/// and `Rd == XZR/WZR` forms of `FEAT_CSSC`).
+///
+/// `FEAT_PAuth_LR` lowers to NOP/RET matching `xnuhost_abi::stub::emulate_v95_kind` identically so functions that
+/// straddle unrewritten header/FIPS pages never hit a mixed sign/auth state.
+#[inline]
+pub fn v95_one_word(w: u32) -> Option<u32> {
+    // 1. FEAT_PAuth_LR PAC/AUT NOP forms -> NOP.
+    if (w & 0xffff_fbff) == 0xdac1_a3fe      // paciasppc / pacibsppc
+        || (w & 0xffff_fbff) == 0xdac1_83fe  // pacnbiasppc / pacnbibsppc
+        || (w & 0xffff_fbff) == 0xdac1_8bfe  // pacia171615 / pacib171615
+        || (w & 0xffff_fbff) == 0xdac1_bbfe  // autia171615 / autib171615
+        || (w & 0xffff_f81f) == 0xdac1_901e  // autiasppcr Xm / autibsppcr Xm
+        || (w & 0xffc0_001f) == 0xf380_001f
+    // autiasppc #imm / autibsppc #imm
+    {
+        return Some(NOP_INSN);
+    }
+
+    // 2. FEAT_PAuth_LR authenticating returns -> RET (exclude native ARMv8.3 retaa/retab where Rm == 31).
+    if (w & 0xffc0_001f) == 0x5500_001f || ((w & 0xffff_fbe0) == 0xd65f_0be0 && (w & 31) != 31) {
+        return Some(RET_INSN);
+    }
+
+    // 3. FEAT_CPA ADDPT / SUBPT -> ADD / SUB (shifted reg for GPRs, extended UXTX #0..4 when SP is used).
+    if (w & 0xbfe0_e000) == 0x9a00_2000 {
+        let is_sub = (w >> 30) & 1;
+        let rm = (w >> 16) & 31;
+        let shift = (w >> 10) & 7;
+        let rn = (w >> 5) & 31;
+        let rd = w & 31;
+        if rn != 31 && rd != 31 {
+            return Some(0x8b00_0000 | (is_sub << 30) | (rm << 16) | (shift << 10) | (rn << 5) | rd);
+        }
+        if shift <= 4 {
+            return Some(0x8b20_6000 | (is_sub << 30) | (rm << 16) | (shift << 10) | (rn << 5) | rd);
+        }
+        return None;
+    }
+
+    // 4. FEAT_CPA MADDPT / MSUBPT -> MADD / MSUB (31 is XZR in all 4 register fields for both encodings).
+    if (w & 0xffe0_0000) == 0x9b60_0000 {
+        return Some(0x9b00_0000 | (w & 0x001f_ffff));
+    }
+
+    // 5. FEAT_CSSC writing to zero register (Rd == 31) -> NOP.
+    if (w & 31) == 31
+        && ((w & 0x7fe0_f000) == 0x1ac0_6000
+            || (w & 0x7ff0_0000) == 0x11c0_0000
+            || (w & 0x7fff_fc00) == 0x5ac0_1800
+            || (w & 0x7fff_fc00) == 0x5ac0_1c00
+            || (w & 0x7fff_fc00) == 0x5ac0_2000)
+    {
+        return Some(NOP_INSN);
+    }
+
+    None
+}
+
+/// Fast 32-bit prologue anchor check: returns `true` iff any word in `words` is `pacibsppc`, `paciasppc`,
+/// `pacnbibsppc`, or `pacnbiasppc` (exact 32-bit encodings used to detect iOS 27.2+ A20/v9.5 images with ~0 cost
+/// on earlier images such as S24 Ultra's `24A446`).
+#[inline]
+pub fn page_has_pauth_lr_anchor(words: &[u32]) -> bool {
+    words.iter().any(|&w| (w & 0xffff_dbff) == 0xdac1_83fe)
+}
+
+#[inline]
+fn is_ascii4(w: u32) -> bool {
+    let b = w.to_le_bytes();
+    let mut nul = false;
+    for &c in &b {
+        if c == 0 {
+            nul = true;
+        } else if nul || !(0x20..=0x7e).contains(&c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when `w` falls in a common executable AArch64 instruction class (used as a neighborhood sanity
+/// guard so short-bit encodings like 11-bit `ADDPT` or 15-bit `RETABSPPC` never alter `__TEXT,__const` data).
+#[inline]
+fn is_common_arm64_insn(w: u32) -> bool {
+    if w == 0 || w == u32::MAX || is_ascii4(w) {
+        return false;
+    }
+    // Branches, exceptions, system
+    if (w & 0x7c00_0000) == 0x1400_0000         // B / BL
+        || (w & 0x7e00_0000) == 0x3400_0000      // CBZ / CBNZ
+        || (w & 0x7e00_0000) == 0x3600_0000      // TBZ / TBNZ
+        || (w & 0xff00_0010) == 0x5400_0000      // B.cond
+        || (w & 0xffc0_001f) == 0x5500_001f      // RET*SPPC #imm
+        || (w & 0xfe00_0000) == 0xd600_0000      // BR / BLR / RET / RETAA / RETAB / BRAA*
+        || (w & 0xff00_0000) == 0xd400_0000      // SVC / BRK / HLT
+        || (w & 0xff00_0000) == 0xd500_0000      // NOP / HINT / BTI / PAC*SP / MRS / MSR / SYS
+        || (w & 0xffc0_001f) == 0xf380_001f
+    // AUT*SPPC #imm
+    {
+        return true;
+    }
+    // Data processing immediate: ADR/ADRP, ADD/SUB, LOGICAL, MOVZ/MOVN/MOVK, BFM/EXTR, CSSC imm
+    if (w & 0x1f00_0000) == 0x1000_0000
+        || (w & 0x1f80_0000) == 0x1100_0000
+        || (w & 0x7ff0_0000) == 0x11c0_0000
+        || (w & 0x1f80_0000) == 0x1200_0000
+        || ((w & 0x1f80_0000) == 0x1280_0000 && ((w >> 29) & 3) != 1)
+        || (w & 0x1f00_0000) == 0x1300_0000
+    {
+        return true;
+    }
+    // Loads and stores (GP & SIMD: atomics, literals, pairs, imm9, unsigned imm12, reg offset)
+    if (w & 0x3f00_0000) == 0x0800_0000
+        || (w & 0x3b00_0000) == 0x1800_0000
+        || (w & 0x3a00_0000) == 0x2800_0000
+        || (w & 0x3b00_0000) == 0x3900_0000
+        || (w & 0x3b20_0000) == 0x3800_0000
+        || (w & 0x3b20_0c00) == 0x3820_0800
+        || (w & 0x3fff_fc00) == 0x38bf_c000
+    {
+        return true;
+    }
+    // Data processing register (logical, add/sub, 2-src, 1-src, CSEL, ADC/SBC, ADDPT/SUBPT, CSSC, MADD/MADDPT)
+    if (w & 0x1f00_0000) == 0x0a00_0000
+        || (w & 0x1f00_0000) == 0x0b00_0000
+        || (w & 0x1f00_0000) == 0x1a00_0000
+        || (w & 0x1f00_0000) == 0x1b00_0000
+    {
+        return true;
+    }
+    // Scalar FP & AdvSIMD data processing (including Q=1 128-bit vector ops) and AdvSIMD ld/st structures
+    (w & 0x9f00_0000) == 0x0e00_0000
+        || (w & 0x9f00_0000) == 0x0f00_0000
+        || (w & 0x9f00_0000) == 0x1e00_0000
+        || (w & 0x9f00_0000) == 0x1f00_0000
+        || (w & 0xbf00_0000) == 0x0c00_0000
+        || (w & 0xbf00_0000) == 0x0d00_0000
+}
+
+#[inline]
+fn is_fn_marker(w: u32) -> bool {
+    (w & 0xffff_dbff) == 0xdac1_83fe // paciasppc / pacibsppc / pacnbiasppc / pacnbibsppc
+        || (w & 0xffff_fbff) == 0xdac1_8bfe // pacia171615 / pacib171615
+        || (w & 0xffff_fbff) == 0xdac1_bbfe // autia171615 / autib171615
+        || (w & 0xffff_f81f) == 0xdac1_901e // autiasppcr / autibsppcr
+        || ((w & 0xffff_fbe0) == 0xd65f_0be0 && (w & 31) != 31) // retaasppcr / retabsppcr
+        || w == 0xd503_237f // pacibsp
+        || w == 0xd503_233f // paciasp
+        || (w & 0xffff_ff3f) == 0xd503_241f // bti
+        || w == 0xd65f_03c0 // ret
+        || w == 0xd65f_0fff // retab
+        || w == 0xd65f_0bff // retaa
+        || (w & 0xffc0_7fff) == 0xa900_7bfd // stp x29, x30, [sp, #imm]
+        || (w & 0xffc0_7fff) == 0xa980_7bfd // stp x29, x30, [sp, #imm]!
+        || (w & 0xffc0_7fff) == 0xa940_7bfd // ldp x29, x30, [sp, #imm]
+        || (w & 0xffc0_7fff) == 0xa8c0_7bfd // ldp x29, x30, [sp], #imm
+        || (w & 0xffc0_03ff) == 0x9100_03fd // mov x29, sp / add x29, sp, #imm
+}
+
+#[inline]
+fn neighbor_common_count(orig: &[u32], code_start: usize, idx: usize) -> usize {
+    if orig.len() <= code_start {
+        return 0;
+    }
+    let last = orig.len() - 1;
+    let (lo, hi) = if last - code_start <= 8 {
+        (code_start, last)
+    } else {
+        let mut lo = idx.saturating_sub(4).max(code_start);
+        let mut hi = lo + 8;
+        if hi > last {
+            hi = last;
+            lo = hi - 8;
+        }
+        (lo, hi)
+    };
+    let mut count = 0usize;
+    for (j, &w) in orig.iter().enumerate().take(hi + 1).skip(lo) {
+        if j != idx && is_common_arm64_insn(w) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Lowers ARMv9.4/9.5 instructions (`FEAT_PAuth_LR`, `FEAT_CPA`) on a code page starting at `code_start` while
+/// protecting `__TEXT,__const` data tables from accidental short-opcode matches.
+///
+/// Returns `(rewritten_word_count, original_words)` with `(word_index, original_word)` pairs for XNU's
+/// `non_pac_originals` CS-hash undo table.
+pub fn text_fixup_v95(
+    words: &mut [u32],
+    code_start: usize,
+    lower_pauth_lr: bool,
+    lower_cpa: bool,
+) -> (u32, Vec<(u16, u32)>) {
+    if (!lower_pauth_lr && !lower_cpa) || code_start >= words.len() {
+        return (0, Vec::new());
+    }
+    let mut stack_orig = [0u32; 1024];
+    let mut heap_orig = Vec::new();
+    let orig: &[u32] = if words.len() <= stack_orig.len() {
+        stack_orig[..words.len()].copy_from_slice(words);
+        &stack_orig[..words.len()]
+    } else {
+        heap_orig.extend_from_slice(words);
+        &heap_orig
+    };
+
+    // Pass 1: find exact 47-bit verified (pac{i,nbi}{a,b}sppc .. {ret,aut}{a,b}sppc #imm) spans and count markers.
+    let mut proven = [0u64; 16];
+    let mut heap_proven = Vec::new();
+    let use_heap_proven = orig.len() > 1024;
+    if use_heap_proven {
+        heap_proven.resize(orig.len().div_ceil(64), 0u64);
+    }
+    let mark_proven = |i: usize, p: &mut [u64; 16], hp: &mut Vec<u64>| {
+        if use_heap_proven {
+            hp[i >> 6] |= 1u64 << (i & 63);
+        } else {
+            p[i >> 6] |= 1u64 << (i & 63);
+        }
+    };
+    let is_proven = |i: usize, p: &[u64; 16], hp: &[u64]| -> bool {
+        if use_heap_proven {
+            (hp[i >> 6] >> (i & 63)) & 1 != 0
+        } else {
+            (p[i >> 6] >> (i & 63)) & 1 != 0
+        }
+    };
+
+    let mut fn_markers = 0u32;
+    let mut common_words = 0usize;
+    for (i, &w) in orig.iter().enumerate().skip(code_start) {
+        if is_common_arm64_insn(w) {
+            common_words += 1;
+        }
+        if is_fn_marker(w) {
+            fn_markers = fn_markers.saturating_add(1);
+        }
+        let is_b_auth_ret = (w & 0xffe0_001f) == 0x5520_001f || (w & 0xffe0_001f) == 0xf3a0_001f;
+        let is_a_auth_ret = (w & 0xffe0_001f) == 0x5500_001f || (w & 0xffe0_001f) == 0xf380_001f;
+        if is_b_auth_ret || is_a_auth_ret {
+            let imm16 = ((w >> 5) & 0xffff) as usize;
+            if imm16 > 0 && i >= code_start + imm16 {
+                let start = i - imm16;
+                let pac_at = |w: u32| {
+                    if is_b_auth_ret {
+                        w == 0xdac1_a7fe || w == 0xdac1_87fe || w == 0xd503_237f
+                    } else {
+                        w == 0xdac1_a3fe || w == 0xdac1_83fe || w == 0xd503_233f
+                    }
+                };
+                let prefix_ok = orig[start] == 0xd503_24ff || (orig[start] & 0xffff_ff3f) == 0xd503_241f;
+                let ok = pac_at(orig[start]) || (prefix_ok && start < i && pac_at(orig[start + 1]));
+                if ok {
+                    for idx in start..=i {
+                        mark_proven(idx, &mut proven, &mut heap_proven);
+                    }
+                }
+            }
+        }
+    }
+    let scan_len = orig.len() - code_start;
+    let mostly_code = scan_len >= 64 && common_words * 100 >= scan_len * 88;
+
+    // Pass 2: apply exact 1-for-1 lowerings on verified/code-surrounded instructions only.
+    let mut count = 0u32;
+    let mut saved = Vec::new();
+    for (i, &w) in orig.iter().enumerate().skip(code_start) {
+        if words[i] != w {
+            continue;
+        }
+        let mut replace: Option<u32> = None;
+        if lower_pauth_lr {
+            // High-specificity 27..32-bit FEAT_PAuth_LR encodings: pac*sppc, pac*171615, aut*171615, *sppcr
+            if (w & 0xffff_dbff) == 0xdac1_83fe
+                || (w & 0xffff_fbff) == 0xdac1_8bfe
+                || (w & 0xffff_fbff) == 0xdac1_bbfe
+                || (w & 0xffff_f81f) == 0xdac1_901e
+                || ((w & 0xffff_fbe0) == 0xd65f_0be0 && (w & 31) != 31)
+            {
+                replace = v95_one_word(w);
+            } else if (w & 0xffc0_001f) == 0x5500_001f || (w & 0xffc0_001f) == 0xf380_001f {
+                let imm16 = ((w >> 5) & 0xffff) as usize;
+                let span_matches = is_proven(i, &proven, &heap_proven);
+                let nbr = neighbor_common_count(orig, code_start, i);
+                let prev_lo = i.saturating_sub(4).max(code_start);
+                let prev_common = orig[prev_lo..i].iter().filter(|&&x| is_common_arm64_insn(x)).count();
+                let epil_lo = i.saturating_sub(3).max(code_start);
+                let has_epilogue_restore = orig[epil_lo..i].iter().any(|&x| {
+                    (x & 0xffc0_7fff) == 0xa940_7bfd
+                        || (x & 0xffc0_7fff) == 0xa8c0_7bfd
+                        || (x & 0xffc0_03ff) == 0xf940_03fe
+                        || (x & 0xffe0_0fff) == 0xf840_07fe
+                });
+                let multi_page_code = imm16 < 0x8000
+                    && ((imm16 > i - code_start
+                        && (((fn_markers >= 2 || mostly_code) && nbr >= 6) || (fn_markers >= 1 && nbr >= 7)))
+                        || ((fn_markers >= 1 || mostly_code)
+                            && (has_epilogue_restore
+                                || (imm16 > i - code_start && i >= code_start + 4 && prev_common == 4))));
+                if span_matches || multi_page_code {
+                    replace = v95_one_word(w);
+                }
+            }
+        }
+        if replace.is_none() && lower_cpa && ((w & 0xbfe0_e000) == 0x9a00_2000 || (w & 0xffe0_0000) == 0x9b60_0000) {
+            let is_addpt = (w & 0xbfe0_e000) == 0x9a00_2000;
+            let shift_ok = !is_addpt || ((w >> 10) & 7) <= 4 || (((w >> 5) & 31) != 31 && (w & 31) != 31);
+            let allow = is_proven(i, &proven, &heap_proven)
+                || (shift_ok && (fn_markers >= 2 || mostly_code) && neighbor_common_count(orig, code_start, i) >= 6);
+            if allow {
+                replace = v95_one_word(w);
+            }
+        }
+        if let Some(repl) = replace {
+            if repl != w {
+                if i < 1024 {
+                    saved.push((i as u16, w));
+                }
+                words[i] = repl;
+                count += 1;
+            }
+        }
+    }
+    (count, saved)
+}
+
 /// Rewrites one page of iOS code (`xh_text_fixup`); returns the count of words changed.
 ///
 /// iOS user code reads its thread-specific data base with `mrs xN, TPIDRRO_EL0` (0xd53bd060 | N). Linux leaves that
@@ -297,6 +627,8 @@ const MH_MAGIC_64: u32 = 0xfeed_facf;
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
 /// `MH_DYLIB` (`mach_header_64.filetype`, word 3).
 pub const MH_DYLIB: u32 = 6;
+/// `MH_BUNDLE` (`mach_header_64.filetype`, word 3).
+pub const MH_BUNDLE: u32 = 8;
 /// `MH_DYLIB_IN_CACHE` (bit 31 of `mach_header_64.flags`, word 6): set on every dylib inside Apple's dyld shared cache.
 pub const MH_DYLIB_IN_CACHE: u32 = 0x8000_0000;
 
@@ -330,6 +662,23 @@ pub fn is_dsc_dylib_header_page(text: &[u32]) -> bool {
 #[inline]
 pub fn dsc_dylib_header_end_word(text: &[u32]) -> Option<usize> {
     if !is_dsc_dylib_header_page(text) {
+        return None;
+    }
+    let sizeofcmds = u64::from(text[5]);
+    let end_bytes = 32u64.saturating_add(sizeofcmds);
+    Some(end_bytes.div_ceil(4).min(text.len() as u64) as usize)
+}
+
+/// For any non-executable Mach-O image (`MH_DYLIB` standalone or in the dyld shared cache, or `MH_BUNDLE` plug-in)
+/// whose page 0 begins with `mach_header_64`, returns the first 32-bit word index past `mach_header_64` and its load
+/// commands (`(32 + sizeofcmds).div_ceil(4)`, clamped to `text.len()`). `MH_EXECUTE` is excluded because `exec`'s
+/// `parse_machfile` re-hashes initial executable pages without `0025`'s `hosted_text_original()`.
+#[inline]
+pub fn non_exec_macho_header_end_word(text: &[u32]) -> Option<usize> {
+    if !is_macho_header_page(text) || text.len() < 7 {
+        return None;
+    }
+    if text[3] != MH_DYLIB && text[3] != MH_BUNDLE {
         return None;
     }
     let sizeofcmds = u64::from(text[5]);
@@ -622,5 +971,306 @@ mod tests {
         fake_exec[3] = 2; // MH_EXECUTE
         assert!(!is_dsc_dylib_header_page(&fake_exec));
         assert_eq!(dsc_dylib_header_end_word(&fake_exec), None);
+    }
+
+    #[test]
+    fn v95_one_word_rewrites() {
+        // FEAT_PAuth_LR NOP forms -> NOP
+        for w in
+            [0xdac1_a7fe, 0xdac1_a3fe, 0xdac1_87fe, 0xdac1_83fe, 0xdac1_8bfe, 0xdac1_bbfe, 0xdac1_961e, 0xf3a0_045f]
+        {
+            assert_eq!(v95_one_word(w), Some(NOP_INSN), "w={w:#x}");
+        }
+        // FEAT_PAuth_LR return forms -> RET (native retaa/retab left alone)
+        assert_eq!(v95_one_word(0x5520_04df), Some(RET_INSN)); // retabsppc #0x26
+        assert_eq!(v95_one_word(0x5500_04df), Some(RET_INSN)); // retaasppc #0x26
+        assert_eq!(v95_one_word(0xd65f_0ff0), Some(RET_INSN)); // retabsppcr x16
+        assert_eq!(v95_one_word(0xd65f_0be2), Some(RET_INSN)); // retaasppcr x2
+        assert_eq!(v95_one_word(0xd65f_0bff), None); // retaa
+        assert_eq!(v95_one_word(0xd65f_0fff), None); // retab
+
+        // FEAT_CPA ADDPT / SUBPT -> ADD / SUB
+        assert_eq!(v95_one_word(0x9a08_2f1a), Some(0x8b08_0f1a)); // addpt x26, x24, x8, lsl #3 -> add x26, x24, x8, lsl #3
+        assert_eq!(v95_one_word(0x9a08_23ff), Some(0x8b28_63ff)); // addpt sp, sp, x8 -> add sp, sp, x8, uxtx #0
+        assert_eq!(v95_one_word(0xda01_2fe0), Some(0xcb21_6fe0)); // subpt x0, sp, x1, lsl #3 -> sub x0, sp, x1, uxtx #3
+        assert_eq!(v95_one_word(0x9a01_37e0), None); // SP with shift #5 (>4) falls back to emulation
+        assert_eq!(v95_one_word(0x9a08_3b1a), Some(0x8b08_1b1a)); // GP shift #6 supported directly by ADD
+
+        // FEAT_CPA MADDPT / MSUBPT -> MADD / MSUB
+        assert_eq!(v95_one_word(0x9b68_24e6), Some(0x9b08_24e6));
+        assert_eq!(v95_one_word(0x9b6c_b56a), Some(0x9b0c_b56a));
+
+        // FEAT_CSSC Rd==31 -> NOP; real Rd untouched
+        assert_eq!(v95_one_word(0x9ad3_6d1f), Some(NOP_INSN));
+        assert_eq!(v95_one_word(0x9ad3_6d08), None);
+        assert_eq!(v95_one_word(0x11c4_091f), Some(NOP_INSN));
+        assert_eq!(v95_one_word(0xdac0_183f), Some(NOP_INSN));
+
+        // Native ARMv8 instructions untouched
+        assert_eq!(v95_one_word(0x8b00_0000), None);
+        assert_eq!(v95_one_word(0x9b08_24e6), None);
+    }
+
+    #[test]
+    fn text_fixup_v95_lowers_code_and_protects_const() {
+        // 1. Function with pacibsppc .. addpt .. maddpt .. retabsppc #6 plus multi-page return and leaf addpt.
+        let mut code = vec![0xd503_201fu32; 32];
+        code[0] = 0xfeed_facf; // simulate dsc_dylib header up to word 8
+        code[8] = 0xdac1_a7fe; // pacibsppc
+        code[9] = 0xa9bf_7bfd; // stp x29, x30, [sp, #-16]!
+        code[10] = 0x9a08_2f1a; // addpt x26, x24, x8, lsl #3
+        code[11] = 0x9b6c_b56a; // msubpt x10, x11, x12, x13
+        code[12] = 0xa8c1_7bfd; // ldp x29, x30, [sp], #16
+        code[13] = 0xd503_201f; // nop
+        code[14] = 0x5520_00df; // retabsppc #6 (distance 14 - 8 = 6 -> 6 << 5 = 0xc0 | 0x1f = 0xdf)
+                                // Multi-page PAuth_LR function whose pacibsppc was on an earlier page (imm16 = 0x100) + leaf addpt
+        code[16] = 0x9100_4020; // add x0, x1, #0x10
+        code[17] = 0x9a02_2020; // addpt x0, x1, x2
+        code[18] = 0xb940_0003; // ldr w3, [x0]
+        code[19] = 0x9100_0463; // add w3, w3, #1 (64-bit: 0x9100_0463 is add x3...)
+        code[20] = 0xf940_0404; // ldr x4, [x0, #8]
+        code[21] = 0xaa04_03e5; // mov x5, x4
+        code[22] = 0x5520_201f; // retabsppc #0x100
+        code[23] = 0xd65f_03c0; // ret
+        assert!(page_has_pauth_lr_anchor(&code));
+        let (cnt, saved) = text_fixup_v95(&mut code, 8, true, true);
+        assert_eq!(cnt, 6);
+        assert_eq!(saved.len(), 6);
+        assert_eq!(code[8], NOP_INSN);
+        assert_eq!(code[10], 0x8b08_0f1a);
+        assert_eq!(code[11], 0x9b0c_b56a);
+        assert_eq!(code[14], RET_INSN);
+        assert_eq!(code[17], 0x8b02_0020);
+        assert_eq!(code[22], RET_INSN);
+
+        // 2. Synthetic __TEXT,__const page with floats, zeroes, ASCII strings, and accidental ADDPT/RETABSPPC words.
+        let mut cnst = vec![
+            0x0000_0000,
+            0x3f80_0000, // 1.0f
+            0x4000_0000, // 2.0f
+            0x6f6c_6548, // "Helo"
+            0x9a08_2f1a, // accidental ADDPT bit pattern inside const table
+            0x9b68_24e6, // accidental MADDPT bit pattern inside const table
+            0x5520_201f, // accidental retabsppc #0x100 inside const table
+            0x3ff0_0000, // double 1.0 hi
+            0xffff_ffff,
+            0x0000_0010,
+            0x7473_6574, // "test"
+            0x0000_0000,
+        ];
+        let orig = cnst.clone();
+        let (c_cnt, c_saved) = text_fixup_v95(&mut cnst, 0, true, true);
+        assert_eq!(c_cnt, 0);
+        assert!(c_saved.is_empty());
+        assert_eq!(cnst, orig);
+    }
+
+    #[test]
+    fn text_fixup_v95_lowers_gpr_shift_and_mid_function_pages() {
+        // 1. Mid-function 128-word ARM64 code page with zero function markers (fn_markers == 0).
+        let filler = [0x9100_4020u32, 0xf940_0404, 0xaa04_03e5, 0x8b02_0020];
+        let mut code: Vec<u32> = filler.into_iter().cycle().take(128).collect();
+        code[16] = 0x9a0a_35a3; // addpt x3, x13, x10, lsl #5 (GPR shift > 4)
+        code[32] = 0x9a0d_2109; // addpt x9, x8, x13
+        code[48] = 0x9a01_37e0; // addpt x0, sp, x1, lsl #5 (SP shift > 4 -> left unpatched for emulation)
+        code[96] = 0x5520_201f; // retabsppc #0x100 (multi-page return)
+
+        let (cnt, saved) = text_fixup_v95(&mut code, 0, true, true);
+        assert_eq!(cnt, 3);
+        assert_eq!(saved.len(), 3);
+        assert_eq!(code[16], 0x8b0a_15a3);
+        assert_eq!(code[32], 0x8b0d_0109);
+        assert_eq!(code[48], 0x9a01_37e0);
+        assert_eq!(code[96], RET_INSN);
+
+        // 2. 128-word synthetic __TEXT,__const page with floats/ints/ASCII + accidental ADDPT/RETABSPPC words.
+        let const_pattern = [
+            0x0000_0000u32,
+            0x3f80_0000, // 1.0f
+            0x4000_0000, // 2.0f
+            0x6f6c_6548, // "Helo"
+            0x3ff0_0000, // double 1.0 hi
+            0xffff_ffff,
+            0x0000_0010,
+            0x7473_6574, // "test"
+        ];
+        let mut cnst: Vec<u32> = const_pattern.into_iter().cycle().take(128).collect();
+        cnst[20] = 0x9a0a_35a3;
+        cnst[80] = 0x5520_201f;
+        let orig = cnst.clone();
+        let (c_cnt, c_saved) = text_fixup_v95(&mut cnst, 0, true, true);
+        assert_eq!(c_cnt, 0);
+        assert!(c_saved.is_empty());
+        assert_eq!(cnst, orig);
+    }
+
+    #[test]
+    fn text_fixup_v95_does_not_reject_ascii_like_arm64_neighbors() {
+        // Live Fold4 window around 0x18ae14210: ldrh w9, [x8, #0x28] (0x7940_5109, low byte 0x09 = '\t') and
+        // tst w9, #0xffff (0x7200_3d3f, embedded NUL before 0x72) must be recognized as real ARM64 instructions.
+        assert!(is_common_arm64_insn(0x7940_5109));
+        assert!(is_common_arm64_insn(0x7200_3d3f));
+        assert!(is_ascii4(0x6f6c_6548)); // "Helo"
+        assert!(is_ascii4(0x0063_6261)); // "abc\0"
+        assert!(is_ascii4(0x0000_6261)); // "ab\0\0"
+        assert!(!is_ascii4(0x7940_5109));
+        assert!(!is_ascii4(0x7200_3d3f));
+
+        let mut code = vec![0xd503_201fu32; 32];
+        code[0] = 0xa906_7bfd; // stp x29, x30, [sp, #96]
+        code[1] = 0xa946_7bfd; // ldp x29, x30, [sp, #96]
+        let window = [
+            0xf940_6c09u32,
+            0x9240_1d0a,
+            0xd37f_f94a,
+            0x8b28_014a,
+            0x9a0a_3528, // addpt x8, x9, x10, lsl #5
+            0x7940_5109,
+            0x7200_3d3f,
+            0x5400_0381,
+            0xf140_043f,
+        ];
+        code[8..17].copy_from_slice(&window);
+        let (cnt, saved) = text_fixup_v95(&mut code, 0, true, true);
+        assert_eq!(cnt, 1);
+        assert_eq!(saved, vec![(12, 0x9a0a_3528)]);
+        assert_eq!(code[12], 0x8b0a_1528);
+    }
+
+    #[test]
+    fn text_fixup_v95_lowers_addpt_inside_128bit_neon_loop() {
+        // Live Fold4 window around 0x2dbc17e28: 128-bit Q=1 AdvSIMD vectors (`4e*`, `6e*`, `ad4062b7`)
+        // surrounding `addpt x21, x5, x8` (`0x9a08_20b5`).
+        let neon_window = [
+            0x4e04_0e16u32,
+            0x9102_43f3,
+            0x9280_01f4,
+            0x6ea0_bad6,
+            0x9a08_20b5, // addpt x21, x5, x8 -> 0x8b08_00b5
+            0xad40_62b7,
+            0x4e00_02f9,
+            0x4e01_02fa,
+            0x4ea3_9f5a,
+            0x4ea3_9f39,
+        ];
+        for &w in &neon_window {
+            assert!(is_common_arm64_insn(w), "word {w:#010x} must count as common ARM64 instruction");
+        }
+        let mut code = vec![0xd503_201fu32; 32];
+        code[0] = 0xa906_7bfd;
+        code[1] = 0xa946_7bfd;
+        code[8..18].copy_from_slice(&neon_window);
+        let (cnt, saved) = text_fixup_v95(&mut code, 0, true, true);
+        assert_eq!(cnt, 1);
+        assert_eq!(saved, vec![(12, 0x9a08_20b5)]);
+        assert_eq!(code[12], 0x8b08_00b5);
+    }
+
+    #[test]
+    fn non_exec_macho_header_end_word_accepts_dylib_and_bundle_rejects_exec() {
+        let mut hdr = vec![0u32; 1024];
+        hdr[0] = MH_MAGIC_64;
+        hdr[1] = CPU_TYPE_ARM64;
+        hdr[5] = 0xb20; // live Fold4 MH_BUNDLE sizeofcmds
+
+        hdr[3] = MH_BUNDLE;
+        assert_eq!(non_exec_macho_header_end_word(&hdr), Some((32 + 0xb20) / 4));
+        assert_eq!(dsc_dylib_header_end_word(&hdr), None);
+
+        hdr[3] = MH_DYLIB;
+        hdr[6] = 0x85; // standalone MH_DYLIB (without MH_DYLIB_IN_CACHE)
+        assert_eq!(non_exec_macho_header_end_word(&hdr), Some((32 + 0xb20) / 4));
+        assert_eq!(dsc_dylib_header_end_word(&hdr), None);
+
+        hdr[3] = 2; // MH_EXECUTE
+        assert_eq!(non_exec_macho_header_end_word(&hdr), None);
+    }
+
+    #[test]
+    fn text_fixup_v95_lowers_multipage_epilogue_before_padding_or_const() {
+        // Reproduces Fold4 0x188c6b0a4: `retabsppc #0x71` (0x5520_0e3f) at word index 41 (imm16 = 113 > 41),
+        // preceded by an epilogue restore (`ldp x29, x30, [sp], #0x20`) and followed by zero padding / jump table
+        // where `neighbor_common_count` is < 6 because trailing words are not code.
+        let mut page = vec![0u32; 128];
+        for slot in &mut page[..40] {
+            *slot = 0x9100_4020; // add x0, x1, #0x10
+        }
+        page[39] = 0x9100_03fd; // mov x29, sp (fn marker)
+        page[40] = 0xa8c2_7bfd; // ldp x29, x30, [sp], #0x20
+        page[41] = 0x5520_0e3f; // retabsppc #0x71
+        page[42..48].copy_from_slice(&[0x0000_0000, 0x0000_0004, 0x3f80_0000, 0x6f6c_6548, 0xffff_ffff, 0]);
+
+        let (cnt, saved) = text_fixup_v95(&mut page, 0, true, true);
+        assert_eq!(cnt, 1);
+        assert_eq!(saved, vec![(41, 0x5520_0e3f)]);
+        assert_eq!(page[41], RET_INSN);
+
+        // An isolated 0x5520_0e3f inside a __const page with no fn_markers and non-code neighbors must stay untouched.
+        let const_pattern =
+            [0x0000_0000u32, 0x3f80_0000, 0x4000_0000, 0x6f6c_6548, 0x3ff0_0000, 0xffff_ffff, 0x0000_0010, 0x7473_6574];
+        let mut cnst: Vec<u32> = const_pattern.into_iter().cycle().take(128).collect();
+        cnst[41] = 0x5520_0e3f;
+        let orig = cnst.clone();
+        let (c_cnt, c_saved) = text_fixup_v95(&mut cnst, 0, true, true);
+        assert_eq!(c_cnt, 0);
+        assert!(c_saved.is_empty());
+        assert_eq!(cnst, orig);
+    }
+
+    #[test]
+    fn text_fixup_v95_proves_pacm_pacibsp_and_paciasp_spans_and_cpa() {
+        let mut code = vec![0xd503_201fu32; 40];
+        // Span 1: PACM (0xd503_24ff) + PACIBSP (0xd503_237f) .. ADDPT (0x9a02_2020) .. RETABSPPC #6 (distance 6)
+        code[2] = 0xd503_24ff; // pacm
+        code[3] = 0xd503_237f; // pacibsp
+        code[4] = 0xa9bf_7bfd; // stp x29, x30, [sp, #-16]!
+        code[5] = 0x9a02_2020; // addpt x0, x1, x2
+        code[6] = 0x9b68_24e6; // maddpt x6, x7, x8, x9
+        code[7] = 0xa8c1_7bfd; // ldp x29, x30, [sp], #16
+        code[8] = 0x5520_00df; // retabsppc #6 (8 - 2 = 6)
+
+        // Span 2: PACIASP (0xd503_233f) .. AUTIASPPC #4
+        code[12] = 0xd503_233f; // paciasp
+        code[13] = 0xda01_2fe0; // subpt x0, sp, x1, lsl #3
+        code[14] = 0x9100_4020; // add x0, x1, #0x10
+        code[15] = 0xd503_201f; // nop
+        code[16] = 0xf380_009f; // autiasppc #4 (16 - 12 = 4)
+
+        let (cnt, saved) = text_fixup_v95(&mut code, 0, true, true);
+        assert_eq!(cnt, 5);
+        assert_eq!(saved.len(), 5);
+        assert_eq!(code[5], 0x8b02_0020);
+        assert_eq!(code[6], 0x9b08_24e6);
+        assert_eq!(code[8], RET_INSN);
+        assert_eq!(code[13], 0xcb21_6fe0);
+        assert_eq!(code[16], NOP_INSN);
+
+        // __TEXT,__const data must remain completely untouched even if accidental PACM/ADDPT patterns appear.
+        let const_pattern =
+            [0x0000_0000u32, 0x3f80_0000, 0x4000_0000, 0x6f6c_6548, 0x3ff0_0000, 0xffff_ffff, 0x0000_0010, 0x7473_6574];
+        let mut cnst: Vec<u32> = const_pattern.into_iter().cycle().take(64).collect();
+        cnst[8] = 0xd503_24ff;
+        cnst[9] = 0xd503_237f;
+        cnst[10] = 0x9a02_2020;
+        let orig = cnst.clone();
+        let (c_cnt, c_saved) = text_fixup_v95(&mut cnst, 0, true, true);
+        assert_eq!(c_cnt, 0);
+        assert!(c_saved.is_empty());
+        assert_eq!(cnst, orig);
+    }
+
+    #[test]
+    fn text_fixup_v95_lowers_same_page_epilogue_restore_without_matching_prologue() {
+        // Outlined same-page epilogue whose imm16 <= i - code_start (so `imm16 > i - code_start` is false
+        // and Pass 1 cannot find `pac*sp` at `i - imm16`), preceded by `ldp x29, x30, [sp], #16`.
+        let mut page = vec![0x9100_4020u32; 64];
+        page[10] = 0xa9bf_7bfd; // stp x29, x30, [sp, #-16]! (fn marker)
+        page[30] = 0xa8c1_7bfd; // ldp x29, x30, [sp], #16
+        page[31] = 0x5520_00df; // retabsppc #6 (word 25 is add x0, not pac*)
+
+        let (cnt, saved) = text_fixup_v95(&mut page, 0, true, true);
+        assert_eq!(cnt, 1);
+        assert_eq!(saved, vec![(31, 0x5520_00df)]);
+        assert_eq!(page[31], RET_INSN);
     }
 }

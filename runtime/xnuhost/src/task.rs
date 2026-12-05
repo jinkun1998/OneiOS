@@ -44,7 +44,7 @@ enum To {
 }
 
 /// Every system call traps (SIGSYS), except the stub's own: those whose instruction pointer is inside the stub's text
-/// and whose number the stub uses. mmap from the stub must name one of the two memfds or no file. iOS code issues
+/// and whose number the stub uses. mmap from the stub must name one of the allowed memfds or no file. iOS code issues
 /// `svc #0x80` with XNU's number in x16; Linux would read x8 and run something else, so nothing issued from outside
 /// the stub may reach Linux. Returns the instruction count, 0 when the text crosses a 4 GiB line.
 pub fn filter(f: &mut [XsFilterInsn; XS_FILTER_MAX], text_lo: u64, text_hi: u64, ram_fd: i32, trap_fd: i32) -> u32 {
@@ -99,6 +99,9 @@ pub fn filter(f: &mut [XsFilterInsn; XS_FILTER_MAX], text_lo: u64, text_hi: u64,
             To::List => (list - (i + 1)) as u8,
         }
     };
+    if prog.len() > XS_FILTER_MAX {
+        return 0;
+    }
     for (i, &(code, t, fl, k)) in prog.iter().enumerate() {
         f[i] = XsFilterInsn { code, jt: at(t, i), jf: at(fl, i), k };
     }
@@ -770,11 +773,26 @@ mod machine {
         }
     }
 
+    fn read_thread_v95_stub_stats(slot: u32) -> crate::arm64_emu::V95StubStats {
+        if TRAP.load(Relaxed) == 0 {
+            return crate::arm64_emu::V95StubStats::ZERO;
+        }
+        let tp = trap_page(slot);
+        crate::arm64_emu::V95StubStats {
+            pauth: word64!(tp, emu_stub_v95_pauth).load(Relaxed),
+            cpa: word64!(tp, emu_stub_v95_cpa).load(Relaxed),
+            cssc: word64!(tp, emu_stub_v95_cssc).load(Relaxed),
+            cssc_patched: 0,
+            sample_pc: word64!(tp, emu_stub_v95_last_pc).load(Relaxed),
+            sample_insn: word!(tp, emu_stub_v95_last_insn).load(Relaxed),
+        }
+    }
+
     /// Each thread slot's in-stub trap count at the last 60 s line (per-minute counts for the `by last pc` split).
     static STUB_SEEN: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 
     /// Banks a thread's in-stub `SIGILL` fast-path counters before its trap slot is released.
-    /// Zero work on hardware-PAC hosts (`arm64_emu::is_active() == false`).
+    /// Zero work on hardware-PAC hosts when no v9.5 instructions were seen.
     fn bank_thread_stub_stats(slot: u32) {
         if crate::arm64_emu::is_active() {
             crate::arm64_emu::bank_stub_stats(read_thread_stub_stats(slot));
@@ -782,6 +800,37 @@ mod machine {
                 seen.store(0, Relaxed);
             }
         }
+        if crate::arm64_emu::v95_guest_seen() {
+            crate::arm64_emu::bank_v95_stub_stats(read_thread_v95_stub_stats(slot));
+        }
+    }
+
+    fn collect_live_v95_stub_stats(_tb: &Tables) -> crate::arm64_emu::V95StubStats {
+        if !crate::arm64_emu::v95_guest_seen() || TRAP.load(Relaxed) == 0 {
+            return crate::arm64_emu::V95StubStats::ZERO;
+        }
+        let mut total = crate::arm64_emu::V95StubStats::ZERO;
+        let mut best_hits = 0u64;
+        for (s, th) in THREADS.iter().enumerate() {
+            if !th.used.load(Relaxed) {
+                continue;
+            }
+            let st = read_thread_v95_stub_stats(s as u32);
+            let hits = st.total();
+            if hits == 0 && st.cssc_patched == 0 {
+                continue;
+            }
+            total.pauth = total.pauth.saturating_add(st.pauth);
+            total.cpa = total.cpa.saturating_add(st.cpa);
+            total.cssc = total.cssc.saturating_add(st.cssc);
+            total.cssc_patched = total.cssc_patched.saturating_add(st.cssc_patched);
+            if hits >= best_hits && st.sample_pc != 0 {
+                best_hits = hits;
+                total.sample_pc = st.sample_pc;
+                total.sample_insn = st.sample_insn;
+            }
+        }
+        total
     }
 
     /// Sums in-stub `SIGILL` fast-path counters across all currently active iOS threads (TABLES held), and lists each
@@ -990,7 +1039,7 @@ mod machine {
         cfg.timebase_num = tb_num;
         cfg.timebase_den = tb_den;
         cfg.non_pac_emu = u32::from(crate::arm64_emu::is_active());
-        cfg._pad_emu = 0;
+        cfg.v95_cssc_patch = u32::from(!crate::arm64_emu::v95_host_has_cssc());
         // The hand-off (xnuhost-abi's stub.rs): how long each side spins before it sleeps. Explicit `spin-host` /
         // `spin-task` win verbatim; when unset, bounded adaptive spin (`ADAPTIVE_SPIN_US`) engages only on multi-core
         // affinity masks during hot trap bursts (`<= ADAPTIVE_SPIN_HOT_US`).
@@ -1118,10 +1167,11 @@ mod machine {
 
     /// Every 60 s from the main loop: the tasks' line when a count moved (health_line).
     pub fn tick() {
-        static LAST: Mutex<(u64, TaskCounts, crate::arm64_emu::Stats)> = Mutex::new((
+        static LAST: Mutex<(u64, TaskCounts, crate::arm64_emu::Stats, crate::arm64_emu::V95Stats)> = Mutex::new((
             0,
             TaskCounts { made: 0, refused: 0, ended: 0, died: 0, fatal: 0, live: 0, most: 0 },
             crate::arm64_emu::Stats::ZERO,
+            crate::arm64_emu::V95Stats::ZERO,
         ));
         let now = xh_core::time::monotonic_ns() / 1_000_000_000;
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -1133,9 +1183,9 @@ mod machine {
             return;
         }
         let elapsed = now - last.0;
-        let (mut c, (live_stub, recent_stub)) = {
+        let (mut c, (live_stub, recent_stub), live_v95) = {
             let tb = tables();
-            (tb.counts, collect_live_stub_stats(&tb))
+            (tb.counts, collect_live_stub_stats(&tb), collect_live_v95_stub_stats(&tb))
         };
         for (task, pc, hits) in recent_stub {
             crate::arm64_emu::note_stub_hits_at(task, pc, hits);
@@ -1153,6 +1203,15 @@ mod machine {
         } else {
             last.2
         };
+        let v95_now = if crate::arm64_emu::v95_guest_seen() {
+            let s = crate::arm64_emu::v95_stats_with_live_stub(live_v95);
+            if let Some(line) = crate::arm64_emu::format_v95_delta(s, last.3, elapsed) {
+                logi!("{}", line);
+            }
+            s
+        } else {
+            last.3
+        };
         if TRIM_ON.load(Relaxed) {
             let mut s = trim_state();
             let idle_s = TRIM_IDLE_S.load(Relaxed);
@@ -1163,7 +1222,7 @@ mod machine {
             s.most_awake = s.look.awake;
             s.most_ns = 0;
         }
-        *last = (now, c, emu_now);
+        *last = (now, c, emu_now, v95_now);
     }
 
     // ---- the trim (docs/booter.md 2.6, "The trim") -------------------------------------------------------------------
@@ -1628,7 +1687,7 @@ mod machine {
             destroy(handle);
             return Err(if rc != 0 { rc } else { i64::from(setup_error) });
         }
-        if crate::arm64_emu::is_active() {
+        if crate::arm64_emu::is_active() || !crate::arm64_emu::v95_host_has_cssc() {
             // The handle is reused: the previous process's Mach-O header ranges must not protect this one's code pages.
             crate::arm64_emu::forget_task(handle);
         }
@@ -1714,7 +1773,7 @@ mod machine {
     pub fn map(handle: u64, va: u64, size: u64, prot: u32, phys: u64) -> i64 {
         let Some(t) = task_of(handle) else { return neg(libc::ESRCH) };
         let Some(offset) = ram_offset(phys, size).filter(|_| user_range(va, size)) else { return neg(libc::EINVAL) };
-        if crate::arm64_emu::is_active() {
+        if crate::arm64_emu::is_active() || crate::arm64_emu::v95_user_lowering_active() {
             crate::arm64_emu::on_user_task_map(handle, va, phys, size, prot);
         }
         let op = XsOp { op: XS_OP_MAP, prot, va, size, offset, result: 0 };
@@ -2388,6 +2447,15 @@ mod machine {
             unsafe {
                 *state = ptr::read(addr_of_mut!((*tp).state));
                 *trap = ptr::read(addr_of_mut!((*tp).trap));
+            }
+            if crate::arm64_emu::v95_user_lowering_active() {
+                let req_pc = word64!(tp, emu_stub_v95_cssc_req_pc).load(Relaxed);
+                if req_pc != 0 {
+                    let req_insn = word!(tp, emu_stub_v95_cssc_req_insn).load(Relaxed);
+                    word64!(tp, emu_stub_v95_cssc_req_pc).store(0, Relaxed);
+                    let task_handle = u64::from(th.task.load(Relaxed)) + 1;
+                    crate::arm64_emu::try_patch_user_cssc_site(task_handle, req_pc, req_insn);
+                }
             }
             // The two hand-offs of this stay (counter ticks of the same clock in both processes).
             let (woken, entered_stub) = (word64!(tp, t_woken).load(Relaxed), word64!(tp, t_enter).load(Relaxed));

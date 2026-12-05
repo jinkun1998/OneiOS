@@ -185,6 +185,11 @@ pub struct Machine {
     pub model: Option<String>,
     /// the root's target-type without an identity tree ("V54"; None: none)
     pub target_type: Option<String>,
+    /// the root's target-sub-type without an identity tree (e.g. "V68AP"; None: omitted)
+    pub target_sub_type: Option<String>,
+    /// large-format-phone without an identity tree (iPhone Duo / V68: 2034 artwork subtype,
+    /// large-format-phone=1, supports-apple-pencil=1, ui-pip=1, APPLE11 featureset)
+    pub large_format_phone: bool,
     /// /product artwork-display-gamut, default "P3" (with an identity) or "sRGB"
     pub display_gamut: Option<String>,
     /// /product graphics-featureset-fallbacks keeps APPLE2 and MTL2,2 (false: both dropped, set_featuresets): MobileGestalt
@@ -289,6 +294,8 @@ impl Default for Machine {
             identity: None,
             model: None,
             target_type: None,
+            target_sub_type: None,
+            large_format_phone: false,
             display_gamut: None,
             astc: false,
             display_width: 0,
@@ -631,6 +638,9 @@ impl Machine {
             if let Some(t) = &self.target_type {
                 root.put_str("target-type", t);
             }
+            if let Some(sub) = &self.target_sub_type {
+                root.put_str("target-sub-type", sub);
+            }
         }
         compatible.extend_from_slice(b"oneios,xnuhost\0");
         root.put("compatible", compatible);
@@ -861,6 +871,30 @@ impl Machine {
             if let Some(acoustic) = idp.child("audio").and_then(|a| a.get("acoustic-id")) {
                 audio.put("acoustic-id", &acoustic.value);
             }
+        } else if self.large_format_phone {
+            product.put_str("product-name", "iPhone Duo");
+            product.put_str("product-description", "iPhone Duo");
+            let sub = self.model.as_deref().unwrap_or("iPhone19,4");
+            product.put_str("sub-product-type", sub);
+            product.put_str("fdr-product-type", sub);
+            product.put_str("compatible-device-fallback", "iPhone18,3");
+            product.put_u32("large-format-phone", 1);
+            product.put_u32("supports-apple-pencil", 1);
+            product.put_u32("ui-pip", 1);
+            product.put_u32("thin-bezel", 1);
+            product.put_u32("oled-display", 1);
+            product.put_str("artwork-device-idiom", "phone");
+            let subtype = if self.artwork_subtype != 0 { self.artwork_subtype } else { 2034 };
+            product.put_u32("artwork-device-subtype", subtype);
+            product.put_str("artwork-display-gamut", self.display_gamut.as_deref().unwrap_or("sRGB"));
+            product.put_str("artwork-dynamic-displaymode", "0");
+            product.put_str("graphics-featureset-class", "APPLE11");
+            set_featuresets(
+                product,
+                b"graphics-featureset-fallbacks",
+                b"APPLE10:APPLE9:APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0\0",
+                self.astc,
+            );
         } else {
             product.put_str("product-name", "OneiOS guest");
             // iOS 16's product (xnuhost, an iOS 16.5 image set): MobileGestalt finds it by product-id and reads the
@@ -1251,5 +1285,33 @@ mod memory_class_tests {
         assert_eq!(class_in(&m.tree().unwrap()), Some(vec![6])); // at most the identity's own 6 GB class, its 1 byte
         m.identity = Some(identity(0, 4)); // not a class it can be bounded by: the iPhone's 12, 4 bytes
         assert_eq!(m.memory_class_value(m.identity.as_ref().and_then(|i| i.child("product"))), Some((9, 4)));
+    }
+
+    #[test]
+    fn duo_large_format_identity_sets_v68_product_and_changes_hash() {
+        let base = machine(MemoryClass::Off, 6144).tree().unwrap();
+        let mut m = machine(MemoryClass::Off, 6144);
+        m.model = Some("iPhone19,4".into());
+        m.target_type = Some("V68".into());
+        m.target_sub_type = Some("V68AP".into());
+        m.large_format_phone = true;
+        let duo = m.tree().unwrap();
+
+        assert_eq!(duo.get("model").unwrap().value, b"iPhone19,4\0");
+        assert_eq!(duo.get("target-type").unwrap().value, b"V68\0");
+        assert_eq!(duo.get("target-sub-type").unwrap().value, b"V68AP\0");
+        assert_eq!(duo.get("compatible").unwrap().value, b"oneios,xnuhost\0");
+
+        let prod = duo.child("product").unwrap();
+        assert_eq!(prod.get("product-name").unwrap().value, b"iPhone Duo\0");
+        assert_eq!(prod.get("sub-product-type").unwrap().value, b"iPhone19,4\0");
+        assert_eq!(prod.get("fdr-product-type").unwrap().value, b"iPhone19,4\0");
+        assert_eq!(prod.get("compatible-device-fallback").unwrap().value, b"iPhone18,3\0");
+        assert_eq!(prod.get("large-format-phone").unwrap().value, 1u32.to_le_bytes());
+        assert_eq!(prod.get("supports-apple-pencil").unwrap().value, 1u32.to_le_bytes());
+        assert_eq!(prod.get("ui-pip").unwrap().value, 1u32.to_le_bytes());
+        assert_eq!(prod.get("artwork-device-subtype").unwrap().value, 2034u32.to_le_bytes());
+        assert_eq!(prod.get("graphics-featureset-class").unwrap().value, b"APPLE11\0");
+        assert_ne!(identity_hash(&duo), identity_hash(&base));
     }
 }

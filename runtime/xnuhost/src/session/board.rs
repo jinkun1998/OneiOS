@@ -73,7 +73,7 @@ pub fn add_boot_arg(args: &mut String, word: &str) -> Result<(), config::NoRoom>
 
 /// The guest's unique chip ID: made once, kept with the guest's data, so its MAC addresses and everything keyed on the
 /// ID stay the same across sessions.
-fn chip_id(data: &str) -> Option<ChipId> {
+fn chip_id(data: &str, chip: u32) -> Option<ChipId> {
     if data.is_empty() {
         return None;
     }
@@ -91,7 +91,7 @@ fn chip_id(data: &str) -> Option<ChipId> {
             unique
         }
     };
-    (unique != 0).then_some(ChipId { unique, chip: 0x8150 })
+    (unique != 0).then_some(ChipId { unique, chip: if chip != 0 { chip } else { 0x8150 } })
 }
 
 /// A file only this user reads, replaced whole.
@@ -324,11 +324,12 @@ impl Session {
             return Err(BootFailed);
         }
         let m = mem::state();
-        if emu_active {
+        if emu_active || !crate::arm64_emu::v95_host_has_cssc() {
+            let tag = if emu_active { "non-pac-emu: kernel LSE" } else { "v95: kernel CSSC" };
             if let Some((lo, hi)) = crate::arm64_emu::init_kernel_stub_pool(m.fd_phys) {
-                logi!("non-pac-emu: kernel LSE stub pool {} MiB at {:#x}..{:#x}", (hi - lo) >> 20, lo, hi);
+                logi!("{tag} stub pool {} MiB at {:#x}..{:#x}", (hi - lo) >> 20, lo, hi);
             } else {
-                logi!("non-pac-emu: kernel LSE stub pool unavailable (LSE traps will stay emulated)");
+                logi!("{tag} stub pool unavailable (traps will stay emulated)");
             }
         }
         if huge.mode == Huge::Shmem && !m.huge {
@@ -809,7 +810,8 @@ impl Session {
             machine.gpu_pool_base = phys + window;
             machine.gpu_pool_size = pool_bytes;
         }
-        machine.chip_id = chip_id(&config.data);
+        let set_chip = self.image_set.as_ref().map_or(0, |s| s.chip_id);
+        machine.chip_id = chip_id(&config.data, set_chip);
         machine.display_width = fb_width;
 
         // The bridges. Each one whose Linux side is missing says so and is left out; nothing else changes.
@@ -834,10 +836,46 @@ impl Session {
         machine.dram_base = phys;
         machine.dram_size = window;
         machine.view_size = view;
-        machine.model = Some("iPhone18,2".into());
-        machine.target_type = Some("V54".into()); // its board: iOS finds com.apple.jetsamproperties.V54.plist by it
-                                                  // The cameras iOS is told about (the loader's /arm-io/isp and /product/camera): the roles the helper lists;
-                                                  // with them cameracaptured's owner-hide-vmm and /product unique-model (camera-vm=, camera-model=).
+        let set_model = self.image_set.as_ref().map(|s| s.device.as_str()).filter(|s| !s.is_empty());
+        let set_target = self.image_set.as_ref().and_then(|s| s.target_type());
+        let guest_model = set_model.unwrap_or("iPhone18,2");
+        let guest_target = set_target.as_deref().unwrap_or("V54");
+        let is_duo = guest_target == "V68" || guest_model.starts_with("iPhone19,");
+        machine.model = Some(guest_model.into());
+        machine.target_type = Some(guest_target.into()); // its board: iOS finds com.apple.jetsamproperties.<board>.plist by it
+        if is_duo {
+            machine.target_sub_type = Some(format!("{guest_target}AP"));
+            machine.large_format_phone = true;
+            if config.identity.is_empty() {
+                for arg in [
+                    format!("oneios-disable-allowed={guest_target}"),
+                    format!("oneios-audio-tunings={guest_target}"),
+                    format!("oneios-cmcapture-model={guest_target}"),
+                ] {
+                    let key = arg.split('=').next().unwrap_or("");
+                    if !config
+                        .boot_args
+                        .split(' ')
+                        .any(|w| w.starts_with(key) && w.as_bytes().get(key.len()) == Some(&b'='))
+                        && add_boot_arg(&mut config.boot_args, &arg).is_err()
+                    {
+                        loge!("identity: no room in boot-args for {arg}");
+                    }
+                }
+            }
+            let effective_chip = machine.chip_id.map_or(0, |c| c.chip);
+            let effective_subtype = if config.artwork_subtype != 0 { config.artwork_subtype } else { 2034 };
+            logi!(
+                "identity: guest {} ({}/{}AP, chip {:#x}, large-format-phone=1, artwork-subtype={})",
+                guest_model,
+                guest_target,
+                guest_target,
+                effective_chip,
+                effective_subtype
+            );
+        }
+        // The cameras iOS is told about (the loader's /arm-io/isp and /product/camera): the roles the helper lists;
+        // with them cameracaptured's owner-hide-vmm and /product unique-model (camera-vm=, camera-model=).
         self.bridges.describe_cameras(config, &mut machine);
         // iOS 16.5 (20F66) finds its product by /product product-id (the iPhone X's) and shows the root's serial-number:
         // without them bluetoothd had no chip and crashed every 10 s, and About had no model name and no serial
@@ -1043,7 +1081,7 @@ impl Session {
             BootFailed
         })?;
         clear_cache(m.host, layout.used as usize);
-        if emu_active {
+        if emu_active || crate::arm64_emu::v95_kernel_patching_needed() {
             // Keep com.apple.kec.corecrypto's executable segments untouched so its FIPS Kernel POST self-HMAC
             // over its sealed bytes passes (corecrypto_kext.c:362); all other kexts + XNU patch in-place.
             let mut excludes = Vec::new();
@@ -1077,8 +1115,9 @@ impl Session {
             }
             crate::arm64_emu::set_kernel_patch_excludes(&excludes);
             if !excludes.is_empty() {
+                let tag = if emu_active { "non-pac-emu" } else { "v95" };
                 logi!(
-                    "non-pac-emu: keeping {} com.apple.kec.corecrypto executable segment(s) unpatched for FIPS POST ({:#x}..{:#x})",
+                    "{tag}: keeping {} com.apple.kec.corecrypto executable segment(s) unpatched for FIPS POST ({:#x}..{:#x})",
                     excludes.len(),
                     excludes[0].0,
                     excludes[0].1

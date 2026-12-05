@@ -4,8 +4,8 @@
 pub mod topology; // cpu/topology.c
 
 pub use topology::{
-    set_affinity, set_uclamp_min, ApplyFn, CoreKind, CpuPlan, Cpufreq, HostCpu, TidOf, Topology, Vcpu, CPUFREQ_WINDOW,
-    MAX_CPUS, MAX_FREQS, MAX_VCPUS,
+    get_affinity, set_affinity, set_uclamp_min, ApplyFn, CoreKind, CpuPlan, Cpufreq, HostCpu, TidOf, Topology, Vcpu,
+    CPUFREQ_WINDOW, MAX_CPUS, MAX_FREQS, MAX_VCPUS,
 };
 
 #[cfg(test)]

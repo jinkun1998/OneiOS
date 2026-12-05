@@ -402,6 +402,9 @@ pub struct ImageFile {
 pub struct ImageSet {
     pub dir: String,
     pub build: String,
+    pub device: String,
+    pub board: String,
+    pub chip_id: u32,
     pub data_uuid: String,
     pub data_name: String,
     pub store_gib: u32,
@@ -433,6 +436,11 @@ impl ImageSet {
         }
         let mut set = ImageSet { dir: dir.to_owned(), ..ImageSet::default() };
         set.build = j.str(j.get(root, "build"), 16).ok_or("manifest.json: no build")?;
+        set.device = j.str(j.get(root, "device"), 32).unwrap_or_default();
+        set.board = j.str(j.get(root, "board"), 32).unwrap_or_default();
+        if let Some(cid) = j.u64(j.get(root, "chip_id")).filter(|&c| c > 0 && c <= u32::MAX as u64) {
+            set.chip_id = cid as u32;
+        }
         let data = j.get(root, "data");
         if data.is_some_and(|d| j.at(d) == b'{') {
             match (j.str(j.get(data, "volume_uuid"), 40), j.str(j.get(data, "volume_name"), 32)) {
@@ -488,6 +496,16 @@ impl ImageSet {
     /// xh_imageset_role: the first entry of a role.
     pub fn role(&self, role: &str) -> Option<&ImageFile> {
         self.files.iter().find(|f| f.role == role)
+    }
+
+    /// Canonical uppercase target-type derived from `manifest.json`'s `board` (e.g. `"v68ap"` -> `"V68"`).
+    pub fn target_type(&self) -> Option<String> {
+        let b = self.board.trim();
+        if b.is_empty() {
+            return None;
+        }
+        let stem = b.strip_suffix("ap").or_else(|| b.strip_suffix("AP")).unwrap_or(b);
+        (!stem.is_empty()).then(|| stem.to_ascii_uppercase())
     }
 
     /// A listed file, whole, checked against the manifest's size and SHA-256.

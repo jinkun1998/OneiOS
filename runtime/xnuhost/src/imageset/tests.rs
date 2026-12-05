@@ -323,3 +323,44 @@ fn the_versions_line() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn duo_manifest_identity_and_target_type() {
+    let dir = std::env::temp_dir().join(format!("test-imageset-duo-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dirs = dir.to_str().unwrap().to_owned();
+    let manifest = r#"{
+  "format": 1,
+  "name": "oneios-image",
+  "build": "24B91034",
+  "device": "iPhone19,4",
+  "board": "v68ap",
+  "chip_id": 33120,
+  "files": [
+    {"path": "os.img", "size": 4, "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}
+  ]
+}"#;
+    fs::write(dir.join("manifest.json"), manifest).unwrap();
+    let set = ImageSet::load(&dirs).unwrap().unwrap();
+    assert_eq!(set.device, "iPhone19,4");
+    assert_eq!(set.board, "v68ap");
+    assert_eq!(set.chip_id, 0x8160);
+    assert_eq!(set.target_type().as_deref(), Some("V68"));
+
+    let legacy = r#"{
+  "format": 1,
+  "name": "oneios-image",
+  "build": "24A446",
+  "files": [
+    {"path": "os.img", "size": 4, "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}
+  ]
+}"#;
+    fs::write(dir.join("manifest.json"), legacy).unwrap();
+    let legacy_set = ImageSet::load(&dirs).unwrap().unwrap();
+    assert!(legacy_set.device.is_empty());
+    assert!(legacy_set.board.is_empty());
+    assert_eq!(legacy_set.chip_id, 0);
+    assert_eq!(legacy_set.target_type(), None);
+    let _ = fs::remove_dir_all(&dir);
+}

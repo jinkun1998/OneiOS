@@ -1346,7 +1346,7 @@ mod machine {
                 check_irq = false;
             }
             if !handled {
-                handled = xnuhost_abi::stub::emulate_v95(&mut regs.x, &mut regs.sp, &mut regs.pc, insn);
+                handled = crate::arm64_emu::emulate_kernel_v95(&mut regs, insn);
                 if handled {
                     check_irq = false;
                 }
@@ -1542,9 +1542,9 @@ mod machine {
             a1 = a0;
             a0 = v.cpu.as_ptr() as u64;
         }
-        if index > 0 && crate::arm64_emu::is_active() {
+        if index > 0 && (crate::arm64_emu::is_active() || crate::arm64_emu::v95_kernel_patching_needed()) {
             // Secondary CPUs come up after com.apple.kec.corecrypto's FIPS Kernel POST has passed; allow
-            // in-place 1:1 ARMv8.0 patching of corecrypto text for all subsequent APFS/AMFI/KeyStore calls.
+            // in-place patching of corecrypto text for all subsequent APFS/AMFI/KeyStore calls.
             crate::arm64_emu::set_kernel_patch_excludes(&[]);
         }
         xh_core::logi!("cpu{}: entering the kernel at 0x{:x}", index, entry);

@@ -79,6 +79,57 @@ fn place(tid: i32, vcpu: usize) {
     }
 }
 
+/// Refreshes vCPU affinities on clusters with Qualcomm `core_ctl` isolation when the kernel wakes up isolated
+/// cores after startup (e.g. Fold4 SM8475 waking CPUs 5 and 7 after initial `0xf0 -> 0x50` intersection at idle).
+pub(crate) fn core_ctl_tick() {
+    use std::sync::atomic::AtomicU64;
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    static REFRESHES_SINCE_LOG: AtomicU64 = AtomicU64::new(0);
+    let Some(p) = PLACEMENT.get().filter(|p| p.core_ctl_mask != 0) else { return };
+    let now_ms = xh_core::time::monotonic_ns() / 1_000_000;
+    let prev = LAST_MS.load(Relaxed);
+    if now_ms.saturating_sub(prev) < 1000 {
+        return;
+    }
+    LAST_MS.store(now_ms, Relaxed);
+    let mut widened = false;
+    let mut changes = Vec::new();
+    for i in 0..p.plan.nvcpu() {
+        let want = place_mask(p, i);
+        if (want & p.core_ctl_mask) == 0 {
+            continue;
+        }
+        let tid = vcpu_tid(i);
+        if tid <= 0 {
+            continue;
+        }
+        let Ok(got) = bcpu::get_affinity(tid) else { continue };
+        if got != want {
+            let _ = bcpu::set_affinity(tid, want);
+            let after = bcpu::get_affinity(tid).unwrap_or(got);
+            if (after & !got) != 0 {
+                widened = true;
+                changes.push(format!("cpu{i}:{got:#x}->{after:#x}"));
+            }
+        }
+    }
+    if widened {
+        task::PLACE_EPOCH.fetch_add(1, AcqRel);
+        let n = REFRESHES_SINCE_LOG.fetch_add(1, Relaxed) + 1;
+        let last_log = LAST_LOG_MS.load(Relaxed);
+        if last_log == 0 {
+            LAST_LOG_MS.store(now_ms, Relaxed);
+            REFRESHES_SINCE_LOG.store(0, Relaxed);
+            logi!("cpu: core_ctl refreshed vCPU affinities: {}", changes.join(", "));
+        } else if now_ms.saturating_sub(last_log) >= 60_000 {
+            LAST_LOG_MS.store(now_ms, Relaxed);
+            REFRESHES_SINCE_LOG.store(0, Relaxed);
+            logi!("cpu: core_ctl: 60 s: +{} affinity refreshes (last: {})", n, changes.join(", "));
+        }
+    }
+}
+
 fn vcpu_tid(vcpu: usize) -> i32 {
     if vcpu < cpu::ncpu() {
         cpu::vcpu(vcpu).tid.load(Relaxed)

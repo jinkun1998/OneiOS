@@ -537,11 +537,14 @@ impl RealKgsl {
     fn probe_svm_window_bounds(&self, flags: u32, svm_hi: u64) -> Option<(u64, u64)> {
         const LO_CANDIDATES: [u64; 6] =
             [0x10_0000_0000, 0x8_0000_0000, 0x1_0000_0000, 0x4000_0000, 0x1000_0000, 0x100_0000];
-        const HI_CANDIDATES: [u64; 8] = [
+        const HI_CANDIDATES: [u64; 11] = [
             0, // placeholder for svm_hi
             0x38_0000_0000,
             0x30_0000_0000,
             0x20_0000_0000,
+            0x1fc0_000000, // 63 GiB window below 0x1fffc00000..0x2000000000 kernel stub pool
+            0x1f_0000_0000,
+            0x18_0000_0000,
             0x10_0000_0000,
             0x8_0000_0000,
             0x4_0000_0000,
@@ -568,13 +571,34 @@ impl RealKgsl {
     }
 }
 
+/// Canonicalizes KGSL's `devinfo.chip_id` for Mesa/Turnip's `freedreno_devices.py` lookup.
+///
+/// Most Adreno entries key on a zeroed low (fuse/patch) byte (e.g. A610 `0x06010000`, A750 `0x43051400`, A830
+/// `0x44050000`), so stripping `& !0xff` hits the canonical row. Several A6xx/A7xx/A8xx GPUs instead require an exact
+/// non-zero low byte (no `..00` row exists, or `..00` is a different SKU — e.g. `0x07030001` FD730, `0x07030002`
+/// Adreno730v3/FD725 with `cmdbuf_start_a725_quirk`, `0x43050a01` FD740 vs `0x43050a00` FDA32); keep those verbatim so
+/// Turnip enumerates them instead of returning `VK_ERROR_INCOMPATIBLE_DRIVER`.
+pub(crate) fn canonical_chip_id(raw_chip_id: u64) -> u64 {
+    match raw_chip_id & 0xffff_ffff {
+        0x0606_0201 // FD644 (A662)
+        | 0x0703_0001 // FD730 (Adreno 730 v1/v2)
+        | 0x0703_0002 // FD725 / Adreno730v3 (SM8475, cmdbuf_start_a725_quirk)
+        | 0x4305_0a01 // FD740 (0x43050a00 is FDA32)
+        | 0x4305_0c01 // Adreno X1-85
+        | 0x4403_0a20 // Adreno 829
+        | 0x4407_0031 // Adreno X2-85
+        | 0x4407_0041 => raw_chip_id, // Adreno X2-90
+        _ => raw_chip_id & !0xff,
+    }
+}
+
 impl KgslDev for RealKgsl {
     fn probe(&self) -> Result<ProbeInfo, String> {
         let mut devinfo = KgslDevinfo::default();
         self.getprop(KGSL_PROP_DEVICE_INFO, &mut devinfo).map_err(|e| format!("KGSL_PROP_DEVICE_INFO failed: {e}"))?;
 
         let raw_chip_id = devinfo.chip_id as u64;
-        let chip_id = raw_chip_id & !0xff;
+        let chip_id = canonical_chip_id(raw_chip_id);
         let mut gpu_id = devinfo.gpu_id;
         if gpu_id == 0 {
             gpu_id = ((devinfo.chip_id >> 24) & 0xff) * 100
@@ -612,7 +636,8 @@ impl KgslDev for RealKgsl {
         let cache_flag = if use_writeback { KGSL_CACHEMODE_WRITEBACK } else { KGSL_CACHEMODE_WRITECOMBINE }
             | if use_iocoherent { ioc_flag } else { 0 };
         let svm_flags = KGSL_MEMFLAGS_USE_CPU_MAP | cache_flag;
-        let mut svm_hi = self.probe_svm_high(svm_flags).map_err(|e| format!("KGSL SVM high-bound probe failed: {e}"))?;
+        let mut svm_hi =
+            self.probe_svm_high(svm_flags).map_err(|e| format!("KGSL SVM high-bound probe failed: {e}"))?;
 
         if svm_hi <= svm_lo || svm_hi - svm_lo < MIN_SVM_VA_SIZE {
             if let Some((lo, hi)) = self.probe_svm_window_bounds(svm_flags, svm_hi) {
@@ -870,5 +895,18 @@ mod tests {
         assert_eq!(le::u64(&bytes, cap::UCHE_TRAP_BASE), 0x0001_ffff_ffff_f000);
         // Trailing padding beyond u.msm (bytes 112..160) must remain zeroed.
         assert!(bytes[112..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn canonical_chip_id_preserves_nonzero_mesa_revisions() {
+        for exact in
+            [0x0606_0201u64, 0x0703_0001, 0x0703_0002, 0x4305_0a01, 0x4305_0c01, 0x4403_0a20, 0x4407_0031, 0x4407_0041]
+        {
+            assert_eq!(canonical_chip_id(exact), exact, "must keep 0x{exact:08x}");
+        }
+        assert_eq!(canonical_chip_id(0x0601_0001), 0x0601_0000);
+        assert_eq!(canonical_chip_id(0x4305_1401), 0x4305_1400);
+        assert_eq!(canonical_chip_id(0x4405_0001), 0x4405_0000);
+        assert_eq!(canonical_chip_id(0x4405_0a31), 0x4405_0a00);
     }
 }

@@ -69,6 +69,129 @@ mod pac {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+mod v95_probe {
+    use std::arch::asm;
+    use std::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+
+    #[repr(C)]
+    struct ProbeStackT {
+        ss_sp: *mut libc::c_void,
+        ss_flags: i32,
+        ss_size: usize,
+    }
+
+    #[repr(C, align(16))]
+    struct ProbeSigContext {
+        fault_address: u64,
+        regs: [u64; 31],
+        sp: u64,
+        pc: u64,
+        pstate: u64,
+    }
+
+    #[repr(C)]
+    struct ProbeUContext {
+        uc_flags: u64,
+        uc_link: *mut ProbeUContext,
+        uc_stack: ProbeStackT,
+        uc_sigmask: u64,
+        unused: [u8; 1024 / 8 - 8],
+        uc_mcontext: ProbeSigContext,
+    }
+
+    const _: () = assert!(std::mem::offset_of!(ProbeUContext, uc_mcontext) == 176);
+    const _: () = assert!(std::mem::offset_of!(ProbeSigContext, pc) == 264);
+
+    static PROBE_TRAPPED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_sigill(_signo: i32, _info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
+        PROBE_TRAPPED.store(true, Ordering::Release);
+        if !uctx.is_null() {
+            // SAFETY: kernel delivers Linux AArch64 ucontext_t matching `ProbeUContext` offsets checked above.
+            let uc = unsafe { &mut *(uctx as *mut ProbeUContext) };
+            uc.uc_mcontext.pc = uc.uc_mcontext.pc.wrapping_add(4);
+        }
+    }
+
+    /// Probes host ARMv9.4/9.5 ISA extensions (`FEAT_PAuth_LR`, `FEAT_CPA`, `FEAT_CSSC`) in a throwaway forked child.
+    pub fn probe_v95_features() -> (bool, bool, bool) {
+        let mut fds = [0i32; 2];
+        // SAFETY: pipe creates two valid descriptors.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return (false, false, false);
+        }
+        // SAFETY: child only installs a local SIGILL handler, runs three 4-byte probes, writes 1 byte, and `_exit`s.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            // SAFETY: forked child runs only async-signal-safe syscalls/asm probes, writes 1 byte, and calls `_exit`.
+            unsafe {
+                libc::close(fds[0]);
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = on_sigill as *const () as usize;
+                sa.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(libc::SIGILL, &sa, std::ptr::null_mut());
+
+                PROBE_TRAPPED.store(false, Ordering::SeqCst);
+                compiler_fence(Ordering::SeqCst);
+                asm!(
+                    "mov x9, x30",
+                    ".inst 0xdac1a7fe", // pacibsppc
+                    ".inst 0xf3a0003f", // autibsppc #1
+                    "mov x30, x9",
+                    out("x9") _,
+                    options(nomem, nostack, preserves_flags)
+                );
+                compiler_fence(Ordering::SeqCst);
+                let has_pauth_lr = !PROBE_TRAPPED.load(Ordering::Acquire);
+
+                PROBE_TRAPPED.store(false, Ordering::SeqCst);
+                compiler_fence(Ordering::SeqCst);
+                asm!(
+                    "mov x9, #0",
+                    ".inst 0x9a1f2129", // addpt x9, x9, xzr
+                    out("x9") _,
+                    options(nomem, nostack, preserves_flags)
+                );
+                compiler_fence(Ordering::SeqCst);
+                let has_cpa = !PROBE_TRAPPED.load(Ordering::Acquire);
+
+                PROBE_TRAPPED.store(false, Ordering::SeqCst);
+                compiler_fence(Ordering::SeqCst);
+                asm!(
+                    "mov w9, #0",
+                    ".inst 0x1ac96129", // smax w9, w9, w9
+                    out("w9") _,
+                    options(nomem, nostack, preserves_flags)
+                );
+                compiler_fence(Ordering::SeqCst);
+                let has_cssc = !PROBE_TRAPPED.load(Ordering::Acquire);
+
+                let byte: u8 = u8::from(has_pauth_lr) | (u8::from(has_cpa) << 1) | (u8::from(has_cssc) << 2);
+                libc::write(fds[1], &byte as *const u8 as *const libc::c_void, 1);
+                libc::close(fds[1]);
+                libc::_exit(0);
+            }
+        }
+        let mut byte = 0u8;
+        // SAFETY: reads 1 byte from pipe write end closed in parent and reaps the forked probe child.
+        let ok = unsafe {
+            libc::close(fds[1]);
+            let n = pid > 0 && libc::read(fds[0], &mut byte as *mut u8 as *mut libc::c_void, 1) == 1;
+            libc::close(fds[0]);
+            if pid > 0 {
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            }
+            n
+        };
+        if !ok {
+            return (false, false, false);
+        }
+        ((byte & 1) != 0, (byte & 2) != 0, (byte & 4) != 0)
+    }
+}
+
 /// The top of the user address space: the largest of the usual sizes with a free page just below it.
 #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
 fn user_va_bits() -> u32 {
@@ -139,6 +262,10 @@ pub fn host_facts() {
             pac,
             if keys_off { ", per-thread key control" } else { "" }
         );
+        let (has_pauth_lr, has_cpa, has_cssc) = v95_probe::probe_v95_features();
+        crate::arm64_emu::set_v95_host_features(has_pauth_lr, has_cpa, has_cssc);
+        let yn = |b: bool| if b { "yes" } else { "no" };
+        logi!("host: ARMv9.5 features: PAuth_LR {}, CPA {}, CSSC {}", yn(has_pauth_lr), yn(has_cpa), yn(has_cssc));
     }
     #[cfg(not(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android"))))]
     {

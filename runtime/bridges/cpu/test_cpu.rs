@@ -253,4 +253,6 @@ fn cpu() {
     let plan = CpuPlan::make(&t, 4, false).unwrap();
     assert!(plan.n_e == 0 && plan.affinity(0) == 0xf);
     assert!(Topology::read("/nonexistent").is_none());
+    let aff = get_affinity(0).expect("get_affinity(0)");
+    assert_ne!(aff, 0);
 }

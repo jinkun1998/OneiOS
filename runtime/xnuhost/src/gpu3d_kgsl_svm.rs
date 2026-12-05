@@ -8,8 +8,8 @@
 //!   guest-chosen GPU virtual address inside the context's disjoint VA slice, pinning `GPU VA == CPU VA` (SVM).
 //! - Guest RAM pages (`Entry` segments) and KGSL SVM mappings stay coherent via 64-byte unrolled `u64` page-diff
 //!   uploads (with 64 KiB-coalesced `TO_GPU` cache flushes) before `IOCTL_KGSL_GPU_COMMAND` and page-diff downloads on
-//!   the background fence waiter thread strictly BEFORE retiring the virtio-gpu fence. Transfers above 1 MiB fan out
-//!   in 1 MiB chunks across a persistent 4-thread [`SyncPool`] (`kgsl-svm-sync-0..3`); `KGSL_MEMFLAGS_IOCOHERENT`
+//!   the background fence waiter thread strictly BEFORE retiring the virtio-gpu fence. Transfers above 256 KiB fan out
+//!   in 256 KiB chunks across a persistent [`SyncPool`] (`kgsl-svm-sync-0..5`); `KGSL_MEMFLAGS_IOCOHERENT`
 //!   skips `sync_cache` ioctls when accepted by the kernel. Non-mappable private BOs and `GEM_SET_NAME("idl")`
 //!   cache-idle BOs skip host copies completely, and `MSM_BO_GPU_READONLY` / `GEM_SET_NAME("ro")` BOs skip downloads.
 //! - Cross-context shared BOs (`BLOB_GUEST` display surfaces / IOSurfaces and multi-context attached BOs) flush
@@ -45,9 +45,12 @@ const IOC_OUT: u32 = 2 << 30;
 const MAX_IOCTL_PAYLOAD: usize = 128;
 const MAX_QUERY_LEN: usize = 4096;
 const SYNC_CHUNK: usize = 4096;
-const SYNC_WORKERS: usize = 4;
-const CHUNK_BYTES: u64 = 1 << 20;
+const CHUNK_BYTES: u64 = 256 << 10;
 const COALESCE_GAP: u64 = 64 << 10;
+
+fn sync_worker_count() -> usize {
+    std::thread::available_parallelism().map(|n| n.get().saturating_sub(2).clamp(4, 6)).unwrap_or(4)
+}
 const MSM_PREP_NOSYNC: u32 = 0x04;
 /// Host `MemAvailable` kept free of SVM buffers: an allocation that would leave less is refused (`ENOMEM`) so the
 /// guest's client loses its GPU device instead of the host running out of memory (`docs/gpu.md` 2.4e).
@@ -222,14 +225,44 @@ fn validate_entries(ram_phys: u64, ram_size: u64, entries: &[Entry]) -> Result<u
     Ok(total)
 }
 
-/// A 64-bit fingerprint of `p[..len]` (never 0: 0 marks a page whose content is not known). Four independent lanes of
-/// xor-multiply-rotate over the `u64` words, then a finalizer; it reads the memory once, so a page compared by its
-/// fingerprint costs one read instead of the two of a byte compare against the SVM copy.
+fn coalesce_entries(entries: &[Entry]) -> Arc<[Entry]> {
+    let mut out: Vec<Entry> = Vec::with_capacity(entries.len());
+    for &e in entries {
+        if let Some(last) = out.last_mut() {
+            if last.addr.checked_add(u64::from(last.length)) == Some(e.addr) {
+                if let Some(sum) = last.length.checked_add(e.length) {
+                    last.length = sum;
+                    continue;
+                }
+            }
+        }
+        out.push(e);
+    }
+    Arc::from(out)
+}
+
+/// Hints a streaming L1 read prefetch (non-temporal where supported) for `p`.
+///
+/// # Safety
+/// `p` must point inside valid mapped memory (hardware ignores unmapped/faulting prefetches).
+#[inline(always)]
+unsafe fn prefetch_stream(p: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `prfm pldl1strm` is a read-only architectural hint that never faults or writes memory.
+    unsafe {
+        std::arch::asm!("prfm pldl1strm, [{p}]", p = in(reg) p, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = p;
+}
+
+/// Scalar 4-lane xor-multiply-rotate 64-bit fingerprint of `p[..len]` (never 0).
 ///
 /// # Safety
 /// `p` must be valid for reads of `len` bytes.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
-unsafe fn page_hash(p: *const u8, len: usize) -> u64 {
+unsafe fn page_hash_scalar(p: *const u8, len: usize) -> u64 {
     const K: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut h = [K, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0x27d4_eb2f_1656_67c5];
     let words = len / 8;
@@ -257,6 +290,154 @@ unsafe fn page_hash(p: *const u8, len: usize) -> u64 {
     x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
     x ^= x >> 33;
     x | 1
+}
+
+/// 128-bit AArch64 NEON XXH3-style 64-byte/iter fingerprint of `p[..len]` with branchless streaming prefetch (never 0).
+///
+/// # Safety
+/// `p` must be valid for reads of `len` bytes.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn page_hash_neon(p: *const u8, len: usize) -> u64 {
+    use core::arch::aarch64::{
+        vaddq_u64, veorq_u64, vextq_u64, vgetq_lane_u64, vld1q_u64, vld1q_u8, vmlal_u32, vmovn_u64,
+        vreinterpretq_u64_u8, vshrn_n_u64,
+    };
+
+    const S0: [u64; 2] = [0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f];
+    const I0: [u64; 2] = [0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344];
+    const I1: [u64; 2] = [0xa409_3822_299f_31d0, 0x082e_fa98_ec4e_6c89];
+    const I2: [u64; 2] = [0x4528_21e6_38d0_1377, 0xbe54_66cf_34e9_0c6c];
+    const I3: [u64; 2] = [0xc0ac_29b7_c97c_50dd, 0x3f84_d5b5_b547_0917];
+    const K1_INIT: [u64; 2] = [0x1656_67b1_9e37_79f9, 0x27d4_eb2f_1656_67c5];
+    const K2_INIT: [u64; 2] = [0xd6e8_feb8_6659_fd93, 0xa5a3_564e_27f8_865d];
+    const K3_INIT: [u64; 2] = [0x517c_c1b7_2722_0a95, 0x94d0_49bb_1331_11eb];
+
+    // SAFETY: stack constants are initialized 16-byte arrays.
+    let step_k = unsafe { vld1q_u64(S0.as_ptr()) };
+    // SAFETY: stack constants are initialized 16-byte arrays.
+    let (mut acc0, mut acc1, mut acc2, mut acc3) =
+        unsafe { (vld1q_u64(I0.as_ptr()), vld1q_u64(I1.as_ptr()), vld1q_u64(I2.as_ptr()), vld1q_u64(I3.as_ptr())) };
+    // SAFETY: stack constants are initialized 16-byte arrays.
+    let (mut k0, mut k1, mut k2, mut k3) = unsafe {
+        (vld1q_u64(S0.as_ptr()), vld1q_u64(K1_INIT.as_ptr()), vld1q_u64(K2_INIT.as_ptr()), vld1q_u64(K3_INIT.as_ptr()))
+    };
+
+    macro_rules! mix16 {
+        ($acc:expr, $ptr:expr, $key:expr) => {{
+            let d = vreinterpretq_u64_u8(vld1q_u8($ptr));
+            let x = veorq_u64(d, $key);
+            let d_swap = vextq_u64::<1>(d, d);
+            $acc = vaddq_u64($acc, d_swap);
+            $acc = vmlal_u32($acc, vmovn_u64(x), vshrn_n_u64::<32>(x));
+        }};
+    }
+
+    let aligned_end = len & !63;
+    let fast_pre_end = aligned_end.saturating_sub(256);
+    let mut off = 0usize;
+
+    while off < fast_pre_end {
+        // SAFETY: `off + 256 < len` and `off + 64 <= len`, and `prefetch_stream` ignores faults.
+        unsafe {
+            prefetch_stream(p.add(off + 256));
+            mix16!(acc0, p.add(off), k0);
+            mix16!(acc1, p.add(off + 16), k1);
+            mix16!(acc2, p.add(off + 32), k2);
+            mix16!(acc3, p.add(off + 48), k3);
+            k0 = vaddq_u64(k0, step_k);
+            k1 = vaddq_u64(k1, step_k);
+            k2 = vaddq_u64(k2, step_k);
+            k3 = vaddq_u64(k3, step_k);
+        }
+        off += 64;
+    }
+
+    while off < aligned_end {
+        // SAFETY: `off + 64 <= aligned_end <= len`.
+        unsafe {
+            mix16!(acc0, p.add(off), k0);
+            mix16!(acc1, p.add(off + 16), k1);
+            mix16!(acc2, p.add(off + 32), k2);
+            mix16!(acc3, p.add(off + 48), k3);
+            k0 = vaddq_u64(k0, step_k);
+            k1 = vaddq_u64(k1, step_k);
+            k2 = vaddq_u64(k2, step_k);
+            k3 = vaddq_u64(k3, step_k);
+        }
+        off += 64;
+    }
+
+    while off + 16 <= len {
+        // SAFETY: `off + 16 <= len`.
+        unsafe {
+            mix16!(acc0, p.add(off), k0);
+            k0 = vaddq_u64(k0, step_k);
+        }
+        off += 16;
+    }
+
+    let mut h_tail = 0x9e37_79b9_7f4a_7c15u64;
+    while off + 8 <= len {
+        // SAFETY: `off + 8 <= len`.
+        let w = unsafe { std::ptr::read_unaligned(p.add(off).cast::<u64>()) };
+        h_tail = (h_tail ^ w).wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(29);
+        off += 8;
+    }
+    while off < len {
+        // SAFETY: `off < len`.
+        h_tail = (h_tail ^ u64::from(unsafe { *p.add(off) })).wrapping_mul(0x1656_67b1_9e37_79f9).rotate_left(13);
+        off += 1;
+    }
+
+    // SAFETY: lane indices 0 and 1 are in bounds for `uint64x2_t`.
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = unsafe {
+        (
+            vgetq_lane_u64::<0>(acc0),
+            vgetq_lane_u64::<1>(acc0),
+            vgetq_lane_u64::<0>(acc1),
+            vgetq_lane_u64::<1>(acc1),
+            vgetq_lane_u64::<0>(acc2),
+            vgetq_lane_u64::<1>(acc2),
+            vgetq_lane_u64::<0>(acc3),
+            vgetq_lane_u64::<1>(acc3),
+        )
+    };
+    let mut x = a0
+        ^ a1.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(7)
+        ^ a2.wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(13)
+        ^ a3.wrapping_mul(0x1656_67b1_9e37_79f9).rotate_left(19)
+        ^ a4.wrapping_mul(0x27d4_eb2f_1656_67c5).rotate_left(29)
+        ^ a5.wrapping_mul(0xd6e8_feb8_6659_fd93).rotate_left(37)
+        ^ a6.wrapping_mul(0xa5a3_564e_27f8_865d).rotate_left(43)
+        ^ a7.wrapping_mul(0x517c_c1b7_2722_0a95).rotate_left(53)
+        ^ h_tail
+        ^ (len as u64);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x | 1
+}
+
+/// A 64-bit fingerprint of `p[..len]` (never 0: 0 marks a page whose content is not known). Uses 128-bit AArch64 NEON
+/// XXH3-style hashing on `aarch64` and [`page_hash_scalar`] elsewhere.
+///
+/// # Safety
+/// `p` must be valid for reads of `len` bytes.
+#[inline]
+unsafe fn page_hash(p: *const u8, len: usize) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: caller guarantees `p` is readable for `len` bytes.
+        unsafe { page_hash_neon(p, len) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    // SAFETY: caller guarantees `p` is readable for `len` bytes.
+    unsafe {
+        page_hash_scalar(p, len)
+    }
 }
 
 /// The index of the fingerprint slot ([`SvmMapping::hashes`]) of the step at SVM offset `abs` of `step` bytes, when
@@ -361,11 +542,36 @@ fn sync_guest_to_svm_range(
             break;
         }
         let base_off = (e.addr - ram.phys) + entry_pos;
+        if let Some(ne) = entries.get(entry_idx + 1) {
+            if ne.length > 0 && ne.addr >= ram.phys && ne.addr - ram.phys <= ram.size - u64::from(ne.length) {
+                let next_base = (ram.host + (ne.addr - ram.phys) as usize) as *const u8;
+                // SAFETY: `ne.addr..ne.addr+ne.length` lies within `[ram.phys, ram.phys + ram.size)` and prefetch ignores faults.
+                unsafe {
+                    prefetch_stream(next_base);
+                    if ne.length >= 192 {
+                        prefetch_stream(next_base.add(128));
+                    }
+                    if ne.length >= 320 {
+                        prefetch_stream(next_base.add(256));
+                    }
+                }
+            }
+        }
+        if let Some(ne2) = entries.get(entry_idx + 2) {
+            if ne2.length > 0 && ne2.addr >= ram.phys && ne2.addr - ram.phys < ram.size {
+                // SAFETY: `ne2.addr` lies within `[ram.phys, ram.phys + ram.size)` and prefetch ignores faults.
+                unsafe { prefetch_stream((ram.host + (ne2.addr - ram.phys) as usize) as *const u8) };
+            }
+        }
         let mut pos = 0u64;
         while pos < seg_len {
             let step = (seg_len - pos).min(SYNC_CHUNK as u64) as usize;
             let g_ptr = (ram.host + (base_off + pos) as usize) as *const u8;
             let s_ptr = (svm.ptr + (svm_off + pos) as usize) as *mut u8;
+            if pos + SYNC_CHUNK as u64 <= seg_len.saturating_sub(64) {
+                // SAFETY: `pos + SYNC_CHUNK` is strictly inside the validated segment `[base_off, base_off + seg_len)`.
+                unsafe { prefetch_stream(g_ptr.add(SYNC_CHUNK)) };
+            }
             scanned += step as u64;
 
             // A whole page with a known fingerprint is compared by it: one read of the guest page, none of the SVM
@@ -454,12 +660,91 @@ fn sync_svm_to_guest_range(
     };
 
     let t1 = now_us();
+    let mut copied = 0u64;
+    let mut scanned = 0u64;
+
+    if (chunk.svm_off & (PAGE_SIZE - 1)) == 0 && (limit & (PAGE_SIZE - 1)) == 0 && chunk.entry_pos == 0 {
+        let mut cur_entry_idx = chunk.entry_idx;
+        let mut cur_entry_pos = 0u64;
+        let mut cur_svm_off = chunk.svm_off;
+        let mut off = 0u64;
+        while off < limit {
+            let s_ptr = (svm.ptr + (chunk.svm_off + off) as usize) as *const u8;
+            if off + PAGE_SIZE < limit {
+                // SAFETY: `chunk.svm_off + off + PAGE_SIZE < svm.size`.
+                unsafe { prefetch_stream(s_ptr.add(SYNC_CHUNK)) };
+            }
+            scanned += PAGE_SIZE;
+
+            let target_off = chunk.svm_off + off;
+            let slot = page_slot(svm, target_off, SYNC_CHUNK);
+            // SAFETY: `s_ptr..s_ptr + SYNC_CHUNK` lies within `svm.size`.
+            let now = slot.map(|i| (i, unsafe { page_hash(s_ptr, SYNC_CHUNK) }));
+            let gpu_wrote = now.is_none_or(|(i, h)| svm.hashes[i].load(Ordering::Relaxed) != h);
+            if gpu_wrote {
+                while cur_svm_off < target_off && cur_entry_idx < entries.len() {
+                    let e_len = u64::from(entries[cur_entry_idx].length);
+                    let avail = e_len.saturating_sub(cur_entry_pos);
+                    let skip = (target_off - cur_svm_off).min(avail);
+                    cur_svm_off += skip;
+                    cur_entry_pos += skip;
+                    if cur_entry_pos >= e_len {
+                        cur_entry_idx += 1;
+                        cur_entry_pos = 0;
+                    }
+                }
+                let mut page_rem = PAGE_SIZE;
+                let mut page_at = 0usize;
+                while page_rem > 0 && cur_entry_idx < entries.len() {
+                    let e = entries[cur_entry_idx];
+                    let e_len = u64::from(e.length);
+                    if cur_entry_pos >= e_len {
+                        cur_entry_idx += 1;
+                        cur_entry_pos = 0;
+                        continue;
+                    }
+                    let take = (e_len - cur_entry_pos).min(page_rem);
+                    if e.addr < ram.phys
+                        || e.addr - ram.phys > ram.size
+                        || cur_entry_pos + take > ram.size - (e.addr - ram.phys)
+                    {
+                        break;
+                    }
+                    let step = take as usize;
+                    let g_ptr = (ram.host + ((e.addr - ram.phys) + cur_entry_pos) as usize) as *mut u8;
+                    // SAFETY: `page_at + step <= SYNC_CHUNK`; `s_ptr` within `svm.size` and `g_ptr` within guest RAM.
+                    let sp = unsafe { s_ptr.add(page_at) };
+                    // SAFETY: both slices validated for `step` bytes.
+                    if let Some(diff_off) = unsafe { first_diff_u64(sp, g_ptr, step) } {
+                        let d_off = diff_off & !7;
+                        let n = step - d_off;
+                        // SAFETY: `d_off <= step`; guest RAM and KGSL SVM occupy disjoint virtual address ranges.
+                        unsafe { std::ptr::copy_nonoverlapping(sp.add(d_off), g_ptr.add(d_off), n) };
+                        copied += n as u64;
+                    }
+                    cur_svm_off += take;
+                    cur_entry_pos += take;
+                    if cur_entry_pos >= e_len {
+                        cur_entry_idx += 1;
+                        cur_entry_pos = 0;
+                    }
+                    page_at += step;
+                    page_rem -= take;
+                }
+                if let Some((i, h)) = now {
+                    svm.hashes[i].store(h, Ordering::Relaxed);
+                }
+            }
+            off += PAGE_SIZE;
+        }
+        let dl_us = now_us().saturating_sub(t1);
+        return (copied, scanned, inv_us, dl_us);
+    }
+
     let mut svm_off = chunk.svm_off;
     let mut rem = limit;
     let mut entry_idx = chunk.entry_idx;
     let mut entry_pos = chunk.entry_pos;
-    let mut copied = 0u64;
-    let mut scanned = 0u64;
 
     while rem > 0 && entry_idx < entries.len() {
         let e = entries[entry_idx];
@@ -479,6 +764,10 @@ fn sync_svm_to_guest_range(
             let step = (seg_len - pos).min(SYNC_CHUNK as u64) as usize;
             let g_ptr = (ram.host + (base_off + pos) as usize) as *mut u8;
             let s_ptr = (svm.ptr + (svm_off + pos) as usize) as *const u8;
+            if pos + SYNC_CHUNK as u64 <= seg_len.saturating_sub(64) {
+                // SAFETY: `pos + SYNC_CHUNK` is strictly inside `[svm_off, svm_off + seg_len) <= svm.size`.
+                unsafe { prefetch_stream(s_ptr.add(SYNC_CHUNK)) };
+            }
             scanned += step as u64;
 
             // A whole page whose fingerprint is what was uploaded was not written by the GPU: it is left alone, so the
@@ -627,7 +916,7 @@ fn wait_cv<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
     cv.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Splits one BO `[0, svm_size)` into `CHUNK_BYTES` (1 MiB) work units with precomputed `(entry_idx, entry_pos)` cursors.
+/// Splits one BO `[0, svm_size)` into `CHUNK_BYTES` (256 KiB) work units with precomputed `(entry_idx, entry_pos)` cursors.
 fn push_bo_chunks(chunks: &mut Vec<SyncChunk>, bo_idx: usize, svm_size: u64, entries: &[Entry]) {
     let mut svm_off = 0u64;
     let mut e_idx = 0usize;
@@ -738,7 +1027,7 @@ fn sync_worker_run(shared: &SyncPoolShared) {
     }
 }
 
-/// Persistent 4-thread non-realtime sync worker pool (`kgsl-svm-sync-0..3`) for parallel 1 MiB page-diff upload/download.
+/// Persistent non-realtime sync worker pool (`kgsl-svm-sync-0..N`) for parallel 256 KiB page-diff upload/download.
 struct SyncPool {
     shared: Arc<SyncPoolShared>,
     call_lock: Mutex<()>,
@@ -752,8 +1041,9 @@ impl SyncPool {
             work_cv: Condvar::new(),
             done_cv: Condvar::new(),
         });
-        let mut pool = Self { shared, call_lock: Mutex::new(()), threads: Vec::with_capacity(SYNC_WORKERS) };
-        for i in 0..SYNC_WORKERS {
+        let workers = sync_worker_count();
+        let mut pool = Self { shared, call_lock: Mutex::new(()), threads: Vec::with_capacity(workers) };
+        for i in 0..workers {
             let s = pool.shared.clone();
             let name = format!("kgsl-svm-sync-{i}");
             let handle = xh_core::thread::spawn(&name, move || sync_worker_run(&s))
@@ -1071,6 +1361,8 @@ struct Context {
     pending_ring: HashMap<u32, PendingSubmit>,
     /// Number of submits currently queued/running in [`Waiter`].
     in_flight: u32,
+    /// True while [`Waiter`] is dropping `retired_mappings` outside `State` before clearing `in_flight`.
+    draining_retired: bool,
     /// Unmapped BOs held alive until this context's in-flight submits finish.
     retired_mappings: Vec<Arc<SvmMapping>>,
     report_resets: bool,
@@ -1305,6 +1597,10 @@ impl Guards {
     }
 }
 
+fn contains_gpu_fault_marker(bytes: &[u8]) -> bool {
+    bytes.windows(14).any(|w| w == b"GPU PAGE FAULT")
+}
+
 /// The GPU address of a KGSL page-fault line of this process (`... GPU PAGE FAULT: addr = 71505A900 pid= N ...`).
 fn parse_gpu_fault(line: &str, pid: u32) -> Option<u64> {
     let rest = line.split_once("GPU PAGE FAULT: addr = ")?.1;
@@ -1346,21 +1642,44 @@ fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64) -> 
 /// unmapped address does not run again. A lasting tool as well: the faults land in `xnuhost.log` beside the GPU lines.
 fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size: u64, guards: Guards) {
     use std::io::{Read, Seek, SeekFrom};
+    use std::time::{Duration, Instant};
     let Ok(mut kmsg) = std::fs::File::open("/dev/kmsg") else { return };
     let _ = kmsg.seek(SeekFrom::End(0));
     let pid = std::process::id();
     let spawned = xh_core::thread::spawn("kgsl-svm-faults", move || {
         let mut buf = vec![0u8; 8192];
+        let mut window_start = Instant::now();
+        let mut burst = 0u32;
         loop {
-            // One record per read; EPIPE (records overwritten) just continues.
+            // One record per read; back off and re-seek to the tail on ringbuffer overrun (EPIPE) or non-KGSL floods
+            // (e.g. Samsung `[QCT]pc :` dmesg spam) so the watcher never burns a host core.
             let n = match kmsg.read(&mut buf) {
                 Ok(0) => return,
                 Ok(n) => n,
-                Err(e) if e.raw_os_error() == Some(libc::EPIPE) || e.kind() == std::io::ErrorKind::Interrupted => {
-                    continue
+                Err(e) if e.raw_os_error() == Some(libc::EPIPE) => {
+                    let _ = kmsg.seek(SeekFrom::End(0));
+                    std::thread::sleep(Duration::from_millis(50));
+                    window_start = Instant::now();
+                    burst = 0;
+                    continue;
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return,
             };
+            if !contains_gpu_fault_marker(&buf[..n]) {
+                burst = burst.saturating_add(1);
+                if burst >= 256 {
+                    if window_start.elapsed() < Duration::from_millis(50) {
+                        let _ = kmsg.seek(SeekFrom::End(0));
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    window_start = Instant::now();
+                    burst = 0;
+                }
+                continue;
+            }
+            burst = 0;
+            window_start = Instant::now();
             let line = String::from_utf8_lossy(&buf[..n]);
             let Some(addr) = parse_gpu_fault(&line, pid) else { continue };
             let (what, guard) = {
@@ -1441,13 +1760,16 @@ pub fn open_with_dev(
     } else {
         "writecombine"
     };
+    let chip_desc = if probe.raw_chip_id != probe.chip_id {
+        format!("0x{:x} (raw 0x{:x}, gpu id {})", probe.chip_id, probe.raw_chip_id, probe.gpu_id)
+    } else {
+        format!("0x{:x} (gpu id {})", probe.chip_id, probe.gpu_id)
+    };
     log(
         1,
         &format!(
-            "gpu: kgsl-svm on {KGSL_DEVICE_NODE}: chip 0x{:x} (gpu id {}), SVM 0x{:x} + {:.2} GiB ({nslices} x {} MiB slices), \
+            "gpu: kgsl-svm on {KGSL_DEVICE_NODE}: chip {chip_desc}, SVM 0x{:x} + {:.2} GiB ({nslices} x {} MiB slices), \
              cache {cache_mode}; pool {} MiB",
-            probe.chip_id,
-            probe.gpu_id,
             probe.va_start,
             va_gib,
             slice_size >> 20,
@@ -1743,7 +2065,14 @@ impl KgslSvm {
             flags |= KGSL_MEMFLAGS_GPUREADONLY;
         }
         self.check_room(alloc_size)?;
-        let alloc = self.dev.alloc_svm(alloc_size, flags)?;
+        let alloc = match self.dev.alloc_svm(alloc_size, flags) {
+            Ok(a) => a,
+            Err(Errno(libc::ENOMEM)) => {
+                self.flush_everything();
+                self.dev.alloc_svm(alloc_size, flags)?
+            }
+            Err(e) => return Err(e),
+        };
         let mmapsize = alloc.mmapsize.max(alloc_size);
 
         // If KGSL padded `mmapsize` beyond `alloc_size` (e.g. guard page), clear any overlap for the full mmap span.
@@ -1753,14 +2082,33 @@ impl KgslSvm {
 
         let ptr = match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
             Ok(p) => p,
-            Err(Errno(libc::EEXIST)) => {
-                // Flush any remaining in-flight submits / retired mappings on this context and retry once.
+            Err(e) if e.0 == libc::EEXIST || e.0 == libc::ENOMEM => {
                 self.flush_ctx(ctx_id);
                 match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
                     Ok(p) => p,
-                    Err(e) => {
+                    Err(e2) if e2.0 == libc::EEXIST || e2.0 == libc::ENOMEM => {
+                        self.flush_everything();
+                        match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
+                            Ok(p) => p,
+                            Err(final_e) => {
+                                let overlap_active = self.st().ctx.get(&ctx_id).is_some_and(|c| {
+                                    c.objects
+                                        .values()
+                                        .filter_map(|b| b.svm.as_ref())
+                                        .any(|m| ranges_overlap(m.iova, m.mmapsize, iova, mmapsize))
+                                });
+                                err!(
+                                    self,
+                                    "gpu: kgsl-svm: context {ctx_id}: mmap_svm iova=0x{iova:x} mmapsize=0x{mmapsize:x} failed ({final_e}, overlap_active={overlap_active})"
+                                );
+                                self.dev.free_id(alloc.id);
+                                return Err(final_e);
+                            }
+                        }
+                    }
+                    Err(e2) => {
                         self.dev.free_id(alloc.id);
-                        return Err(e);
+                        return Err(e2);
                     }
                 }
             }
@@ -1850,7 +2198,8 @@ impl KgslSvm {
             if !c.has_busy_work() {
                 drop_now.append(&mut c.retired_mappings);
             }
-            let overlaps_retired = c.retired_mappings.iter().any(|m| ranges_overlap(m.iova, m.mmapsize, iova, len));
+            let overlaps_retired =
+                c.draining_retired || c.retired_mappings.iter().any(|m| ranges_overlap(m.iova, m.mmapsize, iova, len));
             (overlaps_retired, drop_now)
         };
         drop(drop_now);
@@ -2686,6 +3035,7 @@ impl Gpu3d for KgslSvm {
                 retired_ts: HashMap::new(),
                 pending_ring: HashMap::new(),
                 in_flight: 0,
+                draining_retired: false,
                 retired_mappings: Vec::new(),
                 report_resets: false,
                 unbacked: Vec::new(),
@@ -2700,10 +3050,10 @@ impl Gpu3d for KgslSvm {
         // Flush any parked or in-flight submits first so all SvmMappings drop before the VA slice is reused.
         self.flush_ctx(ctx_id);
 
-        let (gone, queues) = {
+        let (gone, queues, slice_idx) = {
             let mut st = self.st();
             let Some(mut c) = st.ctx.remove(&ctx_id) else { return };
-            st.used_slices &= !(1u32 << c.va_slice_idx);
+            let slice_idx = c.va_slice_idx;
             for &res_id in c.objects.keys() {
                 if let Some(r) = st.res.get_mut(&res_id) {
                     r.attach_count = r.attach_count.saturating_sub(1);
@@ -2711,10 +3061,10 @@ impl Gpu3d for KgslSvm {
             }
             let queues: Vec<u32> = c.queues.keys().copied().collect();
             c.queues.clear();
-            (c, queues)
+            (c, queues, slice_idx)
         };
 
-        // Destroy draw contexts and drop all SvmMappings outside `self.st`.
+        // Destroy draw contexts and drop all SvmMappings outside `self.st` BEFORE returning the VA slice to new contexts.
         for drawctxt_id in queues {
             self.dev.drawctxt_destroy(drawctxt_id);
         }
@@ -2722,6 +3072,7 @@ impl Gpu3d for KgslSvm {
             bo.life.end();
         }
         drop(gone);
+        self.st().used_slices &= !(1u32 << slice_idx);
     }
 
     fn submit(&self, ctx_id: u32, commands: &[u8]) -> Result<(), Errno> {
@@ -2858,8 +3209,8 @@ impl Gpu3d for KgslSvm {
                         let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if let Some(c) = g.ctx.get_mut(&ctx_id) {
                             c.note_retired(drawctxt_id, kgsl_ts);
-                            c.in_flight = c.in_flight.saturating_sub(1);
-                            if !c.has_busy_work() {
+                            if c.in_flight <= 1 && c.pending_ring.is_empty() {
+                                c.draining_retired = true;
                                 std::mem::take(&mut c.retired_mappings)
                             } else {
                                 Vec::new()
@@ -2870,6 +3221,21 @@ impl Gpu3d for KgslSvm {
                     };
                     drop(dropped_retired);
                     drop(keep_alive);
+                    let extra_retired = {
+                        let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(c) = g.ctx.get_mut(&ctx_id) {
+                            c.in_flight = c.in_flight.saturating_sub(1);
+                            c.draining_retired = false;
+                            if !c.has_busy_work() && !c.retired_mappings.is_empty() {
+                                std::mem::take(&mut c.retired_mappings)
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    drop(extra_retired);
                 });
 
                 self.waiter.enqueue(WaitJob {
@@ -3000,7 +3366,7 @@ impl Gpu3d for KgslSvm {
                     drop(svm);
                     return Err(Errno(libc::EINVAL));
                 }
-                let entries_arc: Arc<[Entry]> = Arc::from(entries);
+                let entries_arc = coalesce_entries(entries);
                 st.res.insert(
                     res,
                     Resource {
@@ -3042,7 +3408,7 @@ impl Gpu3d for KgslSvm {
                 st.res.insert(
                     res,
                     Resource {
-                        kind: ResKind::Guest { entries: Arc::from(entries), mappable: true },
+                        kind: ResKind::Guest { entries: coalesce_entries(entries), mappable: true },
                         size: alloc_size,
                         shared: true,
                         attach_count: 0,
@@ -3213,6 +3579,8 @@ mod tests {
         avail: AtomicU64,
         /// Errno every `wait_timestamp` returns (0: retired).
         wait_err: std::sync::atomic::AtomicI32,
+        /// Number of upcoming `mmap_svm` calls that fail with `ENOMEM` before mapping normally.
+        mmap_enomem_count: StdAtomicU32,
     }
 
     struct MockAlloc {
@@ -3250,6 +3618,7 @@ mod tests {
                 gate: None,
                 avail: AtomicU64::new(8 << 30),
                 wait_err: std::sync::atomic::AtomicI32::new(0),
+                mmap_enomem_count: StdAtomicU32::new(0),
             })
         }
 
@@ -3278,6 +3647,7 @@ mod tests {
                 gate,
                 avail: AtomicU64::new(8 << 30),
                 wait_err: std::sync::atomic::AtomicI32::new(0),
+                mmap_enomem_count: StdAtomicU32::new(0),
             })
         }
 
@@ -3300,6 +3670,9 @@ mod tests {
         }
 
         fn mmap_svm(&self, id: u32, iova: u64, mmapsize: u64) -> Result<*mut u8, Errno> {
+            if self.mmap_enomem_count.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(Errno(libc::ENOMEM));
+            }
             let mut g = self.inner.lock().unwrap();
             if g.mapped_vas.iter().any(|&(_, a, l)| ranges_overlap(a, l, iova, mmapsize)) {
                 return Err(Errno(libc::EEXIST));
@@ -4152,13 +4525,18 @@ mod tests {
         }
         // Verify all 6 MiB were scanned on both upload and download (12 MiB total).
         assert_eq!(h.gpu.telemetry.scan_bytes.load(Ordering::Relaxed), 2 * bo_size);
-        // Verify FROM_GPU cache invalidations were split into 6 x 1 MiB chunk calls.
+        // Verify FROM_GPU cache invalidations were split into `bo_size / CHUNK_BYTES` chunk calls.
         let syncs = dev.inner.lock().unwrap().sync_calls.clone();
         let from_gpu: Vec<_> = syncs
             .iter()
             .filter(|&&(_, _, _, op)| op == (KGSL_GPUMEM_CACHE_FROM_GPU | KGSL_GPUMEM_CACHE_RANGE))
             .collect();
-        assert_eq!(from_gpu.len(), 6, "6 MiB BO download must split FROM_GPU invalidations into 6 x 1 MiB chunks");
+        let expected_chunks = bo_size.div_ceil(CHUNK_BYTES) as usize;
+        assert_eq!(
+            from_gpu.len(),
+            expected_chunks,
+            "6 MiB BO download must split FROM_GPU invalidations into CHUNK_BYTES chunks"
+        );
         assert!(from_gpu.iter().all(|&&(_, _, len, _)| len == CHUNK_BYTES));
     }
 
@@ -4609,6 +4987,23 @@ mod tests {
 
     #[test]
     fn page_hash_sees_every_byte_and_is_never_zero() {
+        for len in [1usize, 7, 31, PAGE_SIZE as usize] {
+            let mut buf = vec![0u8; len];
+            // SAFETY: `buf` is readable for `len` bytes.
+            let base = unsafe { page_hash(buf.as_ptr(), len) };
+            // SAFETY: `buf` is readable for `len` bytes.
+            let base_scalar = unsafe { page_hash_scalar(buf.as_ptr(), len) };
+            assert_ne!(base, 0, "len {len}");
+            assert_ne!(base_scalar, 0, "len {len}");
+            for &at in &[0usize, len / 2, len - 1] {
+                buf[at] ^= 0x80;
+                // SAFETY: `buf` is readable for `len` bytes.
+                assert_ne!(unsafe { page_hash(buf.as_ptr(), len) }, base, "len {len} byte {at}");
+                // SAFETY: `buf` is readable for `len` bytes.
+                assert_ne!(unsafe { page_hash_scalar(buf.as_ptr(), len) }, base_scalar, "scalar len {len} byte {at}");
+                buf[at] ^= 0x80;
+            }
+        }
         let mut page = vec![0u8; PAGE_SIZE as usize];
         // SAFETY: `page` is readable for its length.
         let base = unsafe { page_hash(page.as_ptr(), page.len()) };
@@ -4624,9 +5019,13 @@ mod tests {
         page[8] = 2;
         // SAFETY: as above.
         let a = unsafe { page_hash(page.as_ptr(), page.len()) };
+        // SAFETY: as above.
+        let a_scalar = unsafe { page_hash_scalar(page.as_ptr(), page.len()) };
         page.swap(0, 8);
         // SAFETY: as above.
         assert_ne!(unsafe { page_hash(page.as_ptr(), page.len()) }, a);
+        // SAFETY: as above.
+        assert_ne!(unsafe { page_hash_scalar(page.as_ptr(), page.len()) }, a_scalar);
     }
 
     /// Context 1 with a cmd BO (res 11) and a mappable 2-page BO (res 12) at guest RAM 0x20000.
@@ -4716,6 +5115,10 @@ mod tests {
     #[test]
     fn kgsl_page_fault_lines_are_parsed_for_this_process_only() {
         let line = "3,4321,673394823,-;kgsl kgsl-3d0: |kgsl_iommu_fault_handler| GPU PAGE FAULT: addr = 71505A900 pid= 8498 name=xnuhost";
+        assert!(contains_gpu_fault_marker(line.as_bytes()));
+        assert!(!contains_gpu_fault_marker(b"4,100,12345,-;[QCT]pc : 0000000189cb6d14"));
+        assert!(!contains_gpu_fault_marker(b""));
+        assert!(!contains_gpu_fault_marker(b"GPU PAGE FAUL"));
         assert_eq!(parse_gpu_fault(line, 8498), Some(0x7_1505_a900));
         assert_eq!(parse_gpu_fault(line, 1), None);
         assert_eq!(parse_gpu_fault("kgsl kgsl-3d0: ---- nearby memory ----", 8498), None);
@@ -4798,5 +5201,98 @@ mod tests {
         assert!(ranges_overlap(got.0, got.1, va + 0x11800, 1));
         // Outside the SVM window: no guard.
         assert!(guards.map(&mut h.gpu.st(), 0x1000).is_none());
+    }
+
+    #[test]
+    fn page_hash_avalanche_and_permutation_sensitivity() {
+        for len in [0usize, 1, 7, 13, 63, 65, 4095, 4096] {
+            let mut buf = vec![0u8; len];
+            // SAFETY: `buf` is valid for reads of `len` bytes.
+            let h0 = unsafe { page_hash(buf.as_ptr(), len) };
+            assert_ne!(h0, 0, "hash must never be 0 for len={len}");
+            if len > 0 {
+                for &at in &[0usize, len / 3, (len * 2) / 3, len - 1] {
+                    buf[at] ^= 0x01;
+                    // SAFETY: `buf` is valid for reads of `len` bytes.
+                    let h1 = unsafe { page_hash(buf.as_ptr(), len) };
+                    assert_ne!(h1, 0);
+                    assert_ne!(h1, h0, "bit flip missed at byte {at} for len={len}");
+                    buf[at] ^= 0x01;
+                }
+            }
+        }
+
+        // Single-bit flips across all 4 NEON 16-byte stripes + tail, 8-byte lane swap, and 64-byte stripe swap.
+        let mut page = vec![0u8; PAGE_SIZE as usize];
+        // SAFETY: `page` is valid for reads of `PAGE_SIZE` bytes.
+        let base = unsafe { page_hash(page.as_ptr(), page.len()) };
+        for at in [0usize, 8, 16, 24, 32, 40, 48, 56, 64, 512, 1024, 4095] {
+            page[at] ^= 0x40;
+            // SAFETY: `page` is valid for reads of `PAGE_SIZE` bytes.
+            assert_ne!(unsafe { page_hash(page.as_ptr(), page.len()) }, base, "bit flip at {at}");
+            page[at] ^= 0x40;
+        }
+
+        page[0] = 0x11;
+        page[8] = 0x22;
+        // SAFETY: `page` is valid for reads of `PAGE_SIZE` bytes.
+        let lane_a = unsafe { page_hash(page.as_ptr(), page.len()) };
+        page.swap(0, 8);
+        // SAFETY: `page` is valid for reads of `PAGE_SIZE` bytes.
+        assert_ne!(unsafe { page_hash(page.as_ptr(), page.len()) }, lane_a, "8-byte lane swap must change hash");
+
+        page[64] = 0x77;
+        // SAFETY: `page` is valid for reads of `PAGE_SIZE` bytes.
+        let stripe_a = unsafe { page_hash(page.as_ptr(), page.len()) };
+        for k in 0..64 {
+            page.swap(k, 64 + k);
+        }
+        // SAFETY: `page` is valid for reads of `PAGE_SIZE` bytes.
+        assert_ne!(unsafe { page_hash(page.as_ptr(), page.len()) }, stripe_a, "64-byte stripe swap must change hash");
+    }
+
+    #[test]
+    fn coalesce_entries_merges_adjacent_and_keeps_disjoint() {
+        let entries = [
+            Entry::new(0x8000_0000, 4096),
+            Entry::new(0x8000_1000, 4096),
+            Entry::new(0x8000_2000, 8192),
+            Entry::new(0x8001_0000, 4096),
+            Entry::new(0x8001_1000, 0xffff_f000),
+            Entry::new(0x9001_0000, 4096),
+        ];
+        let merged = coalesce_entries(&entries);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].addr, 0x8000_0000);
+        assert_eq!(merged[0].length, 16384);
+        assert_eq!(merged[1].addr, 0x8001_0000);
+        assert_eq!(merged[1].length, 4096);
+        assert_eq!(merged[2].addr, 0x8001_1000);
+        assert_eq!(merged[2].length, 0xffff_f000);
+        assert_eq!(merged[3].addr, 0x9001_0000);
+        assert_eq!(merged[3].length, 4096);
+    }
+
+    #[test]
+    fn mmap_svm_retries_on_enomem_and_recovers() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let (_sh, va, _q) = ctx_with_cmd_bo(&mut h);
+        dev.mmap_enomem_count.store(1, Ordering::SeqCst);
+
+        h.gem_new(1, 5, va + 0x30000, 4096, MSM_BO_CACHED_COHERENT, 2);
+        h.gpu
+            .create_blob(
+                1,
+                12,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                2,
+                4096,
+                &[Entry::new(TEST_RAM_PHYS + 0x30000, 4096)],
+            )
+            .expect("create_blob must retry and succeed after transient ENOMEM");
+        assert_eq!(dev.mmap_enomem_count.load(Ordering::SeqCst), 0);
+        assert!(h.gpu.st().ctx[&1].unbacked.is_empty());
     }
 }

@@ -974,6 +974,7 @@ fn run(config: &'static Config) -> i32 {
         if let Some(b) = xh_core::thread::lock(&BRIDGES).as_ref() {
             b.haptic_tick(); // "haptics: 60 s: ..." when iOS used the motor
         }
+        bridges::core_ctl_tick();
         step(Step::ReadyRule);
         ready_tick(); // session/ready for an iOS that only draws black (ready-content-wait)
         if let Some(s) = xh_core::thread::lock(&SESSION).as_mut() {

@@ -881,6 +881,46 @@ unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, ins
     STUB_EMU_NONE
 }
 
+#[inline]
+unsafe fn inval_icache(start: u64, len: usize) {
+    let mut a = start & !63u64;
+    let end = start.wrapping_add(len as u64);
+    while a < end {
+        // SAFETY: `start..start+len` is mapped executable in this process.
+        unsafe { asm!("ic ivau, {}", in(reg) a, options(nostack, preserves_flags)) };
+        a = a.wrapping_add(64);
+    }
+    // SAFETY: I-cache completion + context synchronization.
+    unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
+}
+
+unsafe fn run_vm_op(config: *mut XsConfig, op: *mut XsOp) -> i64 {
+    // SAFETY: `config` and `op` are valid shared pointers in this process.
+    unsafe {
+        match (*op).op {
+            XS_OP_MAP => {
+                let r = sys!(
+                    NR_MMAP,
+                    (*op).va,
+                    (*op).size,
+                    (*op).prot & 7,
+                    MAP_SHARED | MAP_FIXED | XS_MAP_POPULATE as usize,
+                    (*config).ram_fd,
+                    (*op).offset
+                );
+                if r > 0 {
+                    0
+                } else {
+                    r
+                }
+            }
+            XS_OP_UNMAP => sys!(NR_MUNMAP, (*op).va, (*op).size),
+            XS_OP_PROTECT => sys!(NR_MPROTECT, (*op).va, (*op).size, (*op).prot & 7),
+            _ => ENOSYS,
+        }
+    }
+}
+
 /// Every signal of an iOS thread. It runs on the thread's own signal stack, which is inside its area.
 ///
 /// # Safety
@@ -948,10 +988,34 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
         // touching FP/SIMD state or waking xnuhost.
         if signo == SIGILL && (*tp).booted != 0 {
             let pc = (*mc).pc;
-            if pc & 3 == 0
-                && emulate_v95(&mut (*mc).regs, &mut (*mc).sp, &mut (*mc).pc, read_volatile(pc as *const u32))
-            {
-                return;
+            if pc & 3 == 0 {
+                let insn = read_volatile(pc as *const u32);
+                let kind = emulate_v95_kind(&mut (*mc).regs, &mut (*mc).sp, &mut (*mc).pc, insn);
+                if kind != V95_NONE {
+                    match kind {
+                        V95_PAUTH => (*tp).emu_stub_v95_pauth = (*tp).emu_stub_v95_pauth.wrapping_add(1),
+                        V95_CPA => (*tp).emu_stub_v95_cpa = (*tp).emu_stub_v95_cpa.wrapping_add(1),
+                        V95_CSSC => (*tp).emu_stub_v95_cssc = (*tp).emu_stub_v95_cssc.wrapping_add(1),
+                        _ => {}
+                    }
+                    if (*config).v95_cssc_patch != 0 {
+                        (*tp).emu_stub_v95_cssc_req_insn = insn;
+                        (*tp).emu_stub_v95_cssc_req_pc = pc;
+                    }
+                    (*tp).emu_stub_v95_last_pc = pc;
+                    (*tp).emu_stub_v95_last_insn = insn;
+                    return;
+                }
+                let patched_v8 = (insn & 0xfc00_0000) == 0x1400_0000 // B #imm26 (CSSC trampoline)
+                    || insn == 0xd503_201f // NOP (PAuth_LR / CSSC XZR)
+                    || insn == 0xd65f_03c0 // RET (RET*SPPC)
+                    || (insn & 0xbfe0_e000) == 0x8b00_0000 // ADD/SUB (shifted reg)
+                    || ((insn & 0xbfe0_e000) == 0x8b20_6000 && ((insn >> 10) & 7) <= 4) // ADD/SUB (UXTX #0..4)
+                    || (insn & 0xffe0_0000) == 0x9b00_0000; // MADD/MSUB
+                if (*config).v95_cssc_patch != 0 && patched_v8 {
+                    inval_icache(pc, 4);
+                    return;
+                }
             }
         }
         let st = addr_of_mut!((*tp).state);
@@ -1041,20 +1105,7 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
             let ops = (tp as *mut u8).add(XS_OPS_OFF as usize) as *mut XsOp;
             for i in 0..nops.min(XS_THREAD_OPS) as usize {
                 let op = ops.add(i);
-                let r = match (*op).op {
-                    XS_OP_MAP => sys!(
-                        NR_MMAP,
-                        (*op).va,
-                        (*op).size,
-                        (*op).prot & 7,
-                        MAP_SHARED | MAP_FIXED | XS_MAP_POPULATE as usize,
-                        (*config).ram_fd,
-                        (*op).offset
-                    ),
-                    XS_OP_UNMAP => sys!(NR_MUNMAP, (*op).va, (*op).size),
-                    _ => ENOSYS,
-                };
-                (*op).result = if r > 0 { 0 } else { r };
+                (*op).result = run_vm_op(config, op);
             }
             (*tp).nops = 0;
             word(addr_of_mut!((*tp).ops_done)).store(1, Ordering::Release);
@@ -1181,22 +1232,7 @@ fn service(config: *mut XsConfig, sp: *mut XsServicePage) -> ! {
             for i in 0..((*sp).count as usize).min(XS_OPS_MAX) {
                 let op = ops.add(i);
                 match (*op).op {
-                    XS_OP_MAP => {
-                        (*op).result = sys!(
-                            NR_MMAP,
-                            (*op).va,
-                            (*op).size,
-                            (*op).prot & 7,
-                            MAP_SHARED | MAP_FIXED | XS_MAP_POPULATE as usize,
-                            (*config).ram_fd,
-                            (*op).offset
-                        );
-                        if (*op).result > 0 {
-                            (*op).result = 0;
-                        }
-                    }
-                    XS_OP_UNMAP => (*op).result = sys!(NR_MUNMAP, (*op).va, (*op).size),
-                    XS_OP_PROTECT => (*op).result = sys!(NR_MPROTECT, (*op).va, (*op).size, (*op).prot & 7),
+                    XS_OP_MAP | XS_OP_UNMAP | XS_OP_PROTECT => (*op).result = run_vm_op(config, op),
                     XS_OP_CLONE => (*op).result = new_thread(config, (*op).va, (*op).offset),
                     XS_OP_EXIT => {
                         sys!(NR_EXIT_GROUP, 0);

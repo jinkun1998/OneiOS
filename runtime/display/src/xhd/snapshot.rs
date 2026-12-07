@@ -1083,43 +1083,112 @@ const fn swap_bgrx_pixel(w: u32) -> u32 {
     ((w & 0x0000_00ff) << 16) | ((w & 0x00ff_0000) >> 16) | (w & 0x0000_ff00) | 0xff00_0000
 }
 
+/// Copies `pixels` BGRX pixels from `src` to `dst` (optionally swapping B <-> R with alpha `0xff` when `SWAP_RB`)
+/// using AArch64 NEON vector loads/shuffles/stores while computing the exact 4-lane ARMv8.1 CRC32C hash of the source
+/// BGRX pixels as [`hash_tile_crc32`].
+///
+/// # Safety
+/// `src` must be valid for reads of `pixels * 4` bytes, `dst` must be valid for writes of `pixels * 4` bytes (and
+/// non-overlapping with `src`), and caller must have verified `has_crc32()`.
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "crc")]
+#[target_feature(enable = "neon,crc")]
 unsafe fn copy_swap_and_hash_tile_crc32_inner<const SWAP_RB: bool>(dst: *mut u8, src: *const u8, pixels: usize) -> u64 {
-    use core::arch::aarch64::__crc32cd;
+    use core::arch::aarch64::{
+        __crc32cd, vandq_u64, vdupq_n_u32, vgetq_lane_u64, vld1q_u8, vorrq_u8, vqtbl1q_u8, vreinterpretq_u64_u32,
+        vreinterpretq_u64_u8, vreinterpretq_u8_u32, vst1q_u8,
+    };
 
     const MASK_PAIR: u64 = 0x00ff_ffff_00ff_ffff;
+    const SHUF: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+
     let mut c0: u32 = 0x9e37_79b9;
     let mut c1: u32 = 0xc2b2_ae3d;
     let mut c2: u32 = 0x1656_67b1;
     let mut c3: u32 = 0x27d4_eb2f;
 
+    // SAFETY: `SHUF` is a valid 16-byte constant table and `neon` is enabled by `#[target_feature]`.
+    let (shuf, alpha, mask64) = unsafe {
+        (
+            vld1q_u8(SHUF.as_ptr()),
+            vreinterpretq_u8_u32(vdupq_n_u32(0xff00_0000)),
+            vreinterpretq_u64_u32(vdupq_n_u32(0x00ff_ffff)),
+        )
+    };
+
     let mut i = 0usize;
-    while i + 8 <= pixels {
+    while i + 16 <= pixels {
+        let at = i * 4;
+        // SAFETY: `i + 16 <= pixels` guarantees 64 readable bytes at `src.add(at)` and 64 writable bytes at `dst.add(at)`.
+        unsafe {
+            let v0 = vld1q_u8(src.add(at));
+            let v1 = vld1q_u8(src.add(at + 16));
+            let v2 = vld1q_u8(src.add(at + 32));
+            let v3 = vld1q_u8(src.add(at + 48));
+            let m0 = vandq_u64(vreinterpretq_u64_u8(v0), mask64);
+            let m1 = vandq_u64(vreinterpretq_u64_u8(v1), mask64);
+            let m2 = vandq_u64(vreinterpretq_u64_u8(v2), mask64);
+            let m3 = vandq_u64(vreinterpretq_u64_u8(v3), mask64);
+            let (o0, o1, o2, o3) = if SWAP_RB {
+                (
+                    vorrq_u8(vqtbl1q_u8(v0, shuf), alpha),
+                    vorrq_u8(vqtbl1q_u8(v1, shuf), alpha),
+                    vorrq_u8(vqtbl1q_u8(v2, shuf), alpha),
+                    vorrq_u8(vqtbl1q_u8(v3, shuf), alpha),
+                )
+            } else {
+                (v0, v1, v2, v3)
+            };
+            vst1q_u8(dst.add(at), o0);
+            vst1q_u8(dst.add(at + 16), o1);
+            vst1q_u8(dst.add(at + 32), o2);
+            vst1q_u8(dst.add(at + 48), o3);
+            c0 = __crc32cd(c0, vgetq_lane_u64::<0>(m0));
+            c1 = __crc32cd(c1, vgetq_lane_u64::<1>(m0));
+            c2 = __crc32cd(c2, vgetq_lane_u64::<0>(m1));
+            c3 = __crc32cd(c3, vgetq_lane_u64::<1>(m1));
+            c0 = __crc32cd(c0, vgetq_lane_u64::<0>(m2));
+            c1 = __crc32cd(c1, vgetq_lane_u64::<1>(m2));
+            c2 = __crc32cd(c2, vgetq_lane_u64::<0>(m3));
+            c3 = __crc32cd(c3, vgetq_lane_u64::<1>(m3));
+        }
+        i += 16;
+    }
+    if i + 8 <= pixels {
         let at = i * 4;
         // SAFETY: `i + 8 <= pixels` guarantees 32 readable bytes at `src.add(at)` and 32 writable bytes at `dst.add(at)`.
         unsafe {
-            let w0 = src.add(at).cast::<u64>().read_unaligned();
-            let w1 = src.add(at + 8).cast::<u64>().read_unaligned();
-            let w2 = src.add(at + 16).cast::<u64>().read_unaligned();
-            let w3 = src.add(at + 24).cast::<u64>().read_unaligned();
-            c0 = __crc32cd(c0, w0 & MASK_PAIR);
-            c1 = __crc32cd(c1, w1 & MASK_PAIR);
-            c2 = __crc32cd(c2, w2 & MASK_PAIR);
-            c3 = __crc32cd(c3, w3 & MASK_PAIR);
-            let (o0, o1, o2, o3) = if SWAP_RB {
-                (swap_bgrx_pair(w0), swap_bgrx_pair(w1), swap_bgrx_pair(w2), swap_bgrx_pair(w3))
+            let v0 = vld1q_u8(src.add(at));
+            let v1 = vld1q_u8(src.add(at + 16));
+            let m0 = vandq_u64(vreinterpretq_u64_u8(v0), mask64);
+            let m1 = vandq_u64(vreinterpretq_u64_u8(v1), mask64);
+            let (o0, o1) = if SWAP_RB {
+                (vorrq_u8(vqtbl1q_u8(v0, shuf), alpha), vorrq_u8(vqtbl1q_u8(v1, shuf), alpha))
             } else {
-                (w0, w1, w2, w3)
+                (v0, v1)
             };
-            dst.add(at).cast::<u64>().write_unaligned(o0);
-            dst.add(at + 8).cast::<u64>().write_unaligned(o1);
-            dst.add(at + 16).cast::<u64>().write_unaligned(o2);
-            dst.add(at + 24).cast::<u64>().write_unaligned(o3);
+            vst1q_u8(dst.add(at), o0);
+            vst1q_u8(dst.add(at + 16), o1);
+            c0 = __crc32cd(c0, vgetq_lane_u64::<0>(m0));
+            c1 = __crc32cd(c1, vgetq_lane_u64::<1>(m0));
+            c2 = __crc32cd(c2, vgetq_lane_u64::<0>(m1));
+            c3 = __crc32cd(c3, vgetq_lane_u64::<1>(m1));
         }
         i += 8;
     }
-    while i + 2 <= pixels {
+    if i + 4 <= pixels {
+        let at = i * 4;
+        // SAFETY: `i + 4 <= pixels` guarantees 16 readable bytes at `src.add(at)` and 16 writable bytes at `dst.add(at)`.
+        unsafe {
+            let v = vld1q_u8(src.add(at));
+            let m = vandq_u64(vreinterpretq_u64_u8(v), mask64);
+            let out = if SWAP_RB { vorrq_u8(vqtbl1q_u8(v, shuf), alpha) } else { v };
+            vst1q_u8(dst.add(at), out);
+            c0 = __crc32cd(c0, vgetq_lane_u64::<0>(m));
+            c0 = __crc32cd(c0, vgetq_lane_u64::<1>(m));
+        }
+        i += 4;
+    }
+    if i + 2 <= pixels {
         let at = i * 4;
         // SAFETY: `i + 2 <= pixels` guarantees 8 readable bytes at `src.add(at)` and 8 writable bytes at `dst.add(at)`.
         unsafe {
@@ -1150,7 +1219,7 @@ unsafe fn copy_swap_and_hash_tile_crc32_inner<const SWAP_RB: bool>(dst: *mut u8,
 /// `src` must be valid for reads of `pixels * 4` bytes, `dst` must be valid for writes of `pixels * 4` bytes (and
 /// non-overlapping with `src`), and caller must have verified `has_crc32()`.
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "crc")]
+#[target_feature(enable = "neon,crc")]
 pub(super) unsafe fn copy_swap_and_hash_tile_crc32(dst: *mut u8, src: *const u8, pixels: usize, swap_rb: bool) -> u64 {
     if swap_rb {
         // SAFETY: forwarded from caller preconditions.
@@ -1168,7 +1237,7 @@ pub(super) unsafe fn copy_swap_and_hash_tile_crc32(dst: *mut u8, src: *const u8,
 /// `src` must be valid for reads of `pixels * 4` bytes, `dst` must be valid for writes of `pixels * 4` bytes (and
 /// non-overlapping with `src`), and caller must have verified `has_crc32()`.
 #[cfg(all(test, target_arch = "aarch64"))]
-#[target_feature(enable = "crc")]
+#[target_feature(enable = "neon,crc")]
 pub(super) unsafe fn copy_and_hash_tile_crc32(dst: *mut u8, src: *const u8, pixels: usize) -> u64 {
     // SAFETY: forwarded from caller preconditions.
     unsafe { copy_swap_and_hash_tile_crc32_inner::<false>(dst, src, pixels) }
@@ -1457,10 +1526,11 @@ mod tests {
 
     #[test]
     fn copy_swap_and_hash_matches_hash_tile_and_swaps() {
-        let lengths = [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 60, 75, 84, 360];
-        for &pixels in &lengths {
+        let mut lengths: Vec<usize> = (0..=36).collect();
+        lengths.extend_from_slice(&[60, 75, 84, 360]);
+        for pixels in lengths {
             let nbytes = pixels * 4;
-            let mut src = vec![0u8; nbytes + 3];
+            let mut src = vec![0u8; nbytes + 4];
             for (i, b) in src[1..1 + nbytes].iter_mut().enumerate() {
                 *b = (i.wrapping_mul(19).wrapping_add(11) ^ (i >> 4)) as u8;
             }
@@ -1468,34 +1538,48 @@ mod tests {
             let h_ref = hash_tile(src_slice, pixels as u32);
             assert_ne!(h_ref, 0);
 
-            for swap_rb in [false, true] {
-                let mut dst = vec![0xeeu8; nbytes + 3];
-                let h = if has_crc32_or_false() {
-                    #[cfg(target_arch = "aarch64")]
-                    // SAFETY: `src_slice` and `dst[1..1 + nbytes]` are valid disjoint buffers and `has_crc32()` is true.
-                    unsafe {
-                        copy_swap_and_hash_tile_crc32(dst[1..].as_mut_ptr(), src_slice.as_ptr(), pixels, swap_rb)
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    unreachable!()
-                } else {
-                    copy_swap_and_hash_tile_scalar(&mut dst[1..1 + nbytes], src_slice, pixels, swap_rb)
-                };
-                assert_eq!(h, h_ref, "hash mismatch for pixels={pixels} swap_rb={swap_rb}");
-                assert_eq!(dst[0], 0xee);
-                assert_eq!(dst[1 + nbytes], 0xee);
-                for px in 0..pixels {
-                    let s = &src_slice[px * 4..px * 4 + 4];
-                    let d = &dst[1 + px * 4..1 + px * 4 + 4];
-                    if swap_rb {
-                        assert_eq!(d, &[s[2], s[1], s[0], 0xff], "swap mismatch px={px}/{pixels}");
+            let mut x_flipped = src.clone();
+            for b in x_flipped[1..1 + nbytes].iter_mut().skip(3).step_by(4) {
+                *b ^= 0xa5;
+            }
+            let x_slice = &x_flipped[1..1 + nbytes];
+            assert_eq!(hash_tile(x_slice, pixels as u32), h_ref);
+
+            for (src_in, is_x_flipped) in [(src_slice, false), (x_slice, true)] {
+                for swap_rb in [false, true] {
+                    // Use distinct unaligned dst offsets (+1 and +2) to exercise unaligned NEON stores.
+                    let dst_off = if is_x_flipped { 2 } else { 1 };
+                    let mut dst = vec![0xeeu8; nbytes + 4];
+                    let h = if has_crc32_or_false() {
+                        #[cfg(target_arch = "aarch64")]
+                        // SAFETY: `src_in` and `dst[dst_off..dst_off + nbytes]` are valid disjoint buffers and `has_crc32()` is true.
+                        unsafe {
+                            copy_swap_and_hash_tile_crc32(dst[dst_off..].as_mut_ptr(), src_in.as_ptr(), pixels, swap_rb)
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        unreachable!()
                     } else {
-                        assert_eq!(d, s, "copy mismatch px={px}/{pixels}");
+                        copy_swap_and_hash_tile_scalar(&mut dst[dst_off..dst_off + nbytes], src_in, pixels, swap_rb)
+                    };
+                    assert_eq!(
+                        h, h_ref,
+                        "hash mismatch for pixels={pixels} swap_rb={swap_rb} x_flipped={is_x_flipped}"
+                    );
+                    assert_eq!(dst[dst_off - 1], 0xee);
+                    assert_eq!(dst[dst_off + nbytes], 0xee);
+                    for px in 0..pixels {
+                        let s = &src_in[px * 4..px * 4 + 4];
+                        let d = &dst[dst_off + px * 4..dst_off + px * 4 + 4];
+                        if swap_rb {
+                            assert_eq!(d, &[s[2], s[1], s[0], 0xff], "swap mismatch px={px}/{pixels}");
+                        } else {
+                            assert_eq!(d, s, "copy mismatch px={px}/{pixels}");
+                        }
                     }
                 }
             }
 
-            // Scalar path directly (even on CRC32 targets, verify exact scalar hash parity).
+            // Scalar path directly (even on CRC32 targets, verify exact scalar copy/swap behavior).
             #[cfg(target_arch = "aarch64")]
             if has_crc32() {
                 for swap_rb in [false, true] {

@@ -484,9 +484,10 @@ fn read_loop(
         s.options = direct.options;
         if pending.w == 0 && unposted.w == 0 && s.frames > 0 && s.direct_ahb && s.changed.w == 0 {
             if let Some(p) = direct.pending {
+                s.direct_result = None;
                 s.direct_job = Some(DirectJob { direct: SendConstDirect(direct as *const Direct), sent_us: p.sent_us });
                 pipe.work.notify_one();
-                while s.direct_job.is_some() && s.end.is_none() {
+                while (s.direct_job.is_some() || s.direct_result.is_none()) && s.end.is_none() {
                     s = pipe.posted.wait(s).unwrap_or_else(|e| e.into_inner());
                 }
                 if let Some(e) = s.end {
@@ -709,6 +710,7 @@ fn post_loop(
                 && (layout == BUFFER_BGRA_8888 || layout == BUFFER_RGBX_8888)
                 && s.snapshot.is_some();
             if can_direct {
+                let serial_post = (s.options & OPTION_SERIAL_POST) != 0;
                 let stale = if frames < 4 { whole } else { buffers.stale(key) };
                 let dst_stride = buffer.stride as usize * 4;
                 // SAFETY: the locked buffer is stride x height pixels of 4 bytes each, ours until unlock.
@@ -720,69 +722,84 @@ fn post_loop(
                     .expect("checked above")
                     .update_direct_into_buffer(direct_ref, dst, dst_stride, layout, stale);
                 let t_r1 = sys::now_us();
-                drop(s);
-                match res {
+                let discard_flags = match res {
                     Err(e) => {
-                        layer.unlock_discard();
-                        let still_ahb = layer.direct_ahb_ready();
-                        let mut s = pipe.lock();
-                        if !still_ahb {
-                            s.direct_ahb = false;
-                        }
                         s.refused += 1;
                         if s.refused == 1 {
                             eprintln!("oneios-display: a direct frame could not be read from guest RAM ({e})");
                         }
                         record_read(&mut s.stats, t_r1 - t_r0);
-                        s.direct_result = Some(DONE_FAILED);
-                        pipe.posted.notify_all();
+                        Some(DONE_FAILED)
                     }
                     Ok(()) if changed.is_empty() => {
-                        layer.unlock_discard();
-                        let still_ahb = layer.direct_ahb_ready();
                         if exact {
                             buffers.clear_stale(key);
                         }
-                        let mut s = pipe.lock();
-                        if !still_ahb {
-                            s.direct_ahb = false;
-                        }
                         record_read(&mut s.stats, t_r1 - t_r0);
                         s.stats.unchanged += 1;
-                        s.direct_result = Some(DONE_UNCHANGED);
+                        Some(DONE_UNCHANGED)
+                    }
+                    Ok(()) => None,
+                };
+                if let Some(flags) = discard_flags {
+                    // All guest RAM reads and pixel writes finished above; unless OPTION_SERIAL_POST is set, wake
+                    // `read_loop` before `unlock_discard` so XNU doesn't stall behind Binder IPC.
+                    if !serial_post {
+                        s.direct_result = Some(flags);
                         pipe.posted.notify_all();
                     }
-                    Ok(()) => {
-                        layer.unlock_and_post(&changed);
-                        let t3 = sys::now_us();
-                        let still_ahb = layer.direct_ahb_ready();
-                        if exact {
-                            buffers.posted(key, &changed);
-                        } else {
-                            buffers.reset(f.width, f.height);
-                        }
-                        frames += 1;
-                        let mut filled_rect = stale;
-                        filled_rect.union(&changed);
+                    drop(s);
+                    layer.unlock_discard();
+                    let still_ahb = layer.direct_ahb_ready();
+                    if !still_ahb || serial_post {
                         let mut s = pipe.lock();
                         if !still_ahb {
                             s.direct_ahb = false;
                         }
-                        s.frames = frames;
-                        s.buffers_seen = buffers.len();
-                        s.forgotten = buffers.forgotten;
+                        if serial_post {
+                            s.direct_result = Some(flags);
+                            pipe.posted.notify_all();
+                        }
+                    }
+                } else {
+                    if exact {
+                        buffers.posted(key, &changed);
+                    } else {
+                        buffers.reset(f.width, f.height);
+                    }
+                    frames += 1;
+                    let mut filled_rect = stale;
+                    filled_rect.union(&changed);
+                    s.frames = frames;
+                    s.buffers_seen = buffers.len();
+                    s.forgotten = buffers.forgotten;
+                    let st = &mut s.stats;
+                    st.posted += 1;
+                    st.direct += 1;
+                    record_read(st, t_r1 - t_r0);
+                    st.rows_changed += changed.h as i64;
+                    st.rows_filled += filled_rect.h as i64;
+                    st.lock_us += t1 - t0;
+                    st.copy_us += t_r1 - t_r0;
+                    st.copy_max = st.copy_max.max(t_r1 - t_r0);
+                    // Pixel writes into the locked AHB are complete and `post_loop` owns the next `layer.lock()`;
+                    // unless OPTION_SERIAL_POST is set, unblock `read_loop` before `unlock_and_post` Binder IPC.
+                    if !serial_post {
                         s.direct_result = Some(0);
-                        let st = &mut s.stats;
-                        st.posted += 1;
-                        st.direct += 1;
-                        record_read(st, t_r1 - t_r0);
-                        st.rows_changed += changed.h as i64;
-                        st.rows_filled += filled_rect.h as i64;
-                        st.lock_us += t1 - t0;
-                        st.copy_us += t_r1 - t_r0;
-                        st.copy_max = st.copy_max.max(t_r1 - t_r0);
-                        st.shown_us += t3 - t0;
-                        st.shown_max = st.shown_max.max(t3 - t0);
+                        pipe.posted.notify_all();
+                    }
+                    drop(s);
+                    layer.unlock_and_post(&changed);
+                    let t3 = sys::now_us();
+                    let still_ahb = layer.direct_ahb_ready();
+                    let mut s = pipe.lock();
+                    if !still_ahb {
+                        s.direct_ahb = false;
+                    }
+                    s.stats.shown_us += t3 - t0;
+                    s.stats.shown_max = s.stats.shown_max.max(t3 - t0);
+                    if serial_post {
+                        s.direct_result = Some(0);
                         pipe.posted.notify_all();
                     }
                 }
@@ -1051,32 +1068,67 @@ mod tests {
     struct TestAhbState {
         supported: Vec<i32>,
         lock_fails_at: Option<usize>,
+        block_post_idx: Option<usize>,
+        in_post: bool,
         buffers: Vec<Vec<u8>>,
         locks: usize,
         unlocks: usize,
         posts: Vec<AhbPost>,
     }
 
+    struct TestAhbInner {
+        state: Mutex<TestAhbState>,
+        cv: Condvar,
+    }
+
     #[derive(Clone)]
-    struct TestAhb(Arc<Mutex<TestAhbState>>);
+    struct TestAhb(Arc<TestAhbInner>);
 
     impl TestAhb {
         fn new(supported: Vec<i32>) -> Self {
-            Self(Arc::new(Mutex::new(TestAhbState {
-                supported,
-                lock_fails_at: None,
-                buffers: Vec::new(),
-                locks: 0,
-                unlocks: 0,
-                posts: Vec::new(),
-            })))
+            Self(Arc::new(TestAhbInner {
+                state: Mutex::new(TestAhbState {
+                    supported,
+                    lock_fails_at: None,
+                    block_post_idx: None,
+                    in_post: false,
+                    buffers: Vec::new(),
+                    locks: 0,
+                    unlocks: 0,
+                    posts: Vec::new(),
+                }),
+                cv: Condvar::new(),
+            }))
         }
         fn st(&self) -> MutexGuard<'_, TestAhbState> {
-            self.0.lock().unwrap()
+            self.0.state.lock().unwrap()
         }
         fn unlocks_without_post(&self) -> usize {
             let s = self.st();
             s.unlocks.saturating_sub(s.posts.len())
+        }
+        fn wait_until(&self, what: &str, mut pred: impl FnMut(&TestAhbState) -> bool) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut s = self.0.state.lock().unwrap();
+            while !pred(&s) {
+                let now = std::time::Instant::now();
+                assert!(now < deadline, "timed out waiting for {what}");
+                s = self.0.cv.wait_timeout(s, deadline - now).unwrap().0;
+            }
+        }
+        fn wait_posts(&self, n: usize) {
+            self.wait_until("ahb posts", |s| s.posts.len() >= n);
+        }
+        fn wait_unlocks_without_post(&self, n: usize) {
+            self.wait_until("ahb unlock_discard", |s| s.unlocks.saturating_sub(s.posts.len()) >= n);
+        }
+        fn wait_in_post(&self) {
+            self.wait_until("ahb post entry", |s| s.in_post);
+        }
+        fn unblock_post(&self) {
+            let mut s = self.st();
+            s.block_post_idx = None;
+            self.0.cv.notify_all();
         }
     }
 
@@ -1101,7 +1153,9 @@ mod tests {
             Ok(s.buffers[slot].as_mut_ptr())
         }
         fn unlock(&mut self, _: usize) -> Result<Option<OwnedFd>, i32> {
-            self.st().unlocks += 1;
+            let mut s = self.st();
+            s.unlocks += 1;
+            self.0.cv.notify_all();
             Ok(None)
         }
         fn post(
@@ -1113,8 +1167,18 @@ mod tests {
             done: present::Done,
         ) -> Result<(), i32> {
             let mut s = self.st();
+            let idx = s.posts.len();
+            if s.block_post_idx == Some(idx) {
+                s.in_post = true;
+                self.0.cv.notify_all();
+                while s.block_post_idx == Some(idx) {
+                    s = self.0.cv.wait(s).unwrap();
+                }
+                s.in_post = false;
+            }
             let bytes = s.buffers[slot].clone();
             s.posts.push(AhbPost { slot, damage, bytes });
+            self.0.cv.notify_all();
             drop(s);
             done(None);
             Ok(())
@@ -1252,6 +1316,7 @@ mod tests {
                 g.write_frame_and_send(seq, &px);
                 assert_eq!(g.wait_done(seq), 0);
             }
+            ahb.wait_posts(4);
             let posts_before = ahb.st().posts.len();
             assert_eq!(posts_before, 4);
 
@@ -1260,6 +1325,7 @@ mod tests {
             assert_eq!(g.wait_done(5), DONE_UNCHANGED);
             g.send_current(6);
             assert_eq!(g.wait_done(6), DONE_UNCHANGED);
+            ahb.wait_unlocks_without_post(2);
             assert_eq!(ahb.st().posts.len(), posts_before);
             assert_eq!(ahb.unlocks_without_post(), 2);
 
@@ -1267,6 +1333,7 @@ mod tests {
             let next_px = pattern(99, g.bytes);
             g.write_frame_and_send(7, &next_px);
             assert_eq!(g.wait_done(7), 0);
+            ahb.wait_posts(posts_before + 1);
             assert_eq!(ahb.st().posts.len(), posts_before + 1);
             assert_eq!(ahb.st().posts.last().unwrap().bytes, swapped(&next_px));
 
@@ -1307,6 +1374,7 @@ mod tests {
                 g.write_frame_and_send(seq, &img);
                 assert_eq!(g.wait_done(seq), 0);
             }
+            ahb.wait_posts(4);
             assert_eq!(ahb.st().posts.last().unwrap().slot, 0);
 
             // Tile layout for width=64: tile=16 -> tiles at x=0, 16, 32, 48.
@@ -1314,18 +1382,21 @@ mod tests {
             mutate_rect(&mut img, rect_a, 0xaa);
             g.write_frame_and_send(5, &img);
             assert_eq!(g.wait_done(5), 0);
+            ahb.wait_posts(5);
             assert_eq!(ahb.st().posts.last().unwrap().slot, 1);
 
             let rect_b = Rect::new(20, 20, 4, 2); // tile x=16..32, y=20..22 -> posts on slot 2
             mutate_rect(&mut img, rect_b, 0xbb);
             g.write_frame_and_send(6, &img);
             assert_eq!(g.wait_done(6), 0);
+            ahb.wait_posts(6);
             assert_eq!(ahb.st().posts.last().unwrap().slot, 2);
 
             // Unchanged frame 7: locks slot 0 (which lacked A and B), syncs A|B into slot 0, discards without
             // posting, and clears slot 0's stale rect!
             g.send_current(7);
             assert_eq!(g.wait_done(7), DONE_UNCHANGED);
+            ahb.wait_unlocks_without_post(1);
             assert_eq!(ahb.unlocks_without_post(), 1);
 
             // Frame 8 changes disjoint rect C: locks slot 0 again (now stale == EMPTY), writes ONLY C, and posts!
@@ -1333,6 +1404,7 @@ mod tests {
             mutate_rect(&mut img, rect_c, 0xcc);
             g.write_frame_and_send(8, &img);
             assert_eq!(g.wait_done(8), 0);
+            ahb.wait_posts(7);
             let last_post = ahb.st().posts.last().unwrap().clone();
             assert_eq!(last_post.slot, 0);
             assert_eq!(last_post.damage, Rect::new(48, 40, 16, 2));
@@ -1363,6 +1435,7 @@ mod tests {
                 g.write_frame_and_send(seq, &pattern(seq, g.bytes));
                 assert_eq!(g.wait_done(seq), 0);
             }
+            ahb.wait_posts(3);
             assert_eq!(ahb.st().posts.len(), 3);
 
             // 2. Interleaved memfd Flush (partial damage sent, but Snapshot knows its pixels are dirty so full memfd
@@ -1371,27 +1444,89 @@ mod tests {
             g.shm.bytes_mut().copy_from_slice(&memfd_img);
             send_flush(g.x.as_fd(), 8, 8, 16, 16).unwrap();
             let want_memfd = swapped(&memfd_img);
-            let mut got_memfd = false;
-            for _ in 0..100 {
-                if ahb.st().posts.len() >= 4 && ahb.st().posts.last().unwrap().bytes == want_memfd {
-                    got_memfd = true;
-                    break;
-                }
-                sys::nap_ms(10);
-            }
-            assert!(got_memfd, "memfd flush did not update AHB buffer cleanly");
+            ahb.wait_posts(4);
+            assert_eq!(ahb.st().posts.last().unwrap().bytes, want_memfd, "memfd flush did not update AHB buffer cleanly");
 
             // 3. Resume direct AHB frames afterward.
             for seq in 4..=5 {
                 g.write_frame_and_send(seq, &pattern(seq + 50, g.bytes));
                 assert_eq!(g.wait_done(seq), 0);
             }
+            ahb.wait_posts(6);
             assert_eq!(ahb.st().posts.last().unwrap().bytes, swapped(&pattern(55, g.bytes)));
 
             drop(g);
             poster.join().unwrap()
         });
         assert_eq!(end, End::Closed);
+    }
+
+    #[test]
+    fn direct_ahb_answers_done_before_unlock_and_post_finishes() {
+        let (mut g, helper, frame) = spawn_guest();
+        let win = TestWin::new(usize::MAX);
+        let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
+        let p = present::Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+
+        let end = std::thread::scope(|s| {
+            let poster = s.spawn(|| {
+                let mut d = Direct::new();
+                run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
+            });
+
+            // Prime frame 1 under OPTION_SERIAL_POST so `s.frames == 1` and `s.direct_ahb == true` before frame 2.
+            Message::new(Kind::Options, OPTION_PRESENT_AHB | OPTION_SERIAL_POST, 0, 0, 0)
+                .send(g.x.as_fd(), &[], 0)
+                .unwrap();
+            g.write_frame_and_send(1, &pattern(1, g.bytes));
+            assert_eq!(g.wait_done(1), 0);
+            ahb.wait_posts(1);
+
+            // (a) Non-serial direct AHB frame: `read_loop` answers Done BEFORE blocked `unlock_and_post` finishes.
+            Message::new(Kind::Options, OPTION_PRESENT_AHB, 0, 0, 0).send(g.x.as_fd(), &[], 0).unwrap();
+            ahb.st().block_post_idx = Some(1);
+            let px2 = pattern(2, g.bytes);
+            g.write_frame_and_send(2, &px2);
+            ahb.wait_in_post();
+            assert_eq!(ahb.st().posts.len(), 1);
+            assert_eq!(g.wait_done(2), 0);
+            {
+                let st = ahb.st();
+                assert!(st.in_post, "unlock_and_post should still be blocked when Done arrived");
+                assert_eq!(st.posts.len(), 1);
+            }
+            ahb.unblock_post();
+            ahb.wait_posts(2);
+            assert_eq!(ahb.st().posts[1].bytes, swapped(&px2));
+
+            // (b) OPTION_SERIAL_POST frame: `read_loop` waits until `unlock_and_post` unblocks.
+            Message::new(Kind::Options, OPTION_PRESENT_AHB | OPTION_SERIAL_POST, 0, 0, 0)
+                .send(g.x.as_fd(), &[], 0)
+                .unwrap();
+            ahb.st().block_post_idx = Some(2);
+            let px3 = pattern(3, g.bytes);
+            g.write_frame_and_send(3, &px3);
+            ahb.wait_in_post();
+            assert_eq!(
+                sys::poll_one(g.x.as_fd(), libc::POLLIN, 50, true).unwrap(),
+                0,
+                "OPTION_SERIAL_POST frame answered Done before unlock_and_post unblocked"
+            );
+            {
+                let st = ahb.st();
+                assert!(st.in_post);
+                assert_eq!(st.posts.len(), 2);
+            }
+            ahb.unblock_post();
+            assert_eq!(g.wait_done(3), 0);
+            ahb.wait_posts(3);
+            assert_eq!(ahb.st().posts[2].bytes, swapped(&px3));
+
+            drop(g);
+            poster.join().unwrap()
+        });
+        assert_eq!(end, End::Closed);
+        assert_eq!(ahb.st().posts.len(), 3);
     }
 
     #[test]

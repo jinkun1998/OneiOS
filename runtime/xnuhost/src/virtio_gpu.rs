@@ -979,18 +979,31 @@ impl Lanes {
     }
 
     fn pick_slow_job(&mut self, concurrent_backend: bool) -> Option<SlowJob> {
-        let picked = if concurrent_backend && self.fast_wait_active && self.fast_wait_res != 0 {
-            let target_ctx =
-                self.slow.iter().find(|j| j.created_res == Some(self.fast_wait_res)).map(|j| j.ctx).filter(|&c| c != 0);
-            target_ctx
-                .and_then(|tctx| {
-                    (0..self.slow.len()).find(|&idx| self.slow[idx].ctx == tctx && self.can_pick(idx, true))
+        let mut picked = None;
+        if concurrent_backend && self.fast_wait_active && self.fast_wait_res != 0 {
+            let target_ctx = self
+                .slow
+                .iter()
+                .find(|j| j.created_res == Some(self.fast_wait_res))
+                .map(|j| j.ctx)
+                .or_else(|| {
+                    self.active_slow
+                        .iter()
+                        .find(|&&(_, _, cr)| cr == Some(self.fast_wait_res))
+                        .map(|&(_, c, _)| c)
                 })
-                .or_else(|| (0..self.slow.len()).find(|&idx| self.can_pick(idx, true)))
-        } else {
-            (0..self.slow.len()).find(|&idx| self.can_pick(idx, concurrent_backend))
-        }?;
-        let job = self.slow.remove(picked)?;
+                .filter(|&c| c != 0);
+            if let Some(tctx) = target_ctx {
+                picked = (0..self.slow.len()).find(|&idx| self.slow[idx].ctx == tctx && self.can_pick(idx, true));
+                if picked.is_none() && self.active_slow.iter().any(|&(_, c, _)| c == tctx) {
+                    // Hold other slow workers idle while `tctx` is actively running so unrelated contexts do not
+                    // contend on KGSL's SMMU pagetable lock ahead of `fast_wait_res`.
+                    return None;
+                }
+            }
+        }
+        let idx = picked.or_else(|| (0..self.slow.len()).find(|&idx| self.can_pick(idx, concurrent_backend)))?;
+        let job = self.slow.remove(idx)?;
         self.active_slow.push((job.seq, job.ctx, job.created_res));
         Some(job)
     }
@@ -3644,6 +3657,174 @@ mod concurrent_tests {
         let pos_c = ev.iter().position(|&e| e == ("create_blob", 3, 60)).unwrap();
         let pos_a = ev.iter().position(|&e| e == ("attach", 2, 60)).unwrap();
         assert!(pos_c < pos_a, "expected CREATE_BLOB before cross-context ATTACH: {ev:?}");
+        drop(ev);
+        shutdown(&h.dev);
+    }
+
+    #[test]
+    fn pick_slow_job_holds_second_worker_while_fast_wait_target_ctx_active() {
+        let mk_job = |seq: u64, ctx: u32, kind: u32, created_res: Option<u32>| SlowJob {
+            seq,
+            head: seq as u16,
+            gen: 0,
+            ctx,
+            kind,
+            created_res,
+            target_res: None,
+            iov: Vec::new(),
+        };
+
+        // Case 1: target ctx=2 is directly running fast_wait_res=31 in active_slow while unrelated ctx=3 is queued.
+        let mut lanes = Lanes {
+            fast_wait_active: true,
+            fast_wait_res: 31,
+            fast_wait_before: 2,
+            ..Lanes::default()
+        };
+        lanes.active_slow.push((1, 2, Some(31)));
+        lanes.slow.push_back(mk_job(2, 3, CMD_RESOURCE_CREATE_BLOB, Some(40)));
+        assert!(
+            lanes.pick_slow_job(true).is_none(),
+            "second worker must stay idle while target ctx=2 is actively creating fast_wait_res=31"
+        );
+        lanes.active_slow.clear();
+        lanes.fast_wait_active = false;
+        lanes.fast_wait_res = 0;
+        let picked = lanes.pick_slow_job(true).expect("unrelated ctx=3 job must resume once fast wait clears");
+        assert_eq!((picked.seq, picked.ctx), (2, 3));
+
+        // Case 2: target ctx=2 is running an earlier job in active_slow with res=31 queued behind unrelated ctx=3.
+        let mut lanes = Lanes {
+            fast_wait_active: true,
+            fast_wait_res: 31,
+            fast_wait_before: 3,
+            ..Lanes::default()
+        };
+        lanes.active_slow.push((1, 2, None));
+        lanes.slow.push_back(mk_job(2, 3, CMD_RESOURCE_CREATE_BLOB, Some(40)));
+        lanes.slow.push_back(mk_job(3, 2, CMD_RESOURCE_CREATE_BLOB, Some(31)));
+        assert!(
+            lanes.pick_slow_job(true).is_none(),
+            "must hold second worker while target ctx=2 has an active job ahead of queued res=31"
+        );
+        lanes.active_slow.clear();
+        let target_job = lanes.pick_slow_job(true).expect("must pick ctx=2 res=31 once earlier ctx=2 job finishes");
+        assert_eq!((target_job.seq, target_job.ctx, target_job.created_res), (3, 2, Some(31)));
+        assert!(
+            lanes.pick_slow_job(true).is_none(),
+            "must keep holding second worker while ctx=2 runs res=31 in active_slow"
+        );
+        lanes.active_slow.clear();
+        lanes.fast_wait_active = false;
+        lanes.fast_wait_res = 0;
+        let picked = lanes.pick_slow_job(true).expect("must pick ctx=3 once target ctx=2 finishes");
+        assert_eq!((picked.seq, picked.ctx), (2, 3));
+
+        // Case 3: target_res already retired (not in slow or active_slow) must not starve unrelated ctx=3.
+        let mut lanes = Lanes {
+            fast_wait_active: true,
+            fast_wait_res: 99,
+            fast_wait_before: 2,
+            ..Lanes::default()
+        };
+        lanes.slow.push_back(mk_job(2, 3, CMD_RESOURCE_CREATE_BLOB, Some(40)));
+        let picked = lanes.pick_slow_job(true).expect("absent fast_wait_res must fall back to unrelated work");
+        assert_eq!((picked.seq, picked.ctx), (2, 3));
+
+        // Case 4: ctx=0 barrier ahead of target ctx=2 when ctx=2 is not active must still run to avoid deadlock.
+        let mut lanes = Lanes {
+            fast_wait_active: true,
+            fast_wait_res: 31,
+            fast_wait_before: 2,
+            ..Lanes::default()
+        };
+        lanes.slow.push_back(mk_job(1, 0, CMD_RESOURCE_UNREF, None));
+        lanes.slow.push_back(mk_job(2, 2, CMD_RESOURCE_CREATE_BLOB, Some(31)));
+        let barrier = lanes.pick_slow_job(true).expect("ctx=0 barrier blocking target ctx must not deadlock");
+        assert_eq!((barrier.seq, barrier.ctx), (1, 0));
+
+        // End-to-end verification with live slow_worker threads: freeing worker 0 while ctx 3 creates res=31
+        // keeps ctx 2 queued until res=31 finishes, then wakes worker to drain ctx 2 without stranding it.
+        let hold = Arc::new(ResHold::default());
+        hold.hold(40);
+        hold.hold(31);
+        let probe = Arc::new(ProbeGpu { res_hold: Some(hold.clone()), ..Default::default() });
+        let mut h = Harness::new(152, probe.clone());
+        h.create_ctx(1, b"xnu:backboardd");
+        h.create_ctx(2, b"app2");
+        h.create_ctx(3, b"app3");
+        h.create_ctx(4, b"app4");
+
+        let (_, resp0) = h.send_slot(
+            0,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 4), (6, 40), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (_, resp1) = h.send_slot(
+            1,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 3), (6, 31), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        h.d.kick(0);
+        hold.wait_entered(40);
+        hold.wait_entered(31);
+
+        let (_, resp2) = h.send_slot(
+            2,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 2), (6, 21), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (_, resp3) = h.send_slot(3, 8, &[(0, CMD_CTX_ATTACH_RESOURCE), (4, 1), (6, 31)]);
+        h.d.kick(0);
+
+        {
+            let g = h.dev.device();
+            let mut l = lock(&g.lanes);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !(l.fast_wait_active && l.fast_wait_res == 31 && l.slow_queued == 3) {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for fast_wait_res=31");
+                let (guard, _) = g.slow_cv.wait_timeout(l, rem).unwrap();
+                l = guard;
+            }
+        }
+
+        hold.release(40);
+        {
+            let g = h.dev.device();
+            let mut l = lock(&g.lanes);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while l.slow_done < 1 {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for unrelated worker 0 to retire res=40");
+                let (guard, _) = g.slow_cv.wait_timeout(l, rem).unwrap();
+                l = guard;
+            }
+            assert_eq!(l.active_slow.len(), 1);
+            assert_eq!(l.active_slow[0].1, 3);
+            assert_eq!(l.slow.len(), 1);
+            assert_eq!(l.slow[0].ctx, 2);
+        }
+        assert!(
+            !probe.events.lock().unwrap().contains(&("create_blob", 2, 21)),
+            "unrelated ctx=2 job must stay queued while ctx=3 creates fast_wait_res=31"
+        );
+
+        hold.release(31);
+        idle(&h.dev);
+        let mut reaped = Vec::new();
+        while let Some((head, _)) = h.d.reap(0) {
+            reaped.push(head);
+        }
+        assert_eq!(reaped.len(), 4);
+        for resp in [resp0, resp1, resp2, resp3] {
+            assert_eq!(h.ram.u32(resp), RESP_OK_NODATA);
+        }
+
+        let ev = probe.events.lock().unwrap();
+        let pos31 = ev.iter().position(|&e| e == ("create_blob", 3, 31)).unwrap();
+        let pos21 = ev.iter().position(|&e| e == ("create_blob", 2, 21)).unwrap();
+        assert!(pos31 < pos21, "ctx=3 res=31 must complete before unrelated ctx=2 res=21 starts: {ev:?}");
         drop(ev);
         shutdown(&h.dev);
     }

@@ -299,18 +299,28 @@ pub const TABLE: &[HostDevice] = &[
             "pen=auto",
             "encoder=auto",
             "encoder-10bit=8bit",
-            "ram-gpu-reserve=1536M",
+            "ram-gpu-reserve=256M",
             "ram-tasks=360",
             "ram-tasks-awake=160",
             "ram-task-cost=2M",
             "ram-session-reserve=1536M",
             "sensors-hz=25",
+            "gpu-level=hold",
             "gpu-anim-hold-ms=1500",
+            "cpu-ui-hold-ms=250",
             "cpu-core-ctl-unisolate=1",
             "cpu-walt-tune=1",
             "takeover-swappiness=10",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=120000",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1",
         ],
-        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
+        env: &[
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
         takeover: true,
     },
 ];
@@ -645,7 +655,7 @@ mod tests {
         assert!(line(&f).starts_with("host: galaxy-s23 (Galaxy S23 (SM-S911, SM8550)), matched by ro.product.model=SM-S911B; defaults: panel-fallback=1080x2340@120, session-mode=takeover, display-ack=send"));
         assert!(line(&f).ends_with("ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"));
         let f = parse("ro.product.model=SM-F936B\nro.product.device=q4q\nro.board.platform=taro\nro.soc.model=SM8475\n");
-        assert_eq!(line(&f), "host: galaxy-zfold4 (Galaxy Z Fold4 (SM-F936, SM8475)), matched by ro.product.model=SM-F936B; defaults: panel-fallback=1812x2176@120, width=2007, height=2412, scale=3, display-ack=send, return-graceful-ms=4000, pen=auto, encoder=auto, encoder-10bit=8bit, ram-gpu-reserve=1536M, ram-tasks=360, ram-tasks-awake=160, ram-task-cost=2M, ram-session-reserve=1536M, sensors-hz=25, gpu-anim-hold-ms=1500, cpu-core-ctl-unisolate=1, cpu-walt-tune=1, takeover-swappiness=10, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3");
+        assert_eq!(line(&f), "host: galaxy-zfold4 (Galaxy Z Fold4 (SM-F936, SM8475)), matched by ro.product.model=SM-F936B; defaults: panel-fallback=1812x2176@120, width=2007, height=2412, scale=3, display-ack=send, return-graceful-ms=4000, pen=auto, encoder=auto, encoder-10bit=8bit, ram-gpu-reserve=256M, ram-tasks=360, ram-tasks-awake=160, ram-task-cost=2M, ram-session-reserve=1536M, sensors-hz=25, gpu-level=hold, gpu-anim-hold-ms=1500, cpu-ui-hold-ms=250, cpu-core-ctl-unisolate=1, cpu-walt-tune=1, takeover-swappiness=10, thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1");
         let f = parse("ro.product.model=Pixel 11 Pro\nro.soc.model=Tensor G5\nsoc0.soc_id=519\ndt=google,zuma,\n");
         assert_eq!(
             line(&f),

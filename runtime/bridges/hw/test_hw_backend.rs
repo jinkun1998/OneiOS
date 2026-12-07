@@ -240,20 +240,34 @@ fn host_device() {
                 "pen=auto",
                 "encoder=auto",
                 "encoder-10bit=8bit",
-                "ram-gpu-reserve=1536M",
+                "ram-gpu-reserve=256M",
                 "ram-tasks=360",
                 "ram-tasks-awake=160",
                 "ram-task-cost=2M",
                 "ram-session-reserve=1536M",
                 "sensors-hz=25",
+                "gpu-level=hold",
                 "gpu-anim-hold-ms=1500",
+                "cpu-ui-hold-ms=250",
                 "cpu-core-ctl-unisolate=1",
                 "cpu-walt-tune=1",
                 "takeover-swappiness=10",
+                "thermal-cap-uclamp-max=448",
+                "thermal-cap-dwell-ms=120000",
+                "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1",
             ]
     );
-    assert!(fold4.config.contains(&"ram-gpu-reserve=1536M"));
-    assert!(fold4.env == ["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"] && fold4.takeover);
+    assert!(fold4.config.contains(&"ram-gpu-reserve=256M"));
+    assert!(
+        fold4.env
+            == [
+                "ONEIOS_THERMAL_SOC_TRIPS=1",
+                "ONEIOS_THERMAL_SOC_SAMPLES=3",
+                "ONEIOS_CPU_FAST_FIRST=1",
+                "ONEIOS_CPU_PIN_CORE_CTL=1",
+            ]
+            && fold4.takeover
+    );
     let p = phone(&tmp, "s24", "SM-S921B", "e1q", "pineapple", "SM8650", "QTI");
     assert_eq!(detect(&p, &empty), ("galaxy-s24-ultra", "matched by ro.soc.model=SM8650 (the SoC's entry)".to_owned()));
     let p = phone(&tmp, "platform", "", "", "SUN", "", "");

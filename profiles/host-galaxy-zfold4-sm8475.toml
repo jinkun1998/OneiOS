@@ -3,7 +3,7 @@
 # runtime/bridges/hw/host_device.rs (galaxy-zfold4, the source of truth: docs/hardware.md).
 #
 # [F] values below were read on the live Fold4 (SM-F936B, q4q, Android 16 / kernel 5.10.252) and in its hardware check
-# and takeover boot logs (2026-12-01 / 2026-12-02).
+# and takeover boot logs (2026-12-01..2026-12-07).
 
 [host]
 label = "Galaxy Z Fold4"
@@ -37,25 +37,35 @@ nvcpu_default = 8
 cpu-core-ctl-unisolate = 1
 # Boot 23: tune WALT cpufreq rate limits (up_rate_limit_us=0, down_rate_limit_us=20000 on scaling_governor=walt policies, restored on exit)
 cpu-walt-tune = 1
+# Wave 3: Prime X2 + A710 fastest-first P-vCPU placement & 1:1 core_ctl pinning, 250 ms UI hold, and thermal uclamp ceiling
+cpu-ui-hold-ms = 250
+ONEIOS_CPU_FAST_FIRST = 1
+ONEIOS_CPU_PIN_CORE_CTL = 1
+thermal-cap-uclamp-max = 448
+thermal-cap-dwell-ms = 120000
+boot-args-add = "oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1"
 
 [memory]
-# [F] 12 GB RAM Fold4 (SM-F936B) Boot 19 & Boot 20 & Boot 21 & Boot 22 measurements (2026-12-06): Boot 19 ran 304 live / 336 max tasks
-#     (76 awake / 90 max) at 4096 MiB guest RAM; Boot 20 with ram-tasks=340 / ram-tasks-awake=100 /
-#     ram-session-reserve=1024M gave 5632 MiB on 8793 MiB MemAvailable, where live tasks peaked at 360-391 (162 awake),
-#     page tables reached 590-643 MiB, and host MemAvailable fell to 1381 MiB under swappiness=130. Setting
-#     ram-tasks=360, ram-tasks-awake=160 (520 MiB task allowance), and ram-session-reserve=1536M initially gave
-#     4864 MiB at 8720 MiB MemAvailable, until Boot 21's display-connect refresh (8818 MiB) bumped it back to 5120 MiB
-#     with KGSL holding 1.24-1.30 GiB (peak 1.91 GiB). Raising ram-gpu-reserve to 1536M kept Boot 22 steady at
-#     2.7-3.1 GiB host MemAvailable, while host vm.swappiness remained 130. Boot 23 adds takeover-swappiness=10
-#     (applied by xnuhost before RAM allocation/prefault when /proc/sys/vm/swappiness != 10, restored on exit).
+# [F] 12 GB RAM Fold4 (SM-F936B) Boot 19-23 measurements (2026-12-06) + Wave 3 zero-copy kgsl-vbo:
+#     Boot 19 ran 304 live / 336 max tasks (76 awake / 90 max) at 4096 MiB guest RAM; Boot 20 with ram-tasks=340 /
+#     ram-tasks-awake=100 / ram-session-reserve=1024M gave 5632 MiB on 8793 MiB MemAvailable, where live tasks peaked
+#     at 360-391 (162 awake), page tables reached 590-643 MiB, and host MemAvailable fell to 1381 MiB under
+#     swappiness=130. Setting ram-tasks=360, ram-tasks-awake=160 (520 MiB task allowance), and
+#     ram-session-reserve=1536M kept Boot 22 steady at 2.7-3.1 GiB host MemAvailable beside kgsl-svm's 1536M GPU
+#     reserve, while Boot 23 added takeover-swappiness=10 (restored on exit).
+#     Wave 3 (kgsl-vbo, default under gpu-kgsl=auto|vbo): zero-copy KGSL VBO uses < 2 MiB KGSL kernel pages
+#     instead of 1536 MiB kgsl-svm, so ram-gpu-reserve=256M frees ~1.28 GiB host reserve (~5888 MiB guest RAM at
+#     8793 MiB MemAvailable vs 4608 MiB) so iOS avoids 3072 MiB compressor thrashing / jetsam /
+#     DockFolderViewService vkCreateDevice OOM.
 ram = "auto"
-ram-gpu-reserve = "1536M"
+ram-gpu-reserve = "256M"
 ram-tasks = 360
 ram-tasks-awake = 160
 ram-task-cost = "2M"
 ram-session-reserve = "1536M"
 takeover-swappiness = 10
-# Boot 21: hold KGSL Level::Top + 120 Hz budget across touch/app-launch animations (kgsl-svm hint Class::Front + touch)
+# Hold KGSL Level::Top + 120 Hz budget across render-server frames and touch/app-launch transitions
+gpu-level = "hold"
 gpu-anim-hold-ms = 1500
 
 [gpu]
@@ -64,7 +74,9 @@ kgsl_device = "/dev/kgsl-3d0"
 udmabuf = "absent (# CONFIG_UDMABUF is not set on GKI 5.10.252)"
 svm_window = "0x1000000000..0x4000000000 (192 GiB; ENOMEM hole 0x100000000..0x7ff000000; CP_MEM_WRITE pass)"
 dma_heap = "/dev/dma_heap/system + KGSL GPUOBJ_ALLOC + 4 GiB VBO bind @ 0x4000000000 pass"
-path = "virtio-gpu 3D -> drm2kgsl -> KGSL (needs SVM low-bound or dma-heap VBO fix)"
+path = "virtio-gpu 3D -> pure-Rust zero-copy KGSL VBO (gpu-kgsl=auto|vbo, fallback kgsl-svm)"
+gpu_level = "hold"
+# config.rs adds `oneios-idle-dl-fps=1` for gpu!=2d, and restricts `oneios-bb-*` BO cache bounds strictly to `gpu-kgsl=svm`.
 
 [display]
 form = "dual_screen"
@@ -89,7 +101,7 @@ ssc = "QRTR service 400 v1 (node 9 port 0x12): lsm6dso accel/gyro/mag + TCS3407 
 # [F] Boot 19 (2026-12-06): lsm6dso discrete ODRs (26/52/104 Hz) quantize sensors-hz=50 up to 103 Hz on the wire.
 # host_device.rs defaults galaxy-zfold4 to sensors-hz=25, paired with host-side ODR downsampling (should_emit_motion).
 sensors_hz = 25
-thermal = "21 zones; lrp case thermistor; first passive trip 110.0 C (ONEIOS_THERMAL_SOC_TRIPS=1)"
+thermal = "21 zones; lrp case thermistor; first passive trip 110.0 C (ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3)"
 hals = "Android 12 vendor on Android 16 system: HIDL IBluetoothHci@1.0 (-qti) + ISehBluetooth@2.0, HIDL ISupplicant, HIDL ICameraProvider"
 
 [switch]

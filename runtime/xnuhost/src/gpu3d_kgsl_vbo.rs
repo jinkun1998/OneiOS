@@ -18,7 +18,7 @@
 //!   `gpuaddr = bo.iova + submit_offset`, `offset = 0`.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -43,6 +43,7 @@ pub const VBO_LADDER: [u64; 5] = [192 << 30, 128 << 30, 64 << 30, 16 << 30, 4 <<
 pub const USERADDR_SLICE_BYTES: u64 = 256 << 20;
 const MAX_BIND_BATCH: usize = 512;
 const UNBIND_SLICE_BYTES: u64 = 2 << 20;
+const BG_UNBIND_HIGH_WATER: usize = 64;
 
 /// Backing strategy for zero-copy child imports into the process-wide VBO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,18 +146,20 @@ struct CtxVbo {
     vbo_id: u32,
     vbo_base: u64,
     vbo_size: u64,
+    unbind_queue: Arc<UnbindQueue>,
     unbind: Mutex<CtxUnbindState>,
     unbind_cv: Condvar,
     active_binds: AtomicU32,
 }
 
 impl CtxVbo {
-    fn new(dev: Arc<dyn KgslVboDev>, vbo_id: u32, vbo_base: u64, vbo_size: u64) -> Self {
+    fn new(dev: Arc<dyn KgslVboDev>, vbo_id: u32, vbo_base: u64, vbo_size: u64, unbind_queue: Arc<UnbindQueue>) -> Self {
         Self {
             dev,
             vbo_id,
             vbo_base,
             vbo_size,
+            unbind_queue,
             unbind: Mutex::new(CtxUnbindState::default()),
             unbind_cv: Condvar::new(),
             active_binds: AtomicU32::new(0),
@@ -172,13 +175,16 @@ impl CtxVbo {
             return false;
         }
         st.pending.push_back((target_offset, alloc_size));
+        self.unbind_queue.add_queued_ranges(1);
         true
     }
 
     fn mark_destroyed(&self) {
         let mut st = lock(&self.unbind);
+        let cleared = st.pending.len();
         st.destroyed = true;
         st.pending.clear();
+        self.unbind_queue.sub_queued_ranges(cleared);
         self.unbind_cv.notify_all();
     }
 
@@ -199,6 +205,7 @@ impl CtxVbo {
                     i += 1;
                 }
             }
+            self.unbind_queue.sub_queued_ranges(extracted.len());
             extracted
         };
         for (o, l) in overlapping {
@@ -216,6 +223,10 @@ impl CtxVbo {
 
 impl Drop for CtxVbo {
     fn drop(&mut self) {
+        let st = self.unbind.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining = st.pending.len();
+        st.pending.clear();
+        self.unbind_queue.sub_queued_ranges(remaining);
         if self.vbo_id != 0 {
             self.dev.free_gpuobj(self.vbo_id);
         }
@@ -235,6 +246,34 @@ struct UnbindQueue {
     cv: Condvar,
     idle_cv: Condvar,
     stop_flag: AtomicBool,
+    global_active_binds: AtomicU32,
+    render_in_flight: AtomicU32,
+    queued_ranges: AtomicUsize,
+}
+
+impl UnbindQueue {
+    fn should_yield(&self) -> bool {
+        let foreground_active = self.global_active_binds.load(Ordering::Acquire) > 0
+            || self.render_in_flight.load(Ordering::Acquire) > 0;
+        foreground_active && self.queued_ranges.load(Ordering::Acquire) < BG_UNBIND_HIGH_WATER
+    }
+
+    fn notify_worker(&self) {
+        let _q = lock(&self.state);
+        self.cv.notify_all();
+    }
+
+    fn add_queued_ranges(&self, count: usize) {
+        if count > 0 {
+            self.queued_ranges.fetch_add(count, Ordering::AcqRel);
+        }
+    }
+
+    fn sub_queued_ranges(&self, count: usize) {
+        if count > 0 {
+            self.queued_ranges.fetch_sub(count, Ordering::AcqRel);
+        }
+    }
 }
 
 struct Arena {
@@ -534,8 +573,7 @@ impl Arena {
     }
 
     fn notify_unbind_worker(&self) {
-        let _q = lock(&self.unbind_queue.state);
-        self.unbind_queue.cv.notify_all();
+        self.unbind_queue.notify_worker();
     }
 
     fn cancel_ctx_unbinds(&self, vbo_id: u32) {
@@ -552,6 +590,12 @@ impl Arena {
                     i += 1;
                 }
             }
+            if q.ready.is_empty() && q.working == 0 {
+                self.unbind_queue.idle_cv.notify_all();
+            }
+        }
+        for v in &dropped {
+            v.mark_destroyed();
         }
         drop(dropped);
     }
@@ -768,14 +812,37 @@ struct BindGuard<'a> {
 impl<'a> BindGuard<'a> {
     fn enter(arena: &'a Arena, ctx_vbo: &'a CtxVbo) -> Self {
         ctx_vbo.active_binds.fetch_add(1, Ordering::AcqRel);
+        arena.unbind_queue.global_active_binds.fetch_add(1, Ordering::AcqRel);
         Self { arena, ctx_vbo }
     }
 }
 
 impl Drop for BindGuard<'_> {
     fn drop(&mut self) {
-        if self.ctx_vbo.active_binds.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let ctx_prev = self.ctx_vbo.active_binds.fetch_sub(1, Ordering::AcqRel);
+        let global_prev = self.arena.unbind_queue.global_active_binds.fetch_sub(1, Ordering::AcqRel);
+        if ctx_prev == 1 || global_prev == 1 {
             self.arena.notify_unbind_worker();
+        }
+    }
+}
+
+/// Tracks active `Class::Render` GPU submits so background unbinds yield while render frames are in flight.
+struct RenderFlightGuard {
+    queue: Arc<UnbindQueue>,
+}
+
+impl RenderFlightGuard {
+    fn enter(queue: &Arc<UnbindQueue>) -> Self {
+        queue.render_in_flight.fetch_add(1, Ordering::AcqRel);
+        Self { queue: Arc::clone(queue) }
+    }
+}
+
+impl Drop for RenderFlightGuard {
+    fn drop(&mut self) {
+        if self.queue.render_in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.queue.notify_worker();
         }
     }
 }
@@ -788,10 +855,12 @@ fn unbind_worker(queue: Arc<UnbindQueue>, telemetry: Arc<VboTelemetry>) {
                 if q.stop {
                     return;
                 }
-                if let Some(idx) = q.ready.iter().position(|v| v.active_binds.load(Ordering::Acquire) == 0) {
-                    let v = q.ready.remove(idx).expect("checked index");
-                    q.working += 1;
-                    break v;
+                if !queue.should_yield() {
+                    if let Some(idx) = q.ready.iter().position(|v| v.active_binds.load(Ordering::Acquire) == 0) {
+                        let v = q.ready.remove(idx).expect("checked index");
+                        q.working += 1;
+                        break v;
+                    }
                 }
                 q = queue.cv.wait(q).unwrap_or_else(|e| e.into_inner());
             }
@@ -802,11 +871,13 @@ fn unbind_worker(queue: Arc<UnbindQueue>, telemetry: Arc<VboTelemetry>) {
             let next_slice = {
                 let mut st = lock(&ctx_vbo.unbind);
                 if st.destroyed {
+                    let cleared = st.pending.len();
                     st.pending.clear();
+                    queue.sub_queued_ranges(cleared);
                     st.in_flight = None;
                     ctx_vbo.unbind_cv.notify_all();
                     None
-                } else if ctx_vbo.active_binds.load(Ordering::Acquire) > 0 {
+                } else if ctx_vbo.active_binds.load(Ordering::Acquire) > 0 || queue.should_yield() {
                     requeue = !st.pending.is_empty();
                     None
                 } else if let Some(front) = st.pending.front_mut() {
@@ -814,6 +885,7 @@ fn unbind_worker(queue: Arc<UnbindQueue>, telemetry: Arc<VboTelemetry>) {
                     let slice = (front.0, take);
                     if front.1 <= UNBIND_SLICE_BYTES {
                         st.pending.pop_front();
+                        queue.sub_queued_ranges(1);
                     } else {
                         front.0 += UNBIND_SLICE_BYTES;
                         front.1 -= UNBIND_SLICE_BYTES;
@@ -836,6 +908,10 @@ fn unbind_worker(queue: Arc<UnbindQueue>, telemetry: Arc<VboTelemetry>) {
             let mut st = lock(&ctx_vbo.unbind);
             st.in_flight = None;
             ctx_vbo.unbind_cv.notify_all();
+        }
+
+        if queue.stop_flag.load(Ordering::Acquire) {
+            ctx_vbo.mark_destroyed();
         }
 
         let dropped = {
@@ -865,6 +941,9 @@ impl Drop for Arena {
             self.unbind_queue.cv.notify_all();
             std::mem::take(&mut q.ready)
         };
+        for v in &drained {
+            v.mark_destroyed();
+        }
         drop(drained);
         if let Some(handle) = lock(&self.unbind_thread).take() {
             let _ = handle.join();
@@ -1003,6 +1082,7 @@ struct PendingSubmit {
     touches_scanout: bool,
     frame: Frame,
     keep_alive: Vec<Arc<VboMapping>>,
+    render_guard: Option<RenderFlightGuard>,
 }
 
 struct Context {
@@ -1866,8 +1946,10 @@ impl KgslVbo {
         };
         ops.apply(self.dev.as_ref());
 
+        let render_guard = is_render.then(|| RenderFlightGuard::enter(&self.arena.unbind_queue));
         let kgsl_ts = fence.wrapping_add(1);
         if let Err(e) = self.dev.gpu_command(queue_id, kgsl_ts, &kcmds) {
+            drop(render_guard);
             err!(self, "gpu: kgsl-vbo: context {ctx_id}: GPU_COMMAND failed: {e}");
             if report_resets {
                 let stat = self.dev.reset_stat(queue_id).unwrap_or(KGSL_CTX_STAT_NO_ERROR);
@@ -1890,7 +1972,10 @@ impl KgslVbo {
 
         let mut st = self.st();
         st.submits_period += 1;
-        let Some(c) = st.ctx.get_mut(&ctx_id) else { return Err(Errno(libc::EINVAL)) };
+        let Some(c) = st.ctx.get_mut(&ctx_id) else {
+            drop(st);
+            return Err(Errno(libc::EINVAL));
+        };
         c.pending_ring.insert(
             ring_idx,
             PendingSubmit {
@@ -1901,6 +1986,7 @@ impl KgslVbo {
                 touches_scanout,
                 frame,
                 keep_alive,
+                render_guard,
             },
         );
         Ok(None)
@@ -2054,7 +2140,13 @@ impl Gpu3d for KgslVbo {
                 return Err(e);
             }
         };
-        let ctx_vbo = Arc::new(CtxVbo::new(self.dev.clone(), vbo_id, vbo_base, self.slice_size));
+        let ctx_vbo = Arc::new(CtxVbo::new(
+            self.dev.clone(),
+            vbo_id,
+            vbo_base,
+            self.slice_size,
+            Arc::clone(&self.arena.unbind_queue),
+        ));
         let va_slice_base = vbo_base;
         let va_slice_size = self.slice_size;
 
@@ -2249,8 +2341,16 @@ impl Gpu3d for KgslVbo {
                 let arena = self.arena.clone();
                 let scanout_write_gen = self.scanout_write_gen.clone();
                 let log = self.log;
-                let PendingSubmit { drawctxt_id, kgsl_ts, submit_start_us, is_render, touches_scanout, frame, keep_alive } =
-                    pending;
+                let PendingSubmit {
+                    drawctxt_id,
+                    kgsl_ts,
+                    submit_start_us,
+                    is_render,
+                    touches_scanout,
+                    frame,
+                    keep_alive,
+                    render_guard,
+                } = pending;
 
                 let on_done = Box::new(move |retired: bool| {
                     if !retired {
@@ -2268,6 +2368,7 @@ impl Gpu3d for KgslVbo {
                                 "gpu: kgsl-vbo: context {ctx_id}: timestamp {kgsl_ts} of draw context {drawctxt_id} not retired; {n} buffers ({mib} MiB) stay bound"
                             ),
                         );
+                        drop(render_guard);
                         return;
                     }
                     finish_retired_submit(
@@ -2313,6 +2414,7 @@ impl Gpu3d for KgslVbo {
                         }
                     };
                     drop(extra_retired);
+                    drop(render_guard);
                 });
 
                 self.waiter.enqueue(WaitJob {
@@ -2785,29 +2887,21 @@ mod tests {
         Bind(u32, BindRange),
     }
 
-    struct UnbindGate {
-        vbo_id: u32,
-        target_offset: u64,
+    struct SyncGate {
         entered: Mutex<bool>,
         entered_cv: Condvar,
         released: Mutex<bool>,
         released_cv: Condvar,
     }
 
-    impl UnbindGate {
-        fn new(vbo_id: u32, target_offset: u64) -> Arc<Self> {
+    impl SyncGate {
+        fn new() -> Arc<Self> {
             Arc::new(Self {
-                vbo_id,
-                target_offset,
                 entered: Mutex::new(false),
                 entered_cv: Condvar::new(),
                 released: Mutex::new(false),
                 released_cv: Condvar::new(),
             })
-        }
-
-        fn matches(&self, vbo_id: u32, r: &BindRange) -> bool {
-            r.op == KGSL_GPUMEM_RANGE_OP_UNBIND && vbo_id == self.vbo_id && r.target_offset == self.target_offset
         }
 
         fn pause(&self) {
@@ -2836,6 +2930,34 @@ mod tests {
         }
     }
 
+    struct UnbindGate {
+        vbo_id: u32,
+        target_offset: u64,
+        gate: Arc<SyncGate>,
+    }
+
+    impl UnbindGate {
+        fn new(vbo_id: u32, target_offset: u64) -> Arc<Self> {
+            Arc::new(Self { vbo_id, target_offset, gate: SyncGate::new() })
+        }
+
+        fn matches(&self, vbo_id: u32, r: &BindRange) -> bool {
+            r.op == KGSL_GPUMEM_RANGE_OP_UNBIND && vbo_id == self.vbo_id && r.target_offset == self.target_offset
+        }
+
+        fn pause(&self) {
+            self.gate.pause();
+        }
+
+        fn wait_entered(&self) {
+            self.gate.wait_entered();
+        }
+
+        fn release(&self) {
+            self.gate.release();
+        }
+    }
+
     struct FakeVboKgsl {
         state: Mutex<FakeVboState>,
     }
@@ -2848,8 +2970,10 @@ mod tests {
         use_writeback: bool,
         use_iocoherent: bool,
         fail_bind_after_n_batches: Option<usize>,
+        fail_gpu_command: bool,
         bind_batches_seen: usize,
         unbind_gate: Option<Arc<UnbindGate>>,
+        wait_gate: Option<Arc<SyncGate>>,
         vbo_ids: HashSet<u32>,
         vbo_sizes: HashMap<u32, u64>,
         child_ids: HashSet<u32>,
@@ -2872,8 +2996,10 @@ mod tests {
                     use_writeback,
                     use_iocoherent,
                     fail_bind_after_n_batches: None,
+                    fail_gpu_command: false,
                     bind_batches_seen: 0,
                     unbind_gate: None,
+                    wait_gate: None,
                     vbo_ids: HashSet::new(),
                     vbo_sizes: HashMap::new(),
                     child_ids: HashSet::new(),
@@ -2921,11 +3047,18 @@ mod tests {
         }
         fn gpu_command(&self, drawctxt_id: u32, timestamp: u32, cmds: &[CmdIb]) -> Result<(), Errno> {
             let mut st = self.state.lock().unwrap();
+            if st.fail_gpu_command {
+                return Err(Errno(libc::EIO));
+            }
             st.cmds.push((drawctxt_id, timestamp, cmds.to_vec()));
             st.retired.insert(drawctxt_id, timestamp);
             Ok(())
         }
         fn wait_timestamp(&self, drawctxt_id: u32, timestamp: u32, _timeout_ms: u32) -> Result<(), Errno> {
+            let gate = self.state.lock().unwrap().wait_gate.clone();
+            if let Some(g) = gate {
+                g.pause();
+            }
             let st = self.state.lock().unwrap();
             let cur = st.retired.get(&drawctxt_id).copied().unwrap_or(0);
             if (cur.wrapping_sub(timestamp) as i32) >= 0 {
@@ -3893,5 +4026,124 @@ mod tests {
             DevOp::Bind(v, br) if *v == vbo_id && br.op == KGSL_GPUMEM_RANGE_OP_UNBIND && br.target_offset != 0x1000
         )));
         assert_eq!(r.arena.telemetry.bg_unbind_ops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn bg_unbind_yields_during_global_bind_and_render_in_flight_until_idle() {
+        let mut ram = TestRam::new(16);
+        let dev = Arc::new(FakeVboKgsl::new(true, true));
+        let backing = ArenaBacking::DmaHeap { ram_fd: 3, total_size: ram.total_bytes() };
+        let pool_ptr = ram.pool_ptr();
+        let r = open_with_dev(
+            dev.clone(),
+            backing,
+            ram.phys,
+            ram.total_bytes(),
+            pool_ptr,
+            ram.phys + ram.pool_off,
+            ram.pool_size,
+            noop_log,
+        )
+        .unwrap();
+
+        let q_render = setup_shmem_named(&r, 1, 100, b"backboardd");
+        let _q_app = setup_shmem_named(&r, 2, 101, b"app2");
+        let ctx_vbo_1 = ctx_vbo_of(&r, 1);
+        let ctx_vbo_2 = ctx_vbo_of(&r, 2);
+        let b1 = ctx_vbo_1.vbo_base;
+        let (vbo2_id, b2) = (ctx_vbo_2.vbo_id, ctx_vbo_2.vbo_base);
+
+        bind_guest_blob(&r, 1, 2, 150, 1, b1 + 0x1000, 4096, &[Entry { addr: ram.phys, length: 4096, pad: 0 }]);
+        for i in 0..65u32 {
+            bind_guest_blob(
+                &r,
+                2,
+                2 + i,
+                200 + i,
+                1 + i,
+                b2 + (u64::from(i) + 1) * 0x1000,
+                4096,
+                &[Entry { addr: ram.phys + 4096, length: 4096, pad: 0 }],
+            );
+        }
+
+        // (a) Global active bind on ctx 1 makes should_yield() true for ctx 2 unbinds below BG_UNBIND_HIGH_WATER.
+        let gate = UnbindGate::new(vbo2_id, 0x1000);
+        dev.state.lock().unwrap().unbind_gate = Some(Arc::clone(&gate));
+        let bind_guard = BindGuard::enter(&r.arena, &ctx_vbo_1);
+        assert_eq!(r.arena.unbind_queue.global_active_binds.load(Ordering::Acquire), 1);
+
+        r.unref(200);
+        assert_eq!(r.arena.unbind_queue.queued_ranges.load(Ordering::Acquire), 1);
+        assert!(r.arena.unbind_queue.should_yield());
+        assert_eq!(r.arena.telemetry.bg_unbind_ops.load(Ordering::Acquire), 0);
+
+        for id in 201..263 {
+            r.unref(id);
+        }
+        assert_eq!(r.arena.unbind_queue.queued_ranges.load(Ordering::Acquire), BG_UNBIND_HIGH_WATER - 1);
+        assert!(r.arena.unbind_queue.should_yield());
+        assert_eq!(r.arena.telemetry.bg_unbind_ops.load(Ordering::Acquire), 0);
+
+        // (c) Crossing BG_UNBIND_HIGH_WATER wakes unbind_worker immediately even while BindGuard is held.
+        r.unref(263);
+        gate.wait_entered();
+        r.unref(264);
+        assert_eq!(r.arena.unbind_queue.queued_ranges.load(Ordering::Acquire), BG_UNBIND_HIGH_WATER);
+        assert!(!r.arena.unbind_queue.should_yield());
+
+        dev.state.lock().unwrap().unbind_gate = None;
+        gate.release();
+
+        // (d) Dropping BindGuard wakes unbind_worker to drain remaining ranges without any timer bump.
+        drop(bind_guard);
+        r.arena.flush_pending_unbinds();
+        assert_eq!(r.arena.unbind_queue.global_active_binds.load(Ordering::Acquire), 0);
+        assert_eq!(r.arena.unbind_queue.queued_ranges.load(Ordering::Acquire), 0);
+        assert!(!r.arena.unbind_queue.should_yield());
+        assert_eq!(r.arena.telemetry.bg_unbind_ops.load(Ordering::Acquire), 65);
+
+        // (b) + (c) + (d) Active Class::Render submit holds render_in_flight > 0 until fence retirement drops RenderFlightGuard.
+        let wait_gate = SyncGate::new();
+        dev.state.lock().unwrap().wait_gate = Some(Arc::clone(&wait_gate));
+        submit_bos(&r, 1, 3, q_render, 1, &[(MSM_SUBMIT_BO_READ, 150)], 64);
+        assert_eq!(r.arena.unbind_queue.render_in_flight.load(Ordering::Acquire), 1);
+        assert!(r.arena.unbind_queue.should_yield());
+
+        r.submit_fence(1, 1, 1).unwrap();
+        wait_gate.wait_entered();
+
+        bind_guest_blob(&r, 2, 70, 300, 70, b2 + 0x10_0000, 4096, &[Entry {
+            addr: ram.phys + 8192,
+            length: 4096,
+            pad: 0,
+        }]);
+        r.unref(300);
+        assert_eq!(r.arena.unbind_queue.queued_ranges.load(Ordering::Acquire), 1);
+        assert!(r.arena.unbind_queue.should_yield());
+        assert_eq!(r.arena.telemetry.bg_unbind_ops.load(Ordering::Acquire), 65);
+
+        // Verify should_yield() threshold directly under render_in_flight > 0 as well.
+        let standalone = UnbindQueue::default();
+        standalone.render_in_flight.store(1, Ordering::Release);
+        standalone.queued_ranges.store(BG_UNBIND_HIGH_WATER - 1, Ordering::Release);
+        assert!(standalone.should_yield());
+        standalone.queued_ranges.store(BG_UNBIND_HIGH_WATER, Ordering::Release);
+        assert!(!standalone.should_yield());
+
+        dev.state.lock().unwrap().wait_gate = None;
+        wait_gate.release();
+        r.arena.flush_pending_unbinds();
+        r.waiter.flush_all();
+        assert_eq!(r.arena.unbind_queue.render_in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(r.arena.unbind_queue.queued_ranges.load(Ordering::Acquire), 0);
+        assert!(!r.arena.unbind_queue.should_yield());
+        assert_eq!(r.arena.telemetry.bg_unbind_ops.load(Ordering::Acquire), 66);
+
+        // Failed Class::Render gpu_command must not leak render_in_flight.
+        dev.state.lock().unwrap().fail_gpu_command = true;
+        submit_bos(&r, 1, 4, q_render, 2, &[(MSM_SUBMIT_BO_READ, 150)], 64);
+        assert_eq!(r.arena.unbind_queue.render_in_flight.load(Ordering::Acquire), 0);
+        dev.state.lock().unwrap().fail_gpu_command = false;
     }
 }

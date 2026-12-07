@@ -452,70 +452,48 @@ fn in_child(run: fn(u64) -> i32, arg: u64) -> i32 {
     libc::WEXITSTATUS(status)
 }
 
-fn verify_vbo_bind_and_gpu_write(
-    kgsl: BorrowedFd<'_>,
-    vbo: u32,
-    vbo_base: u64,
-    child_id: u32,
-    cpu_ptr: *mut u8,
-    sync_non_ioc: bool,
-) -> Result<&'static str, String> {
-    if vbo == 0 {
-        return Err("no 4 GiB VBO available".to_owned());
-    }
-    let half = ROUTE_BYTES / 2;
-    let init = [
-        KRange { child_offset: half, target_offset: 0, length: half, child_id, op: 1 },
-        KRange { child_offset: 0, target_offset: half, length: half, child_id, op: 1 },
-        KRange { child_offset: 0, target_offset: 2 << 20, length: half, child_id, op: 1 },
-    ];
+fn k_bind_ranges(kgsl: BorrowedFd<'_>, vbo: u32, ranges: &[KRange]) -> io::Result<()> {
     let mut bind = KRanges {
-        ranges: init.as_ptr() as u64,
-        nents: init.len() as u32,
+        ranges: ranges.as_ptr() as u64,
+        nents: ranges.len() as u32,
         size: std::mem::size_of::<KRange>() as u32,
         id: vbo,
         ..Default::default()
     };
-    if let Err(e) = ioctl(kgsl, K_BIND, &mut bind) {
-        return Err(format!("BIND_RANGES (non-zero child_offset + dual-alias): {}", why(&e)));
-    }
+    ioctl(kgsl, K_BIND, &mut bind)
+}
 
-    let cleanup = [
-        KRange { child_offset: 0, target_offset: 0, length: half, child_id, op: 2 },
-        KRange { child_offset: 0, target_offset: half, length: half, child_id, op: 2 },
-        KRange { child_offset: 0, target_offset: 2 << 20, length: half, child_id, op: 2 },
-    ];
+struct VboTarget {
+    gpu: u64,
+    cpu: *mut u8,
+}
 
+/// Submits a `CP_MEM_WRITE(magic)` inside `vbo` from `ib` to `dst`, waits for completion, and verifies readback.
+fn submit_vbo_cp_mem_write(
+    kgsl: BorrowedFd<'_>,
+    vbo: u32,
+    ib: VboTarget,
+    dst: VboTarget,
+    sync_cids: &[u32],
+    magic: u32,
+) -> Result<(), String> {
     let mut ctxt = KDrawCtxtCreate { flags: 0x0000_0001 | 0x0000_0002 | 0x0000_0010, drawctxt_id: 0 };
-    if let Err(e) = ioctl(kgsl, K_DRAWCTXT_CREATE, &mut ctxt) {
-        let mut unbind = KRanges {
-            ranges: cleanup.as_ptr() as u64,
-            nents: cleanup.len() as u32,
-            size: std::mem::size_of::<KRange>() as u32,
-            id: vbo,
-            ..Default::default()
-        };
-        let _ = ioctl(kgsl, K_BIND, &mut unbind);
-        return Err(format!("DRAWCTXT_CREATE: {}", why(&e)));
-    }
+    ioctl(kgsl, K_DRAWCTXT_CREATE, &mut ctxt).map_err(|e| format!("DRAWCTXT_CREATE: {}", why(&e)))?;
 
-    let ib_off = 256u64;
-    let ib_gpu = vbo_base + half + ib_off; // child [0, half) is bound at target_offset = half
-    let dst_gpu = vbo_base; // target_offset = 0 is bound to child_offset = half
-    let words: [u32; 5] = [pkt7(0x10, 0), pkt7(0x3d, 3), dst_gpu as u32, (dst_gpu >> 32) as u32, 0x5a3c_f00d];
-    // SAFETY: `cpu_ptr` is RW-mapped across `ROUTE_BYTES` (`>= 1 MiB`), and offsets `ib_off` + `half` fit inside it.
+    let words: [u32; 5] = [pkt7(0x10, 0), pkt7(0x3d, 3), dst.gpu as u32, (dst.gpu >> 32) as u32, magic];
+    // SAFETY: caller guarantees `ib.cpu` has at least 20 RW bytes and `dst.cpu` has at least 4 RW bytes.
     unsafe {
-        let ib = cpu_ptr.add(ib_off as usize).cast::<u32>();
+        let ib_words = ib.cpu.cast::<u32>();
         for (i, &w) in words.iter().enumerate() {
-            ib.add(i).write_volatile(w);
+            ib_words.add(i).write_volatile(w);
         }
-        cpu_ptr.add(half as usize).cast::<u32>().write_volatile(0);
+        dst.cpu.cast::<u32>().write_volatile(0);
     }
-    if sync_non_ioc {
-        k_sync(kgsl, child_id, 0, ROUTE_BYTES as usize, K_SYNC_TO_GPU | K_SYNC_RANGE);
+    for &cid in sync_cids {
+        k_sync(kgsl, cid, 0, ROUTE_BYTES as usize, K_SYNC_TO_GPU | K_SYNC_RANGE);
     }
 
-    let mut cmd_obj = KCmdObj { offset: 0, gpuaddr: ib_gpu, size: (words.len() * 4) as u64, flags: 1, id: vbo };
+    let mut cmd_obj = KCmdObj { offset: 0, gpuaddr: ib.gpu, size: (words.len() * 4) as u64, flags: 1, id: vbo };
     let mut gcmd = KGpuCmd {
         flags: 0,
         cmdlist: &mut cmd_obj as *mut KCmdObj as u64,
@@ -534,44 +512,600 @@ fn verify_vbo_bind_and_gpu_write(
     let mut d = KDrawCtxtDestroy { drawctxt_id: ctxt.drawctxt_id };
     let _ = ioctl(kgsl, K_DRAWCTXT_DESTROY, &mut d);
 
+    gpu_res?;
+    for &cid in sync_cids {
+        k_sync(kgsl, cid, 0, ROUTE_BYTES as usize, K_SYNC_FROM_GPU | K_SYNC_RANGE);
+    }
+    // SAFETY: caller guarantees `dst.cpu` has at least 4 readable bytes.
+    let got = unsafe { dst.cpu.cast::<u32>().read_volatile() };
+    if got != magic {
+        return Err(format!("CP_MEM_WRITE readback mismatch: got 0x{got:08x}, expected 0x{magic:08x}"));
+    }
+    Ok(())
+}
+
+fn verify_vbo_bind_and_gpu_write(
+    kgsl: BorrowedFd<'_>,
+    vbo: u32,
+    vbo_base: u64,
+    child_id: u32,
+    cpu_ptr: *mut u8,
+    sync_non_ioc: bool,
+) -> Result<&'static str, String> {
+    if vbo == 0 {
+        return Err("no 4 GiB VBO available".to_owned());
+    }
+    let half = ROUTE_BYTES / 2;
+    let init = [
+        KRange { child_offset: half, target_offset: 0, length: half, child_id, op: 1 },
+        KRange { child_offset: 0, target_offset: half, length: half, child_id, op: 1 },
+        KRange { child_offset: 0, target_offset: 2 << 20, length: half, child_id, op: 1 },
+    ];
+    if let Err(e) = k_bind_ranges(kgsl, vbo, &init) {
+        return Err(format!("BIND_RANGES (non-zero child_offset + dual-alias): {}", why(&e)));
+    }
+
+    let cleanup = [
+        KRange { child_offset: 0, target_offset: 0, length: half, child_id, op: 2 },
+        KRange { child_offset: 0, target_offset: half, length: half, child_id, op: 2 },
+        KRange { child_offset: 0, target_offset: 2 << 20, length: half, child_id, op: 2 },
+    ];
+    let ib_off = 256u64;
+    let sync_ids = [child_id];
+    let sync_slice = if sync_non_ioc { &sync_ids[..] } else { &[] };
+    // SAFETY: `cpu_ptr` is RW-mapped across `ROUTE_BYTES` (`>= 1 MiB`), so `ib_off` and `half` fit inside it.
+    let (ib_cpu, dst_cpu) = unsafe { (cpu_ptr.add(ib_off as usize), cpu_ptr.add(half as usize)) };
+    let gpu_res = submit_vbo_cp_mem_write(
+        kgsl,
+        vbo,
+        VboTarget { gpu: vbo_base + half + ib_off, cpu: ib_cpu },
+        VboTarget { gpu: vbo_base, cpu: dst_cpu },
+        sync_slice,
+        0x5a3c_f00d,
+    );
+
     let result = match gpu_res {
-        Err(msg) => Err(msg),
+        Err(msg) => {
+            let _ = k_bind_ranges(kgsl, vbo, &cleanup[1..2]);
+            Err(msg)
+        }
         Ok(()) => {
-            if sync_non_ioc {
-                k_sync(kgsl, child_id, 0, ROUTE_BYTES as usize, K_SYNC_FROM_GPU | K_SYNC_RANGE);
-            }
-            // SAFETY: `half` lies inside `[0, ROUTE_BYTES)`.
-            let got = unsafe { cpu_ptr.add(half as usize).cast::<u32>().read_volatile() };
-            if got != 0x5a3c_f00d {
-                Err(format!("CP_MEM_WRITE readback mismatch: got 0x{got:08x}, expected 0x5a3cf00d"))
+            if let Err(e) = k_bind_ranges(kgsl, vbo, &cleanup[1..2]) {
+                Err(format!("single-alias UNBIND: {}", why(&e)))
             } else {
-                let single_unbind = [KRange { child_offset: 0, target_offset: half, length: half, child_id, op: 2 }];
-                let mut sb = KRanges {
-                    ranges: single_unbind.as_ptr() as u64,
-                    nents: 1,
-                    size: std::mem::size_of::<KRange>() as u32,
-                    id: vbo,
-                    ..Default::default()
-                };
-                if let Err(e) = ioctl(kgsl, K_BIND, &mut sb) {
-                    Err(format!("single-alias UNBIND: {}", why(&e)))
-                } else {
-                    Ok("PASS bind(child_offset!=0) + dual-alias + CP_MEM_WRITE(0x5a3cf00d) + unbind")
-                }
+                Ok("PASS bind(child_offset!=0) + dual-alias + CP_MEM_WRITE(0x5a3cf00d) + unbind")
             }
         }
     };
 
     let rest_unbind = [cleanup[0], cleanup[2]];
-    let mut rb = KRanges {
-        ranges: rest_unbind.as_ptr() as u64,
-        nents: rest_unbind.len() as u32,
-        size: std::mem::size_of::<KRange>() as u32,
-        id: vbo,
-        ..Default::default()
-    };
-    let _ = ioctl(kgsl, K_BIND, &mut rb);
+    let _ = k_bind_ranges(kgsl, vbo, &rest_unbind);
     result
+}
+
+/// Owned `/dev/dma_heap/system` buffer with an RW `mmap` view and optional KGSL child id, torn down in reverse order.
+struct MappedHeapChild<'a> {
+    kgsl: BorrowedFd<'a>,
+    fd: OwnedFd,
+    ptr: *mut u8,
+    len: usize,
+    cid: u32,
+}
+
+impl<'a> MappedHeapChild<'a> {
+    fn alloc_and_map(kgsl: BorrowedFd<'a>, bytes: u64) -> Result<Self, String> {
+        let fd = a_heap("/dev/dma_heap/system", bytes).map_err(|e| format!("dma_heap alloc: {}", why(&e)))?;
+        let len = bytes as usize;
+        // SAFETY: maps `len` RW bytes from our newly allocated dma-buf fd; unmapped in `Drop`.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(format!("mmap(RW): {}", why(&io::Error::last_os_error())));
+        }
+        Ok(Self { kgsl, fd, ptr: ptr.cast(), len, cid: 0 })
+    }
+
+    fn import(&mut self, flags: u64) -> Result<u32, String> {
+        let cid =
+            k_import_flags(self.kgsl, self.fd.as_fd(), flags).map_err(|e| format!("DMABUF import: {}", why(&e)))?;
+        self.cid = cid;
+        Ok(cid)
+    }
+}
+
+impl Drop for MappedHeapChild<'_> {
+    fn drop(&mut self) {
+        if self.cid != 0 {
+            k_release(self.kgsl, self.cid);
+        }
+        // SAFETY: `self.ptr` was mapped in `alloc_and_map` with length `self.len`, and `cid` was released first.
+        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+    }
+}
+
+/// Benchmarks 200x `MAP_FIXED` tail 16 KiB mappings (plain and `MAP_POPULATE`) on an already-reserved `target` slot.
+fn tail_mmap_bench(target: *mut libc::c_void, fd: RawFd, size: u64) -> io::Result<(u128, u128)> {
+    const WIN: usize = 16384;
+    const ITERS: u32 = 200;
+    let tail_off = (size - WIN as u64) as libc::off_t;
+    let mut times = [0u128; 2];
+    for (slot, extra) in [0, libc::MAP_POPULATE].into_iter().enumerate() {
+        let flags = libc::MAP_SHARED | libc::MAP_FIXED | extra;
+        // Warm up one mapping with the same flags so all timed iterations measure steady-state `MAP_FIXED` replacement.
+        // SAFETY: `target` is a reserved 16 KiB slot (`MAP_FIXED` replaces it in place); `tail_off + WIN <= size`.
+        let warm = unsafe { libc::mmap(target, WIN, libc::PROT_READ | libc::PROT_WRITE, flags, fd, tail_off) };
+        if warm == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            // SAFETY: same fixed 16 KiB slot and valid backing file offset as `warm`.
+            let ptr = unsafe { libc::mmap(target, WIN, libc::PROT_READ | libc::PROT_WRITE, flags, fd, tail_off) };
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        times[slot] = t0.elapsed().as_micros() / u128::from(ITERS);
+    }
+    Ok((times[0], times[1]))
+}
+
+/// Measures per-`mmap` tail latency on a 4 MiB `memfd` vs `[2, 4, 8, 16, 64]` MiB `/dev/dma_heap/system` buffers.
+fn dma_heap_mmap_latency(avail_mib: u64) {
+    const WIN: usize = 16384;
+    // SAFETY: reserves one 16 KiB anonymous slot for `MAP_FIXED` measurement; unmapped before return.
+    let target = unsafe {
+        libc::mmap(std::ptr::null_mut(), WIN, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+    };
+    if target == libc::MAP_FAILED {
+        println!("  dma-heap tail mmap (16K)  FAIL reserve slot: {}", why(&io::Error::last_os_error()));
+        return;
+    }
+
+    let mut parts = Vec::new();
+    let bench_one = |label: &str, made: io::Result<OwnedFd>, size: u64| -> String {
+        match made {
+            Err(e) => format!("{label}=FAIL({})", why(&e)),
+            Ok(fd) => {
+                let line = match tail_mmap_bench(target, fd.as_raw_fd(), size) {
+                    Ok((plain, pop)) => format!("{label}={plain}/{pop}us"),
+                    Err(e) => format!("{label}=FAIL({})", why(&e)),
+                };
+                // Restore an anonymous reservation so `target` drops any file reference before `fd` closes.
+                // SAFETY: `target` is our 16 KiB slot; `MAP_FIXED` atomically replaces any prior mapping at `target`.
+                let _ = unsafe {
+                    libc::mmap(
+                        target,
+                        WIN,
+                        libc::PROT_NONE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                        -1,
+                        0,
+                    )
+                };
+                drop(fd);
+                line
+            }
+        }
+    };
+
+    parts.push(bench_one("memfd4M", xh_core::fd::sealed_memfd(c"gpuctl-mmap-bench", 0, 4 << 20), 4 << 20));
+    for &mib in &[2u64, 4, 8, 16, 64] {
+        if avail_mib > 0 && avail_mib < mib + 128 {
+            parts.push(format!("{mib}M=skip(avail={avail_mib}M)"));
+            continue;
+        }
+        let label = format!("{mib}M");
+        parts.push(bench_one(&label, a_heap("/dev/dma_heap/system", mib << 20), mib << 20));
+    }
+
+    // SAFETY: `target` was reserved at the start of this function.
+    unsafe { libc::munmap(target, WIN) };
+    println!("  dma-heap tail mmap (16K)  {} (plain/+pop us)", parts.join(" "));
+}
+
+/// Binds two separate 1 MiB `/dev/dma_heap/system` children in one `BIND_RANGES` call and runs `CP_MEM_WRITE` across them.
+fn verify_vbo_multi_child(
+    kgsl: BorrowedFd<'_>,
+    vbo: u32,
+    vbo_base: u64,
+    flags: u64,
+    sync_non_ioc: bool,
+) -> Result<(), String> {
+    let mut c0 = MappedHeapChild::alloc_and_map(kgsl, ROUTE_BYTES)?;
+    let mut c1 = MappedHeapChild::alloc_and_map(kgsl, ROUTE_BYTES)?;
+    let cid0 = c0.import(flags)?;
+    let cid1 = c1.import(flags)?;
+
+    let bind = [
+        KRange { child_offset: 0, target_offset: 0, length: ROUTE_BYTES, child_id: cid0, op: 1 },
+        KRange { child_offset: 0, target_offset: ROUTE_BYTES, length: ROUTE_BYTES, child_id: cid1, op: 1 },
+    ];
+    if let Err(e) = k_bind_ranges(kgsl, vbo, &bind) {
+        return Err(format!("BIND_RANGES(2 children): {}", why(&e)));
+    }
+
+    let ib_off = 256u64;
+    let sync_ids = [cid0, cid1];
+    let sync_slice = if sync_non_ioc { &sync_ids[..] } else { &[] };
+    // SAFETY: `c0.ptr` is RW-mapped across `ROUTE_BYTES` (`>= 1 MiB`), so `ib_off + 20 <= ROUTE_BYTES`.
+    let ib_cpu = unsafe { c0.ptr.add(ib_off as usize) };
+    let mut res = submit_vbo_cp_mem_write(
+        kgsl,
+        vbo,
+        VboTarget { gpu: vbo_base + ib_off, cpu: ib_cpu },
+        VboTarget { gpu: vbo_base + ROUTE_BYTES, cpu: c1.ptr },
+        sync_slice,
+        0x5a3c_f00d,
+    );
+
+    let unbind = [
+        KRange { child_offset: 0, target_offset: 0, length: ROUTE_BYTES, child_id: cid0, op: 2 },
+        KRange { child_offset: 0, target_offset: ROUTE_BYTES, length: ROUTE_BYTES, child_id: cid1, op: 2 },
+    ];
+    if let Err(e) = k_bind_ranges(kgsl, vbo, &unbind) {
+        if res.is_ok() {
+            res = Err(format!("UNBIND(2 children): {}", why(&e)));
+        }
+    }
+    res
+}
+
+/// Imports up to `4500` 4 KiB `/dev/dma_heap/system` children beside `vbo` and releases all KGSL ids and fds cleanly.
+fn stress_vbo_child_limit(kgsl: BorrowedFd<'_>, flags: u64) -> String {
+    const TARGET: usize = 4500;
+    const CHILD_BYTES: u64 = 4096;
+    let mut files = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let mut nofile_desc = String::from("nofile=?");
+    // SAFETY: reads and raises soft `RLIMIT_NOFILE` up to `rlim_max.min(65536)` when below `8192`.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) == 0 {
+            let orig_soft = files.rlim_cur;
+            let orig_hard = files.rlim_max;
+            let want = 8192.min(orig_hard);
+            if files.rlim_cur < want {
+                files.rlim_cur = want;
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &files);
+                let _ = libc::getrlimit(libc::RLIMIT_NOFILE, &mut files);
+            }
+            nofile_desc = format!("nofile=({orig_soft}->{},hard={orig_hard})", files.rlim_cur);
+        }
+    }
+
+    let mut fds = Vec::with_capacity(TARGET);
+    let mut cids = Vec::with_capacity(TARGET);
+    let mut first_err: Option<(&'static str, io::Error)> = None;
+    for _ in 0..TARGET {
+        let fd = match a_heap("/dev/dma_heap/system", CHILD_BYTES) {
+            Ok(fd) => fd,
+            Err(e) => {
+                first_err = Some(("alloc", e));
+                break;
+            }
+        };
+        match k_import_flags(kgsl, fd.as_fd(), flags) {
+            Ok(cid) => {
+                cids.push(cid);
+                fds.push(fd);
+            }
+            Err(e) => {
+                first_err = Some(("import", e));
+                break;
+            }
+        }
+    }
+    let ok_cnt = cids.len();
+    for cid in cids {
+        k_release(kgsl, cid);
+    }
+    drop(fds); // after KGSL released every imported child object
+    match first_err {
+        None => format!("{nofile_desc}; child limit={ok_cnt}/{TARGET}"),
+        Some((stage, e)) => format!("{nofile_desc}; FAIL child limit={ok_cnt}/{TARGET} ({stage}: {})", why(&e)),
+    }
+}
+
+/// Builds `ops` non-contiguous 4 KiB bind entries inside a chunk of `chunk_bytes` targeting `target_base` in a VBO.
+fn build_scattered_binds(child_id: u32, chunk_bytes: u64, target_base: u64, ops: usize) -> Vec<KRange> {
+    let pages_in_chunk = (chunk_bytes >> 12).max(1);
+    (0..ops)
+        .map(|i| {
+            // Multiplicative stride ensures neighboring VBO offsets map non-contiguous physical pages in the chunk.
+            let page_idx = ((i as u64).wrapping_mul(2654435761) >> 12) % pages_in_chunk;
+            KRange {
+                child_offset: page_idx << 12,
+                target_offset: target_base + ((i as u64) << 12),
+                length: 4096,
+                child_id,
+                op: 1,
+            }
+        })
+        .collect()
+}
+
+fn unbind_all_batched(kgsl: BorrowedFd<'_>, vbo: u32, binds: &[KRange], batch: usize) -> io::Result<()> {
+    let mut unbinds = binds.to_vec();
+    for r in &mut unbinds {
+        r.child_offset = 0;
+        r.op = 2;
+    }
+    for chunk in unbinds.chunks(batch.max(1)) {
+        k_bind_ranges(kgsl, vbo, chunk)?;
+    }
+    Ok(())
+}
+
+/// Benchmarks `BIND_RANGES` us/op across `(chunk_size, batch_size)` and wildcard `UNBIND` + reuse on `/dev/kgsl-3d0`.
+fn bench_vbo_bind_and_wildcard(kgsl: BorrowedFd<'_>, vbo: u32, vbo_base: u64, flags: u64, sync_non_ioc: bool) {
+    if vbo == 0 {
+        return;
+    }
+    const BENCH_OFF: u64 = 64 << 20;
+    const CHUNK_OPS: usize = 2048;
+    const BATCH_OPS: usize = 8192;
+    let mut chunk_parts = Vec::new();
+    for &kib in &[4096u64, 2048, 1024, 512] {
+        let bytes = kib << 10;
+        let Ok(mut child) = MappedHeapChild::alloc_and_map(kgsl, bytes) else {
+            chunk_parts.push(format!("{kib}K=allocFAIL"));
+            continue;
+        };
+        let Ok(cid) = child.import(flags) else {
+            chunk_parts.push(format!("{kib}K=importFAIL"));
+            continue;
+        };
+        let mut batch_strs = Vec::new();
+        for &batch in &[512usize, 2048, 4096, 8192] {
+            let ops_n = if batch > CHUNK_OPS { BATCH_OPS } else { CHUNK_OPS };
+            let binds = build_scattered_binds(cid, bytes, BENCH_OFF, ops_n);
+            let t0 = Instant::now();
+            let mut failed = None;
+            for chunk in binds.chunks(batch) {
+                if let Err(e) = k_bind_ranges(kgsl, vbo, chunk) {
+                    failed = Some(e);
+                    break;
+                }
+            }
+            let bind_us = t0.elapsed().as_micros();
+            let _ = unbind_all_batched(kgsl, vbo, &binds, batch);
+            match failed {
+                None => {
+                    let per_op = bind_us as f64 / ops_n as f64;
+                    batch_strs.push(format!("b{batch}:{per_op:.2}us"));
+                }
+                Some(e) => batch_strs.push(format!("b{batch}:FAIL({})", why(&e))),
+            }
+        }
+        chunk_parts.push(format!("{kib}K[{}]", batch_strs.join(" ")));
+    }
+    println!("  zero-copy VBO bind/op     {}", chunk_parts.join(" "));
+
+    // Wildcard UNBIND (child_id=0) vs per-page unbind + reuse verification with CP_MEM_WRITE.
+    let mut wc_msg = String::from("  zero-copy VBO wildcard    ");
+    match MappedHeapChild::alloc_and_map(kgsl, 1 << 20) {
+        Err(e) => wc_msg += &format!("FAIL {e}"),
+        Ok(mut child) => match child.import(flags) {
+            Err(e) => wc_msg += &format!("FAIL {e}"),
+            Ok(cid) => {
+                let binds = build_scattered_binds(cid, 1 << 20, BENCH_OFF, CHUNK_OPS);
+                for ch in binds.chunks(512) {
+                    if let Err(e) = k_bind_ranges(kgsl, vbo, ch) {
+                        wc_msg += &format!("FAIL bind1: {}", why(&e));
+                        println!("{wc_msg}");
+                        return;
+                    }
+                }
+                let t_per = Instant::now();
+                if let Err(e) = unbind_all_batched(kgsl, vbo, &binds, 512) {
+                    wc_msg += &format!("FAIL per-page unbind: {}", why(&e));
+                    println!("{wc_msg}");
+                    return;
+                }
+                let per_unbind_us = t_per.elapsed().as_micros();
+
+                for ch in binds.chunks(512) {
+                    if let Err(e) = k_bind_ranges(kgsl, vbo, ch) {
+                        wc_msg += &format!("FAIL bind2: {}", why(&e));
+                        println!("{wc_msg}");
+                        return;
+                    }
+                }
+                let wc_range = [KRange {
+                    child_offset: 0,
+                    target_offset: BENCH_OFF,
+                    length: (CHUNK_OPS as u64) << 12,
+                    child_id: 0,
+                    op: 2,
+                }];
+                let t_wc = Instant::now();
+                let wc_res = k_bind_ranges(kgsl, vbo, &wc_range);
+                let wc_unbind_us = t_wc.elapsed().as_micros();
+                match wc_res {
+                    Err(e) => wc_msg += &format!("FAIL wildcard(child_id=0): {} (per_page={per_unbind_us}us)", why(&e)),
+                    Ok(()) => {
+                        let half = (1u64 << 20) / 2;
+                        let rebind = [
+                            KRange { child_offset: 0, target_offset: BENCH_OFF, length: half, child_id: cid, op: 1 },
+                            KRange {
+                                child_offset: half,
+                                target_offset: BENCH_OFF + half,
+                                length: half,
+                                child_id: cid,
+                                op: 1,
+                            },
+                        ];
+                        let sync_ids = [cid];
+                        let sync_slice = if sync_non_ioc { &sync_ids[..] } else { &[] };
+                        // SAFETY: `child.ptr` is 1 MiB RW-mapped.
+                        let dst_cpu = unsafe { child.ptr.add(half as usize) };
+                        let check = k_bind_ranges(kgsl, vbo, &rebind)
+                            .map_err(|e| format!("rebind: {}", why(&e)))
+                            .and_then(|()| {
+                                submit_vbo_cp_mem_write(
+                                    kgsl,
+                                    vbo,
+                                    VboTarget { gpu: vbo_base + BENCH_OFF, cpu: child.ptr },
+                                    VboTarget { gpu: vbo_base + BENCH_OFF + half, cpu: dst_cpu },
+                                    sync_slice,
+                                    0x5a3c_f00d,
+                                )
+                            });
+                        let cleanup_wc = [KRange {
+                            child_offset: 0,
+                            target_offset: BENCH_OFF,
+                            length: 1 << 20,
+                            child_id: 0,
+                            op: 2,
+                        }];
+                        let _ = k_bind_ranges(kgsl, vbo, &cleanup_wc);
+                        match check {
+                            Ok(()) => {
+                                wc_msg += &format!(
+                                    "PASS child_id=0 unbind={wc_unbind_us}us vs {CHUNK_OPS}x per-page={per_unbind_us}us + rebind CP_MEM_WRITE"
+                                );
+                            }
+                            Err(e) => wc_msg += &format!("FAIL reuse after wildcard unbind: {e}"),
+                        }
+                    }
+                }
+            }
+        },
+    }
+    println!("{wc_msg}");
+}
+
+/// Tests 32 concurrent per-context VBOs (`6 GiB` or `4 GiB` each) and `GPUOBJ_FREE` without explicit `UNBIND`.
+fn per_ctx_vbo_child(packed: u64) -> i32 {
+    let flags = packed & !1u64;
+    let sync_non_ioc = (packed & 1) != 0;
+    let kgsl_fd = match open("/dev/kgsl-3d0", true) {
+        Ok(fd) => fd,
+        Err(e) => {
+            println!("  zero-copy per-ctx VBO     FAIL open kgsl: {}", error_text(&e));
+            return 1;
+        }
+    };
+    let kgsl = kgsl_fd.as_fd();
+    let Ok(mut child) = MappedHeapChild::alloc_and_map(kgsl, 1 << 20) else {
+        println!("  zero-copy per-ctx VBO     FAIL dma-heap alloc");
+        return 1;
+    };
+    let cid = match child.import(flags) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("  zero-copy per-ctx VBO     FAIL import: {e}");
+            return 1;
+        }
+    };
+
+    let mut chosen_gib = 0u64;
+    let mut vbos: Vec<(u32, u64)> = Vec::new();
+    for gib in [6u64, 4u64] {
+        let mut ok_vbos = Vec::with_capacity(32);
+        for _ in 0..32 {
+            match k_vbo(kgsl, gib << 30, 0) {
+                Ok(v) => ok_vbos.push(v),
+                Err(_) => break,
+            }
+        }
+        if ok_vbos.len() == 32 {
+            chosen_gib = gib;
+            vbos = ok_vbos;
+            break;
+        }
+        for (id, _) in ok_vbos {
+            k_release(kgsl, id);
+        }
+    }
+    if vbos.len() != 32 {
+        println!("  zero-copy per-ctx VBO     FAIL could not allocate 32 concurrent 6G/4G VBOs");
+        return 1;
+    }
+
+    let (v0_id, v0_base) = vbos[0];
+    let (v1_id, _) = vbos[1];
+    let scattered0 = build_scattered_binds(cid, 1 << 20, 4 << 20, 2048);
+    let scattered1 = build_scattered_binds(cid, 1 << 20, 0, 2048);
+    let mut bind_ok = true;
+    for chunk in scattered0.chunks(512) {
+        if k_bind_ranges(kgsl, v0_id, chunk).is_err() {
+            bind_ok = false;
+        }
+    }
+    for chunk in scattered1.chunks(512) {
+        if k_bind_ranges(kgsl, v1_id, chunk).is_err() {
+            bind_ok = false;
+        }
+    }
+    if !bind_ok {
+        for (id, _) in vbos {
+            k_release(kgsl, id);
+        }
+        println!("  zero-copy per-ctx VBO     FAIL bind scattered pages into VBO #0/#1");
+        return 1;
+    }
+
+    let half = (1u64 << 20) / 2;
+    let gpu_binds = [
+        KRange { child_offset: 0, target_offset: 0, length: half, child_id: cid, op: 1 },
+        KRange { child_offset: half, target_offset: half, length: half, child_id: cid, op: 1 },
+    ];
+    let sync_ids = [cid];
+    let sync_slice = if sync_non_ioc { &sync_ids[..] } else { &[] };
+    // SAFETY: `child.ptr` is 1 MiB RW-mapped.
+    let dst_cpu = unsafe { child.ptr.add(half as usize) };
+    let res1 = k_bind_ranges(kgsl, v0_id, &gpu_binds)
+        .map_err(|e| format!("bind vbo0: {}", why(&e)))
+        .and_then(|()| {
+            submit_vbo_cp_mem_write(
+                kgsl,
+                v0_id,
+                VboTarget { gpu: v0_base, cpu: child.ptr },
+                VboTarget { gpu: v0_base + half, cpu: dst_cpu },
+                sync_slice,
+                0x5a3c_f00d,
+            )
+        });
+
+    let t_free = Instant::now();
+    k_release(kgsl, v1_id);
+    let free_us = t_free.elapsed().as_micros();
+    vbos.remove(1);
+
+    let res2 = res1.and_then(|()| {
+        submit_vbo_cp_mem_write(
+            kgsl,
+            v0_id,
+            VboTarget { gpu: v0_base, cpu: child.ptr },
+            VboTarget { gpu: v0_base + half, cpu: dst_cpu },
+            sync_slice,
+            0x5a3c_f00e,
+        )
+    });
+
+    for (id, _) in vbos {
+        k_release(kgsl, id);
+    }
+    match res2 {
+        Ok(()) => {
+            println!(
+                "  zero-copy per-ctx VBO     PASS 32 x {chosen_gib}G VBOs + GPUOBJ_FREE(no-unbind)={free_us}us + post-free CP_MEM_WRITE"
+            );
+            0
+        }
+        Err(e) => {
+            println!("  zero-copy per-ctx VBO     FAIL {e}");
+            1
+        }
+    }
 }
 
 fn zero_copy_vbo_routes(kgsl: BorrowedFd<'_>, vbo: u32, vbo_base: u64) -> bool {
@@ -630,6 +1164,7 @@ fn zero_copy_vbo_routes(kgsl: BorrowedFd<'_>, vbo: u32, vbo_base: u64) -> bool {
 
     // Route 2: /dev/dma_heap/system RWX + cached bandwidth + KGSL import + VBO bind/GPU write + allocation ladder.
     let mut r2_ok = false;
+    let mut r2_cfg: Option<(u64, bool)> = None;
     let mut r2_line = String::from("  zero-copy Route 2 (HEAP)  ");
     match a_heap("/dev/dma_heap/system", ROUTE_BYTES) {
         Err(e) => r2_line += &format!("FAIL /dev/dma_heap/system: {}", why(&e)),
@@ -703,7 +1238,7 @@ fn zero_copy_vbo_routes(kgsl: BorrowedFd<'_>, vbo: u32, vbo_base: u64) -> bool {
                 for &(flags, label, sync_non_ioc) in &flag_tries {
                     match k_import_flags(kgsl, buf.as_fd(), flags) {
                         Ok(id) => {
-                            imported = Some((id, label, sync_non_ioc));
+                            imported = Some((id, flags, label, sync_non_ioc));
                             break;
                         }
                         Err(e) => last_err = e,
@@ -711,10 +1246,11 @@ fn zero_copy_vbo_routes(kgsl: BorrowedFd<'_>, vbo: u32, vbo_base: u64) -> bool {
                 }
                 match imported {
                     None => r2_line += &format!("{exec_desc}; FAIL DMABUF import: {}", why(&last_err)),
-                    Some((cid, flabel, sync_non_ioc)) => {
+                    Some((cid, flags, flabel, sync_non_ioc)) => {
                         match verify_vbo_bind_and_gpu_write(kgsl, vbo, vbo_base, cid, rw.cast(), sync_non_ioc) {
                             Ok(msg) => {
                                 r2_ok = true;
+                                r2_cfg = Some((flags, sync_non_ioc));
                                 r2_line += &format!("{exec_desc}; {msg} ({flabel}, child id={cid})");
                             }
                             Err(msg) => r2_line += &format!("{exec_desc}; FAIL {msg} ({flabel})"),
@@ -754,6 +1290,17 @@ fn zero_copy_vbo_routes(kgsl: BorrowedFd<'_>, vbo: u32, vbo_base: u64) -> bool {
             }
         }
         println!("  dma_heap alloc ladder     {}", ladder_parts.join(" "));
+        dma_heap_mmap_latency(avail_mib);
+        if let Some((r2_flags, r2_sync_non_ioc)) = r2_cfg.filter(|_| vbo != 0 && r2_ok) {
+            let cross = match verify_vbo_multi_child(kgsl, vbo, vbo_base, r2_flags, r2_sync_non_ioc) {
+                Ok(()) => "PASS cross-child IB->dst CP_MEM_WRITE".to_owned(),
+                Err(msg) => format!("FAIL {msg}"),
+            };
+            let limit = stress_vbo_child_limit(kgsl, r2_flags);
+            println!("  zero-copy VBO multi-child {cross}; {limit}");
+            bench_vbo_bind_and_wildcard(kgsl, vbo, vbo_base, r2_flags, r2_sync_non_ioc);
+            let _ = in_child(per_ctx_vbo_child, r2_flags | u64::from(r2_sync_non_ioc));
+        }
     }
 
     r1_ok || r2_ok

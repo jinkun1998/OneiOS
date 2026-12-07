@@ -938,24 +938,51 @@ unsafe fn run_vm_op(config: *mut XsConfig, op: *mut XsOp) -> i64 {
     unsafe {
         match (*op).op {
             XS_OP_MAP => {
-                let fd = if ((*op).prot & XS_PROT_CSSC_FD) != 0 && (*config).cssc_fd >= 0 {
-                    (*config).cssc_fd
+                let prot = (*op).prot;
+                let is_cssc = (prot & XS_PROT_CSSC_FD) != 0 && (*config).cssc_fd >= 0;
+                if is_cssc || (*config).ram_chunk_shift == 0 {
+                    let fd = if is_cssc { (*config).cssc_fd } else { (*config).ram_fd };
+                    let r = sys!(
+                        NR_MMAP,
+                        (*op).va,
+                        (*op).size,
+                        prot & 7,
+                        MAP_SHARED | MAP_FIXED | XS_MAP_POPULATE as usize,
+                        fd,
+                        (*op).offset
+                    );
+                    if r < 0 { r } else { 0 }
                 } else {
-                    (*config).ram_fd
-                };
-                let r = sys!(
-                    NR_MMAP,
-                    (*op).va,
-                    (*op).size,
-                    (*op).prot & 7,
-                    MAP_SHARED | MAP_FIXED | XS_MAP_POPULATE as usize,
-                    fd,
-                    (*op).offset
-                );
-                if r > 0 {
+                    let shift = (*config).ram_chunk_shift;
+                    if !(12..=30).contains(&shift) {
+                        return EINVAL;
+                    }
+                    let chunk_size = 1u64.wrapping_shl(shift);
+                    let chunk_mask = chunk_size.wrapping_sub(1);
+                    let chunk_count = (*config).ram_chunk_count as u64;
+                    let base_fd = (*config).ram_fd;
+                    let map_prot = prot & 7;
+                    let mut va = (*op).va;
+                    let mut off = (*op).offset;
+                    let mut rem = (*op).size;
+                    while rem > 0 {
+                        let idx = off.wrapping_shr(shift);
+                        if idx >= chunk_count {
+                            return EINVAL;
+                        }
+                        let fd = base_fd.wrapping_add(idx as i32);
+                        let in_chunk = off & chunk_mask;
+                        let avail = chunk_size.wrapping_sub(in_chunk);
+                        let take = if avail < rem { avail } else { rem };
+                        let r = sys!(NR_MMAP, va, take, map_prot, MAP_SHARED | MAP_FIXED, fd, in_chunk);
+                        if r < 0 {
+                            return r;
+                        }
+                        va = va.wrapping_add(take);
+                        off = off.wrapping_add(take);
+                        rem = rem.wrapping_sub(take);
+                    }
                     0
-                } else {
-                    r
                 }
             }
             XS_OP_UNMAP => sys!(NR_MUNMAP, (*op).va, (*op).size),

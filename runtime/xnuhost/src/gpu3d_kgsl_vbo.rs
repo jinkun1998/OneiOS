@@ -7,16 +7,20 @@
 //! - Guest RAM is imported directly into KGSL ONCE as a child gpuobj — either via `/dev/dma_heap/system`
 //!   (`KGSL_USER_MEM_TYPE_DMABUF`, Route 2A) or lazily via 256 MiB closed-view `/proc/self/fd/<ram_fd>` VMAs
 //!   (`KGSL_USER_MEM_TYPE_ADDR`, Route 1) — requiring zero extra KGSL copy RAM and zero per-frame CPU page-diff scans.
-//! - A single process-wide VBO covers `[vbo_base, vbo_base + vbo_size)` (sized from [`VBO_LADDER`] with IOMMU VA
-//!   headroom verified by importing the child) and is partitioned into up to 32 disjoint per-context VA slices.
-//!   The VBO is allocated without `KGSL_MEMFLAGS_VBO_NO_MAP_ZERO` so unbound reads hit KGSL's safe zero page.
-//! - `GEM_SET_IOVA` and `BLOB_HOST3D_GUEST` bind guest RAM `Entry` segments into the VBO with `BIND_RANGES` in batches
-//!   of [`MAX_BIND_BATCH`] (rolling back earlier batches on error) and defer `UNBIND` via `Arc<VboMapping>` until
-//!   in-flight submits retire. `CmdIb` sets `id = vbo_id`, `gpuaddr = bo.iova + submit_offset`, `offset = 0`.
-use std::collections::HashMap;
+//! - Each GPU context gets its own VBO (`CtxVbo`, `slice_size` bytes from `compute_slice_geometry(total_vbo_budget)`)
+//!   after `Arena::new()` probes [`VBO_LADDER`] and verifies child import IOMMU VA headroom beside the probe VBO.
+//!   Each VBO is allocated without `KGSL_MEMFLAGS_VBO_NO_MAP_ZERO` so unbound reads hit KGSL's safe zero page.
+//! - `GEM_SET_IOVA` and `BLOB_HOST3D_GUEST` bind guest RAM `Entry` segments into the context's VBO with `BIND_RANGES`
+//!   in batches of [`MAX_BIND_BATCH`] (rolling back earlier batches on error) and enqueue single-op wildcard `UNBIND`
+//!   (`child_id = 0`) via `Arc<VboMapping>` onto a per-context queue drained asynchronously in [`UNBIND_SLICE_BYTES`]
+//!   slices by [`unbind_worker`] (or drained synchronously only for overlapping VA on rebind, and skipped during
+//!   `ctx_destroy` before `CtxVbo::drop` frees the VBO). `CmdIb` sets `id = c.ctx_vbo.vbo_id`,
+//!   `gpuaddr = bo.iova + submit_offset`, `offset = 0`.
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 use xh_core::bytes::le;
 use xh_core::thread::lock;
@@ -38,12 +42,16 @@ pub const VBO_LADDER: [u64; 5] = [192 << 30, 128 << 30, 64 << 30, 16 << 30, 4 <<
 /// Default closed-view slice size (256 MiB) for Route 1 `KGSL_USER_MEM_TYPE_ADDR` imports of `ram_fd`.
 pub const USERADDR_SLICE_BYTES: u64 = 256 << 20;
 const MAX_BIND_BATCH: usize = 512;
+const UNBIND_SLICE_BYTES: u64 = 2 << 20;
 
 /// Backing strategy for zero-copy child imports into the process-wide VBO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArenaBacking {
     /// Whole-RAM `/dev/dma_heap/system` dma-buf fd imported once via `KGSL_USER_MEM_TYPE_DMABUF`.
     DmaHeap { ram_fd: RawFd, total_size: u64 },
+    /// Contiguous fixed-size `/dev/dma_heap/system` chunk fds `[ram_fd_base .. ram_fd_base + chunk_count)`
+    /// imported lazily via `KGSL_USER_MEM_TYPE_DMABUF`.
+    DmaHeapSlices { ram_fd_base: RawFd, chunk_size: u64, chunk_count: usize, total_size: u64 },
     /// Lazy 256 MiB closed-view slices over `/proc/self/fd/<ram_fd>` imported via `KGSL_USER_MEM_TYPE_ADDR`.
     /// Note: a negative `ram_fd` (`< 0`) is permitted only for host unit tests (`synthetic` useraddrs, no `mmap`).
     UserAddrSlices { ram_fd: RawFd, total_size: u64, slice_bytes: u64 },
@@ -70,6 +78,13 @@ enum ArenaChild {
     DmaHeap {
         child_id: u32,
     },
+    DmaHeapSlices {
+        ram_fd_base: RawFd,
+        chunk_size: u64,
+        total_size: u64,
+        child_flags: u64,
+        slices: Mutex<Vec<Option<u32>>>,
+    },
     UserAddr {
         ram_fd: RawFd,
         total_size: u64,
@@ -79,27 +94,160 @@ enum ArenaChild {
     },
 }
 
+fn entries_overlap(a: &[Entry], b: &[Entry]) -> bool {
+    a.iter().any(|ae| b.iter().any(|be| ranges_overlap(ae.addr, u64::from(ae.length), be.addr, u64::from(be.length))))
+}
+
 #[derive(Default)]
 struct VboTelemetry {
     bind_ops: AtomicU64,
+    bind_calls: AtomicU64,
     unbind_ops: AtomicU64,
+    bg_unbind_ops: AtomicU64,
     bind_us: AtomicU64,
     unbind_us: AtomicU64,
+    bg_unbind_us: AtomicU64,
     unbacked_total: AtomicU64,
     refused_total: AtomicU64,
 }
 
-struct Arena {
+fn unbind_wildcard_range(
+    dev: &dyn KgslVboDev,
+    vbo_id: u32,
+    target_offset: u64,
+    length: u64,
+    ops_counter: &AtomicU64,
+    us_counter: &AtomicU64,
+) {
+    let op = [BindRange {
+        child_offset: 0,
+        target_offset,
+        length,
+        child_id: 0,
+        op: KGSL_GPUMEM_RANGE_OP_UNBIND,
+    }];
+    let t0 = now_us();
+    run_unbind_batches(dev, vbo_id, &op);
+    ops_counter.fetch_add(1, Ordering::Relaxed);
+    us_counter.fetch_add(now_us().saturating_sub(t0), Ordering::Relaxed);
+}
+
+#[derive(Default)]
+struct CtxUnbindState {
+    pending: VecDeque<(u64, u64)>,
+    in_flight: Option<(u64, u64)>,
+    destroyed: bool,
+}
+
+/// Per-context KGSL VBO allocation freed in one `free_gpuobj` ioctl once the context and any mappings drop.
+struct CtxVbo {
     dev: Arc<dyn KgslVboDev>,
     vbo_id: u32,
     vbo_base: u64,
     vbo_size: u64,
+    unbind: Mutex<CtxUnbindState>,
+    unbind_cv: Condvar,
+    active_binds: AtomicU32,
+}
+
+impl CtxVbo {
+    fn new(dev: Arc<dyn KgslVboDev>, vbo_id: u32, vbo_base: u64, vbo_size: u64) -> Self {
+        Self {
+            dev,
+            vbo_id,
+            vbo_base,
+            vbo_size,
+            unbind: Mutex::new(CtxUnbindState::default()),
+            unbind_cv: Condvar::new(),
+            active_binds: AtomicU32::new(0),
+        }
+    }
+
+    fn enqueue_pending_unbind(&self, target_offset: u64, alloc_size: u64) -> bool {
+        if alloc_size == 0 {
+            return false;
+        }
+        let mut st = lock(&self.unbind);
+        if st.destroyed {
+            return false;
+        }
+        st.pending.push_back((target_offset, alloc_size));
+        true
+    }
+
+    fn mark_destroyed(&self) {
+        let mut st = lock(&self.unbind);
+        st.destroyed = true;
+        st.pending.clear();
+        self.unbind_cv.notify_all();
+    }
+
+    fn drain_overlapping_unbinds(&self, target_offset: u64, alloc_size: u64, telemetry: &VboTelemetry) {
+        let overlapping: Vec<(u64, u64)> = {
+            let mut st = lock(&self.unbind);
+            while st.in_flight.is_some_and(|(o, l)| ranges_overlap(o, l, target_offset, alloc_size)) {
+                st = self.unbind_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            let mut extracted = Vec::new();
+            let mut i = 0;
+            while i < st.pending.len() {
+                let (o, l) = st.pending[i];
+                if ranges_overlap(o, l, target_offset, alloc_size) {
+                    st.pending.remove(i);
+                    extracted.push((o, l));
+                } else {
+                    i += 1;
+                }
+            }
+            extracted
+        };
+        for (o, l) in overlapping {
+            unbind_wildcard_range(
+                self.dev.as_ref(),
+                self.vbo_id,
+                o,
+                l,
+                &telemetry.unbind_ops,
+                &telemetry.unbind_us,
+            );
+        }
+    }
+}
+
+impl Drop for CtxVbo {
+    fn drop(&mut self) {
+        if self.vbo_id != 0 {
+            self.dev.free_gpuobj(self.vbo_id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct UnbindQueueState {
+    ready: VecDeque<Arc<CtxVbo>>,
+    working: usize,
+    stop: bool,
+}
+
+#[derive(Default)]
+struct UnbindQueue {
+    state: Mutex<UnbindQueueState>,
+    cv: Condvar,
+    idle_cv: Condvar,
+    stop_flag: AtomicBool,
+}
+
+struct Arena {
+    dev: Arc<dyn KgslVboDev>,
+    total_vbo_budget: u64,
     child_writeback: bool,
     child_iocoherent: bool,
     child: ArenaChild,
     live_bytes: AtomicU64,
     live_bos: AtomicU64,
     telemetry: Arc<VboTelemetry>,
+    unbind_queue: Arc<UnbindQueue>,
+    unbind_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 fn child_flag_candidates(use_writeback: bool, use_iocoherent: bool) -> Vec<(u64, bool, bool)> {
@@ -111,6 +259,21 @@ fn child_flag_candidates(use_writeback: bool, use_iocoherent: bool) -> Vec<(u64,
         (true, false) => vec![(wb, true, false), (0, false, false)],
         (false, false) => vec![(0, false, false)],
     }
+}
+
+fn import_dmabuf_with_candidates(
+    dev: &dyn KgslVboDev,
+    fd: RawFd,
+    candidates: &[(u64, bool, bool)],
+) -> Result<(u32, u64, bool, bool), Errno> {
+    let mut imp_err = Errno(libc::EINVAL);
+    for &(flags, wb, ioc) in candidates {
+        match dev.import_dmabuf(fd, flags) {
+            Ok(id) => return Ok((id, flags, wb, ioc)),
+            Err(e) => imp_err = e,
+        }
+    }
+    Err(imp_err)
 }
 
 fn map_user_slice(ram_fd: RawFd, slice_idx: usize, slice_bytes: u64, total_size: u64) -> Result<(usize, usize, bool), Errno> {
@@ -220,6 +383,18 @@ impl Arena {
                     return Err(format!("invalid dma-heap backing (fd={ram_fd}, size={total_size})"));
                 }
             }
+            ArenaBacking::DmaHeapSlices { ram_fd_base, chunk_size, chunk_count, total_size } => {
+                if ram_fd_base < 0
+                    || chunk_size < PAGE_SIZE
+                    || !chunk_size.is_power_of_two()
+                    || chunk_count < 1
+                    || total_size < PAGE_SIZE
+                {
+                    return Err(format!(
+                        "invalid chunked dma-heap backing (fd_base={ram_fd_base}, chunk_size={chunk_size}, chunks={chunk_count}, size={total_size})"
+                    ));
+                }
+            }
             ArenaBacking::UserAddrSlices { total_size, slice_bytes, .. } => {
                 if slice_bytes == 0 || (slice_bytes & (PAGE_SIZE - 1)) != 0 || total_size < PAGE_SIZE {
                     return Err(format!("invalid useraddr slice backing (size={total_size}, slice={slice_bytes})"));
@@ -227,9 +402,14 @@ impl Arena {
             }
         }
 
+        enum ProbeErr {
+            Next(String),
+            Fatal(String),
+        }
+
         let mut last_err = String::from("no VBO size succeeded");
         for &vbo_size in &VBO_LADDER {
-            let (vbo_id, vbo_base) = match dev.alloc_vbo(vbo_size, 0) {
+            let (probe_vbo_id, _probe_vbo_base) = match dev.alloc_vbo(vbo_size, 0) {
                 Ok(v) => v,
                 Err(e) => {
                     last_err = format!("alloc_vbo({} GiB): {e}", vbo_size >> 30);
@@ -237,93 +417,162 @@ impl Arena {
                 }
             };
 
-            match backing {
+            let res = match backing {
                 ArenaBacking::DmaHeap { ram_fd, .. } => {
-                    let mut imported = None;
-                    let mut imp_err = Errno(libc::EINVAL);
-                    for &(flags, wb, ioc) in &candidates {
-                        match dev.import_dmabuf(ram_fd, flags) {
-                            Ok(id) => {
-                                imported = Some((id, wb, ioc));
-                                break;
-                            }
-                            Err(e) => imp_err = e,
-                        }
+                    match import_dmabuf_with_candidates(dev.as_ref(), ram_fd, &candidates) {
+                        Ok((child_id, _, wb, ioc)) => Ok((wb, ioc, ArenaChild::DmaHeap { child_id })),
+                        Err(imp_err) => Err(ProbeErr::Next(format!(
+                            "import_dmabuf beside {} GiB VBO: {imp_err}",
+                            vbo_size >> 30
+                        ))),
                     }
-                    let Some((child_id, child_writeback, child_iocoherent)) = imported else {
-                        dev.free_gpuobj(vbo_id);
-                        last_err = format!("import_dmabuf beside {} GiB VBO: {imp_err}", vbo_size >> 30);
-                        continue;
-                    };
-                    return Ok(Self {
-                        dev,
-                        vbo_id,
-                        vbo_base,
-                        vbo_size,
-                        child_writeback,
-                        child_iocoherent,
-                        child: ArenaChild::DmaHeap { child_id },
-                        live_bytes: AtomicU64::new(0),
-                        live_bos: AtomicU64::new(0),
-                        telemetry,
-                    });
+                }
+                ArenaBacking::DmaHeapSlices { ram_fd_base, chunk_size, chunk_count, total_size } => {
+                    match import_dmabuf_with_candidates(dev.as_ref(), ram_fd_base, &candidates) {
+                        Ok((child0_id, child_flags, wb, ioc)) => {
+                            let mut vec = vec![None; chunk_count];
+                            vec[0] = Some(child0_id);
+                            Ok((
+                                wb,
+                                ioc,
+                                ArenaChild::DmaHeapSlices {
+                                    ram_fd_base,
+                                    chunk_size,
+                                    total_size,
+                                    child_flags,
+                                    slices: Mutex::new(vec),
+                                },
+                            ))
+                        }
+                        Err(imp_err) => Err(ProbeErr::Next(format!(
+                            "import_dmabuf slice 0 beside {} GiB VBO: {imp_err}",
+                            vbo_size >> 30
+                        ))),
+                    }
                 }
                 ArenaBacking::UserAddrSlices { ram_fd, total_size, slice_bytes } => {
-                    let (ptr, len, real_mmap) = match map_user_slice(ram_fd, 0, slice_bytes, total_size) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            dev.free_gpuobj(vbo_id);
-                            return Err(format!("mmap slice 0 for USER_MEM_TYPE_ADDR: {e}"));
-                        }
-                    };
-                    let mut imported = None;
-                    let mut imp_err = Errno(libc::EINVAL);
-                    for &(flags, wb, ioc) in &candidates {
-                        match dev.import_useraddr(ptr as u64, flags) {
-                            Ok(id) => {
-                                imported = Some((id, flags, wb, ioc));
-                                break;
+                    match map_user_slice(ram_fd, 0, slice_bytes, total_size) {
+                        Err(e) => Err(ProbeErr::Fatal(format!("mmap slice 0 for USER_MEM_TYPE_ADDR: {e}"))),
+                        Ok((ptr, len, real_mmap)) => {
+                            let mut imported = None;
+                            let mut imp_err = Errno(libc::EINVAL);
+                            for &(flags, wb, ioc) in &candidates {
+                                match dev.import_useraddr(ptr as u64, flags) {
+                                    Ok(id) => {
+                                        imported = Some((id, flags, wb, ioc));
+                                        break;
+                                    }
+                                    Err(e) => imp_err = e,
+                                }
                             }
-                            Err(e) => imp_err = e,
+                            match imported {
+                                Some((child_id, child_flags, wb, ioc)) => {
+                                    let num_slices = total_size.div_ceil(slice_bytes) as usize;
+                                    let mut vec = Vec::with_capacity(num_slices);
+                                    vec.resize_with(num_slices, || None);
+                                    vec[0] = Some(UserSlice { ptr, len, real_mmap, child_id });
+                                    Ok((
+                                        wb,
+                                        ioc,
+                                        ArenaChild::UserAddr {
+                                            ram_fd,
+                                            total_size,
+                                            slice_bytes,
+                                            child_flags,
+                                            slices: Mutex::new(vec),
+                                        },
+                                    ))
+                                }
+                                None => {
+                                    unmap_user_slice(ptr, len, real_mmap);
+                                    Err(ProbeErr::Next(format!(
+                                        "import_useraddr slice 0 beside {} GiB VBO: {imp_err}",
+                                        vbo_size >> 30
+                                    )))
+                                }
+                            }
                         }
                     }
-                    let Some((child_id, child_flags, child_writeback, child_iocoherent)) = imported else {
-                        unmap_user_slice(ptr, len, real_mmap);
-                        dev.free_gpuobj(vbo_id);
-                        last_err = format!("import_useraddr slice 0 beside {} GiB VBO: {imp_err}", vbo_size >> 30);
-                        continue;
-                    };
-                    let num_slices = total_size.div_ceil(slice_bytes) as usize;
-                    let mut vec = Vec::with_capacity(num_slices);
-                    vec.resize_with(num_slices, || None);
-                    vec[0] = Some(UserSlice { ptr, len, real_mmap, child_id });
+                }
+            };
+            dev.free_gpuobj(probe_vbo_id);
+            match res {
+                Ok((child_writeback, child_iocoherent, child)) => {
+                    let unbind_queue = Arc::new(UnbindQueue::default());
+                    let q_worker = Arc::clone(&unbind_queue);
+                    let t_worker = Arc::clone(&telemetry);
+                    let handle = std::thread::Builder::new()
+                        .name("kgsl-vbo-unbind".into())
+                        .spawn(move || unbind_worker(q_worker, t_worker))
+                        .map_err(|e| format!("spawn kgsl-vbo-unbind thread: {e}"))?;
                     return Ok(Self {
                         dev,
-                        vbo_id,
-                        vbo_base,
-                        vbo_size,
+                        total_vbo_budget: vbo_size,
                         child_writeback,
                         child_iocoherent,
-                        child: ArenaChild::UserAddr {
-                            ram_fd,
-                            total_size,
-                            slice_bytes,
-                            child_flags,
-                            slices: Mutex::new(vec),
-                        },
+                        child,
                         live_bytes: AtomicU64::new(0),
                         live_bos: AtomicU64::new(0),
                         telemetry,
+                        unbind_queue,
+                        unbind_thread: Mutex::new(Some(handle)),
                     });
                 }
+                Err(ProbeErr::Next(msg)) => last_err = msg,
+                Err(ProbeErr::Fatal(msg)) => return Err(msg),
             }
         }
         Err(last_err)
     }
 
+    fn enqueue_unbind(&self, ctx_vbo: Arc<CtxVbo>) {
+        let mut q = lock(&self.unbind_queue.state);
+        if !q.stop && !q.ready.iter().any(|v| Arc::ptr_eq(v, &ctx_vbo)) {
+            q.ready.push_back(ctx_vbo);
+        }
+        self.unbind_queue.cv.notify_all();
+    }
+
+    fn notify_unbind_worker(&self) {
+        let _q = lock(&self.unbind_queue.state);
+        self.unbind_queue.cv.notify_all();
+    }
+
+    fn cancel_ctx_unbinds(&self, vbo_id: u32) {
+        let mut dropped = Vec::new();
+        {
+            let mut q = lock(&self.unbind_queue.state);
+            let mut i = 0;
+            while i < q.ready.len() {
+                if q.ready[i].vbo_id == vbo_id {
+                    if let Some(v) = q.ready.remove(i) {
+                        dropped.push(v);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        drop(dropped);
+    }
+
+    #[cfg(test)]
+    fn flush_pending_unbinds(&self) {
+        let mut q = lock(&self.unbind_queue.state);
+        while !q.ready.is_empty() || q.working > 0 {
+            q = self.unbind_queue.idle_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     fn backing_desc(&self) -> String {
         match &self.child {
             ArenaChild::DmaHeap { child_id } => format!("dma-heap (1 child id={child_id})"),
+            ArenaChild::DmaHeapSlices { chunk_size, slices, .. } => {
+                let table = lock(slices);
+                let active = table.iter().filter(|s| s.is_some()).count();
+                let total = table.len();
+                format!("dma-heap ({active}/{total} x {} MiB slices)", chunk_size >> 20)
+            }
             ArenaChild::UserAddr { slice_bytes, slices, .. } => {
                 let table = lock(slices);
                 let active = table.iter().filter(|s| s.is_some()).count();
@@ -331,6 +580,22 @@ impl Arena {
                 format!("useraddr ({active}/{total} x {} MiB slices)", slice_bytes >> 20)
             }
         }
+    }
+
+    fn ensure_dmabuf_slice(&self, slice_idx: usize) -> Result<u32, Errno> {
+        let ArenaChild::DmaHeapSlices { ram_fd_base, child_flags, slices, .. } = &self.child else {
+            return Err(Errno(libc::EINVAL));
+        };
+        let mut table = lock(slices);
+        let slot = table.get_mut(slice_idx).ok_or(Errno(libc::EINVAL))?;
+        if let Some(id) = *slot {
+            return Ok(id);
+        }
+        let slice_off = i32::try_from(slice_idx).map_err(|_| Errno(libc::EINVAL))?;
+        let slice_fd = ram_fd_base.checked_add(slice_off).ok_or(Errno(libc::EINVAL))?;
+        let child_id = self.dev.import_dmabuf(slice_fd, *child_flags)?;
+        *slot = Some(child_id);
+        Ok(child_id)
     }
 
     fn ensure_user_slice(&self, slice_idx: usize) -> Result<u32, Errno> {
@@ -354,16 +619,58 @@ impl Arena {
         Ok(child_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_sliced_binds(
+        &self,
+        total_size: u64,
+        slice_bytes: u64,
+        vbo_target_base: u64,
+        mut ram_off: u64,
+        bo_off: &mut u64,
+        mut rem: u64,
+        need_sync: bool,
+        bind_ops: &mut Vec<BindRange>,
+        sync_ranges: &mut Vec<(u32, u64, u64)>,
+        ensure_slice: impl Fn(usize) -> Result<u32, Errno>,
+    ) -> Result<(), Errno> {
+        while rem > 0 {
+            let slice_idx = usize::try_from(ram_off / slice_bytes).map_err(|_| Errno(libc::EINVAL))?;
+            let slice_start = (slice_idx as u64) * slice_bytes;
+            let in_slice = ram_off - slice_start;
+            let slice_len = slice_bytes.min(total_size.saturating_sub(slice_start));
+            if in_slice >= slice_len {
+                return Err(Errno(libc::EINVAL));
+            }
+            let take = rem.min(slice_len - in_slice);
+            let child_id = ensure_slice(slice_idx)?;
+            bind_ops.push(BindRange {
+                child_offset: in_slice,
+                target_offset: vbo_target_base + *bo_off,
+                length: take,
+                child_id,
+                op: KGSL_GPUMEM_RANGE_OP_BIND,
+            });
+            if need_sync {
+                sync_ranges.push((child_id, in_slice, take));
+            }
+            ram_off += take;
+            *bo_off += take;
+            rem -= take;
+        }
+        Ok(())
+    }
+
     fn bind_bo(
         self: &Arc<Self>,
+        ctx_vbo: &Arc<CtxVbo>,
         entries: &[Entry],
         ram_phys: u64,
         ram_size: u64,
         iova: u64,
         alloc_size: u64,
     ) -> Result<Arc<VboMapping>, Errno> {
-        let vbo_target_base = iova.checked_sub(self.vbo_base).ok_or(Errno(libc::EINVAL))?;
-        if alloc_size == 0 || alloc_size > self.vbo_size || vbo_target_base > self.vbo_size - alloc_size {
+        let vbo_target_base = iova.checked_sub(ctx_vbo.vbo_base).ok_or(Errno(libc::EINVAL))?;
+        if alloc_size == 0 || alloc_size > ctx_vbo.vbo_size || vbo_target_base > ctx_vbo.vbo_size - alloc_size {
             return Err(Errno(libc::EINVAL));
         }
 
@@ -380,8 +687,8 @@ impl Arena {
             if e.addr < ram_phys || e.addr - ram_phys > ram_size || e_len > ram_size - (e.addr - ram_phys) {
                 return Err(Errno(libc::EINVAL));
             }
-            let mut ram_off = e.addr - ram_phys;
-            let mut rem = e_len;
+            let ram_off = e.addr - ram_phys;
+            let rem = e_len;
             match &self.child {
                 ArenaChild::DmaHeap { child_id } => {
                     bind_ops.push(BindRange {
@@ -396,31 +703,33 @@ impl Arena {
                     }
                     bo_off += rem;
                 }
+                ArenaChild::DmaHeapSlices { chunk_size, total_size, .. } => {
+                    self.push_sliced_binds(
+                        *total_size,
+                        *chunk_size,
+                        vbo_target_base,
+                        ram_off,
+                        &mut bo_off,
+                        rem,
+                        need_sync,
+                        &mut bind_ops,
+                        &mut sync_ranges,
+                        |idx| self.ensure_dmabuf_slice(idx),
+                    )?;
+                }
                 ArenaChild::UserAddr { total_size, slice_bytes, .. } => {
-                    while rem > 0 {
-                        let slice_idx = (ram_off / *slice_bytes) as usize;
-                        let slice_start = (slice_idx as u64) * *slice_bytes;
-                        let in_slice = ram_off - slice_start;
-                        let slice_len = (*slice_bytes).min(total_size.saturating_sub(slice_start));
-                        if in_slice >= slice_len {
-                            return Err(Errno(libc::EINVAL));
-                        }
-                        let take = rem.min(slice_len - in_slice);
-                        let child_id = self.ensure_user_slice(slice_idx)?;
-                        bind_ops.push(BindRange {
-                            child_offset: in_slice,
-                            target_offset: vbo_target_base + bo_off,
-                            length: take,
-                            child_id,
-                            op: KGSL_GPUMEM_RANGE_OP_BIND,
-                        });
-                        if need_sync {
-                            sync_ranges.push((child_id, in_slice, take));
-                        }
-                        ram_off += take;
-                        bo_off += take;
-                        rem -= take;
-                    }
+                    self.push_sliced_binds(
+                        *total_size,
+                        *slice_bytes,
+                        vbo_target_base,
+                        ram_off,
+                        &mut bo_off,
+                        rem,
+                        need_sync,
+                        &mut bind_ops,
+                        &mut sync_ranges,
+                        |idx| self.ensure_user_slice(idx),
+                    )?;
                 }
             }
         }
@@ -428,38 +737,154 @@ impl Arena {
             return Err(Errno(libc::EINVAL));
         }
 
-        let t0 = now_us();
-        run_bind_batches(self.dev.as_ref(), self.vbo_id, &bind_ops)?;
-        self.telemetry.bind_ops.fetch_add(bind_ops.len() as u64, Ordering::Relaxed);
-        self.telemetry.bind_us.fetch_add(now_us().saturating_sub(t0), Ordering::Relaxed);
+        let _bind_guard = BindGuard::enter(self, ctx_vbo);
+        ctx_vbo.drain_overlapping_unbinds(vbo_target_base, alloc_size, &self.telemetry);
 
-        let unbind_ops = bind_ops
-            .into_iter()
-            .map(|r| BindRange {
-                child_offset: 0,
-                target_offset: r.target_offset,
-                length: r.length,
-                child_id: r.child_id,
-                op: KGSL_GPUMEM_RANGE_OP_UNBIND,
-            })
-            .collect();
+        let t0 = now_us();
+        run_bind_batches(self.dev.as_ref(), ctx_vbo.vbo_id, &bind_ops)?;
+        self.telemetry.bind_ops.fetch_add(bind_ops.len() as u64, Ordering::Relaxed);
+        self.telemetry.bind_calls.fetch_add(bind_ops.len().div_ceil(MAX_BIND_BATCH) as u64, Ordering::Relaxed);
+        self.telemetry.bind_us.fetch_add(now_us().saturating_sub(t0), Ordering::Relaxed);
 
         self.live_bytes.fetch_add(alloc_size, Ordering::Relaxed);
         self.live_bos.fetch_add(1, Ordering::Relaxed);
-        Ok(Arc::new(VboMapping { arena: Arc::clone(self), iova, alloc_size, sync_ranges, unbind_ops }))
+        Ok(Arc::new(VboMapping {
+            ctx_vbo: Arc::clone(ctx_vbo),
+            arena: Arc::clone(self),
+            iova,
+            target_offset: vbo_target_base,
+            alloc_size,
+            sync_ranges,
+            skip_unbind: AtomicBool::new(false),
+        }))
+    }
+}
+
+struct BindGuard<'a> {
+    arena: &'a Arena,
+    ctx_vbo: &'a CtxVbo,
+}
+
+impl<'a> BindGuard<'a> {
+    fn enter(arena: &'a Arena, ctx_vbo: &'a CtxVbo) -> Self {
+        ctx_vbo.active_binds.fetch_add(1, Ordering::AcqRel);
+        Self { arena, ctx_vbo }
+    }
+}
+
+impl Drop for BindGuard<'_> {
+    fn drop(&mut self) {
+        if self.ctx_vbo.active_binds.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.arena.notify_unbind_worker();
+        }
+    }
+}
+
+fn unbind_worker(queue: Arc<UnbindQueue>, telemetry: Arc<VboTelemetry>) {
+    loop {
+        let ctx_vbo = {
+            let mut q = lock(&queue.state);
+            loop {
+                if q.stop {
+                    return;
+                }
+                if let Some(idx) = q.ready.iter().position(|v| v.active_binds.load(Ordering::Acquire) == 0) {
+                    let v = q.ready.remove(idx).expect("checked index");
+                    q.working += 1;
+                    break v;
+                }
+                q = queue.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        let mut requeue = false;
+        while !queue.stop_flag.load(Ordering::Acquire) {
+            let next_slice = {
+                let mut st = lock(&ctx_vbo.unbind);
+                if st.destroyed {
+                    st.pending.clear();
+                    st.in_flight = None;
+                    ctx_vbo.unbind_cv.notify_all();
+                    None
+                } else if ctx_vbo.active_binds.load(Ordering::Acquire) > 0 {
+                    requeue = !st.pending.is_empty();
+                    None
+                } else if let Some(front) = st.pending.front_mut() {
+                    let take = front.1.min(UNBIND_SLICE_BYTES);
+                    let slice = (front.0, take);
+                    if front.1 <= UNBIND_SLICE_BYTES {
+                        st.pending.pop_front();
+                    } else {
+                        front.0 += UNBIND_SLICE_BYTES;
+                        front.1 -= UNBIND_SLICE_BYTES;
+                    }
+                    st.in_flight = Some(slice);
+                    Some(slice)
+                } else {
+                    None
+                }
+            };
+            let Some((off, len)) = next_slice else { break };
+            unbind_wildcard_range(
+                ctx_vbo.dev.as_ref(),
+                ctx_vbo.vbo_id,
+                off,
+                len,
+                &telemetry.bg_unbind_ops,
+                &telemetry.bg_unbind_us,
+            );
+            let mut st = lock(&ctx_vbo.unbind);
+            st.in_flight = None;
+            ctx_vbo.unbind_cv.notify_all();
+        }
+
+        let dropped = {
+            let mut q = lock(&queue.state);
+            q.working -= 1;
+            let drop_vbo = if requeue && !q.stop && !q.ready.iter().any(|v| Arc::ptr_eq(v, &ctx_vbo)) {
+                q.ready.push_back(ctx_vbo);
+                None
+            } else {
+                Some(ctx_vbo)
+            };
+            if q.ready.is_empty() && q.working == 0 {
+                queue.idle_cv.notify_all();
+            }
+            drop_vbo
+        };
+        drop(dropped);
     }
 }
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        // Free parent VBO first so all VBO range references to children are gone, then free children BEFORE munmap.
-        if self.vbo_id != 0 {
-            self.dev.free_gpuobj(self.vbo_id);
+        self.unbind_queue.stop_flag.store(true, Ordering::Release);
+        let drained = {
+            let mut q = lock(&self.unbind_queue.state);
+            q.stop = true;
+            self.unbind_queue.cv.notify_all();
+            std::mem::take(&mut q.ready)
+        };
+        drop(drained);
+        if let Some(handle) = lock(&self.unbind_thread).take() {
+            let _ = handle.join();
         }
+
+        // Every `CtxVbo` and `VboMapping` has already dropped, so all VBO references are gone before child frees/munmap.
         match &mut self.child {
             ArenaChild::DmaHeap { child_id } => {
                 if *child_id != 0 {
                     self.dev.free_gpuobj(*child_id);
+                }
+            }
+            ArenaChild::DmaHeapSlices { slices, .. } => {
+                let mut table = lock(slices);
+                for slot in table.iter_mut() {
+                    if let Some(cid) = slot.take() {
+                        if cid != 0 {
+                            self.dev.free_gpuobj(cid);
+                        }
+                    }
                 }
             }
             ArenaChild::UserAddr { slices, .. } => {
@@ -477,28 +902,65 @@ impl Drop for Arena {
     }
 }
 
-/// Owned range bindings inside the process-wide VBO for one context BO.
+/// Owned range bindings inside a per-context VBO for one context BO.
 ///
 /// Kept alive by `Arc<VboMapping>` inside both `CtxBo` and in-flight [`PendingSubmit`] closures so KGSL never unbinds
 /// VA ranges while the GPU is executing against them.
 struct VboMapping {
+    ctx_vbo: Arc<CtxVbo>,
     arena: Arc<Arena>,
     iova: u64,
+    target_offset: u64,
     alloc_size: u64,
     sync_ranges: Vec<(u32, u64, u64)>,
-    unbind_ops: Vec<BindRange>,
+    skip_unbind: AtomicBool,
 }
 
 impl Drop for VboMapping {
     fn drop(&mut self) {
-        if !self.unbind_ops.is_empty() {
-            let t0 = now_us();
-            run_unbind_batches(self.arena.dev.as_ref(), self.arena.vbo_id, &self.unbind_ops);
-            self.arena.telemetry.unbind_ops.fetch_add(self.unbind_ops.len() as u64, Ordering::Relaxed);
-            self.arena.telemetry.unbind_us.fetch_add(now_us().saturating_sub(t0), Ordering::Relaxed);
+        if !self.skip_unbind.load(Ordering::Acquire)
+            && self.alloc_size > 0
+            && self.ctx_vbo.enqueue_pending_unbind(self.target_offset, self.alloc_size)
+        {
+            self.arena.enqueue_unbind(Arc::clone(&self.ctx_vbo));
         }
         self.arena.live_bytes.fetch_sub(self.alloc_size, Ordering::Relaxed);
         self.arena.live_bos.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_retired_submit(
+    dev: &dyn KgslDev,
+    arena: &Arena,
+    pol: &Arc<Mutex<PolicyCtrl>>,
+    scanout_write_gen: &AtomicU64,
+    keep_alive: &[Arc<VboMapping>],
+    submit_start_us: u64,
+    is_render: bool,
+    touches_scanout: bool,
+    frame: &Frame,
+) {
+    if !arena.child_iocoherent && arena.child_writeback {
+        let all_ranges: Vec<(u32, u64, u64)> =
+            keep_alive.iter().flat_map(|m| m.sync_ranges.iter().copied()).collect();
+        sync_child_ranges(dev, &all_ranges, KGSL_GPUMEM_CACHE_FROM_GPU | KGSL_GPUMEM_CACHE_RANGE);
+    }
+    if touches_scanout {
+        scanout_write_gen.fetch_add(1, Ordering::Release);
+    }
+    let done_us = now_us();
+    let total_us = done_us.saturating_sub(submit_start_us);
+    if is_render {
+        crate::frame_path::render_retired(done_us, total_us);
+    }
+    let step_down = {
+        let mut ctrl = lock(pol);
+        ctrl.pol.frame_done(frame, total_us.min(u32::MAX as u64) as u32);
+        ctrl.pol.take_step_down_action()
+    };
+    if let Some(action) = step_down {
+        apply_policy_action(dev, pol, action, None);
     }
 }
 
@@ -528,6 +990,7 @@ struct CtxBo {
     iova: u64,
     #[allow(dead_code)]
     mappable: bool,
+    is_scanout_target: bool,
     vbo: Option<Arc<VboMapping>>,
     failed_iova: u64,
 }
@@ -537,6 +1000,7 @@ struct PendingSubmit {
     kgsl_ts: u32,
     submit_start_us: u64,
     is_render: bool,
+    touches_scanout: bool,
     frame: Frame,
     keep_alive: Vec<Arc<VboMapping>>,
 }
@@ -548,6 +1012,7 @@ struct Context {
     va_slice_idx: usize,
     va_slice_base: u64,
     va_slice_size: u64,
+    ctx_vbo: Arc<CtxVbo>,
     shmem: Option<(u32, u64, u64)>,
     pending_gems: HashMap<u32, PendingGem>,
     objects: HashMap<u32, CtxBo>,
@@ -585,6 +1050,18 @@ impl Context {
     fn ts_retired(&self, drawctxt_id: u32, kgsl_ts: u32) -> bool {
         self.retired_ts.get(&drawctxt_id).is_some_and(|&r| (r.wrapping_sub(kgsl_ts) as i32) >= 0)
     }
+
+    fn mark_skip_unbind(&self) {
+        self.ctx_vbo.mark_destroyed();
+        for bo in self.objects.values() {
+            if let Some(m) = bo.vbo.as_ref() {
+                m.skip_unbind.store(true, Ordering::Release);
+            }
+        }
+        for m in &self.retired_mappings {
+            m.skip_unbind.store(true, Ordering::Release);
+        }
+    }
 }
 
 struct State {
@@ -599,11 +1076,27 @@ struct State {
     priority_on: bool,
     background: Option<String>,
     front: Option<String>,
+    scanout_blobs: HashSet<u32>,
     quarantine: Vec<Arc<VboMapping>>,
     quarantine_bytes: u64,
 }
 
 impl State {
+    fn is_scanout_match(&self, res_id: u32, entries: &[Entry]) -> bool {
+        if self.scanout_blobs.contains(&res_id) {
+            return true;
+        }
+        self.scanout_blobs.iter().any(|&sid| {
+            let Some(sr) = self.res.get(&sid) else {
+                return false;
+            };
+            match &sr.kind {
+                ResKind::Guest { entries: s_entries, .. } => entries_overlap(entries, s_entries),
+                ResKind::Shmem { .. } => false,
+            }
+        })
+    }
+
     fn quarantine(&mut self, maps: impl IntoIterator<Item = Arc<VboMapping>>) -> (usize, u64) {
         for m in maps {
             self.quarantine_bytes += m.alloc_size;
@@ -633,6 +1126,7 @@ pub struct KgslVbo {
     waiter: Waiter,
     retire: Mutex<Option<Retire>>,
     pol: Arc<Mutex<PolicyCtrl>>,
+    scanout_write_gen: Arc<AtomicU64>,
 }
 
 impl KgslVbo {
@@ -739,24 +1233,17 @@ impl KgslVbo {
                 );
                 continue;
             }
-            if !self.arena.child_iocoherent && self.arena.child_writeback {
-                let all_ranges: Vec<(u32, u64, u64)> =
-                    p.keep_alive.iter().flat_map(|m| m.sync_ranges.iter().copied()).collect();
-                sync_child_ranges(self.dev.as_ref(), &all_ranges, KGSL_GPUMEM_CACHE_FROM_GPU | KGSL_GPUMEM_CACHE_RANGE);
-            }
-            let done_us = now_us();
-            let total_us = done_us.saturating_sub(p.submit_start_us);
-            if p.is_render {
-                crate::frame_path::render_retired(done_us, total_us);
-            }
-            let step_down = {
-                let mut ctrl = lock(&self.pol);
-                ctrl.pol.frame_done(&p.frame, total_us.min(u32::MAX as u64) as u32);
-                ctrl.pol.take_step_down_action()
-            };
-            if let Some(action) = step_down {
-                apply_policy_action(self.dev.as_ref(), &self.pol, action, None);
-            }
+            finish_retired_submit(
+                self.dev.as_ref(),
+                &self.arena,
+                &self.pol,
+                &self.scanout_write_gen,
+                &p.keep_alive,
+                p.submit_start_us,
+                p.is_render,
+                p.touches_scanout,
+                &p.frame,
+            );
             let mut st = self.st();
             if let Some(c) = st.ctx.get_mut(&ctx_id) {
                 c.note_retired(p.drawctxt_id, p.kgsl_ts);
@@ -1061,7 +1548,7 @@ impl KgslVbo {
             Done,
             Unmap(Option<Arc<VboMapping>>),
             OutOfSlice(u64),
-            Bind { alloc_size: u64, entries: Arc<[Entry]>, old: Option<Arc<VboMapping>> },
+            Bind { alloc_size: u64, entries: Arc<[Entry]>, old: Option<Arc<VboMapping>>, ctx_vbo: Arc<CtxVbo> },
         }
 
         let plan = {
@@ -1073,6 +1560,7 @@ impl KgslVbo {
             let c = st.ctx.get_mut(&ctx_id).ok_or(Errno(libc::EINVAL))?;
             let busy = c.has_busy_work();
             let in_slice = c.objects.get(&res_id).is_some_and(|b| iova != 0 && c.iova_in_slice(iova, b.alloc_size));
+            let ctx_vbo = Arc::clone(&c.ctx_vbo);
             let Some(bo) = c.objects.get_mut(&res_id) else {
                 return Ok(None);
             };
@@ -1101,7 +1589,7 @@ impl KgslVbo {
                 let Some(entries) = entries else { return Err(Errno(libc::EINVAL)) };
                 let old = bo.vbo.take();
                 bo.iova = 0;
-                Plan::Bind { alloc_size: bo.alloc_size, entries, old }
+                Plan::Bind { alloc_size: bo.alloc_size, entries, old, ctx_vbo }
             }
         };
 
@@ -1115,19 +1603,21 @@ impl KgslVbo {
                 err!(self, "gpu: kgsl-vbo: context {ctx_id}: GEM_SET_IOVA res_id={res_id} 0x{iova:x}+0x{alloc_size:x} outside slice");
                 Err(Errno(libc::EINVAL))
             }
-            Plan::Bind { alloc_size, entries, old } => {
+            Plan::Bind { alloc_size, entries, old, ctx_vbo } => {
                 if let Some(m) = old {
-                    let busy = self.st().ctx.get(&ctx_id).is_some_and(|c| c.has_busy_work());
+                    let mut st = self.st();
+                    let busy = st.ctx.get(&ctx_id).is_some_and(|c| c.has_busy_work());
                     if busy {
-                        if let Some(c) = self.st().ctx.get_mut(&ctx_id) {
+                        if let Some(c) = st.ctx.get_mut(&ctx_id) {
                             c.retired_mappings.push(m);
                         }
                     } else {
+                        drop(st);
                         drop(m);
                     }
                 }
                 self.clear_overlapping_va(ctx_id, Some(res_id), iova, alloc_size);
-                match self.arena.bind_bo(&entries, self.ram_phys, self.ram_size, iova, alloc_size) {
+                match self.arena.bind_bo(&ctx_vbo, &entries, self.ram_phys, self.ram_size, iova, alloc_size) {
                     Ok(vbo_map) => {
                         let mut st = self.st();
                         if let Some(bo) = st.ctx.get_mut(&ctx_id).and_then(|c| c.objects.get_mut(&res_id)) {
@@ -1184,20 +1674,24 @@ impl KgslVbo {
         if pad != 0 || upload_len > len.saturating_sub(32) {
             return Err(Errno(libc::EINVAL));
         }
-        let entries = {
+        let (entries, is_scanout) = {
             let st = self.st();
             let c = st.ctx.get(&ctx_id).ok_or(Errno(libc::EINVAL))?;
             let bo = c.objects.get(&res_id).ok_or(Errno(libc::ENOENT))?;
             if off.checked_add(upload_len as u64).is_none_or(|end| end > bo.size.max(bo.alloc_size)) {
                 return Err(Errno(libc::EFAULT));
             }
-            match st.res.get(&res_id).map(|r| &r.kind) {
+            let entries = match st.res.get(&res_id).map(|r| &r.kind) {
                 Some(ResKind::Guest { entries, .. }) => Some(entries.clone()),
                 _ => None,
-            }
+            };
+            (entries, bo.is_scanout_target)
         };
         if let Some(entries) = entries {
             write_guest_entries(&entries, self.ram_host, self.ram_phys, self.ram_size, off, &req[32..32 + upload_len]);
+        }
+        if upload_len > 0 && is_scanout {
+            self.scanout_write_gen.fetch_add(1, Ordering::Release);
         }
         Ok(None)
     }
@@ -1244,7 +1738,7 @@ impl KgslVbo {
             self.flush_ctx(ctx_id);
         }
 
-        let (ring_idx, kcmds, keep_alive, cls, deadline_us, report_resets) = {
+        let (ring_idx, kcmds, keep_alive, cls, touches_scanout, deadline_us, report_resets) = {
             let mut st = self.st();
             let c = st.ctx.get_mut(&ctx_id).ok_or(Errno(libc::EINVAL))?;
             let Some(&ring_idx) = c.queues.get(&queue_id) else {
@@ -1283,7 +1777,7 @@ impl KgslVbo {
                     return Err(Errno(libc::EINVAL));
                 }
                 kcmds.push(CmdIb {
-                    id: self.arena.vbo_id,
+                    id: c.ctx_vbo.vbo_id,
                     gpuaddr: bo.iova + u64::from(submit_offset),
                     size: u64::from(cmd_size),
                     offset: 0,
@@ -1296,9 +1790,23 @@ impl KgslVbo {
 
             let keep_alive: Vec<Arc<VboMapping>> = c.objects.values().filter_map(|bo| bo.vbo.clone()).collect();
             let cls = c.cls;
+            let is_render = cls == Class::Render;
+            let mut touches_scanout = false;
+            for i in 0..nr_bos {
+                let off = bos_off + i * 16;
+                let flags = le::u32(req, off);
+                let res_id = le::u32(req, off + 4);
+                if c.objects
+                    .get(&res_id)
+                    .is_some_and(|b| b.is_scanout_target && ((flags & MSM_SUBMIT_BO_WRITE) != 0 || is_render))
+                {
+                    touches_scanout = true;
+                    break;
+                }
+            }
             let deadline_us = u32::from(c.hint[2]) * policy::HINT_DEADLINE_US;
             let report_resets = c.report_resets;
-            (ring_idx, kcmds, keep_alive, cls, deadline_us, report_resets)
+            (ring_idx, kcmds, keep_alive, cls, touches_scanout, deadline_us, report_resets)
         };
 
         if !self.arena.child_iocoherent && self.arena.child_writeback {
@@ -1383,7 +1891,15 @@ impl KgslVbo {
         let Some(c) = st.ctx.get_mut(&ctx_id) else { return Err(Errno(libc::EINVAL)) };
         c.pending_ring.insert(
             ring_idx,
-            PendingSubmit { drawctxt_id: queue_id, kgsl_ts, submit_start_us, is_render, frame, keep_alive },
+            PendingSubmit {
+                drawctxt_id: queue_id,
+                kgsl_ts,
+                submit_start_us,
+                is_render,
+                touches_scanout,
+                frame,
+                keep_alive,
+            },
         );
         Ok(None)
     }
@@ -1474,9 +1990,12 @@ impl KgslVbo {
         drop(st);
 
         let bind_ops = self.arena.telemetry.bind_ops.swap(0, Ordering::Relaxed);
+        let bind_calls = self.arena.telemetry.bind_calls.swap(0, Ordering::Relaxed);
         let unbind_ops = self.arena.telemetry.unbind_ops.swap(0, Ordering::Relaxed);
+        let bg_unbind_ops = self.arena.telemetry.bg_unbind_ops.swap(0, Ordering::Relaxed);
         let bind_us = self.arena.telemetry.bind_us.swap(0, Ordering::Relaxed);
         let unbind_us = self.arena.telemetry.unbind_us.swap(0, Ordering::Relaxed);
+        let bg_unbind_us = self.arena.telemetry.bg_unbind_us.swap(0, Ordering::Relaxed);
         let avg_us = sum_us.checked_div(fences_n).unwrap_or(0);
         let gpu_avg_us = gpu_us.checked_div(fences_n).unwrap_or(0);
         let live_mib = self.arena.live_bytes.load(Ordering::Relaxed) >> 20;
@@ -1485,7 +2004,7 @@ impl KgslVbo {
         (self.log)(
             1,
             &format!(
-                "gpu: kgsl-vbo {secs}s: {submits} submits, {fences_n} fences (avg {avg_us} us, gpu {gpu_avg_us} us, max {max_us} us); bind {bind_ops} ({bind_us} us), unbind {unbind_ops} ({unbind_us} us); {live_bos} BOs ({live_mib} MiB) over {backing}; unbacked {unbacked}, refused {refused}, not retired {not_ret} ({q_mib} MiB kept)"
+                "gpu: kgsl-vbo {secs}s: {submits} submits, {fences_n} fences (avg {avg_us} us, gpu {gpu_avg_us} us, max {max_us} us); bind {bind_ops} ({bind_calls} calls, {bind_us} us), unbind {unbind_ops} ({unbind_us} us) + bg {bg_unbind_ops} ({bg_unbind_us} us); {live_bos} BOs ({live_mib} MiB) over {backing}; unbacked {unbacked}, refused {refused}, not retired {not_ret} ({q_mib} MiB kept)"
             ),
         );
     }
@@ -1512,18 +2031,38 @@ impl Gpu3d for KgslVbo {
         if capset != gpu3d::CAPSET_DRM {
             return Err(Errno(libc::EINVAL));
         }
-        let mut st = self.st();
-        if st.ctx.contains_key(&ctx_id) {
-            return Err(Errno(libc::EEXIST));
-        }
-        let slice_idx = (0..self.nslices).find(|&i| (st.used_slices & (1u32 << i)) == 0).ok_or_else(|| {
-            err!(self, "gpu: kgsl-vbo: context {ctx_id}: out of VA slices ({} active)", self.nslices);
-            Errno(libc::ENOMEM)
-        })?;
-        st.used_slices |= 1u32 << slice_idx;
-        let va_slice_base = self.arena.vbo_base + (slice_idx as u64) * self.slice_size;
+        let slice_idx = {
+            let mut st = self.st();
+            if st.ctx.contains_key(&ctx_id) {
+                return Err(Errno(libc::EEXIST));
+            }
+            let idx = (0..self.nslices).find(|&i| (st.used_slices & (1u32 << i)) == 0).ok_or_else(|| {
+                err!(self, "gpu: kgsl-vbo: context {ctx_id}: out of VA slices ({} active)", self.nslices);
+                Errno(libc::ENOMEM)
+            })?;
+            st.used_slices |= 1u32 << idx;
+            idx
+        };
+
+        let (vbo_id, vbo_base) = match self.dev.alloc_vbo(self.slice_size, 0) {
+            Ok(v) => v,
+            Err(e) => {
+                self.st().used_slices &= !(1u32 << slice_idx);
+                err!(self, "gpu: kgsl-vbo: context {ctx_id}: alloc_vbo({} MiB) failed: {e}", self.slice_size >> 20);
+                return Err(e);
+            }
+        };
+        let ctx_vbo = Arc::new(CtxVbo::new(self.dev.clone(), vbo_id, vbo_base, self.slice_size));
+        let va_slice_base = vbo_base;
         let va_slice_size = self.slice_size;
 
+        let mut st = self.st();
+        if st.ctx.contains_key(&ctx_id) {
+            st.used_slices &= !(1u32 << slice_idx);
+            drop(st);
+            drop(ctx_vbo);
+            return Err(Errno(libc::EEXIST));
+        }
         let name = String::from_utf8_lossy(name).into_owned();
         let cls = policy::class_of(name.as_bytes(), 0, 0, false, st.background.as_deref(), st.front.as_deref());
         st.context_lines += 1;
@@ -1532,7 +2071,7 @@ impl Gpu3d for KgslVbo {
             (self.log)(
                 1,
                 &format!(
-                    "gpu: context {ctx_id} {name}: kgsl-vbo slice {slice_idx} [0x{va_slice_base:x}, +{} MiB)",
+                    "gpu: context {ctx_id} {name}: kgsl-vbo id={vbo_id} [0x{va_slice_base:x}, +{} MiB)",
                     va_slice_size >> 20
                 ),
             );
@@ -1547,6 +2086,7 @@ impl Gpu3d for KgslVbo {
                 va_slice_idx: slice_idx,
                 va_slice_base,
                 va_slice_size,
+                ctx_vbo,
                 shmem: None,
                 pending_gems: HashMap::new(),
                 objects: HashMap::new(),
@@ -1578,6 +2118,8 @@ impl Gpu3d for KgslVbo {
             clear_ctxt_constraint(self.dev.as_ref(), &self.pol, drawctxt_id);
             self.dev.drawctxt_destroy(drawctxt_id);
         }
+        gone.mark_skip_unbind();
+        self.arena.cancel_ctx_unbinds(gone.ctx_vbo.vbo_id);
         drop(gone);
         self.st().used_slices &= !(1u32 << slice_idx);
     }
@@ -1703,8 +2245,10 @@ impl Gpu3d for KgslVbo {
                 let dev = self.dev.clone();
                 let pol = self.pol.clone();
                 let arena = self.arena.clone();
+                let scanout_write_gen = self.scanout_write_gen.clone();
                 let log = self.log;
-                let PendingSubmit { drawctxt_id, kgsl_ts, submit_start_us, is_render, frame, keep_alive } = pending;
+                let PendingSubmit { drawctxt_id, kgsl_ts, submit_start_us, is_render, touches_scanout, frame, keep_alive } =
+                    pending;
 
                 let on_done = Box::new(move |retired: bool| {
                     if !retired {
@@ -1724,24 +2268,17 @@ impl Gpu3d for KgslVbo {
                         );
                         return;
                     }
-                    if !arena.child_iocoherent && arena.child_writeback {
-                        let all_ranges: Vec<(u32, u64, u64)> =
-                            keep_alive.iter().flat_map(|m| m.sync_ranges.iter().copied()).collect();
-                        sync_child_ranges(dev.as_ref(), &all_ranges, KGSL_GPUMEM_CACHE_FROM_GPU | KGSL_GPUMEM_CACHE_RANGE);
-                    }
-                    let done_us = now_us();
-                    let total_us = done_us.saturating_sub(submit_start_us);
-                    if is_render {
-                        crate::frame_path::render_retired(done_us, total_us);
-                    }
-                    let step_down = {
-                        let mut ctrl = lock(&pol);
-                        ctrl.pol.frame_done(&frame, total_us.min(u32::MAX as u64) as u32);
-                        ctrl.pol.take_step_down_action()
-                    };
-                    if let Some(action) = step_down {
-                        apply_policy_action(dev.as_ref(), &pol, action, None);
-                    }
+                    finish_retired_submit(
+                        dev.as_ref(),
+                        &arena,
+                        &pol,
+                        &scanout_write_gen,
+                        &keep_alive,
+                        submit_start_us,
+                        is_render,
+                        touches_scanout,
+                        &frame,
+                    );
 
                     let dropped_retired = {
                         let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1838,7 +2375,7 @@ impl Gpu3d for KgslVbo {
                 if total_entry_bytes < alloc_size {
                     return Err(Errno(libc::EINVAL));
                 }
-                let gem = {
+                let (gem, ctx_vbo) = {
                     let mut st = self.st();
                     if st.res.contains_key(&res) {
                         return Err(Errno(libc::EINVAL));
@@ -1855,7 +2392,7 @@ impl Gpu3d for KgslVbo {
                         return Err(Errno(libc::EINVAL));
                     }
                     c.pending_gems.remove(&(blob_id as u32));
-                    g
+                    (g, Arc::clone(&c.ctx_vbo))
                 };
 
                 let mappable = (flags & gpu3d::BLOB_FLAG_MAPPABLE) != 0;
@@ -1864,7 +2401,8 @@ impl Gpu3d for KgslVbo {
                 let mut failed_iova = 0u64;
                 if gem.iova != 0 {
                     self.clear_overlapping_va(ctx_id, None, gem.iova, alloc_size);
-                    match self.arena.bind_bo(&entries_arc, self.ram_phys, self.ram_size, gem.iova, alloc_size) {
+                    match self.arena.bind_bo(&ctx_vbo, &entries_arc, self.ram_phys, self.ram_size, gem.iova, alloc_size)
+                    {
                         Ok(m) => vbo = Some(m),
                         Err(e) => {
                             failed_iova = gem.iova;
@@ -1875,9 +2413,11 @@ impl Gpu3d for KgslVbo {
 
                 let mut st = self.st();
                 if st.res.contains_key(&res) {
+                    drop(st);
                     drop(vbo);
                     return Err(Errno(libc::EINVAL));
                 }
+                let is_scanout_target = !st.scanout_blobs.is_empty() && st.is_scanout_match(res, &entries_arc);
                 st.res.insert(res, Resource { kind: ResKind::Guest { entries: entries_arc, mappable }, size: alloc_size });
                 if let Some(c) = st.ctx.get_mut(&ctx_id) {
                     if failed_iova != 0 && !c.unbacked.contains(&(failed_iova, alloc_size)) {
@@ -1890,6 +2430,7 @@ impl Gpu3d for KgslVbo {
                             alloc_size,
                             iova: if vbo.is_some() { gem.iova } else { 0 },
                             mappable,
+                            is_scanout_target,
                             vbo,
                             failed_iova,
                         },
@@ -1930,11 +2471,11 @@ impl Gpu3d for KgslVbo {
     fn attach(&self, ctx_id: u32, res: u32, on: bool) -> Result<(), Errno> {
         let drop_vbo = {
             let mut st = self.st();
-            let State { ctx, res: res_map, .. } = &mut *st;
+            let State { ctx, res: res_map, scanout_blobs, .. } = &mut *st;
             let (Some(c), Some(r)) = (ctx.get_mut(&ctx_id), res_map.get(&res)) else {
                 return Err(Errno(libc::EINVAL));
             };
-            let ResKind::Guest { mappable, .. } = r.kind else {
+            let ResKind::Guest { mappable, ref entries, .. } = r.kind else {
                 return Ok(());
             };
             if !on {
@@ -1957,9 +2498,15 @@ impl Gpu3d for KgslVbo {
                     return Ok(());
                 }
                 let alloc_size = align_up_page(r.size).ok_or(Errno(libc::EINVAL))?;
+                let is_scanout_target = scanout_blobs.contains(&res)
+                    || scanout_blobs.iter().any(|&sid| {
+                        res_map.get(&sid).is_some_and(|sr| {
+                            matches!(&sr.kind, ResKind::Guest { entries: se, .. } if entries_overlap(entries, se))
+                        })
+                    });
                 c.objects.insert(
                     res,
-                    CtxBo { size: r.size, alloc_size, iova: 0, mappable, vbo: None, failed_iova: 0 },
+                    CtxBo { size: r.size, alloc_size, iova: 0, mappable, is_scanout_target, vbo: None, failed_iova: 0 },
                 );
                 None
             }
@@ -1972,6 +2519,7 @@ impl Gpu3d for KgslVbo {
         let drop_vbos = {
             let mut st = self.st();
             let Some(r) = st.res.remove(&res) else { return };
+            st.scanout_blobs.remove(&res);
             let mut drop_vbos = Vec::new();
             for c in st.ctx.values_mut() {
                 if let Some(bo) = c.objects.remove(&res) {
@@ -2009,12 +2557,44 @@ impl Gpu3d for KgslVbo {
         }
     }
 
+    fn note_scanout(&self, scanout_res: u32) {
+        if scanout_res == 0 {
+            return;
+        }
+        let mut st = self.st();
+        if !st.scanout_blobs.insert(scanout_res) {
+            return;
+        }
+        let Some(s_entries) = st.res.get(&scanout_res).and_then(|r| match &r.kind {
+            ResKind::Guest { entries, .. } => Some(entries.clone()),
+            ResKind::Shmem { .. } => None,
+        }) else {
+            return;
+        };
+        let State { ctx, res, .. } = &mut *st;
+        for c in ctx.values_mut() {
+            for (&rid, bo) in c.objects.iter_mut() {
+                if bo.is_scanout_target {
+                    continue;
+                }
+                if rid == scanout_res
+                    || res.get(&rid).is_some_and(|r| match &r.kind {
+                        ResKind::Guest { entries, .. } => entries_overlap(entries, &s_entries),
+                        ResKind::Shmem { .. } => false,
+                    })
+                {
+                    bo.is_scanout_target = true;
+                }
+            }
+        }
+    }
+
     fn concurrent_submit(&self) -> bool {
         true
     }
 
     fn scanout_write_gen(&self) -> Option<u64> {
-        None
+        Some(self.scanout_write_gen.load(Ordering::Acquire))
     }
 }
 
@@ -2036,6 +2616,10 @@ impl Drop for KgslVbo {
             let quarantine = std::mem::take(&mut st.quarantine);
             (ctxs, queues, quarantine)
         };
+        for c in &ctxs {
+            c.mark_skip_unbind();
+            self.arena.cancel_ctx_unbinds(c.ctx_vbo.vbo_id);
+        }
         for q in queues {
             clear_ctxt_constraint(self.dev.as_ref(), &self.pol, q);
             self.dev.drawctxt_destroy(q);
@@ -2055,13 +2639,22 @@ pub fn open_with_mode(
     pool_pa: u64,
     pool_size: u64,
     is_dma_heap: bool,
+    dma_chunk_size: u64,
+    dma_chunk_count: u32,
     log: LogFn,
 ) -> Result<Box<dyn Gpu3d>, String> {
     if ram_fd < 0 {
         return Err("kgsl-vbo requires a valid RAM file descriptor".to_owned());
     }
     let dev = Arc::new(RealKgsl::open()?);
-    let backing = if is_dma_heap {
+    let backing = if is_dma_heap && dma_chunk_size != 0 && dma_chunk_count > 1 {
+        ArenaBacking::DmaHeapSlices {
+            ram_fd_base: ram_fd,
+            chunk_size: dma_chunk_size,
+            chunk_count: dma_chunk_count as usize,
+            total_size: ram_size,
+        }
+    } else if is_dma_heap {
         ArenaBacking::DmaHeap { ram_fd, total_size: ram_size }
     } else {
         ArenaBacking::UserAddrSlices { ram_fd, total_size: ram_size, slice_bytes: USERADDR_SLICE_BYTES }
@@ -2089,7 +2682,7 @@ pub fn open(
     pool_size: u64,
     log: LogFn,
 ) -> Result<Box<dyn Gpu3d>, String> {
-    open_with_mode(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, false, log)
+    open_with_mode(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, false, 0, 1, log)
 }
 
 /// Creates a [`KgslVbo`] renderer over an arbitrary [`KgslVboDev`] (used directly by unit tests).
@@ -2117,7 +2710,7 @@ pub fn open_with_dev(
     let probe = dev.probe_vbo_hw()?;
     let telemetry = Arc::new(VboTelemetry::default());
     let arena = Arc::new(Arena::new(dev.clone(), &probe, backing, telemetry)?);
-    let (nslices, slice_size) = compute_slice_geometry(arena.vbo_size)?;
+    let (nslices, slice_size) = compute_slice_geometry(arena.total_vbo_budget)?;
     let capset = probe.encode_capset(MAX_PRIORITIES);
     let waiter = Waiter::new(dev.clone().as_kgsl_dev())?;
 
@@ -2128,16 +2721,13 @@ pub fn open_with_dev(
     } else {
         "writecombine"
     };
-    let vbo_gib = arena.vbo_size as f64 / ((1u64 << 30) as f64);
+    let vbo_gib = arena.total_vbo_budget as f64 / ((1u64 << 30) as f64);
     log(
         1,
         &format!(
-            "gpu: kgsl-vbo on {KGSL_DEVICE_NODE}: chip 0x{:x} (gpu id {}), VBO id={} at 0x{:x} + {:.2} GiB ({nslices} x {} MiB slices), {}, cache {cache_mode}; pool {} MiB",
+            "gpu: kgsl-vbo on {KGSL_DEVICE_NODE}: chip 0x{:x} (gpu id {}), max {vbo_gib:.2} GiB ({nslices} x {} MiB per-ctx VBOs), {}, cache {cache_mode}; pool {} MiB",
             probe.chip_id,
             probe.gpu_id,
-            arena.vbo_id,
-            arena.vbo_base,
-            vbo_gib,
             slice_size >> 20,
             arena.backing_desc(),
             pool_size >> 20,
@@ -2170,12 +2760,14 @@ pub fn open_with_dev(
             priority_on: false,
             background: None,
             front: None,
+            scanout_blobs: HashSet::new(),
             quarantine: Vec::new(),
             quarantine_bytes: 0,
         })),
         waiter,
         retire: Mutex::new(None),
         pol: Arc::new(Mutex::new(PolicyCtrl::new_deadline())),
+        scanout_write_gen: Arc::new(AtomicU64::new(0)),
     })
 }
 
@@ -2191,6 +2783,57 @@ mod tests {
         Bind(u32, BindRange),
     }
 
+    struct UnbindGate {
+        vbo_id: u32,
+        target_offset: u64,
+        entered: Mutex<bool>,
+        entered_cv: Condvar,
+        released: Mutex<bool>,
+        released_cv: Condvar,
+    }
+
+    impl UnbindGate {
+        fn new(vbo_id: u32, target_offset: u64) -> Arc<Self> {
+            Arc::new(Self {
+                vbo_id,
+                target_offset,
+                entered: Mutex::new(false),
+                entered_cv: Condvar::new(),
+                released: Mutex::new(false),
+                released_cv: Condvar::new(),
+            })
+        }
+
+        fn matches(&self, vbo_id: u32, r: &BindRange) -> bool {
+            r.op == KGSL_GPUMEM_RANGE_OP_UNBIND && vbo_id == self.vbo_id && r.target_offset == self.target_offset
+        }
+
+        fn pause(&self) {
+            {
+                let mut e = self.entered.lock().unwrap();
+                *e = true;
+                self.entered_cv.notify_all();
+            }
+            let mut rel = self.released.lock().unwrap();
+            while !*rel {
+                rel = self.released_cv.wait(rel).unwrap();
+            }
+        }
+
+        fn wait_entered(&self) {
+            let mut e = self.entered.lock().unwrap();
+            while !*e {
+                e = self.entered_cv.wait(e).unwrap();
+            }
+        }
+
+        fn release(&self) {
+            let mut rel = self.released.lock().unwrap();
+            *rel = true;
+            self.released_cv.notify_all();
+        }
+    }
+
     struct FakeVboKgsl {
         state: Mutex<FakeVboState>,
     }
@@ -2198,17 +2841,19 @@ mod tests {
     struct FakeVboState {
         next_id: u32,
         next_ctxt: u32,
-        vbo_base: u64,
+        next_vbo_base: u64,
         vbo_reject_above: u64,
         use_writeback: bool,
         use_iocoherent: bool,
         fail_bind_after_n_batches: Option<usize>,
         bind_batches_seen: usize,
+        unbind_gate: Option<Arc<UnbindGate>>,
         vbo_ids: HashSet<u32>,
         vbo_sizes: HashMap<u32, u64>,
         child_ids: HashSet<u32>,
+        imported_dmabufs: Vec<(RawFd, u32)>,
         imported_useraddrs: Vec<u64>,
-        active_bindings: BTreeMap<u64, BindRange>,
+        active_bindings: BTreeMap<(u32, u64), BindRange>,
         ops: Vec<DevOp>,
         cmds: Vec<(u32, u32, Vec<CmdIb>)>,
         retired: HashMap<u32, u32>,
@@ -2220,15 +2865,17 @@ mod tests {
                 state: Mutex::new(FakeVboState {
                     next_id: 10,
                     next_ctxt: 1,
-                    vbo_base: 0x10_0000_0000,
+                    next_vbo_base: 0x10_0000_0000,
                     vbo_reject_above: u64::MAX,
                     use_writeback,
                     use_iocoherent,
                     fail_bind_after_n_batches: None,
                     bind_batches_seen: 0,
+                    unbind_gate: None,
                     vbo_ids: HashSet::new(),
                     vbo_sizes: HashMap::new(),
                     child_ids: HashSet::new(),
+                    imported_dmabufs: Vec::new(),
                     imported_useraddrs: Vec::new(),
                     active_bindings: BTreeMap::new(),
                     ops: Vec::new(),
@@ -2312,20 +2959,23 @@ mod tests {
         }
         fn alloc_vbo(&self, size: u64, _flags: u64) -> Result<(u32, u64), Errno> {
             let mut st = self.state.lock().unwrap();
+            let base = st.next_vbo_base;
+            st.next_vbo_base = base.checked_add(size).ok_or(Errno(libc::ENOMEM))?;
             st.next_id += 1;
             let id = st.next_id;
             st.vbo_ids.insert(id);
             st.vbo_sizes.insert(id, size);
-            Ok((id, st.vbo_base))
+            Ok((id, base))
         }
         fn free_gpuobj(&self, id: u32) {
             let mut st = self.state.lock().unwrap();
             st.vbo_ids.remove(&id);
             st.vbo_sizes.remove(&id);
             st.child_ids.remove(&id);
+            st.active_bindings.retain(|&(vid, _), _| vid != id);
             st.ops.push(DevOp::FreeGpuobj(id));
         }
-        fn import_dmabuf(&self, _fd: RawFd, _flags: u64) -> Result<u32, Errno> {
+        fn import_dmabuf(&self, fd: RawFd, _flags: u64) -> Result<u32, Errno> {
             let mut st = self.state.lock().unwrap();
             if st.vbo_sizes.values().any(|&sz| sz > st.vbo_reject_above) {
                 return Err(Errno(libc::ENOMEM));
@@ -2333,6 +2983,7 @@ mod tests {
             st.next_id += 1;
             let id = st.next_id;
             st.child_ids.insert(id);
+            st.imported_dmabufs.push((fd, id));
             Ok(id)
         }
         fn import_useraddr(&self, virtaddr: u64, _flags: u64) -> Result<u32, Errno> {
@@ -2347,7 +2998,17 @@ mod tests {
             Ok(id)
         }
         fn bind_ranges(&self, vbo_id: u32, ranges: &[BindRange]) -> Result<(), Errno> {
+            let gate = {
+                let st = self.state.lock().unwrap();
+                st.unbind_gate.clone().filter(|g| ranges.iter().any(|r| g.matches(vbo_id, r)))
+            };
+            if let Some(g) = gate {
+                g.pause();
+            }
             let mut st = self.state.lock().unwrap();
+            if !st.vbo_ids.contains(&vbo_id) {
+                return Err(Errno(libc::EINVAL));
+            }
             let batch_idx = st.bind_batches_seen;
             st.bind_batches_seen += 1;
             if let Some(fail_at) = st.fail_bind_after_n_batches {
@@ -2359,10 +3020,17 @@ mod tests {
                 st.ops.push(DevOp::Bind(vbo_id, r));
                 match r.op {
                     KGSL_GPUMEM_RANGE_OP_BIND => {
-                        st.active_bindings.insert(r.target_offset, r);
+                        st.active_bindings.insert((vbo_id, r.target_offset), r);
                     }
                     KGSL_GPUMEM_RANGE_OP_UNBIND => {
-                        st.active_bindings.remove(&r.target_offset);
+                        st.active_bindings.retain(|&(vid, _), b| {
+                            if vid != vbo_id {
+                                return true;
+                            }
+                            let overlaps = ranges_overlap(b.target_offset, b.length, r.target_offset, r.length);
+                            let child_matches = r.child_id == 0 || b.child_id == r.child_id;
+                            !(overlaps && child_matches)
+                        });
                     }
                     _ => return Err(Errno(libc::EINVAL)),
                 }
@@ -2410,8 +3078,8 @@ mod tests {
         out
     }
 
-    fn setup_shmem(r: &KgslVbo, ctx_id: u32, shmem_res: u32, ram_phys: u64) -> u64 {
-        r.ctx_create(ctx_id, gpu3d::CAPSET_DRM, b"render").unwrap();
+    fn setup_shmem_named(r: &KgslVbo, ctx_id: u32, shmem_res: u32, name: &[u8]) -> u32 {
+        r.ctx_create(ctx_id, gpu3d::CAPSET_DRM, name).unwrap();
         r.create_blob(ctx_id, shmem_res, gpu3d::BLOB_HOST3D, gpu3d::BLOB_FLAG_MAPPABLE, 0, 4096, &[])
             .unwrap();
         let (off, _) = r.map_blob(shmem_res).unwrap();
@@ -2421,9 +3089,52 @@ mod tests {
         le::put_u32(&mut sq_new, 0, (DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_NEW) | (IOC_OUT) | (12 << 16));
         let cmd = mk_ccmd(MSM_CCMD_IOCTL_SIMPLE, 1, 0, &sq_new);
         r.submit(ctx_id, &cmd).unwrap();
-        let queue_id = r.pool_read32(off + SHMEM_HDR_SIZE as u64 + 16);
+        r.pool_read32(off + SHMEM_HDR_SIZE as u64 + 16)
+    }
+
+    fn setup_shmem(r: &KgslVbo, ctx_id: u32, shmem_res: u32, ram_phys: u64) -> u64 {
         let _ = ram_phys;
-        u64::from(queue_id)
+        u64::from(setup_shmem_named(r, ctx_id, shmem_res, b"render"))
+    }
+
+    fn ctx_vbo_of(r: &KgslVbo, ctx_id: u32) -> Arc<CtxVbo> {
+        Arc::clone(&r.st().ctx[&ctx_id].ctx_vbo)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_guest_blob(
+        r: &KgslVbo,
+        ctx_id: u32,
+        seqno: u32,
+        res_id: u32,
+        blob_id: u32,
+        iova: u64,
+        size: u64,
+        entries: &[Entry],
+    ) {
+        let mut gem = vec![0u8; 24];
+        le::put_u64(&mut gem, 0, iova);
+        le::put_u64(&mut gem, 8, size);
+        le::put_u32(&mut gem, 20, blob_id);
+        r.submit(ctx_id, &mk_ccmd(MSM_CCMD_GEM_NEW, seqno, 0, &gem)).unwrap();
+        r.create_blob(ctx_id, res_id, gpu3d::BLOB_HOST3D_GUEST, 0, u64::from(blob_id), size, entries).unwrap();
+    }
+
+    fn submit_bos(r: &KgslVbo, ctx_id: u32, seqno: u32, queue_id: u32, fence: u32, bos: &[(u32, u32)], cmd_size: u32) {
+        let mut sub = vec![0u8; 20 + bos.len() * 16 + 32];
+        le::put_u32(&mut sub, 4, queue_id);
+        le::put_u32(&mut sub, 8, bos.len() as u32);
+        le::put_u32(&mut sub, 12, 1);
+        le::put_u32(&mut sub, 16, fence);
+        for (i, &(flags, res_id)) in bos.iter().enumerate() {
+            let off = 20 + i * 16;
+            le::put_u32(&mut sub, off, flags);
+            le::put_u32(&mut sub, off + 4, res_id);
+        }
+        let cmd_off = 20 + bos.len() * 16;
+        le::put_u32(&mut sub, cmd_off, MSM_SUBMIT_CMD_BUF);
+        le::put_u32(&mut sub, cmd_off + 12, cmd_size);
+        r.submit(ctx_id, &mk_ccmd(MSM_CCMD_GEM_SUBMIT, seqno, 0, &sub)).unwrap();
     }
 
     #[test]
@@ -2445,9 +3156,13 @@ mod tests {
         )
         .unwrap();
         // VBO_LADDER tries 192 GiB -> rejected at child import, freed, and lands on 64 GiB (skipping 128 too).
-        assert_eq!(r.arena.vbo_size, 64 << 30);
-        let ops = &dev.state.lock().unwrap().ops;
-        assert!(ops.contains(&DevOp::FreeGpuobj(11)));
+        // The winning 64 GiB probe VBO is also freed immediately after child import succeeds.
+        assert_eq!(r.arena.total_vbo_budget, 64 << 30);
+        let st = dev.state.lock().unwrap();
+        assert!(st.vbo_ids.is_empty(), "probe VBOs must be freed after Arena::new");
+        assert!(st.ops.contains(&DevOp::FreeGpuobj(11)));
+        assert!(st.ops.contains(&DevOp::FreeGpuobj(12)));
+        assert!(st.ops.contains(&DevOp::FreeGpuobj(13)));
     }
 
     #[test]
@@ -2469,11 +3184,13 @@ mod tests {
             noop_log,
         )
         .unwrap();
+        r.ctx_create(1, gpu3d::CAPSET_DRM, b"test").unwrap();
+        let ctx_vbo = ctx_vbo_of(&r, 1);
         let mut entries = Vec::with_capacity(600);
         for i in 0..600u64 {
             entries.push(Entry { addr: ram.phys + i * PAGE_SIZE, length: PAGE_SIZE as u32, pad: 0 });
         }
-        let err = r.arena.bind_bo(&entries, ram.phys, ram.total_bytes(), r.arena.vbo_base, 600 * PAGE_SIZE);
+        let err = r.arena.bind_bo(&ctx_vbo, &entries, ram.phys, ram.total_bytes(), ctx_vbo.vbo_base, 600 * PAGE_SIZE);
         assert!(err.is_err());
         let st = dev.state.lock().unwrap();
         assert!(st.active_bindings.is_empty(), "all first-batch bindings must be rolled back");
@@ -2500,16 +3217,124 @@ mod tests {
         .unwrap();
         // Only slice 0 should be eagerly imported at open time.
         assert_eq!(dev.state.lock().unwrap().imported_useraddrs.len(), 1);
+        r.ctx_create(1, gpu3d::CAPSET_DRM, b"test").unwrap();
+        let ctx_vbo = ctx_vbo_of(&r, 1);
+        let vbo_id = ctx_vbo.vbo_id;
         let entries = [Entry { addr: ram.phys + (3 << 20), length: 2 << 20, pad: 0 }];
-        let m = r.arena.bind_bo(&entries, ram.phys, ram.total_bytes(), r.arena.vbo_base, 2 << 20).unwrap();
+        let m = r.arena.bind_bo(&ctx_vbo, &entries, ram.phys, ram.total_bytes(), ctx_vbo.vbo_base, 2 << 20).unwrap();
         assert_eq!(dev.state.lock().unwrap().imported_useraddrs.len(), 2);
-        assert_eq!(m.unbind_ops.len(), 2);
-        assert_eq!(m.unbind_ops[0].target_offset, 0);
-        assert_eq!(m.unbind_ops[0].length, 1 << 20);
-        assert_eq!(m.unbind_ops[1].target_offset, 1 << 20);
-        assert_eq!(m.unbind_ops[1].length, 1 << 20);
+        {
+            let st = dev.state.lock().unwrap();
+            assert_eq!(st.active_bindings.len(), 2);
+            assert_eq!(st.active_bindings[&(vbo_id, 0)].length, 1 << 20);
+            assert_eq!(st.active_bindings[&(vbo_id, 1 << 20)].length, 1 << 20);
+        }
+        let ops_before_drop = dev.state.lock().unwrap().ops.len();
         drop(m);
+        r.arena.flush_pending_unbinds();
+        let st = dev.state.lock().unwrap();
+        assert!(st.active_bindings.is_empty());
+        assert_eq!(r.arena.telemetry.unbind_ops.load(Ordering::Relaxed), 0);
+        assert_eq!(r.arena.telemetry.bg_unbind_ops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            &st.ops[ops_before_drop..],
+            &[DevOp::Bind(
+                vbo_id,
+                BindRange {
+                    child_offset: 0,
+                    target_offset: 0,
+                    length: 2 << 20,
+                    child_id: 0,
+                    op: KGSL_GPUMEM_RANGE_OP_UNBIND,
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn dma_heap_slices_splits_cross_boundary_entry_and_imports_lazily() {
+        let dev = Arc::new(FakeVboKgsl::new(true, true));
+        // 16 MiB guest + 4 MiB pool = 20 MiB total across 5 x 4 MiB dma-heap slices (fds 100..105).
+        let mut ram = TestRam::new(16);
+        let chunk_size = 4 << 20;
+        let chunk_count = 5;
+        let backing = ArenaBacking::DmaHeapSlices {
+            ram_fd_base: 100,
+            chunk_size,
+            chunk_count,
+            total_size: ram.total_bytes(),
+        };
+        let pool_ptr = ram.pool_ptr();
+        let r = open_with_dev(
+            dev.clone(),
+            backing,
+            ram.phys,
+            ram.total_bytes(),
+            pool_ptr,
+            ram.phys + ram.pool_off,
+            ram.pool_size,
+            noop_log,
+        )
+        .unwrap();
+
+        // Only chunk 0 (fd 100) should be eagerly imported at open time.
+        let child0_id = {
+            let st = dev.state.lock().unwrap();
+            assert_eq!(st.imported_dmabufs.len(), 1);
+            assert_eq!(st.imported_dmabufs[0].0, 100);
+            st.imported_dmabufs[0].1
+        };
+        assert_eq!(r.arena.backing_desc(), "dma-heap (1/5 x 4 MiB slices)");
+
+        r.ctx_create(1, gpu3d::CAPSET_DRM, b"test").unwrap();
+        let ctx_vbo = ctx_vbo_of(&r, 1);
+        let vbo_id = ctx_vbo.vbo_id;
+
+        // Cross-chunk entry spanning 3 MiB..5 MiB splits across chunk 0 and chunk 1 (chunks 2..4 stay unimported).
+        let entries = [Entry { addr: ram.phys + (3 << 20), length: 2 << 20, pad: 0 }];
+        let m = r.arena.bind_bo(&ctx_vbo, &entries, ram.phys, ram.total_bytes(), ctx_vbo.vbo_base, 2 << 20).unwrap();
+        let child1_id = {
+            let st = dev.state.lock().unwrap();
+            assert_eq!(st.imported_dmabufs.len(), 2);
+            assert_eq!(st.imported_dmabufs[1].0, 101);
+            st.imported_dmabufs[1].1
+        };
+        assert_eq!(r.arena.backing_desc(), "dma-heap (2/5 x 4 MiB slices)");
+        {
+            let st = dev.state.lock().unwrap();
+            let b0 = st.active_bindings.get(&(vbo_id, 0)).unwrap();
+            assert_eq!(b0.child_id, child0_id);
+            assert_eq!(b0.child_offset, 3 << 20);
+            assert_eq!(b0.length, 1 << 20);
+            let b1 = st.active_bindings.get(&(vbo_id, 1 << 20)).unwrap();
+            assert_eq!(b1.child_id, child1_id);
+            assert_eq!(b1.child_offset, 0);
+            assert_eq!(b1.length, 1 << 20);
+        }
+
+        // Subsequent bind inside already-imported chunk 1 reuses the cached child without re-importing.
+        let entries_cached = [Entry { addr: ram.phys + (5 << 20), length: 1 << 20, pad: 0 }];
+        let m2 = r
+            .arena
+            .bind_bo(&ctx_vbo, &entries_cached, ram.phys, ram.total_bytes(), ctx_vbo.vbo_base + (4 << 20), 1 << 20)
+            .unwrap();
+        assert_eq!(dev.state.lock().unwrap().imported_dmabufs.len(), 2);
+
+        drop(m);
+        drop(m2);
+        drop(ctx_vbo);
+        r.arena.flush_pending_unbinds();
         assert!(dev.state.lock().unwrap().active_bindings.is_empty());
+
+        drop(r);
+
+        let st = dev.state.lock().unwrap();
+        assert!(st.vbo_ids.is_empty());
+        assert!(st.child_ids.is_empty());
+        let vbo_free_pos = st.ops.iter().position(|op| matches!(op, DevOp::FreeGpuobj(id) if *id == vbo_id)).unwrap();
+        let tail = &st.ops[vbo_free_pos + 1..];
+        assert!(tail.contains(&DevOp::FreeGpuobj(child0_id)));
+        assert!(tail.contains(&DevOp::FreeGpuobj(child1_id)));
     }
 
     #[test]
@@ -2534,25 +3359,15 @@ mod tests {
         r.set_retire(Arc::new(move |c, ring, f| ret_cb.lock().unwrap().push((c, ring, f))));
 
         let queue_id = setup_shmem(&r, 1, 100, ram.phys) as u32;
-        let iova = r.arena.vbo_base + 0x1000;
+        let ctx_vbo = ctx_vbo_of(&r, 1);
+        let vbo_id = ctx_vbo.vbo_id;
+        let iova = ctx_vbo.vbo_base + 0x1000;
+        drop(ctx_vbo);
         let entries1 = [Entry { addr: ram.phys, length: 4096, pad: 0 }];
-        let mut gem1 = vec![0u8; 24];
-        le::put_u64(&mut gem1, 0, iova);
-        le::put_u64(&mut gem1, 8, 4096);
-        le::put_u32(&mut gem1, 20, 1);
-        r.submit(1, &mk_ccmd(MSM_CCMD_GEM_NEW, 2, 0, &gem1)).unwrap();
-        r.create_blob(1, 200, gpu3d::BLOB_HOST3D_GUEST, 0, 1, 4096, &entries1).unwrap();
+        bind_guest_blob(&r, 1, 2, 200, 1, iova, 4096, &entries1);
 
         // Submit work referencing res 200 (now in flight after submit_fence).
-        let mut sub = vec![0u8; 20 + 16 + 32];
-        le::put_u32(&mut sub, 4, queue_id);
-        le::put_u32(&mut sub, 8, 1);
-        le::put_u32(&mut sub, 12, 1);
-        le::put_u32(&mut sub, 16, 1);
-        le::put_u32(&mut sub, 20 + 4, 200);
-        le::put_u32(&mut sub, 36, MSM_SUBMIT_CMD_BUF);
-        le::put_u32(&mut sub, 36 + 12, 64);
-        r.submit(1, &mk_ccmd(MSM_CCMD_GEM_SUBMIT, 3, 0, &sub)).unwrap();
+        submit_bos(&r, 1, 3, queue_id, 1, &[(MSM_SUBMIT_BO_READ, 200)], 64);
         r.submit_fence(1, 1, 10).unwrap();
 
         // Unmap res 200 while busy, then rebind overlapping VA for res 201.
@@ -2572,7 +3387,7 @@ mod tests {
         r.submit(1, &mk_ccmd(MSM_CCMD_GEM_SET_IOVA, 5, 0, &map2)).unwrap();
 
         let st = dev.state.lock().unwrap();
-        let bound = st.active_bindings.get(&0x1000).expect("new BO must remain bound at 0x1000");
+        let bound = st.active_bindings.get(&(vbo_id, 0x1000)).expect("new BO must remain bound at 0x1000");
         assert_eq!(bound.child_offset, 4096);
     }
 
@@ -2600,21 +3415,18 @@ mod tests {
             ret_cb.1.notify_all();
         }));
         assert!(r.concurrent_submit());
-        assert_eq!(r.scanout_write_gen(), None);
+        assert_eq!(r.scanout_write_gen(), Some(0));
 
         let queue_id = setup_shmem(&r, 1, 100, ram.phys) as u32;
-        let iova = r.arena.vbo_base + 0x2000;
-        let mut gem = vec![0u8; 24];
-        le::put_u64(&mut gem, 0, iova);
-        le::put_u64(&mut gem, 8, 4096);
-        le::put_u32(&mut gem, 20, 7);
-        r.submit(1, &mk_ccmd(MSM_CCMD_GEM_NEW, 2, 0, &gem)).unwrap();
-        r.create_blob(1, 300, gpu3d::BLOB_HOST3D_GUEST, 0, 7, 4096, &[Entry {
+        let ctx_vbo = ctx_vbo_of(&r, 1);
+        let vbo_id = ctx_vbo.vbo_id;
+        let iova = ctx_vbo.vbo_base + 0x2000;
+        drop(ctx_vbo);
+        bind_guest_blob(&r, 1, 2, 300, 7, iova, 4096, &[Entry {
             addr: ram.phys + 8192,
             length: 4096,
             pad: 0,
-        }])
-            .unwrap();
+        }]);
 
         let mut sub = vec![0u8; 20 + 16 + 32];
         le::put_u32(&mut sub, 4, queue_id);
@@ -2636,7 +3448,7 @@ mod tests {
         assert_eq!(&*guard, &[(1, 1, 42)]);
         let cmds = &dev.state.lock().unwrap().cmds;
         assert_eq!(cmds.len(), 1);
-        assert_eq!(cmds[0].2[0].id, r.arena.vbo_id);
+        assert_eq!(cmds[0].2[0].id, vbo_id);
         assert_eq!(cmds[0].2[0].gpuaddr, iova + 128);
         assert_eq!(cmds[0].2[0].offset, 0);
         assert_eq!(cmds[0].2[0].size, 64);
@@ -2663,27 +3475,15 @@ mod tests {
         assert!(r.arena.child_writeback);
 
         let queue_id = setup_shmem(&r, 1, 100, ram.phys) as u32;
-        let iova = r.arena.vbo_base + 0x4000;
-        let mut gem = vec![0u8; 24];
-        le::put_u64(&mut gem, 0, iova);
-        le::put_u64(&mut gem, 8, 4096);
-        le::put_u32(&mut gem, 20, 9);
-        r.submit(1, &mk_ccmd(MSM_CCMD_GEM_NEW, 2, 0, &gem)).unwrap();
-        r.create_blob(1, 400, gpu3d::BLOB_HOST3D_GUEST, 0, 9, 4096, &[Entry { addr: ram.phys, length: 4096, pad: 0 }])
-            .unwrap();
+        let ctx_vbo = ctx_vbo_of(&r, 1);
+        let vbo_id = ctx_vbo.vbo_id;
+        let iova = ctx_vbo.vbo_base + 0x4000;
+        drop(ctx_vbo);
+        bind_guest_blob(&r, 1, 2, 400, 9, iova, 4096, &[Entry { addr: ram.phys, length: 4096, pad: 0 }]);
 
-        let mut sub = vec![0u8; 20 + 16 + 32];
-        le::put_u32(&mut sub, 4, queue_id);
-        le::put_u32(&mut sub, 8, 1);
-        le::put_u32(&mut sub, 12, 1);
-        le::put_u32(&mut sub, 16, 1);
-        le::put_u32(&mut sub, 20 + 4, 400);
-        le::put_u32(&mut sub, 36, MSM_SUBMIT_CMD_BUF);
-        le::put_u32(&mut sub, 36 + 12, 32);
-        r.submit(1, &mk_ccmd(MSM_CCMD_GEM_SUBMIT, 3, 0, &sub)).unwrap();
+        submit_bos(&r, 1, 3, queue_id, 1, &[(MSM_SUBMIT_BO_READ, 400)], 32);
         r.submit_fence(1, 1, 99).unwrap();
 
-        let vbo_id = r.arena.vbo_id;
         drop(r);
 
         let ops = &dev.state.lock().unwrap().ops;
@@ -2691,5 +3491,384 @@ mod tests {
         assert!(ops.iter().any(|op| matches!(op, DevOp::SyncCache(_, _, 4096, o) if (*o & KGSL_GPUMEM_CACHE_FROM_GPU) != 0)));
         let vbo_free_pos = ops.iter().position(|op| matches!(op, DevOp::FreeGpuobj(id) if *id == vbo_id)).unwrap();
         assert!(ops[vbo_free_pos + 1..].iter().any(|op| matches!(op, DevOp::FreeGpuobj(_))));
+    }
+
+    #[test]
+    fn per_ctx_vbo_and_ctx_destroy_skips_unbind_and_frees_vbo_once() {
+        let mut ram = TestRam::new(16);
+        let dev = Arc::new(FakeVboKgsl::new(true, true));
+        let backing = ArenaBacking::DmaHeap { ram_fd: 3, total_size: ram.total_bytes() };
+        let pool_ptr = ram.pool_ptr();
+        let r = open_with_dev(
+            dev.clone(),
+            backing,
+            ram.phys,
+            ram.total_bytes(),
+            pool_ptr,
+            ram.phys + ram.pool_off,
+            ram.pool_size,
+            noop_log,
+        )
+        .unwrap();
+
+        let _q1 = setup_shmem_named(&r, 1, 100, b"ctx1");
+        let _q2 = setup_shmem_named(&r, 2, 101, b"ctx2");
+        let (vbo1_id, b1, sz1) = {
+            let v = ctx_vbo_of(&r, 1);
+            (v.vbo_id, v.vbo_base, v.vbo_size)
+        };
+        let (vbo2_id, b2, sz2) = {
+            let v = ctx_vbo_of(&r, 2);
+            (v.vbo_id, v.vbo_base, v.vbo_size)
+        };
+        assert_ne!(vbo1_id, vbo2_id);
+        assert!(!ranges_overlap(b1, sz1, b2, sz2));
+
+        bind_guest_blob(&r, 1, 2, 200, 1, b1 + 0x1000, 4096, &[Entry { addr: ram.phys, length: 4096, pad: 0 }]);
+        bind_guest_blob(&r, 1, 3, 201, 2, b1 + 0x4000, 8192, &[Entry { addr: ram.phys + 4096, length: 8192, pad: 0 }]);
+        bind_guest_blob(&r, 2, 2, 202, 1, b2 + 0x1000, 4096, &[Entry { addr: ram.phys + 16384, length: 4096, pad: 0 }]);
+        assert_eq!(r.arena.live_bos.load(Ordering::Relaxed), 3);
+
+        let ops_before = dev.state.lock().unwrap().ops.len();
+        r.ctx_destroy(1);
+
+        assert_eq!(r.arena.telemetry.unbind_ops.load(Ordering::Relaxed), 0);
+        assert_eq!(r.arena.live_bos.load(Ordering::Relaxed), 1);
+        {
+            let st = dev.state.lock().unwrap();
+            let tail = &st.ops[ops_before..];
+            assert!(!tail.iter().any(|op| matches!(op, DevOp::Bind(v, br) if *v == vbo1_id && br.op == KGSL_GPUMEM_RANGE_OP_UNBIND)));
+            assert_eq!(tail.iter().filter(|op| matches!(op, DevOp::FreeGpuobj(id) if *id == vbo1_id)).count(), 1);
+            assert!(!st.vbo_ids.contains(&vbo1_id));
+            assert!(st.vbo_ids.contains(&vbo2_id));
+            assert!(!st.active_bindings.keys().any(|&(vid, _)| vid == vbo1_id));
+            assert!(st.active_bindings.contains_key(&(vbo2_id, 0x1000)));
+        }
+
+        // Destroyed context's slice slot is released and reusable.
+        r.ctx_create(3, gpu3d::CAPSET_DRM, b"ctx3").unwrap();
+        assert_eq!(r.st().ctx[&3].va_slice_idx, 0);
+    }
+
+    #[test]
+    fn drop_multi_segment_bo_emits_single_wildcard_unbind() {
+        let mut ram = TestRam::new(16);
+        let dev = Arc::new(FakeVboKgsl::new(true, true));
+        let backing = ArenaBacking::DmaHeap { ram_fd: 3, total_size: ram.total_bytes() };
+        let pool_ptr = ram.pool_ptr();
+        let r = open_with_dev(
+            dev.clone(),
+            backing,
+            ram.phys,
+            ram.total_bytes(),
+            pool_ptr,
+            ram.phys + ram.pool_off,
+            ram.pool_size,
+            noop_log,
+        )
+        .unwrap();
+
+        r.ctx_create(1, gpu3d::CAPSET_DRM, b"multi").unwrap();
+        let (vbo_id, vbo_base) = {
+            let v = ctx_vbo_of(&r, 1);
+            (v.vbo_id, v.vbo_base)
+        };
+        let entries = [
+            Entry { addr: ram.phys, length: PAGE_SIZE as u32, pad: 0 },
+            Entry { addr: ram.phys + 2 * PAGE_SIZE, length: PAGE_SIZE as u32, pad: 0 },
+            Entry { addr: ram.phys + 4 * PAGE_SIZE, length: PAGE_SIZE as u32, pad: 0 },
+            Entry { addr: ram.phys + 6 * PAGE_SIZE, length: PAGE_SIZE as u32, pad: 0 },
+        ];
+        bind_guest_blob(&r, 1, 1, 200, 1, vbo_base + 0x8000, 4 * PAGE_SIZE, &entries);
+        assert_eq!(r.arena.telemetry.bind_ops.load(Ordering::Relaxed), 4);
+        assert_eq!(r.arena.telemetry.bind_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(dev.state.lock().unwrap().active_bindings.len(), 4);
+
+        let ops_before = dev.state.lock().unwrap().ops.len();
+        r.unref(200);
+        r.arena.flush_pending_unbinds();
+
+        let st = dev.state.lock().unwrap();
+        assert!(st.active_bindings.is_empty());
+        assert_eq!(r.arena.telemetry.unbind_ops.load(Ordering::Relaxed), 0);
+        assert_eq!(r.arena.telemetry.bg_unbind_ops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            &st.ops[ops_before..],
+            &[DevOp::Bind(
+                vbo_id,
+                BindRange {
+                    child_offset: 0,
+                    target_offset: 0x8000,
+                    length: 4 * PAGE_SIZE,
+                    child_id: 0,
+                    op: KGSL_GPUMEM_RANGE_OP_UNBIND,
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn note_scanout_and_scanout_write_gen_tracks_uploads_and_render_submits() {
+        let mut ram = TestRam::new(16);
+        let dev = Arc::new(FakeVboKgsl::new(true, true));
+        let backing = ArenaBacking::DmaHeap { ram_fd: 3, total_size: ram.total_bytes() };
+        let pool_ptr = ram.pool_ptr();
+        let r = open_with_dev(
+            dev.clone(),
+            backing,
+            ram.phys,
+            ram.total_bytes(),
+            pool_ptr,
+            ram.phys + ram.pool_off,
+            ram.pool_size,
+            noop_log,
+        )
+        .unwrap();
+        assert_eq!(r.scanout_write_gen(), Some(0));
+
+        let q_render = setup_shmem_named(&r, 1, 100, b"backboardd");
+        let q_other = setup_shmem_named(&r, 2, 101, b"other");
+        let b1 = ctx_vbo_of(&r, 1).vbo_base;
+        let b2 = ctx_vbo_of(&r, 2).vbo_base;
+
+        bind_guest_blob(&r, 1, 2, 200, 1, b1 + 0x1000, 4096, &[Entry { addr: ram.phys, length: 4096, pad: 0 }]);
+        bind_guest_blob(&r, 1, 3, 201, 2, b1 + 0x2000, 4096, &[Entry {
+            addr: ram.phys + 0x1_0000,
+            length: 4096,
+            pad: 0,
+        }]);
+        r.create_blob(2, 202, gpu3d::BLOB_GUEST, gpu3d::BLOB_FLAG_MAPPABLE, 0, 4096, &[Entry {
+            addr: ram.phys + 0x1_0000,
+            length: 4096,
+            pad: 0,
+        }])
+        .unwrap();
+        r.attach(2, 202, true).unwrap();
+        let mut map202 = vec![0u8; 16];
+        le::put_u64(&mut map202, 0, b2 + 0x1000);
+        le::put_u32(&mut map202, 8, 202);
+        r.submit(2, &mk_ccmd(MSM_CCMD_GEM_SET_IOVA, 2, 0, &map202)).unwrap();
+        bind_guest_blob(&r, 2, 3, 203, 1, b2 + 0x2000, 4096, &[Entry {
+            addr: ram.phys + 0x2_0000,
+            length: 4096,
+            pad: 0,
+        }]);
+
+        // Non-scanout submit does not increment scanout_write_gen.
+        submit_bos(&r, 1, 4, q_render, 1, &[(MSM_SUBMIT_BO_WRITE, 200)], 64);
+        r.submit_fence(1, 1, 1).unwrap();
+        r.waiter.flush_all();
+        assert_eq!(r.scanout_write_gen(), Some(0));
+
+        // note_scanout marks both res 201 and overlapping guest BO 202, plus future overlapping creates/attaches.
+        r.note_scanout(201);
+        {
+            let st = r.st();
+            assert!(!st.ctx[&1].objects[&200].is_scanout_target);
+            assert!(st.ctx[&1].objects[&201].is_scanout_target);
+            assert!(st.ctx[&2].objects[&202].is_scanout_target);
+        }
+        r.create_blob(1, 204, gpu3d::BLOB_GUEST, gpu3d::BLOB_FLAG_MAPPABLE, 0, 4096, &[Entry {
+            addr: ram.phys + 0x1_0000,
+            length: 4096,
+            pad: 0,
+        }])
+        .unwrap();
+        r.attach(1, 204, true).unwrap();
+        assert!(r.st().ctx[&1].objects[&204].is_scanout_target);
+
+        // GEM_UPLOAD into scanout BO increments immediately; upload into non-scanout BO does not.
+        let mut up_scan = vec![0u8; 16 + 16];
+        le::put_u32(&mut up_scan, 0, 201);
+        le::put_u32(&mut up_scan, 12, 16);
+        r.submit(1, &mk_ccmd(MSM_CCMD_GEM_UPLOAD, 5, 0, &up_scan)).unwrap();
+        assert_eq!(r.scanout_write_gen(), Some(1));
+        let mut up_other = vec![0u8; 16 + 16];
+        le::put_u32(&mut up_other, 0, 200);
+        le::put_u32(&mut up_other, 12, 16);
+        r.submit(1, &mk_ccmd(MSM_CCMD_GEM_UPLOAD, 6, 0, &up_other)).unwrap();
+        assert_eq!(r.scanout_write_gen(), Some(1));
+
+        // Class::Render submit referencing scanout BO increments on fence retirement even without BO_WRITE.
+        submit_bos(&r, 1, 7, q_render, 2, &[(MSM_SUBMIT_BO_READ, 200), (MSM_SUBMIT_BO_READ, 201)], 64);
+        assert_eq!(r.scanout_write_gen(), Some(1));
+        r.submit_fence(1, 1, 2).unwrap();
+        r.waiter.flush_all();
+        assert_eq!(r.scanout_write_gen(), Some(2));
+
+        // Non-render context read-only submit does not increment, while explicit BO_WRITE does on retirement.
+        submit_bos(&r, 2, 4, q_other, 1, &[(MSM_SUBMIT_BO_READ, 203), (MSM_SUBMIT_BO_READ, 202)], 64);
+        r.submit_fence(2, 1, 1).unwrap();
+        r.waiter.flush_all();
+        assert_eq!(r.scanout_write_gen(), Some(2));
+
+        submit_bos(&r, 2, 5, q_other, 2, &[(MSM_SUBMIT_BO_READ, 203), (MSM_SUBMIT_BO_WRITE, 202)], 64);
+        r.submit_fence(2, 1, 2).unwrap();
+        r.waiter.flush_all();
+        assert_eq!(r.scanout_write_gen(), Some(3));
+
+        // Parked submit retired via flush_ctx also increments scanout_write_gen.
+        submit_bos(&r, 1, 8, q_render, 3, &[(MSM_SUBMIT_BO_READ, 200), (MSM_SUBMIT_BO_READ, 201)], 64);
+        r.flush_ctx(1);
+        assert_eq!(r.scanout_write_gen(), Some(4));
+    }
+
+    #[test]
+    fn async_unbind_does_not_block_unref_and_drains_only_overlapping_va_on_rebind() {
+        let mut ram = TestRam::new(16);
+        let dev = Arc::new(FakeVboKgsl::new(true, true));
+        let backing = ArenaBacking::DmaHeap { ram_fd: 3, total_size: ram.total_bytes() };
+        let pool_ptr = ram.pool_ptr();
+        let r = Arc::new(
+            open_with_dev(
+                dev.clone(),
+                backing,
+                ram.phys,
+                ram.total_bytes(),
+                pool_ptr,
+                ram.phys + ram.pool_off,
+                ram.pool_size,
+                noop_log,
+            )
+            .unwrap(),
+        );
+
+        r.ctx_create(1, gpu3d::CAPSET_DRM, b"async").unwrap();
+        let (vbo_id, vbo_base) = {
+            let v = ctx_vbo_of(&r, 1);
+            (v.vbo_id, v.vbo_base)
+        };
+        bind_guest_blob(&r, 1, 1, 200, 1, vbo_base + 0x1000, 4096, &[Entry { addr: ram.phys, length: 4096, pad: 0 }]);
+        bind_guest_blob(&r, 1, 2, 203, 2, vbo_base + 0x2_0000, 4096, &[Entry {
+            addr: ram.phys + 0x2000,
+            length: 4096,
+            pad: 0,
+        }]);
+
+        // Hold unbind_worker inside UNBIND for 0x1000 while caller unrefs, binds non-overlapping VA, and drains pending overlap.
+        let gate = UnbindGate::new(vbo_id, 0x1000);
+        dev.state.lock().unwrap().unbind_gate = Some(Arc::clone(&gate));
+
+        r.unref(200);
+        gate.wait_entered();
+
+        // Non-overlapping bind completes immediately without waiting for in-flight 0x1000 unbind.
+        bind_guest_blob(&r, 1, 3, 201, 3, vbo_base + 0x8000, 4096, &[Entry {
+            addr: ram.phys + 0x1000,
+            length: 4096,
+            pad: 0,
+        }]);
+        assert!(dev.state.lock().unwrap().active_bindings.contains_key(&(vbo_id, 0x8000)));
+
+        // Unref 203 (0x2_0000) behind paused 0x1000, then immediately rebind overlapping 0x2_0000 on main thread:
+        // drain_overlapping_unbinds pulls 0x2_0000 from pending and unbinds it synchronously without waiting for 0x1000.
+        r.unref(203);
+        bind_guest_blob(&r, 1, 4, 205, 4, vbo_base + 0x2_0000, 4096, &[Entry {
+            addr: ram.phys + 0x3000,
+            length: 4096,
+            pad: 0,
+        }]);
+        assert_eq!(r.arena.telemetry.unbind_ops.load(Ordering::Relaxed), 1);
+        assert_eq!(dev.state.lock().unwrap().active_bindings[&(vbo_id, 0x2_0000)].child_offset, 0x3000);
+
+        // Overlapping rebind on 0x1000 waits until in-flight 0x1000 unbind completes, then binds cleanly after it.
+        let r_bg = Arc::clone(&r);
+        let phys_overlap = ram.phys + 0x4000;
+        let t = std::thread::spawn(move || {
+            bind_guest_blob(&r_bg, 1, 5, 202, 5, vbo_base + 0x1000, 4096, &[Entry {
+                addr: phys_overlap,
+                length: 4096,
+                pad: 0,
+            }]);
+        });
+        gate.release();
+        t.join().unwrap();
+        r.arena.flush_pending_unbinds();
+
+        // Multi-slice background unbind chunks a 4 MiB mapping into UNBIND_SLICE_BYTES (2 MiB) slices.
+        dev.state.lock().unwrap().unbind_gate = None;
+        bind_guest_blob(&r, 1, 6, 206, 6, vbo_base + 0x10_0000, 4 << 20, &[Entry {
+            addr: ram.phys + (4 << 20),
+            length: 4 << 20,
+            pad: 0,
+        }]);
+        let ops_before_4m = dev.state.lock().unwrap().ops.len();
+        r.unref(206);
+        r.arena.flush_pending_unbinds();
+
+        let st = dev.state.lock().unwrap();
+        assert_eq!(st.active_bindings[&(vbo_id, 0x1000)].child_offset, 0x4000);
+        let slice_unbinds: Vec<BindRange> = st.ops[ops_before_4m..]
+            .iter()
+            .filter_map(|op| match op {
+                DevOp::Bind(v, br) if *v == vbo_id && br.op == KGSL_GPUMEM_RANGE_OP_UNBIND => Some(*br),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(slice_unbinds.len(), 2);
+        assert_eq!(slice_unbinds[0].target_offset, 0x10_0000);
+        assert_eq!(slice_unbinds[0].length, UNBIND_SLICE_BYTES);
+        assert_eq!(slice_unbinds[1].target_offset, 0x10_0000 + UNBIND_SLICE_BYTES);
+        assert_eq!(slice_unbinds[1].length, UNBIND_SLICE_BYTES);
+        assert_eq!(r.arena.telemetry.bg_unbind_ops.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn ctx_destroy_cancels_queued_async_unbinds() {
+        let mut ram = TestRam::new(16);
+        let dev = Arc::new(FakeVboKgsl::new(true, true));
+        let backing = ArenaBacking::DmaHeap { ram_fd: 3, total_size: ram.total_bytes() };
+        let pool_ptr = ram.pool_ptr();
+        let r = open_with_dev(
+            dev.clone(),
+            backing,
+            ram.phys,
+            ram.total_bytes(),
+            pool_ptr,
+            ram.phys + ram.pool_off,
+            ram.pool_size,
+            noop_log,
+        )
+        .unwrap();
+
+        r.ctx_create(1, gpu3d::CAPSET_DRM, b"cancel").unwrap();
+        let (vbo_id, vbo_base) = {
+            let v = ctx_vbo_of(&r, 1);
+            (v.vbo_id, v.vbo_base)
+        };
+        bind_guest_blob(&r, 1, 1, 200, 1, vbo_base + 0x1000, 4096, &[Entry { addr: ram.phys, length: 4096, pad: 0 }]);
+        bind_guest_blob(&r, 1, 2, 201, 2, vbo_base + 0x1_0000, 4096, &[Entry {
+            addr: ram.phys + 4096,
+            length: 4096,
+            pad: 0,
+        }]);
+        bind_guest_blob(&r, 1, 3, 202, 3, vbo_base + 0x2_0000, 4096, &[Entry {
+            addr: ram.phys + 8192,
+            length: 4096,
+            pad: 0,
+        }]);
+
+        let gate = UnbindGate::new(vbo_id, 0x1000);
+        dev.state.lock().unwrap().unbind_gate = Some(Arc::clone(&gate));
+
+        r.unref(200);
+        gate.wait_entered();
+
+        r.unref(201);
+        r.unref(202);
+        r.ctx_destroy(1);
+        assert!(!dev.state.lock().unwrap().ops.iter().any(|op| matches!(op, DevOp::FreeGpuobj(id) if *id == vbo_id)));
+
+        gate.release();
+        r.arena.flush_pending_unbinds();
+
+        let st = dev.state.lock().unwrap();
+        assert!(!st.vbo_ids.contains(&vbo_id));
+        assert_eq!(st.ops.iter().filter(|op| matches!(op, DevOp::FreeGpuobj(id) if *id == vbo_id)).count(), 1);
+        assert!(!st.ops.iter().any(|op| matches!(
+            op,
+            DevOp::Bind(v, br) if *v == vbo_id && br.op == KGSL_GPUMEM_RANGE_OP_UNBIND && br.target_offset != 0x1000
+        )));
+        assert_eq!(r.arena.telemetry.bg_unbind_ops.load(Ordering::Relaxed), 1);
     }
 }

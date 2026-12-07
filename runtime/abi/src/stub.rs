@@ -67,6 +67,10 @@ pub struct XsConfig {
     pub non_pac_emu: u32,
     /// Non-zero when the host lacks ARMv9.4 `FEAT_CSSC`; enables hot-site reporting and CMODX `B` I-cache guard in `xs_handler`.
     pub v95_cssc_patch: u32,
+    /// Log2 byte size of each chunk fd when guest RAM spans contiguous dma-heap fds (`0` = single `ram_fd`, `22` = 4 MiB chunks).
+    pub ram_chunk_shift: u32,
+    /// Number of contiguous guest RAM file descriptors `[ram_fd, ram_fd + ram_chunk_count)` (`1` = single fd).
+    pub ram_chunk_count: u32,
     pub filter: [XsFilterInsn; XS_FILTER_MAX],
 }
 

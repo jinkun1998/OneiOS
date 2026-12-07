@@ -7,8 +7,9 @@
 //! [`state`].
 
 use std::os::fd::IntoRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use xh_core::sys::{errno, strerror};
 use xh_core::{loge, logi};
 use xnuhost_abi::{XH_PROT_EXEC, XH_PROT_READ, XH_PROT_WRITE};
@@ -17,6 +18,9 @@ use xnuhost_abi::{XH_PROT_EXEC, XH_PROT_READ, XH_PROT_WRITE};
 /// 2026-11-15): file offsets and addresses are then congruent modulo 2 MiB, which a 2 MiB host page needs to be
 /// mapped with one entry. The memfd is HEAD_ROOM longer than the RAM for it; the head is mapped, never guest RAM.
 pub const HEAD_ROOM: u64 = 2 << 20;
+
+/// Chunk size shift (`4 MiB`) when guest RAM is allocated in chunks from `/dev/dma_heap/system`.
+pub const DMA_HEAP_CHUNK_SHIFT: u32 = 22;
 
 /// A set-up step failed (the RAM, the apertures, the vCPUs, the task factory, the prefault's thread); what went wrong
 /// is in the log already.
@@ -57,8 +61,12 @@ pub enum RamBackingKind {
 /// `xh_mem`, as one copy of its fields.
 #[derive(Debug, Clone, Copy)]
 pub struct Mem {
-    /// memfd or dma-buf fd of the RAM
+    /// memfd or first contiguous dma-buf fd of the RAM
     pub fd: i32,
+    /// log2 of chunk size when backed by chunked dma-heap (`0` for a single fd)
+    pub chunk_shift: u32,
+    /// number of contiguous chunk fds `[fd, fd + chunk_count)` (`1` for a single fd)
+    pub chunk_count: u32,
     /// separate sparse memfd for v95 CSSC trampoline/shadow/band pools when RAM is backed by dma-heap (-1 otherwise)
     pub cssc_fd: i32,
     /// true when `fd` was allocated from `/dev/dma_heap/system` (already pinned, non-swappable, non-growable)
@@ -84,8 +92,31 @@ pub struct Mem {
     pub user_cssc_pool_off: u64,
 }
 
+impl Mem {
+    /// True when guest RAM spans multiple contiguous chunk descriptors.
+    pub fn is_chunked(&self) -> bool {
+        self.chunk_shift != 0 && self.chunk_count > 1
+    }
+
+    /// Size in bytes of each dma-heap chunk, or `0` when unchunked (`chunk_shift == 0`).
+    pub fn chunk_size(&self) -> u64 {
+        if self.chunk_shift != 0 && self.chunk_shift < 64 {
+            1u64 << self.chunk_shift
+        } else {
+            0
+        }
+    }
+
+    /// File descriptor for chunk `idx`, or `None` if out of range or `fd < 0`.
+    pub fn chunk_fd(&self, idx: u32) -> Option<i32> {
+        (idx < self.chunk_count && self.fd >= 0).then(|| self.fd + idx as i32)
+    }
+}
+
 struct MemCell {
     fd: AtomicI32,
+    chunk_shift: AtomicU32,
+    chunk_count: AtomicU32,
     cssc_fd: AtomicI32,
     is_dma_heap: AtomicBool,
     host: AtomicU64,
@@ -105,6 +136,8 @@ struct MemCell {
 
 static MEM: MemCell = MemCell {
     fd: AtomicI32::new(-1),
+    chunk_shift: AtomicU32::new(0),
+    chunk_count: AtomicU32::new(1),
     cssc_fd: AtomicI32::new(-1),
     is_dma_heap: AtomicBool::new(false),
     host: AtomicU64::new(0),
@@ -127,6 +160,8 @@ pub fn state() -> Mem {
     let m = &MEM;
     Mem {
         fd: m.fd.load(Relaxed),
+        chunk_shift: m.chunk_shift.load(Relaxed),
+        chunk_count: m.chunk_count.load(Relaxed),
         cssc_fd: m.cssc_fd.load(Relaxed),
         is_dma_heap: m.is_dma_heap.load(Relaxed),
         host: m.host.load(Relaxed) as usize as *mut u8,
@@ -165,9 +200,46 @@ const KVA_TOP: u64 = 0x3c_0000_0000;
 /// Linux 4.17 (not in every libc crate target, Android's included).
 pub(crate) const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 
-/// Allocates `total` bytes from `/dev/dma_heap/system` without `O_CLOEXEC` (so the task factory inherits it)
-/// and verifies shared `PROT_READ | PROT_WRITE | PROT_EXEC` `mmap` works on the returned dma-buf fd.
-fn alloc_dma_heap_rwx(total: u64) -> Result<i32, String> {
+/// Raises `RLIMIT_NOFILE` soft limit up to `min_soft.max(16384)` (raising hard limit too if permitted, otherwise
+/// clamping `rlim_cur` to `rlim_max`).
+fn raise_nofile(min_soft: u64) {
+    let want = min_soft.max(16384);
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: reads this process's RLIMIT_NOFILE into our stack struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 || lim.rlim_cur >= want {
+        return;
+    }
+    let old_cur = lim.rlim_cur;
+    let old_max = lim.rlim_max;
+    if lim.rlim_max < want {
+        let raised = libc::rlimit { rlim_cur: want, rlim_max: want };
+        // SAFETY: updates RLIMIT_NOFILE for this process (succeeds when privileged).
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            logi!("memory: raised RLIMIT_NOFILE soft {} -> {}, hard {} -> {}", old_cur, want, old_max, want);
+            return;
+        }
+    }
+    let clamped = want.min(lim.rlim_max);
+    if clamped > old_cur {
+        let next = libc::rlimit { rlim_cur: clamped, rlim_max: lim.rlim_max };
+        // SAFETY: raises RLIMIT_NOFILE soft limit within the current hard limit.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } == 0 {
+            logi!("memory: raised RLIMIT_NOFILE soft {} -> {} (hard {})", old_cur, clamped, lim.rlim_max);
+        }
+    }
+}
+
+fn close_fds(base: i32, count: u32) {
+    for j in 0..count {
+        // SAFETY: closes descriptors `[base, base + count)` owned by us on failure rollback.
+        unsafe { libc::close(base + j as i32) };
+    }
+}
+
+/// Allocates `total` bytes from `/dev/dma_heap/system` in `1 << chunk_shift` chunks installed into a contiguous fd
+/// range `[base, base + chunk_count)` without `O_CLOEXEC` (so the task factory inherits them), and verifies shared
+/// `PROT_READ | PROT_WRITE | PROT_EXEC` `mmap` works on the first chunk.
+fn alloc_dma_heap_chunks(total: u64, chunk_shift: u32) -> Result<(i32, u32), String> {
     #[repr(C)]
     struct DmaHeapAllocationData {
         len: u64,
@@ -177,44 +249,100 @@ fn alloc_dma_heap_rwx(total: u64) -> Result<i32, String> {
     }
     const DMA_HEAP_IOCTL_ALLOC: u32 = xh_core::ioctl::iowr(b'H', 0, std::mem::size_of::<DmaHeapAllocationData>());
 
+    if chunk_shift == 0 || chunk_shift >= 63 {
+        return Err(format!("invalid dma-heap chunk_shift {chunk_shift}"));
+    }
+    let chunk_size = 1u64 << chunk_shift;
+    let count_u64 = total.div_ceil(chunk_size);
+    if count_u64 == 0 || count_u64 > (i32::MAX - 16384) as u64 {
+        return Err(format!("invalid dma-heap chunk count {count_u64} for {} MiB", total >> 20));
+    }
+    let chunk_count = count_u64 as u32;
+
+    raise_nofile(u64::from(chunk_count) + 4096);
+
     let heap = std::fs::OpenOptions::new()
         .read(true)
+        .custom_flags(libc::O_CLOEXEC)
         .open("/dev/dma_heap/system")
         .map_err(|e| format!("/dev/dma_heap/system: {}", xh_core::sys::error_text(&e)))?;
-    let mut alloc = DmaHeapAllocationData {
-        len: total,
-        fd: 0,
-        fd_flags: libc::O_RDWR as u32,
-        heap_flags: 0,
-    };
-    // SAFETY: `DMA_HEAP_IOCTL_ALLOC` writes `alloc.fd` on success for our open heap descriptor.
-    unsafe { xh_core::ioctl::ioctl(std::os::fd::AsRawFd::as_raw_fd(&heap), DMA_HEAP_IOCTL_ALLOC, &mut alloc) }
-        .map_err(|e| format!("DMA_HEAP_IOCTL_ALLOC({} MiB): {}", total >> 20, xh_core::sys::error_text(&e)))?;
-    let fd = alloc.fd as i32;
-    // Ensure FD_CLOEXEC is cleared even if the dma-heap driver ignores `O_CLOEXEC == 0`.
-    // SAFETY: `fd` is a valid newly allocated file descriptor owned by us.
-    let _ = xh_core::fd::set_cloexec(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }, false);
-    // Verify RWX shared mmap succeeds (required for XNU text and iOS guest pages).
-    // SAFETY: maps 1 page of our new dma-buf fd and immediately unmaps it.
-    let probe = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            4096,
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_SHARED,
-            fd,
-            0,
-        )
-    };
-    if probe == libc::MAP_FAILED {
-        let err = xh_core::sys::strerror(errno());
-        // SAFETY: `fd` is ours to close on failure.
-        unsafe { libc::close(fd) };
-        return Err(format!("dma-heap mmap(RWX) failed: {err}"));
+
+    let base = (512i32..=16384)
+        .step_by(256)
+        .find(|&cand| {
+            (cand..cand + chunk_count as i32).all(|fd| {
+                // SAFETY: probes whether `fd` is currently unused via `F_GETFD`; no side effects.
+                (unsafe { libc::fcntl(fd, libc::F_GETFD) }) == -1 && errno() == libc::EBADF
+            })
+        })
+        .ok_or_else(|| format!("no contiguous block of {chunk_count} free fds in 512..=16384"))?;
+
+    for i in 0..chunk_count {
+        let mut alloc = DmaHeapAllocationData { len: chunk_size, fd: 0, fd_flags: libc::O_RDWR as u32, heap_flags: 0 };
+        // SAFETY: `DMA_HEAP_IOCTL_ALLOC` writes `alloc.fd` on success for our open heap descriptor.
+        if let Err(e) = unsafe {
+            xh_core::ioctl::ioctl(std::os::fd::AsRawFd::as_raw_fd(&heap), DMA_HEAP_IOCTL_ALLOC, &mut alloc)
+        } {
+            close_fds(base, i);
+            return Err(format!(
+                "DMA_HEAP_IOCTL_ALLOC(chunk {i}/{chunk_count}, {} MiB): {}",
+                chunk_size >> 20,
+                xh_core::sys::error_text(&e)
+            ));
+        }
+        let Ok(tmp_fd) = i32::try_from(alloc.fd) else {
+            close_fds(base, i);
+            return Err(format!("DMA_HEAP_IOCTL_ALLOC(chunk {i}/{chunk_count}) returned invalid fd {}", alloc.fd));
+        };
+        let target = base + i as i32;
+        if tmp_fd != target {
+            // SAFETY: `tmp_fd` is our newly allocated dma-buf fd and `target` was verified unused.
+            let rc = unsafe { libc::dup2(tmp_fd, target) };
+            let err = errno();
+            // SAFETY: `tmp_fd` is always closed after installing (or failing to install) `target`.
+            unsafe { libc::close(tmp_fd) };
+            if rc < 0 {
+                close_fds(base, i);
+                return Err(format!(
+                    "dup2({tmp_fd}, {target}) for dma-heap chunk {i}/{chunk_count}: {}",
+                    strerror(err)
+                ));
+            }
+        } else {
+            // Ensure FD_CLOEXEC is cleared even if the dma-heap driver ignores `O_CLOEXEC == 0`.
+            // SAFETY: `target` is a valid newly allocated file descriptor owned by us.
+            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(target) };
+            if let Err(e) = xh_core::fd::set_cloexec(borrowed, false) {
+                close_fds(base, i + 1);
+                return Err(format!(
+                    "set_cloexec({target}, false) for dma-heap chunk {i}/{chunk_count}: {}",
+                    xh_core::sys::error_text(&e)
+                ));
+            }
+        }
+        if i == 0 {
+            // Verify RWX shared mmap succeeds (required for XNU text and iOS guest pages).
+            // SAFETY: maps 1 page of our new dma-buf fd and immediately unmaps it.
+            let probe = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::MAP_SHARED,
+                    target,
+                    0,
+                )
+            };
+            if probe == libc::MAP_FAILED {
+                let err = strerror(errno());
+                close_fds(base, 1);
+                return Err(format!("dma-heap mmap(RWX) failed: {err}"));
+            }
+            // SAFETY: `probe` was returned by the `mmap` right above.
+            unsafe { libc::munmap(probe, 4096) };
+        }
     }
-    // SAFETY: `probe` was returned by the `mmap` right above.
-    unsafe { libc::munmap(probe, 4096) };
-    Ok(fd)
+    Ok((base, chunk_count))
 }
 
 /// Creates a dedicated sparse `68 MiB` `memfd` (`xnuhost-cssc`, no `CLOEXEC`) for `v95` CSSC pools when guest RAM
@@ -245,15 +373,14 @@ pub fn create(size: u64) -> Result<(), SetupFailed> {
 pub fn create_with_backing(size: u64, backing: RamBackingKind) -> Result<(), SetupFailed> {
     if backing == RamBackingKind::DmaHeap {
         if let Some(total) = size.checked_add(HEAD_ROOM) {
-            match alloc_dma_heap_rwx(total) {
-                Ok(fd) => {
+            match alloc_dma_heap_chunks(total, DMA_HEAP_CHUNK_SHIFT) {
+                Ok((fd_base, chunk_count)) => {
                     let cssc_fd = if !crate::arm64_emu::v95_host_has_cssc() {
                         match create_cssc_memfd() {
                             Ok(cfd) => cfd,
                             Err(why) => {
                                 loge!("memory: {why}; falling back to memfd guest RAM");
-                                // SAFETY: closing `fd` before falling back to memfd.
-                                unsafe { libc::close(fd) };
+                                close_fds(fd_base, chunk_count);
                                 -1
                             }
                         }
@@ -261,13 +388,17 @@ pub fn create_with_backing(size: u64, backing: RamBackingKind) -> Result<(), Set
                         -2 // sentinel: CSSC not needed on this host
                     };
                     if cssc_fd != -1 {
-                        MEM.fd.store(fd, Relaxed);
+                        MEM.fd.store(fd_base, Relaxed);
+                        MEM.chunk_shift.store(DMA_HEAP_CHUNK_SHIFT, Relaxed);
+                        MEM.chunk_count.store(chunk_count, Relaxed);
                         MEM.cssc_fd.store(if cssc_fd >= 0 { cssc_fd } else { -1 }, Relaxed);
                         MEM.is_dma_heap.store(true, Relaxed);
                         MEM.size.store(size, Relaxed);
                         logi!(
-                            "memory: guest RAM backed by /dev/dma_heap/system ({} MiB + 2 MiB head, RWX verified{})",
+                            "memory: guest RAM backed by /dev/dma_heap/system ({} MiB + 2 MiB head in {chunk_count} x {} MiB chunks, fds {fd_base}..{}, RWX verified{})",
                             size >> 20,
+                            (1u64 << DMA_HEAP_CHUNK_SHIFT) >> 20,
+                            fd_base + chunk_count as i32,
                             if cssc_fd >= 0 { "; separate 68 MiB cssc_fd" } else { "" }
                         );
                         return Ok(());
@@ -302,6 +433,8 @@ pub fn create_with_backing(size: u64, backing: RamBackingKind) -> Result<(), Set
         loge!("RAM: no shrink seal ({}): the GPU cannot import guest pages", strerror(errno()));
     }
     MEM.fd.store(fd, Relaxed);
+    MEM.chunk_shift.store(0, Relaxed);
+    MEM.chunk_count.store(1, Relaxed);
     MEM.cssc_fd.store(-1, Relaxed);
     MEM.is_dma_heap.store(false, Relaxed);
     MEM.size.store(size, Relaxed);
@@ -356,38 +489,86 @@ pub fn grow(new_size: u64) -> Result<(), SetupFailed> {
 /// the window (fix-ram-hugepages, 2026-11-15). Before, offset 0 was the window's first byte, at 0x...4000 (the
 /// kernel's link base modulo 2 MiB), so no 2 MiB host page could be mapped with one entry anywhere; now address and
 /// offset agree modulo 2 MiB and, where shmem THP is on, Linux maps the window in 2 MiB entries.
-pub fn map(low21: u64, huge: bool, lock_pools: bool) -> Result<(), SetupFailed> {
-    let size = MEM.size.load(Relaxed);
-    let head = low21 & 0x1f_ffff;
-    let length = (head + size) as usize;
+fn try_window(length: usize, mut try_at: impl FnMut(u64) -> *mut libc::c_void) -> *mut libc::c_void {
     let mut want = RAM_HINT;
-    let mut p = libc::MAP_FAILED;
     for _ in 0..16 {
-        // SAFETY: a new shared mapping of the RAM memfd where nothing is mapped (MAP_FIXED_NOREPLACE).
-        p = unsafe {
-            libc::mmap(
-                want as usize as *mut _,
-                length,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_SHARED | crate::mem::MAP_FIXED_NOREPLACE,
-                MEM.fd.load(Relaxed),
-                0,
-            )
-        };
+        let p = try_at(want);
         if p != libc::MAP_FAILED && p as u64 != want {
-            // SAFETY: our mapping, at the wrong place (an old kernel that ignores the flag).
+            // SAFETY: our mapping or reservation, at the wrong place (an old kernel that ignores MAP_FIXED_NOREPLACE).
             unsafe { libc::munmap(p, length) };
-            p = libc::MAP_FAILED;
-        }
-        if p != libc::MAP_FAILED {
-            break;
+        } else if p != libc::MAP_FAILED {
+            return p;
         }
         want += 0x4_0000_0000;
     }
-    if p == libc::MAP_FAILED {
-        loge!("cannot map {} MiB of RAM executable: {}", size >> 20, strerror(errno()));
-        return Err(SetupFailed);
-    }
+    libc::MAP_FAILED
+}
+
+pub fn map(low21: u64, huge: bool, lock_pools: bool) -> Result<(), SetupFailed> {
+    let m = state();
+    let size = m.size;
+    let head = low21 & 0x1f_ffff;
+    let length = (head + size) as usize;
+    let p = if !m.is_chunked() {
+        let p = try_window(length, |want| {
+            // SAFETY: a new shared mapping of the RAM memfd where nothing is mapped (MAP_FIXED_NOREPLACE).
+            unsafe {
+                libc::mmap(
+                    want as usize as *mut _,
+                    length,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::MAP_SHARED | crate::mem::MAP_FIXED_NOREPLACE,
+                    m.fd,
+                    0,
+                )
+            }
+        });
+        if p == libc::MAP_FAILED {
+            loge!("cannot map {} MiB of RAM executable: {}", size >> 20, strerror(errno()));
+            return Err(SetupFailed);
+        }
+        p
+    } else {
+        let p = try_window(length, |want| reserve(want, length as u64, true));
+        if p == libc::MAP_FAILED {
+            loge!("cannot reserve {} MiB of RAM window: {}", size >> 20, strerror(errno()));
+            return Err(SetupFailed);
+        }
+        let chunk_size = m.chunk_size();
+        for i in 0..m.chunk_count {
+            let off = (i as u64) << m.chunk_shift;
+            if off >= length as u64 {
+                break;
+            }
+            let len = chunk_size.min(length as u64 - off) as usize;
+            let Some(fd) = m.chunk_fd(i) else {
+                // SAFETY: `p..p+length` is our reservation and any chunks mapped into it so far.
+                unsafe { libc::munmap(p, length) };
+                loge!("cannot map dma-heap chunk {i}/{}: invalid fd", m.chunk_count);
+                return Err(SetupFailed);
+            };
+            // SAFETY: `p` is our reserved `[want, want + length)` window; `MAP_FIXED` installs chunk `i` over
+            // `[off, off + len)` inside that reservation without overlapping unrelated mappings.
+            let seg = unsafe {
+                libc::mmap(
+                    (p as u64 + off) as usize as *mut _,
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    fd,
+                    0,
+                )
+            };
+            if seg == libc::MAP_FAILED {
+                let err = strerror(errno());
+                // SAFETY: `p..p+length` is our reservation and any chunks mapped into it so far.
+                unsafe { libc::munmap(p, length) };
+                loge!("cannot map dma-heap chunk {i}/{} ({} MiB) executable: {err}", m.chunk_count, len >> 20);
+                return Err(SetupFailed);
+            }
+        }
+        p
+    };
     let host = p as u64 + head;
     MEM.host.store(host, Relaxed);
     MEM.phys.store(host, Relaxed);
@@ -612,24 +793,62 @@ pub fn kernel_map(va: u64, size: u64, prot: u32, phys: u64) -> i64 {
         .iter()
         .filter(|(x, _)| prot & x != 0)
         .fold(0, |p, (_, l)| p | l);
-    // Populated in the same call: the kernel touches what it maps (a stack, a zone page), and each first touch was a
-    // Linux fault of its own on the vCPU (host-overhead, 2026-11-15).
-    // SAFETY: replaces pages inside the kernel's own reservation (checked above) with the RAM memfd's.
-    let at = unsafe {
-        libc::mmap(
-            va as usize as *mut _,
-            size as usize,
-            p,
-            libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_POPULATE,
-            m.fd,
-            (phys - m.fd_phys) as libc::off_t,
-        )
-    };
-    if at == libc::MAP_FAILED {
-        -(errno() as i64)
-    } else {
-        0
+    if !m.is_chunked() {
+        // Populated in the same call: the kernel touches what it maps (a stack, a zone page), and each first touch was a
+        // Linux fault of its own on the vCPU (host-overhead, 2026-11-15).
+        // SAFETY: replaces pages inside the kernel's own reservation (checked above) with the RAM memfd's.
+        let at = unsafe {
+            libc::mmap(
+                va as usize as *mut _,
+                size as usize,
+                p,
+                libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_POPULATE,
+                m.fd,
+                (phys - m.fd_phys) as libc::off_t,
+            )
+        };
+        return if at == libc::MAP_FAILED { -(errno() as i64) } else { 0 };
     }
+    let shift = m.chunk_shift;
+    let chunk_size = m.chunk_size();
+    let mask = chunk_size - 1;
+    let mut cur_va = va;
+    let mut cur_off = phys - m.fd_phys;
+    let mut rem = size;
+    while rem > 0 {
+        let idx = (cur_off >> shift) as u32;
+        let Some(fd) = m.chunk_fd(idx) else {
+            if cur_va > va {
+                let _ = kernel_unmap(va, cur_va - va);
+            }
+            return -(libc::EINVAL as i64);
+        };
+        let in_chunk = cur_off & mask;
+        let take = (chunk_size - in_chunk).min(rem);
+        // dma-buf mmap (`remap_pfn_range`) populates PTEs immediately, so `MAP_POPULATE` is unnecessary.
+        // SAFETY: replaces pages inside `[va, va + size)` (verified inside `kva` and `ram`) chunk-by-chunk.
+        let at = unsafe {
+            libc::mmap(
+                cur_va as usize as *mut _,
+                take as usize,
+                p,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd,
+                in_chunk as libc::off_t,
+            )
+        };
+        if at == libc::MAP_FAILED {
+            let err = -(errno() as i64);
+            if cur_va > va {
+                let _ = kernel_unmap(va, cur_va - va);
+            }
+            return err;
+        }
+        cur_va += take;
+        cur_off += take;
+        rem -= take;
+    }
+    0
 }
 
 /// kernel_unmap: the range faults again. 0 or -errno.
@@ -735,8 +954,55 @@ pub(crate) mod tests {
         assert_eq!(file_size(fd), larger + HEAD_ROOM);
         // Clean up global MEM state for subsequent tests.
         MEM.fd.store(-1, Relaxed);
+        MEM.chunk_shift.store(0, Relaxed);
+        MEM.chunk_count.store(1, Relaxed);
         MEM.size.store(0, Relaxed);
         // SAFETY: closing our test memfd.
         unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn chunk_helpers_and_state_defaults() {
+        let _m = crate::cpu::tests::machine();
+        let def = state();
+        assert_eq!(def.fd, -1);
+        assert_eq!(def.chunk_shift, 0);
+        assert_eq!(def.chunk_count, 1);
+        assert!(!def.is_chunked());
+        assert_eq!(def.chunk_size(), 0);
+        assert_eq!(def.chunk_fd(0), None);
+
+        let single_dma = Mem { fd: 512, chunk_shift: DMA_HEAP_CHUNK_SHIFT, chunk_count: 1, ..def };
+        assert!(!single_dma.is_chunked());
+        assert_eq!(single_dma.chunk_size(), 4 << 20);
+        assert_eq!(single_dma.chunk_fd(0), Some(512));
+        assert_eq!(single_dma.chunk_fd(1), None);
+
+        let no_fd = Mem { fd: -1, chunk_shift: DMA_HEAP_CHUNK_SHIFT, chunk_count: 4, ..def };
+        assert!(no_fd.is_chunked());
+        assert_eq!(no_fd.chunk_fd(0), None);
+
+        let chunked = Mem { fd: 512, chunk_shift: DMA_HEAP_CHUNK_SHIFT, chunk_count: 3, ..def };
+        assert!(chunked.is_chunked());
+        assert_eq!(chunked.chunk_size(), 4 << 20);
+        assert_eq!(chunked.chunk_fd(0), Some(512));
+        assert_eq!(chunked.chunk_fd(2), Some(514));
+        assert_eq!(chunked.chunk_fd(3), None);
+
+        let shift = chunked.chunk_shift;
+        let chunk_size = chunked.chunk_size();
+        let mask = chunk_size - 1;
+        let mut cur_off = 2u64 << 20;
+        let mut rem = 8u64 << 20;
+        let mut pieces = Vec::new();
+        while rem > 0 {
+            let idx = (cur_off >> shift) as u32;
+            let in_chunk = cur_off & mask;
+            let take = (chunk_size - in_chunk).min(rem);
+            pieces.push((chunked.chunk_fd(idx), in_chunk, take));
+            cur_off += take;
+            rem -= take;
+        }
+        assert_eq!(pieces, vec![(Some(512), 2 << 20, 2 << 20), (Some(513), 0, 4 << 20), (Some(514), 0, 2 << 20)]);
     }
 }

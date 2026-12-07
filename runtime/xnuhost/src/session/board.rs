@@ -364,10 +364,16 @@ impl Session {
         );
         let phys = m.phys; // physical = where it is mapped (mem.rs)
         let media_pool_pa = phys + window + pool_bytes; // after the GPU pool, before the framebuffer
-                                                        // A direct display helper copies frames from the memfd: it maps the file from offset 0, which is m.head bytes
-                                                        // below the window (mem.rs, fix-ram-hugepages), so the address of offset 0 is fd_phys, not phys. With phys,
-                                                        // every page of a frame was read 16 KiB too low, from another guest page: the screen showed stripes.
-        display::set_ram(m.fd, m.fd_phys, m.head + m.size);
+
+        // A direct display helper copies frames from guest RAM: it maps the file(s) from offset 0, which is m.head
+        // bytes below the window (mem.rs, fix-ram-hugepages), so the address of offset 0 is fd_phys, not phys. With
+        // phys, every page of a frame was read 16 KiB too low, from another guest page: the screen showed stripes.
+        // Chunked dma-heap RAM hands the contiguous chunk fds in batches so the helper maps them at fixed offsets.
+        if m.is_chunked() {
+            display::set_ram_chunks(m.fd, m.chunk_shift, m.chunk_count, m.fd_phys, m.head + m.size);
+        } else {
+            display::set_ram(m.fd, m.fd_phys, m.head + m.size);
+        }
         self.boot_fb_pa = phys + window + pool_bytes + media_bytes;
         if mem::kva().is_ok() {
             let m = mem::state();
@@ -704,6 +710,8 @@ impl Session {
                         phys + window,
                         pool_bytes,
                         m.is_dma_heap,
+                        m.chunk_size(),
+                        m.chunk_count,
                         config.gpu_kgsl,
                         gpu_log,
                     ) {

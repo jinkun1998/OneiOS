@@ -24,7 +24,9 @@
 //! ```
 //! The direct path, only to a helper that set that flag:
 //! ```text
-//!   memory { "XHDM", u32 RAM bytes low, high, u32 slots, u32 slot bytes } + the RAM memfd and the table memfd
+//!   memory        { "XHDM", u32 RAM bytes low, high, u32 slots, u32 slot bytes } + the RAM memfd and the table memfd
+//!   memory_chunks { "XHDC", u32 RAM bytes low, high, (slots << 8) | chunk_shift, u32 slot bytes } + the table memfd
+//!   memory_batch  { "XHDB", u32 first chunk idx, u32 total chunk count, 0, 0 } + up to 32 contiguous chunk FDs
 //!   frame  { "XHDS", u32 slot, u32 seq low, u32 seq high, u32 sent } the frame described in that slot of the table;
 //!          sent: the low 32 bits of CLOCK_MONOTONIC in us at the send (the helper logs its delay to the first read)
 //!   done   { "XHDA", u32 seq low, u32 seq high, u32 flags, 0 }  (helper -> xnuhost) every frame up to seq is in the
@@ -172,6 +174,8 @@ struct Client {
     direct: bool,
     memory: bool,
     ram_fd: RawFd,
+    ram_chunk_shift: u32,
+    ram_chunk_count: u32,
     ram_phys: u64,
     ram_size: u64,
     table: Option<Table>,
@@ -727,10 +731,62 @@ impl Client {
         self.out.truncate(kept);
     }
 
-    /// The RAM and the table go to a direct helper once the RAM is known (set_ram).
+    /// The RAM and the table go to a direct helper once the RAM is known (`set_ram` / `set_ram_chunks`).
     fn send_memory(&mut self, fd: BorrowedFd<'_>, direct_enabled: bool) {
         let Some(table) = self.table.as_ref() else { return };
         if !self.direct || self.memory || self.ram_fd < 0 || !direct_enabled {
+            return;
+        }
+        if self.ram_chunk_shift != 0 && self.ram_chunk_count > 1 {
+            let chunk_size = (12..=30).contains(&self.ram_chunk_shift).then(|| 1u64 << self.ram_chunk_shift);
+            let needed = chunk_size
+                .filter(|_| self.ram_size > 0)
+                .map(|cs| self.ram_size.div_ceil(cs))
+                .filter(|&n| n >= 1 && n <= self.ram_chunk_count as u64);
+            let Some(chunk_count) = needed.and_then(|n| u32::try_from(n).ok()) else {
+                loge!(
+                    "display: chunked guest RAM could not be handed to the helper: invalid layout ({} chunks, shift {}, {} bytes)",
+                    self.ram_chunk_count,
+                    self.ram_chunk_shift,
+                    self.ram_size
+                );
+                return;
+            };
+            let init = Message::new(
+                Kind::MemoryChunks,
+                self.ram_size as u32,
+                (self.ram_size >> 32) as u32,
+                (DIRECT_SLOTS << 8) | (self.ram_chunk_shift & 0xff),
+                DIRECT_SLOT_BYTES as u32,
+            );
+            if let Err(e) = init.send(fd, &[table.fd.as_fd()], 0) {
+                loge!("display: chunked guest RAM could not be handed to the helper: {}", e);
+                return;
+            }
+            // SAFETY: the chunk FDs `[ram_fd, ram_fd + ram_chunk_count)` live for the process's life (mem.rs).
+            let dummy_fd = unsafe { BorrowedFd::borrow_raw(self.ram_fd) };
+            let mut batch_fds = [dummy_fd; dsys::MAX_FDS];
+            let mut start = 0u32;
+            while start < chunk_count {
+                let count = (chunk_count - start).min(dsys::MAX_FDS as u32) as usize;
+                for (i, slot) in batch_fds[..count].iter_mut().enumerate() {
+                    // SAFETY: `start + i < chunk_count <= self.ram_chunk_count`, so `ram_fd + idx` is an open chunk FD.
+                    *slot = unsafe { BorrowedFd::borrow_raw(self.ram_fd + (start + i as u32) as i32) };
+                }
+                let batch = Message::new(Kind::MemoryBatch, start, chunk_count, 0, 0);
+                if let Err(e) = batch.send(fd, &batch_fds[..count], 0) {
+                    loge!("display: chunked guest RAM could not be handed to the helper: {}", e);
+                    return;
+                }
+                start += count as u32;
+            }
+            self.memory = true;
+            logi!(
+                "display: the helper copies the guest's frames directly (guest RAM shared read-only in {} x {} MiB chunks, {} MiB)",
+                chunk_count,
+                1u64 << self.ram_chunk_shift.saturating_sub(20),
+                self.ram_size >> 20
+            );
             return;
         }
         let m = Message::new(
@@ -764,6 +820,13 @@ impl Client {
 
 /// Direct frames: guest RAM is the memfd `fd`, guest physical `phys` at offset 0, `size` bytes.
 pub fn set_ram(fd: RawFd, phys: u64, size: u64) {
+    set_ram_chunks(fd, 0, 1, phys, size);
+}
+
+/// Direct frames: guest RAM spans `chunk_count` contiguous descriptors `[fd, fd + chunk_count)` of `1 << chunk_shift`
+/// bytes each (or a single descriptor when `chunk_shift == 0` or `chunk_count <= 1`), guest physical `phys` at offset 0,
+/// `size` bytes total.
+pub fn set_ram_chunks(fd: RawFd, chunk_shift: u32, chunk_count: u32, phys: u64, size: u64) {
     let Some(d) = DISPLAY.get() else { return };
     if d.backend != DisplayBackend::Shm || !d.direct_enabled {
         return;
@@ -779,7 +842,8 @@ pub fn set_ram(fd: RawFd, phys: u64, size: u64) {
         }
     };
     let mut c = client(d);
-    (c.ram_fd, c.ram_phys, c.ram_size, c.table) = (fd, phys, size, Some(table));
+    (c.ram_fd, c.ram_chunk_shift, c.ram_chunk_count, c.ram_phys, c.ram_size, c.table) =
+        (fd, chunk_shift, chunk_count, phys, size, Some(table));
     if let Some(fd) = c.fd.as_ref().map(|f| f.as_raw_fd()) {
         // SAFETY: the client's descriptor, held by `c`.
         c.send_memory(unsafe { BorrowedFd::borrow_raw(fd) }, d.direct_enabled);
@@ -4107,6 +4171,8 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
             direct: false,
             memory: false,
             ram_fd: -1,
+            ram_chunk_shift: 0,
+            ram_chunk_count: 1,
             ram_phys: 0,
             ram_size: 0,
             table: None,

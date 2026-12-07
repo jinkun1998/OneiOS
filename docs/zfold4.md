@@ -1,24 +1,24 @@
 # Galaxy Z Fold4 (SM-F936B) Port & Milestones
 
-> **Status (`2026-12-06` / `2026-12-07`):** Boots **iOS 27.2.1 (`24B91034`, `iPhone19,4` / `V68AP`)** to Home Screen, opens apps, uses **Wi-Fi**, **Control Center**, **Bluetooth**, **Audio**, **S Pen**, **Haptics**, **Sensors**, and returns cleanly to One UI on stock Android 16 (Linux `5.10.252`). UI is currently **slightly laggy** on the `kgsl-svm` path; the zero-copy `kgsl-vbo` renderer is built and host-tested, awaiting phone verification.
+> **Status (`2026-12-07`):** Boots **iOS 27.2.1 (`24B91034`, `iPhone19,4` / `V68AP`)** to Home Screen, opens apps, uses **Wi-Fi**, **Control Center**, **Bluetooth**, **Audio**, **S Pen**, **Haptics**, **Sensors**, and returns cleanly to One UI on stock Android 16 (Linux `5.10.252`). Zero-copy **`kgsl-vbo`** (chunked `4 MiB` `/dev/dma_heap/system` slices, per-context `6144 MiB` VBOs, wildcard + async `2 MiB`-sliced background unbind, unlocked `virtio_gpu::work_concurrent`) and **chunked direct display** (`961–1025 x 4 MiB` slices) are phone-verified on Fold4 (Boots 25–27), cutting steady-state host CPU to `200%` (`xnuhost 48%`), SoC temperature to `49.5 C`, peak KGSL kernel allocations to `1.50–1.88 MiB`, and synchronous VBO unbind blocking during bursts to `81 us`.
 
 ## Demo Video (2026-12-06)
 
-Shows iOS 27.2.1 (`24B91034`) running on **Galaxy Z Fold4 (`SM-F936B`)**: Home Screen, opening apps, Wi-Fi, and Control Center (`kgsl-svm` + `metal2vulkan-rt` + Turnip; UI slightly laggy prior to `kgsl-vbo` on-device testing):
+Shows iOS 27.2.1 (`24B91034`) running on **Galaxy Z Fold4 (`SM-F936B`)**: Home Screen, opening apps, Wi-Fi, and Control Center (`kgsl-svm` + `metal2vulkan-rt` + Turnip; UI slightly laggy prior to `kgsl-vbo` on-device optimization):
 
 https://github.com/user-attachments/assets/f8e98ebb-fdb5-4bd8-8a6a-9f1b3f9132be
 
 ---
 
-## Milestone Status (`2026-12-06` Boots 13–22 & `2026-12-07` Boot 23)
+## Milestone Status (`2026-12-06` Boots 13–22 & `2026-12-07` Boots 23–27)
 
 | Area | State | Verified Details | Verification Scope |
 |---|---|---|---|
-| **Boot to Home Screen & Return** | ✅ works (slightly laggy) | Boots to Lock Screen & Home Screen, opens apps and Control Center; Volume Up + Volume Down returns cleanly to One UI | Phone-booted (`2026-12-06` / `2026-12-07`) |
-| **3D GPU (`Adreno 730`)** | 🟡 works (slightly laggy) | `metal2vulkan-rt` + Turnip over `kgsl-svm` (`63.00 GiB` iocoherent SVM window at `0x1000000000`, `124–900 MHz`, `gpu-anim-hold-ms=1500`) | Phone-booted (`2026-12-06` / `2026-12-07`) |
-| **Zero-copy `kgsl-vbo`** | 🟡 in progress | [`gpu3d_kgsl_vbo.rs`](../runtime/xnuhost/src/gpu3d_kgsl_vbo.rs) (`Option B`, `/dev/dma_heap/system` + `KGSL_MEMFLAGS_VBO`, `BIND_RANGES`) built to eliminate per-frame SVM scans | Host-tested / built only (pending Boot 25) |
-| **ARMv9.5 CSSC (`v95`)** | ✅ works | `mlock2(MLOCK_ONFAULT)` `2 MiB` trampoline + `48 MiB` shadow + `12 MiB` subcache pools; `+0/+0` unlowered traps in Boot 22 | Phone-booted (Boot 21–22) |
-| **Inner Folding Display** | ✅ works | `1812x2176@120` panel presenting `2007x2412@3x` (`669x804` pt) BGRX sRGB via AHB direct copy + `display-ack=send` | Phone-booted |
+| **Boot to Home Screen & Return** | ✅ works | Boots to Lock Screen & Home Screen, opens apps and Control Center; Volume Up + Volume Down returns cleanly in place (`Enforcing`) to One UI | Phone-booted (`2026-12-06` / `2026-12-07`, Boots 13–27) |
+| **3D GPU (`Adreno 730`)** | ✅ works | `metal2vulkan-rt` + Turnip over zero-copy `kgsl-vbo` (`32 x 6144 MiB` per-ctx VBOs, `4 MiB` `/dev/dma_heap/system` slices, wildcard + async `2 MiB`-sliced unbind, `124–900 MHz`, `gpu-anim-hold-ms=1500`); `kgsl-svm` kept as automatic fallback | Phone-booted (Boots 25–27) |
+| **Zero-copy `kgsl-vbo`** | ✅ works | [`gpu3d_kgsl_vbo.rs`](../runtime/xnuhost/src/gpu3d_kgsl_vbo.rs) (`Route 2A`, `/dev/dma_heap/system` `4 MiB` chunks + per-ctx VBO + async background `unbind_worker`); `unbacked 0, refused 0, not retired 0`, peak `KGSL kernel_max 1.50–1.88 MiB` | Phone-booted (Boots 25–27) & `gpu3d_kgsl_vbo::tests` (12/12) |
+| **ARMv9.5 CSSC (`v95`)** | ✅ works | `mlock2(MLOCK_ONFAULT)` `2 MiB` trampoline + `48 MiB` shadow + `12 MiB` subcache pools (`cssc_fd`); `+0/+0` unlowered traps | Phone-booted (Boot 21+) |
+| **Inner Folding Display** | ✅ works | `1812x2176@120` panel presenting `2007x2412@3x` (`669x804` pt) BGRX sRGB via chunked AHB direct copy (`XHDC`/`XHDB` `961–1025 x 4 MiB` chunks, `display-ack=send`) + non-direct `scanout_write_gen` elision; `0` fallback copies after startup | Phone-booted (Boots 26–27) & `oneios-display` (40/40) |
 | **Touch & S Pen** | ✅ works | `sec_touchscreen` (`event14`) & `sec_e-pen` (`event17`) with pressure (`0..4095`), distance (`0..255`), and tilt | Phone-booted |
 | **Wi-Fi & AirDrop/AirPlay** | ✅ works | `wlan0` AF_PACKET + vendor HIDL `ISupplicant`, `wifip2pd` / `airplayd` enabled | Phone-booted |
 | **Bluetooth** | ✅ works | Android 12 vendor HIDL `IBluetoothHci@1.0`; controller initializes cleanly and receives LE advertising packets | Phone-booted |
@@ -26,8 +26,26 @@ https://github.com/user-attachments/assets/f8e98ebb-fdb5-4bd8-8a6a-9f1b3f9132be
 | **Haptics** | ✅ works | `/dev/input/event12` (`sec_vibrator_inputff`) sine effects (`4..10 ms`) | Phone-booted |
 | **Hardware Video Encode** | ✅ works | Qualcomm MediaCodec `c2.qti.hevc.encoder` (`encoder-10bit=8bit`, 8-bit safe default) | Phone-booted (Boot 14+) |
 | **Sensors & Battery** | ✅ works | Qualcomm SSC/QRTR (`service 400`) `lsm6dso` accel/gyro/mag + `TCS3407 Light` ALS (`sensors-hz=25` + host ODR downsampling `should_emit_motion`); `/sys/class/power_supply` | Phone-booted (Boot 19+) |
-| **CPU & Memory Tuning** | ✅ works | Reversible Qualcomm `core_ctl` un-isolation (`cpu4 2→3`, `cpu7 0→1`), reversible `walt` tuning (`up=0`/`down=20000`), `ram-gpu-reserve=1536M` (`2.7–3.1 GiB` host `MemAvailable`), reversible `takeover-swappiness=10` | Phone-booted (`core_ctl`/RAM Boot 22; `walt`/`swappiness` Boot 23) |
+| **CPU & Memory Tuning** | ✅ works | Reversible Qualcomm `core_ctl` un-isolation (`cpu4 2→3`, `cpu7 0→1`), reversible `walt` tuning (`up=0`/`down=20000`), `ram-gpu-reserve=1536M`, reversible `takeover-swappiness=10` | Phone-booted (`core_ctl`/RAM Boot 22; `walt`/`swappiness` Boot 23) |
 | **Dual-panel / Hinge & Camera** | 🟡 in progress | Cover touch (`sec_touchscreen2`) & `SW_LID` (`event5`) unit-tested (`8 passed`), HIDL `ICameraProvider` checked standalone; full iOS session integration pending | Host/standalone tested only |
+
+---
+
+## Zero-Copy `kgsl-vbo` & Chunked Direct Display Benchmark (`2026-12-07`, `SM-F936B`)
+
+All four boots ran the 9-gesture UI benchmark (Home unlock, swipes, Control Center open/dismiss, app launch, 3 scrolls) + post-gesture settle:
+
+| Metric | Boot 23 (`kgsl-svm`) | Boot 25 (`kgsl-vbo` v1: shared `192G` VBO) | Boot 26 (`kgsl-vbo` v2: per-ctx VBO + chunked direct display) | Boot 27 (`kgsl-vbo` v3: + async `2 MiB`-sliced bg unbind) |
+|---|---|---|---|---|
+| **First frame (`guest ready`)** | — | `+76.5 s` | `+86.7 s` | `+86.3 s` |
+| **Display path** | `memfd` direct copy | Fallback `xnuhost` copy (`2,829` flushes) | Chunked direct (`961 x 4 MiB`), **`0` fallback flushes after init** (`2,192` direct frames) | Chunked direct (`1025 x 4 MiB`), **`0` fallback flushes after init** (`1,722` direct frames) |
+| **KGSL bind ops (time)** | — (copy SVM) | `4,204,162` (`43.11 s`) | `539,523` (`4.22 s`) | `591,936` (`5.19 s`) |
+| **KGSL unbind ops (sync / bg)** | — (copy SVM) | `3,823,547` (`17.92 s` sync) | `421` (`1.74 s` sync) / `0` bg | **`1` (`81 us` sync) / `881` (`1.55 s` async bg)** |
+| **Peak `KGSL kernel_max`** | `1,757 MiB` (`1,842,176,000` B) | `3.19 MiB` (`3,342,336` B) | **`1.50 MiB`** (`1,572,864` B) | **`1.88 MiB`** (`1,966,080` B) |
+| **Guest GPU report (`oneios-gpu-report`)** | Active idle `16.3–19.7 ms` (late idle `13.9–15.0 ms`), `0` `<4 ms` | Gesture stalls / fence timeout `+1` | Settled `3.31–3.51 ms` (`65–70/90` `<4 ms`); gesture peak `1,581.0 ms` (worst `10 s` mean `259.3 ms`) | Gesture peak **`910.9 ms`** (worst `10 s` mean **`76.2 ms`**), `0` fence timeouts, `6/9` touch-downs got frames (`77.8–391.5 ms`) |
+| **Settled host CPU / `xnuhost` / SoC** | `125–330%` / `48–102%` / `36.4–55.4 C` (no 9-gesture settle parity) | Did not settle (`751–776%` / `283–370%` / `84.8 C` / case `45.9 C`) | Settled `+333.5 s`: `268%` / `49%` / `55.9 C` / case `39.1 C` | Settled `+334.6 s`: **`200%`** / **`48%`** / **`49.5 C`** / case **`38.3 C`** (`moderate -> light`) |
+| **`ioslog-health` (hangs / watchdog / jetsam / crashes)** | `133` (`173.6 s`) / `90` / `39` / `88` | `131` (`158.0 s`) / `88` / `19` / `20` | `55` (`108.6 s`) / `46` / `3` / `27` | **`79` (`85.6 s`, longest `11.65 s`, `12` `>1 s`) / `32` / `2` / `20`** |
+| **Errors (`unbacked` / `refused` / `not retired` / `panics`)** | `0` panics | `0 / 0 / 0 / 0` | `0 / 0 / 0 / 0` | `0 / 0 / 0 / 0` |
 
 ---
 

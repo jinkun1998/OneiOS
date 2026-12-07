@@ -37,6 +37,7 @@ const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum To {
     Next,
+    SkipOne,
     Trap,
     Allow,
     Kill,
@@ -58,6 +59,20 @@ pub fn filter_with_cssc(
     text_lo: u64,
     text_hi: u64,
     ram_fd: i32,
+    trap_fd: i32,
+    cssc_fd: i32,
+) -> u32 {
+    filter_with_ram_range(f, text_lo, text_hi, ram_fd, 1, trap_fd, cssc_fd)
+}
+
+/// Same as [`filter_with_cssc`], also allowing a contiguous range of `ram_fd_count` guest RAM file descriptors
+/// `[ram_fd, ram_fd + ram_fd_count)` when `ram_fd_count > 1` (chunked `/dev/dma_heap/system`).
+pub fn filter_with_ram_range(
+    f: &mut [XsFilterInsn; XS_FILTER_MAX],
+    text_lo: u64,
+    text_hi: u64,
+    ram_fd: i32,
+    ram_fd_count: u32,
     trap_fd: i32,
     cssc_fd: i32,
 ) -> u32 {
@@ -89,7 +104,13 @@ pub fn filter_with_cssc(
     insn(BPF_LD_W_ABS, To::Next, To::Next, 0); // system call number
     insn(BPF_JEQ_K, To::Next, To::List, 222); // mmap: its file descriptor is argument 4
     insn(BPF_LD_W_ABS, To::Next, To::Next, 16 + 4 * 8);
-    insn(BPF_JEQ_K, To::Allow, To::Next, ram_fd as u32);
+    if ram_fd_count <= 1 {
+        insn(BPF_JEQ_K, To::Allow, To::Next, ram_fd as u32);
+    } else {
+        let hi = (ram_fd as u32).saturating_add(ram_fd_count);
+        insn(BPF_JGE_K, To::Next, To::SkipOne, ram_fd as u32);
+        insn(BPF_JGE_K, To::Next, To::Allow, hi);
+    }
     insn(BPF_JEQ_K, To::Allow, To::Next, trap_fd as u32);
     if cssc_fd >= 0 {
         insn(BPF_JEQ_K, To::Allow, To::Next, cssc_fd as u32);
@@ -109,6 +130,7 @@ pub fn filter_with_cssc(
     let at = |to: To, i: usize| -> u8 {
         match to {
             To::Next => 0,
+            To::SkipOne => 1,
             To::Trap => (trap - (i + 1)) as u8,
             To::Allow => (allow - (i + 1)) as u8,
             To::Kill => (kill - (i + 1)) as u8,
@@ -1076,6 +1098,8 @@ mod machine {
         let cfg = unsafe { &mut *config };
         cfg.base = base;
         cfg.ram_fd = m.fd;
+        cfg.ram_chunk_shift = m.chunk_shift;
+        cfg.ram_chunk_count = m.chunk_count;
         cfg.trap_fd = trap_fd;
         cfg.cssc_fd = m.cssc_fd;
         cfg.kick_signal = kick_signal() as u32;
@@ -1123,7 +1147,7 @@ mod machine {
             seccomp = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
         }
         cfg.filter_length = if seccomp {
-            filter_with_cssc(&mut cfg.filter, base, base + text as u64, m.fd, trap_fd, m.cssc_fd)
+            filter_with_ram_range(&mut cfg.filter, base, base + text as u64, m.fd, m.chunk_count, trap_fd, m.cssc_fd)
         } else {
             0
         };
@@ -2975,6 +2999,34 @@ mod tests {
         assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, u64::MAX, 0], arm), allow);
         assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 18, 0], arm), trap);
         assert_eq!(bpf_run(f, 222, 0x1_8000_1234, &[0, 0, 0, 0, 17, 0], arm), trap);
+    }
+
+    #[test]
+    fn filter_allows_ram_range_when_chunked() {
+        let mut f = [XsFilterInsn { code: 0, jt: 0, jf: 0, k: 0 }; XS_FILTER_MAX];
+        let (lo, hi) = (0x7e_0000_0000u64, 0x7e_0000_3000u64);
+        let (ram_fd, count, trap_fd, cssc_fd) = (10i32, 8u32, 6i32, 25i32);
+        let n = filter_with_ram_range(&mut f, lo, hi, ram_fd, count, trap_fd, cssc_fd) as usize;
+        assert!(n > 0 && n <= XS_FILTER_MAX);
+        let f = &f[..n];
+        let (trap, allow, arm) = (SECCOMP_RET_TRAP, SECCOMP_RET_ALLOW, AUDIT_ARCH_AARCH64);
+        for fd in [
+            ram_fd as u64,
+            (ram_fd as u64) + 1,
+            (ram_fd as u64) + (count as u64) - 1,
+            trap_fd as u64,
+            cssc_fd as u64,
+            0xffff_ffffu64,
+            u64::MAX,
+        ] {
+            assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, fd, 0], arm), allow, "fd={fd}");
+        }
+        for fd in [(ram_fd - 1) as u64, (ram_fd as u64) + (count as u64), 0, 7, 26] {
+            assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, fd, 0], arm), trap, "fd={fd}");
+        }
+        assert_eq!(bpf_run(f, 222, lo - 4, &[0, 0, 0, 0, ram_fd as u64, 0], arm), trap);
+        assert_eq!(bpf_run(f, 222, hi, &[0, 0, 0, 0, ram_fd as u64, 0], arm), trap);
+        assert_eq!(bpf_run(f, 222, 0x1_8000_1234, &[0, 0, 0, 0, (ram_fd + 3) as u64, 0], arm), trap);
     }
 
     #[test]

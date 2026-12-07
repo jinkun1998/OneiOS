@@ -5,7 +5,9 @@
 //! and from the helper, straight after connecting (xnuhost waits for it before it sizes the frame in a session):
 //!   panel  { "XHDP", width, height, hz, flags }      flags bit 0 (PANEL_DIRECT): frames may come as "frame" below
 //! Direct frames (runtime/xnuhost/src/display.rs): the helper copies the guest's scanout from guest RAM itself.
-//!   memory { "XHDM", RAM bytes low, high, slots, slot bytes } + the RAM memfd and the table memfd (SCM_RIGHTS)
+//!   memory        { "XHDM", RAM bytes low, high, slots, slot bytes } + the RAM memfd and the table memfd (SCM_RIGHTS)
+//!   memory_chunks { "XHDC", total bytes low, high, (slots << 8) | (chunk_shift & 0xff), slot bytes } + table memfd
+//!   memory_batch  { "XHDB", first chunk idx, total chunk count, 0, 0 } + up to 32 contiguous chunk FDs (SCM_RIGHTS)
 //!   frame  { "XHDS", slot, seq low, seq high, sent } described by that slot of the table ([`Slot`], then segments);
 //!          sent: the low 32 bits of xnuhost's CLOCK_MONOTONIC in us when it sent this (0 from an xnuhost before
 //!          2026-11-22)
@@ -31,6 +33,8 @@ pub enum Kind {
     Flush,
     Panel,
     Memory,
+    MemoryChunks,
+    MemoryBatch,
     Frame,
     Done,
     Options,
@@ -43,6 +47,8 @@ impl Kind {
             Kind::Flush => *b"XHDF",
             Kind::Panel => *b"XHDP",
             Kind::Memory => *b"XHDM",
+            Kind::MemoryChunks => *b"XHDC",
+            Kind::MemoryBatch => *b"XHDB",
             Kind::Frame => *b"XHDS",
             Kind::Done => *b"XHDA",
             Kind::Options => *b"XHDO",
@@ -50,9 +56,19 @@ impl Kind {
     }
 
     pub fn from_magic(magic: [u8; 4]) -> Option<Kind> {
-        [Kind::Hello, Kind::Flush, Kind::Panel, Kind::Memory, Kind::Frame, Kind::Done, Kind::Options]
-            .into_iter()
-            .find(|k| k.magic() == magic)
+        [
+            Kind::Hello,
+            Kind::Flush,
+            Kind::Panel,
+            Kind::Memory,
+            Kind::MemoryChunks,
+            Kind::MemoryBatch,
+            Kind::Frame,
+            Kind::Done,
+            Kind::Options,
+        ]
+        .into_iter()
+        .find(|k| k.magic() == magic)
     }
 }
 
@@ -303,16 +319,27 @@ pub fn drain_direct(
                 return false;
             }
         };
-        let m = if got.length == Message::BYTES { Message::parse(&packet) } else { None };
-        if let (Some(m), Some(d)) = (m.filter(|m| m.is(Kind::Memory)), direct.as_deref_mut()) {
-            d.take_memory(&m, got.fds); // the kept ones it owns; the rest are closed here
-        }
         if got.length == 0 {
             eprintln!("oneios-display: xnuhost closed the socket");
             return false;
         }
-        let Some(m) = m else { continue };
+        let Some(m) = (if got.length == Message::BYTES { Message::parse(&packet) } else { None }) else { continue };
         match m.kind() {
+            Some(Kind::Memory) => {
+                if let Some(d) = direct.as_deref_mut() {
+                    d.take_memory(&m, got.fds); // the kept ones it owns; the rest are closed here
+                }
+            }
+            Some(Kind::MemoryChunks) => {
+                if let Some(d) = direct.as_deref_mut() {
+                    d.begin_chunked_memory(&m, got.fds);
+                }
+            }
+            Some(Kind::MemoryBatch) => {
+                if let Some(d) = direct.as_deref_mut() {
+                    d.take_memory_batch(&m, got.fds);
+                }
+            }
             Some(Kind::Frame) => {
                 // The newest frame wins; the answer for it covers the ones before it.
                 if let Some(d) = direct.as_deref_mut() {

@@ -77,6 +77,13 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   maps the frame read-only. The session folder is writable by the guest, so nothing is trusted: the path must be
   a socket (not a link), the sizes are bounded, the stride must cover a row, the frame must fit in the memfd,
   flush rectangles are clipped, unknown messages are ignored.
+- **Chunked direct guest RAM sharing (`XHDC` / `XHDB`).** When guest RAM is backed by fixed `4 MiB` `/dev/dma_heap/system`
+  chunks rather than one contiguous `memfd`, `xnuhost` (`display::set_ram_chunks`) sends `Kind::MemoryChunks` (`XHDC`)
+  with the slot table FD, followed by `Kind::MemoryBatch` (`XHDB`) messages carrying up to `MAX_FDS = 32` contiguous
+  chunk FDs per `SCM_RIGHTS` call. `oneios-display` (`xhd::direct::PendingChunks`) reserves a read-only `PROT_NONE`
+  span (`Map::reserve_readonly`) and overlays each chunk (`Map::map_fixed_chunk`) before enabling direct snapshot
+  copies. Verified on Galaxy Z Fold4 Boots 26–27 (`961–1025 x 4 MiB` chunks, `0` fallback copies after startup) and
+  by `direct::tests` (`chunked_memory_multi_batch_and_copy_direct`, `chunked_memory_aborts_on_short_chunk_fd`).
 - **Layers.** The frame's layer has buffers of the guest's size. The guest renders the panel's native mode
   (1440x3120), so in a session the layer covers the panel pixel for pixel: no matrix, no bars, no background
   layer (the log says `the frame is the panel's size: shown 1:1, not scaled`). A frame of another size (a

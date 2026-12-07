@@ -116,8 +116,8 @@ pub type LogFn = fn(level: u8, line: &str);
 /// Opens the KGSL 3D backend according to `mode` and whether guest RAM is backed by `/dev/dma_heap/system`:
 /// - `Auto` + `!is_dma_heap`: tries `drm2kgsl` (`/dev/udmabuf`) first (S24 Ultra default), then zero-copy `kgsl-vbo`,
 ///   then the pure-Rust `kgsl-svm` (`USE_CPU_MAP`) fallback.
-/// - `Auto` + `is_dma_heap`: skips `drm2kgsl` and opens zero-copy `kgsl-vbo` (`DmaHeap`), falling back to `kgsl-svm` if
-///   `kgsl-vbo` cannot open.
+/// - `Auto` + `is_dma_heap`: skips `drm2kgsl` and opens zero-copy `kgsl-vbo` (`DmaHeap` or chunked `DmaHeapSlices`),
+///   falling back to `kgsl-svm` if `kgsl-vbo` cannot open.
 /// - `Vbo` / `Svm`: forces the requested pure-Rust KGSL backend without fallback.
 #[allow(clippy::too_many_arguments)]
 pub fn kgsl_open_with_mode(
@@ -128,6 +128,8 @@ pub fn kgsl_open_with_mode(
     pool_pa: u64,
     pool_size: u64,
     is_dma_heap: bool,
+    dma_chunk_size: u64,
+    dma_chunk_count: u32,
     mode: crate::config::GpuKgsl,
     log: LogFn,
 ) -> Result<Box<dyn Gpu3d>, String> {
@@ -138,7 +140,16 @@ pub fn kgsl_open_with_mode(
                 return Err("/dev/kgsl-3d0 absent".to_owned());
             }
             return crate::gpu3d_kgsl_vbo::open_with_mode(
-                ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, is_dma_heap, log,
+                ram_fd,
+                ram_phys,
+                ram_size,
+                pool_host,
+                pool_pa,
+                pool_size,
+                is_dma_heap,
+                dma_chunk_size,
+                dma_chunk_count,
+                log,
             );
         }
         crate::config::GpuKgsl::Svm => {
@@ -164,7 +175,16 @@ pub fn kgsl_open_with_mode(
 
     if has_kgsl {
         let vbo_err = match crate::gpu3d_kgsl_vbo::open_with_mode(
-            ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, is_dma_heap, log,
+            ram_fd,
+            ram_phys,
+            ram_size,
+            pool_host,
+            pool_pa,
+            pool_size,
+            is_dma_heap,
+            dma_chunk_size,
+            dma_chunk_count,
+            log,
         ) {
             Ok(renderer) => {
                 log(1, &format!("gpu: drm2kgsl unavailable ({d2k_err}); using zero-copy KGSL VBO (BIND_RANGES) 3D renderer"));
@@ -195,7 +215,19 @@ pub fn kgsl_open(
     pool_size: u64,
     log: LogFn,
 ) -> Result<Box<dyn Gpu3d>, String> {
-    kgsl_open_with_mode(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, false, crate::config::GpuKgsl::Auto, log)
+    kgsl_open_with_mode(
+        ram_fd,
+        ram_phys,
+        ram_size,
+        pool_host,
+        pool_pa,
+        pool_size,
+        false,
+        0,
+        1,
+        crate::config::GpuKgsl::Auto,
+        log,
+    )
 }
 
 /// The amdgpu native context on the render node `node` (gpu3d_amdgpu.rs: the Galaxy A56's Xclipse), over the same

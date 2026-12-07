@@ -4,7 +4,7 @@
 use super::protocol::Message;
 use super::Rect;
 use crate::sys::{self, Errno, Map, Result};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use xh_core::bytes::le;
 
@@ -104,10 +104,47 @@ struct Memory {
     _fds: Vec<OwnedFd>,
 }
 
+/// In-flight chunked guest RAM handoff (`"XHDC"` followed by `"XHDB"` batches) before all chunks are mapped.
+struct PendingChunks {
+    ram: Map,
+    table: Map,
+    table_fd: OwnedFd,
+    total_bytes: usize,
+    chunk_shift: u32,
+    chunk_size: usize,
+    slots: u32,
+    slot_bytes: u32,
+    mapped: Vec<bool>,
+    mapped_count: usize,
+}
+
+/// Validates direct slot-table geometry (`slots` in `1..=64`, 8-byte-aligned `slot_bytes` >= `Slot::BYTES`, <= 64 MiB)
+/// and returns the total table size in bytes.
+fn valid_table_bytes(slots: u32, slot_bytes: u32) -> Option<usize> {
+    if !(1..=64).contains(&slots)
+        || (slot_bytes as usize) < Slot::BYTES
+        || slot_bytes > (64 << 20)
+        || slot_bytes % 8 != 0
+    {
+        return None;
+    }
+    (slots as usize).checked_mul(slot_bytes as usize)
+}
+
+/// Verifies `fd` has at least `bytes` bytes via `fstat` and maps it read-only.
+fn map_readonly_checked(fd: BorrowedFd<'_>, bytes: usize) -> Option<Map> {
+    let (file_bytes, _) = sys::file_size(fd).ok()?;
+    if file_bytes < 0 || (file_bytes as u64) < bytes as u64 {
+        return None;
+    }
+    Map::new(fd, bytes, false).ok()
+}
+
 /// The helper's end of direct frames: the maps (none until xnuhost's "memory") and the pending frame.
 #[derive(Default)]
 pub struct Direct {
     memory: Option<Memory>,
+    pending_chunks: Option<PendingChunks>,
     /// A frame came: the newest.
     pub pending: Option<PendingFrame>,
     /// xnuhost's options (OPTION_*), 0 until an "options" message says otherwise.
@@ -137,28 +174,100 @@ impl Direct {
     pub(crate) fn take_memory(&mut self, m: &Message, fds: Vec<OwnedFd>) {
         let ram = Message::wide(m.a, m.b);
         let (slots, slot_bytes) = (m.c, m.d);
-        if self.memory.is_some()
-            || fds.len() != 2
-            || slots == 0
-            || slots > 64
-            || (slot_bytes as usize) < Slot::BYTES
-            || slot_bytes > 64 << 20
-            || slot_bytes % 8 != 0
-            || ram == 0
-        {
+        if self.memory.is_some() || fds.len() != 2 || ram == 0 {
             return;
         }
-        let (Ok((ram_file, _)), Ok((table_file, _))) = (sys::file_size(fds[0].as_fd()), sys::file_size(fds[1].as_fd()))
-        else {
-            return;
-        };
-        let table_bytes = slots as u64 * slot_bytes as u64;
-        if (ram_file as u64) < ram || (table_file as u64) < table_bytes {
-            return;
-        }
-        let Ok(ram_map) = Map::new(fds[0].as_fd(), ram as usize, false) else { return };
-        let Ok(table) = Map::new(fds[1].as_fd(), table_bytes as usize, false) else { return };
+        let Ok(ram_bytes) = usize::try_from(ram) else { return };
+        let Some(table_bytes) = valid_table_bytes(slots, slot_bytes) else { return };
+        let Some(ram_map) = map_readonly_checked(fds[0].as_fd(), ram_bytes) else { return };
+        let Some(table) = map_readonly_checked(fds[1].as_fd(), table_bytes) else { return };
+        self.pending_chunks = None;
         self.memory = Some(Memory { ram: ram_map, table, slots, slot_bytes, _fds: fds });
+    }
+
+    /// Begins a chunked guest RAM handoff (`"XHDC"`): maps the direct slot table from `fds[0]` and reserves
+    /// `total_bytes` of `PROT_NONE` virtual address space for incoming `"XHDB"` chunk batches.
+    pub(crate) fn begin_chunked_memory(&mut self, m: &Message, fds: Vec<OwnedFd>) {
+        if self.memory.is_some() || self.pending_chunks.is_some() || fds.len() != 1 {
+            return;
+        }
+        let total_bytes_u64 = Message::wide(m.a, m.b);
+        let chunk_shift = m.c & 0xff;
+        let slots = m.c >> 8;
+        let slot_bytes = m.d;
+        if total_bytes_u64 == 0 || !(12..=30).contains(&chunk_shift) {
+            return;
+        }
+        let Ok(total_bytes) = usize::try_from(total_bytes_u64) else { return };
+        let Some(table_bytes) = valid_table_bytes(slots, slot_bytes) else { return };
+        let chunk_size = 1usize << chunk_shift;
+        let chunk_count = total_bytes.div_ceil(chunk_size);
+        if chunk_count == 0 || u32::try_from(chunk_count).is_err() {
+            return;
+        }
+        let Some(table_fd) = fds.into_iter().next() else { return };
+        let Some(table) = map_readonly_checked(table_fd.as_fd(), table_bytes) else { return };
+        let Ok(ram) = Map::reserve_readonly(total_bytes) else { return };
+        self.pending_chunks = Some(PendingChunks {
+            ram,
+            table,
+            table_fd,
+            total_bytes,
+            chunk_shift,
+            chunk_size,
+            slots,
+            slot_bytes,
+            mapped: vec![false; chunk_count],
+            mapped_count: 0,
+        });
+    }
+
+    /// Maps a contiguous batch of chunk FDs (`"XHDB"`) into the reserved guest RAM range and promotes it to active
+    /// [`Memory`] once all chunks are mapped. Each chunk FD closes at the end of its loop iteration while `MAP_SHARED`
+    /// keeps the kernel VM reference alive.
+    pub(crate) fn take_memory_batch(&mut self, m: &Message, fds: Vec<OwnedFd>) {
+        if self.memory.is_some() || self.pending_chunks.is_none() || fds.is_empty() || m.b == 0 {
+            return;
+        }
+        let Some(mut p) = self.pending_chunks.take() else { return };
+        let first_idx = m.a as usize;
+        let total_chunks = p.mapped.len();
+        if m.b as usize != total_chunks || first_idx.checked_add(fds.len()).is_none_or(|end| end > total_chunks) {
+            return;
+        }
+        for (i, fd) in fds.into_iter().enumerate() {
+            let idx = first_idx + i;
+            let off = idx << p.chunk_shift;
+            let chunk_len = p.chunk_size.min(p.total_bytes - off);
+            let Ok((fd_bytes, _)) = sys::file_size(fd.as_fd()) else { return };
+            if fd_bytes < chunk_len as i64 {
+                return;
+            }
+            if p.ram.map_fixed_chunk(off, fd.as_fd(), chunk_len).is_err() {
+                return;
+            }
+            if !p.mapped[idx] {
+                p.mapped[idx] = true;
+                p.mapped_count += 1;
+            }
+        }
+        if p.mapped_count == total_chunks {
+            eprintln!(
+                "oneios-display: mapped {} x {} MiB RAM chunks directly ({} MiB)",
+                total_chunks,
+                p.chunk_size >> 20,
+                p.total_bytes >> 20
+            );
+            self.memory = Some(Memory {
+                ram: p.ram,
+                table: p.table,
+                slots: p.slots,
+                slot_bytes: p.slot_bytes,
+                _fds: vec![p.table_fd],
+            });
+        } else {
+            self.pending_chunks = Some(p);
+        }
     }
 
     /// xnuhost's "frame": the newest frame wins (an older seq, or a slot past the table, changes nothing).
@@ -394,5 +503,150 @@ impl<'a> Walk<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xhd::protocol::{drain_direct, Kind};
+
+    #[test]
+    fn chunked_memory_multi_batch_and_copy_direct() {
+        const CHUNK_SHIFT: u32 = 12;
+        const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
+        const CHUNKS: usize = 35;
+        const TOTAL_BYTES: usize = CHUNKS * CHUNK_SIZE;
+        const SLOTS: u32 = 4;
+        const SLOT_BYTES: usize = Slot::BYTES + 8 * Seg::BYTES;
+        const W: u32 = 64;
+        const H: u32 = 64;
+        const STRIDE: u32 = W * 4;
+
+        let mut chunk_fds = Vec::with_capacity(CHUNKS);
+        for c in 0..CHUNKS {
+            let fd = sys::memfd("chunk", CHUNK_SIZE).unwrap();
+            let mut map = Map::new(fd.as_fd(), CHUNK_SIZE, true).unwrap();
+            for (i, b) in map.bytes_mut().iter_mut().enumerate() {
+                let off = c * CHUNK_SIZE + i;
+                *b = (off * 7 + off / CHUNK_SIZE) as u8;
+            }
+            chunk_fds.push(fd);
+        }
+
+        let table_fd = sys::memfd("table", SLOTS as usize * SLOT_BYTES).unwrap();
+        let mut table_map = Map::new(table_fd.as_fd(), SLOTS as usize * SLOT_BYTES, true).unwrap();
+        let (host, helper) = sys::seqpacket_pair().unwrap();
+
+        let init = Message::new(
+            Kind::MemoryChunks,
+            TOTAL_BYTES as u32,
+            (TOTAL_BYTES as u64 >> 32) as u32,
+            (SLOTS << 8) | CHUNK_SHIFT,
+            SLOT_BYTES as u32,
+        );
+        init.send(host.as_fd(), &[table_fd.as_fd()], 0).unwrap();
+
+        let batch0: Vec<BorrowedFd<'_>> = chunk_fds[..32].iter().map(|f| f.as_fd()).collect();
+        Message::new(Kind::MemoryBatch, 0, CHUNKS as u32, 0, 0).send(host.as_fd(), &batch0, 0).unwrap();
+
+        let mut direct = Direct::new();
+        let mut damage = Rect::EMPTY;
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        assert!(!direct.is_mapped());
+
+        let batch1: Vec<BorrowedFd<'_>> = chunk_fds[32..].iter().map(|f| f.as_fd()).collect();
+        Message::new(Kind::MemoryBatch, 32, CHUNKS as u32, 0, 0).send(host.as_fd(), &batch1, 0).unwrap();
+
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        assert!(direct.is_mapped());
+        assert_eq!(direct.ram_size(), TOTAL_BYTES as u64);
+        assert_eq!(direct.slots(), SLOTS);
+
+        // 16 KiB frame split across batch 1 (chunk 33), batch 0 (chunk 0), and the 31->32 batch boundary (chunks 31..33).
+        let segs = [
+            Seg { offset: (33 * CHUNK_SIZE) as u64, length: CHUNK_SIZE as u64 },
+            Seg { offset: 0, length: CHUNK_SIZE as u64 },
+            Seg { offset: (31 * CHUNK_SIZE) as u64, length: (2 * CHUNK_SIZE) as u64 },
+        ];
+        let base = SLOT_BYTES; // slot 1
+        let slot = Slot {
+            seq: 0,
+            offset: 0,
+            stride: STRIDE,
+            width: W,
+            height: H,
+            nsegs: segs.len() as u32,
+            x: 0,
+            y: 0,
+            w: W,
+            h: H,
+            format: 1,
+        };
+        table_map.bytes_mut()[base..base + Slot::BYTES].copy_from_slice(&slot.encode());
+        for (i, seg) in segs.iter().enumerate() {
+            let at = base + Slot::BYTES + i * Seg::BYTES;
+            table_map.bytes_mut()[at..at + Seg::BYTES].copy_from_slice(&seg.encode());
+        }
+        // SAFETY: `base` is 8-byte aligned inside a page-aligned map; store seq last with Release as xnuhost does.
+        unsafe {
+            (*(table_map.as_ptr().add(base + Slot::SEQ_OFFSET) as *const AtomicU64)).store(1, Ordering::Release);
+        }
+
+        Message::new(Kind::Frame, 1, 1, 0, 0).send(host.as_fd(), &[], 0).unwrap();
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        assert_eq!(direct.pending, Some(PendingFrame { slot: 1, seq: 1, sent_us: 0 }));
+
+        let mut dst = vec![0u8; STRIDE as usize * H as usize];
+        let copied = direct.copy_direct(&mut dst, STRIDE as usize, W, H, false, None).unwrap();
+        assert_eq!(copied, Rect::whole(W, H));
+
+        let mut want = Vec::with_capacity(STRIDE as usize * H as usize);
+        for seg in segs {
+            for off in seg.offset as usize..(seg.offset + seg.length) as usize {
+                want.push((off * 7 + off / CHUNK_SIZE) as u8);
+            }
+        }
+        assert_eq!(dst, want);
+    }
+
+    #[test]
+    fn chunked_memory_aborts_on_short_chunk_fd() {
+        const CHUNK_SHIFT: u32 = 12;
+        const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
+        const CHUNKS: usize = 2;
+        const TOTAL_BYTES: usize = CHUNKS * CHUNK_SIZE;
+        const SLOTS: u32 = 4;
+        const SLOT_BYTES: usize = Slot::BYTES + 4 * Seg::BYTES;
+
+        let ok_chunk = sys::memfd("chunk-ok", CHUNK_SIZE).unwrap();
+        let short_chunk = sys::memfd("chunk-short", CHUNK_SIZE / 2).unwrap();
+        let table_fd = sys::memfd("table", SLOTS as usize * SLOT_BYTES).unwrap();
+        let (host, helper) = sys::seqpacket_pair().unwrap();
+
+        Message::new(Kind::MemoryChunks, TOTAL_BYTES as u32, 0, (SLOTS << 8) | CHUNK_SHIFT, SLOT_BYTES as u32)
+            .send(host.as_fd(), &[table_fd.as_fd()], 0)
+            .unwrap();
+        Message::new(Kind::MemoryBatch, 0, CHUNKS as u32, 0, 0)
+            .send(host.as_fd(), &[ok_chunk.as_fd(), short_chunk.as_fd()], 0)
+            .unwrap();
+
+        let mut direct = Direct::new();
+        let mut damage = Rect::EMPTY;
+        assert!(drain_direct(helper.as_fd(), 64, 64, &mut damage, Some(&mut direct)));
+        assert!(!direct.is_mapped());
+        assert!(direct.pending_chunks.is_none());
+
+        // A valid chunked handoff afterward succeeds cleanly because the failed attempt aborted.
+        let chunk1 = sys::memfd("chunk-1", CHUNK_SIZE).unwrap();
+        Message::new(Kind::MemoryChunks, TOTAL_BYTES as u32, 0, (SLOTS << 8) | CHUNK_SHIFT, SLOT_BYTES as u32)
+            .send(host.as_fd(), &[table_fd.as_fd()], 0)
+            .unwrap();
+        Message::new(Kind::MemoryBatch, 0, CHUNKS as u32, 0, 0)
+            .send(host.as_fd(), &[ok_chunk.as_fd(), chunk1.as_fd()], 0)
+            .unwrap();
+        assert!(drain_direct(helper.as_fd(), 64, 64, &mut damage, Some(&mut direct)));
+        assert!(direct.is_mapped());
+        assert_eq!(direct.ram_size(), TOTAL_BYTES as u64);
     }
 }

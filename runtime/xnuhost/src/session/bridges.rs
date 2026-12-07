@@ -1534,7 +1534,7 @@ impl Bridges {
                     let helper = oneencoder::backend_helper::HelperBackend::new(&helper);
                     // the decoder's pictures go straight into the pool: the helper maps it from the RAM's memfd
                     let m = crate::mem::state();
-                    if m.fd >= 0 && pool.pa >= m.fd_phys {
+                    if m.fd >= 0 && !m.is_chunked() && pool.pa >= m.fd_phys {
                         helper.set_pool(m.fd, pool.pa - m.fd_phys, pool.bytes);
                     }
                     let decoder = Some(helper.clone() as Arc<dyn DecodeBackend>);

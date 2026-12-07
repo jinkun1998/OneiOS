@@ -121,8 +121,9 @@ pub fn seqpacket_pair() -> Result<(OwnedFd, OwnedFd)> {
     Ok(xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC)?)
 }
 
-/// The most descriptors one message brings that are kept; any more are closed.
-pub const MAX_FDS: usize = 4;
+/// The most descriptors one message brings that are kept (sized to batch up to 32 chunk FDs over `SCM_RIGHTS`,
+/// fitting within `xh_core::fd::CONTROL_BYTES`'s 56-descriptor limit); any more are closed.
+pub const MAX_FDS: usize = 32;
 
 /// send (or sendmsg with SCM_RIGHTS when `fds` is not empty) of one packet, with MSG_NOSIGNAL; EINTR is retried.
 pub fn send_packet(fd: BorrowedFd<'_>, bytes: &[u8], fds: &[BorrowedFd<'_>], flags: libc::c_int) -> Result<()> {
@@ -184,6 +185,46 @@ impl Map {
             return Err(Errno::last());
         }
         Ok(Map { ptr: p as *mut u8, len, writable })
+    }
+
+    /// Reserves `len` bytes of read-only virtual address space (`PROT_NONE`, anonymous) to be populated with
+    /// [`Self::map_fixed_chunk`] before any reads. `Drop` unmaps the entire reservation atomically.
+    pub fn reserve_readonly(len: usize) -> Result<Map> {
+        if len == 0 {
+            return Err(Errno(libc::EINVAL));
+        }
+        // SAFETY: reserves a fresh anonymous PROT_NONE virtual address range; no memory is accessed until mapped.
+        let p = unsafe {
+            libc::mmap(ptr::null_mut(), len, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        };
+        if p == libc::MAP_FAILED {
+            return Err(Errno::last());
+        }
+        Ok(Map { ptr: p as *mut u8, len, writable: false })
+    }
+
+    /// Maps `len` bytes of `fd` from offset 0 read-only (`PROT_READ`, `MAP_SHARED | MAP_FIXED`) at `offset` within
+    /// this reservation.
+    pub fn map_fixed_chunk(&self, offset: usize, fd: BorrowedFd<'_>, len: usize) -> Result<()> {
+        if self.writable || len == 0 || offset > self.len || len > self.len - offset || offset % 4096 != 0 {
+            return Err(Errno(libc::EINVAL));
+        }
+        // SAFETY: `self.ptr.add(offset)` lies inside this `Map`'s `[ptr, ptr + len)` virtual reservation, and
+        // `offset..offset + len` fits within `self.len`. `MAP_FIXED` replaces only that reserved subrange.
+        let p = unsafe {
+            libc::mmap(
+                self.ptr.add(offset) as *mut libc::c_void,
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(Errno::last());
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {

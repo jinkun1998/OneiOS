@@ -12,7 +12,7 @@
 //! fenced on a context's ring is returned to the guest only when its fence retires (what crosvm does, and what
 //! UniXNU-droidvm's DroidVMVirtioGpu3D.cpp waits for). Guest blobs can be the scanout (SET_SCANOUT_BLOB); the 2D
 //! commands stay.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
@@ -872,6 +872,8 @@ struct Core {
     first_frame: bool,
     /// 3D: the blobs (None: the 2D device)
     blobs: Option<HashMap<u32, Blob>>,
+    /// Blob resource IDs currently being created outside `self.core` (`work_concurrent`).
+    creating_blobs: HashSet<u32>,
     ctx: Vec<Ctx>,
     // The blobs the host holds (2026-11-13): bytes of the live ones, made and unref'd since the start, and the last
     // line's figures (blob_note).
@@ -888,6 +890,7 @@ struct Core {
     last_posted_rect: Rect,
     last_posted_gen: u64,
     last_posted_ns: u64,
+    last_posted_direct: bool,
     elided_flushes: u64,
     elided_since_ns: u64,
     flush_note: FlushNote,
@@ -940,7 +943,7 @@ pub struct Gpu {
     height: u32,
     b: Option<Box<dyn Gpu3d>>,
     board: Arc<dyn Board>,
-    /// Read-locked by concurrent `CMD_SUBMIT_3D`; write-locked before `core` on teardown.
+    /// Read-locked by concurrent 3D commands (`work_concurrent`); write-locked before `core` on teardown.
     /// Strict lock order: `submit_gate -> core -> lanes`.
     submit_gate: RwLock<()>,
     core: Mutex<Core>,
@@ -963,6 +966,49 @@ pub type GpuDev = Arc<Virtio<Gpu>>;
 static HALF_SAID: AtomicU32 = AtomicU32::new(0);
 /// RESOURCE_CREATE_BLOBs refused as INVALID_PARAMETER (create_blob's line).
 static BLOB_REFUSED: AtomicU32 = AtomicU32::new(0);
+
+struct CreateBlobSpec {
+    res: u32,
+    mem: u32,
+    flags: u32,
+    n: u32,
+    blob_id: u64,
+    size: u64,
+    guest_mem: bool,
+    host: bool,
+}
+
+/// Logs rare details for a refused `CMD_RESOURCE_CREATE_BLOB` (first 32, then every 1024th) and returns
+/// `RESP_ERR_INVALID_PARAMETER`.
+fn refuse_blob(spec: &CreateBlobSpec, ctx: u32, why: std::fmt::Arguments) -> u32 {
+    let k = BLOB_REFUSED.fetch_add(1, Ordering::Relaxed);
+    if k < 32 || k % 1024 == 0 {
+        logi!(
+            "virtio-gpu: blob {} of context {} refused ({} so far): mem {} flags {:#x}, {} bytes, {} entries: {}",
+            spec.res,
+            ctx,
+            k + 1,
+            spec.mem,
+            spec.flags,
+            spec.size,
+            spec.n,
+            why
+        );
+    }
+    RESP_ERR_INVALID_PARAMETER
+}
+
+fn is_concurrent_cmd(kind: u32) -> bool {
+    matches!(
+        kind,
+        CMD_SUBMIT_3D
+            | CMD_RESOURCE_CREATE_BLOB
+            | CMD_CTX_ATTACH_RESOURCE
+            | CMD_CTX_DETACH_RESOURCE
+            | CMD_RESOURCE_UNREF
+            | CMD_CTX_DESTROY
+    )
+}
 
 /// A view of `v`'s bytes.
 fn words_as_bytes(v: &mut [u32]) -> &mut [u8] {
@@ -1161,12 +1207,13 @@ impl Gpu {
     ) -> u32 {
         let start_ns = time::monotonic_ns();
         let clipped = Rect { x: rect.x, y: rect.y, w, h: hgt };
-        let direct_bgr =
-            self.b.is_some() && (c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA) && self.board.direct();
+        let is_bgr_3d = self.b.is_some() && (c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA);
+        let direct_bgr = is_bgr_3d && self.board.direct();
         let scanout_gen = self.b.as_deref().and_then(|b| b.scanout_write_gen()).filter(|&g| g > 0);
-        if let Some(gen) = scanout_gen.filter(|_| direct_bgr) {
+        if let Some(gen) = scanout_gen.filter(|_| is_bgr_3d) {
             if id == c.last_posted_blob
                 && gen == c.last_posted_gen
+                && direct_bgr == c.last_posted_direct
                 && rect_contained(clipped, c.last_posted_rect)
                 && start_ns.saturating_sub(c.last_posted_ns) < 250_000_000
             {
@@ -1184,6 +1231,7 @@ impl Gpu {
             c.last_posted_rect = clipped;
             c.last_posted_gen = gen;
             c.last_posted_ns = start_ns;
+            c.last_posted_direct = direct_bgr;
         } else {
             c.last_posted_blob = 0;
         }
@@ -1212,11 +1260,14 @@ impl Gpu {
             status = Gpu::rows_into(&scan, entries, &Rect { x, y, w: rw, h: rh }, view, BGRX8);
             status == RESP_OK_NODATA
         });
-        if drm.is_some() {
+        if let Some(drm_ok) = drm {
             let end_ns = time::monotonic_ns();
-            c.flush_note_damage(start_ns, end_ns, copied, status == RESP_OK_NODATA && w != 0 && hgt != 0, full);
-            if status == RESP_OK_NODATA {
+            let ok = drm_ok && status == RESP_OK_NODATA;
+            c.flush_note_damage(start_ns, end_ns, copied, ok && w != 0 && hgt != 0, full);
+            if ok {
                 self.frame_shown(c, entries, true); // xnuhost's frame was not written: the guest's pages say
+            } else {
+                c.last_posted_blob = 0;
             }
             return status;
         }
@@ -1232,6 +1283,8 @@ impl Gpu {
         if status == RESP_OK_NODATA {
             self.frame_shown(c, entries, false); // first: session/ready before the helper is told of the frame
             self.board.flush(rect.x, rect.y, w, hgt);
+        } else {
+            c.last_posted_blob = 0;
         }
         status
     }
@@ -1465,19 +1518,12 @@ impl Gpu {
                     return Some(RESP_ERR_INVALID_PARAMETER);
                 }
                 let id = a(0);
-                c.blob(id)?; // a 2D resource, or nothing
-                if c.scanout_resource == id {
-                    c.scanout_resource = 0;
-                    c.scan.width = 0;
-                }
-                if c.last_posted_blob == id {
-                    c.last_posted_blob = 0;
+                if !Self::prepare_blob_unref(c, id) {
+                    return None; // a 2D resource, or nothing
                 }
                 if let Some(b) = b {
                     b.unref(id);
                 }
-                c.blob_del(id);
-                c.blobs_unref += 1;
                 RESP_OK_NODATA
             }
             CMD_SET_SCANOUT_BLOB => {
@@ -1542,96 +1588,170 @@ impl Gpu {
         })
     }
 
-    fn create_blob(&self, c: &mut Core, h: &Hdr, body: &[u8]) -> u32 {
-        let b = self.b.as_deref();
+    /// Validates the header/reservation side of `CMD_RESOURCE_CREATE_BLOB` under `core`, optionally reserving `res` in
+    /// `creating_blobs` when `create_blob` will release `core` around entry validation and `Gpu3d::create_blob`.
+    fn prepare_create_blob(c: &mut Core, h: &Hdr, body: &[u8], reserve: bool) -> Result<CreateBlobSpec, u32> {
         let left = body.len();
         if left < 32 {
-            return RESP_ERR_INVALID_PARAMETER;
+            return Err(RESP_ERR_INVALID_PARAMETER);
         }
         let a = |i: usize| le::u32(body, i * 4);
         let (res, mem, flags, n) = (a(0), a(1), a(2), a(3)); // resource, blob_mem, blob_flags, nr_entries
         let (blob_id, size) = (le::u64(body, 16), le::u64(body, 24));
-        if res == 0 || c.find(res).is_some() || c.blob(res).is_some() {
-            return RESP_ERR_INVALID_RESOURCE_ID;
+        if res == 0 || c.find(res).is_some() || c.blob(res).is_some() || c.creating_blobs.contains(&res) {
+            return Err(RESP_ERR_INVALID_RESOURCE_ID);
         }
         let guest_mem = mem == gpu3d::BLOB_GUEST || mem == gpu3d::BLOB_HOST3D_GUEST;
         let host = mem == gpu3d::BLOB_HOST3D || mem == gpu3d::BLOB_HOST3D_GUEST;
-        // A refused blob is one line naming the check (the guest only logs `command 10c response 1205`; the phone's
-        // 2026-11-23 13:51 session had two before the abort of drm2kgsl patch 0009, and nothing said why). Rare: the
-        // first 32, then every 1024th.
-        let refuse = |why: std::fmt::Arguments| {
-            let k = BLOB_REFUSED.fetch_add(1, Ordering::Relaxed);
-            if k < 32 || k % 1024 == 0 {
-                logi!(
-                    "virtio-gpu: blob {} of context {} refused ({} so far): mem {} flags {:#x}, {} bytes, {} entries: {}",
-                    res,
-                    h.ctx,
-                    k + 1,
-                    mem,
-                    flags,
-                    size,
-                    n,
-                    why
-                );
-            }
-            RESP_ERR_INVALID_PARAMETER
-        };
+        let spec = CreateBlobSpec { res, mem, flags, n, blob_id, size, guest_mem, host };
         if !guest_mem && !host {
-            return refuse(format_args!("no such blob memory"));
+            return Err(refuse_blob(&spec, h.ctx, format_args!("no such blob memory")));
         }
         let max = BLOB_ENTRIES.load(Ordering::Relaxed);
         if size == 0 || n > max || (if guest_mem { n == 0 } else { n != 0 }) {
-            return refuse(format_args!("size or entry count (at most {max}; guest memory needs entries)"));
+            return Err(refuse_blob(
+                &spec,
+                h.ctx,
+                format_args!("size or entry count (at most {max}; guest memory needs entries)"),
+            ));
         }
         if left - 32 < n as usize * 16 {
-            return refuse(format_args!("the request holds {} bytes of entries, not {}", left - 32, n as usize * 16));
+            return Err(refuse_blob(
+                &spec,
+                h.ctx,
+                format_args!("the request holds {} bytes of entries, not {}", left - 32, n as usize * 16),
+            ));
         }
         if host && c.ctx_find(h.ctx).is_none() {
-            return RESP_ERR_INVALID_CONTEXT_ID;
+            return Err(RESP_ERR_INVALID_CONTEXT_ID);
         }
+        if reserve {
+            if c.blobs.as_ref().is_some_and(|t| t.len() + c.creating_blobs.len() >= MAX_BLOBS) {
+                return Err(RESP_ERR_OUT_OF_MEMORY);
+            }
+            c.creating_blobs.insert(res);
+        }
+        Ok(spec)
+    }
+
+    /// Decodes and validates guest-RAM scatter entries for `CMD_RESOURCE_CREATE_BLOB` (no `core` lock needed).
+    fn parse_blob_entries(spec: &CreateBlobSpec, h: &Hdr, body: &[u8]) -> Result<Vec<Entry>, u32> {
         let mut entries = Vec::new();
-        if guest_mem {
+        if spec.guest_mem {
             // The segments are guest RAM, whole host pages each (udmabuf takes nothing else), and cover the blob.
-            entries.reserve_exact(n as usize);
+            entries.reserve_exact(spec.n as usize);
             let mut total = 0u64;
-            for i in 0..n as usize {
+            for i in 0..spec.n as usize {
                 let e = Entry::decode(&body[32 + i * 16..]);
                 if e.length == 0 || (e.addr | e.length as u64) & 0xfff != 0 {
-                    return refuse(format_args!(
-                        "entry {i} at {:#x}, {} bytes, is not whole 4 KiB pages",
-                        e.addr, e.length
+                    return Err(refuse_blob(
+                        spec,
+                        h.ctx,
+                        format_args!("entry {i} at {:#x}, {} bytes, is not whole 4 KiB pages", e.addr, e.length),
                     ));
                 }
                 if xh_core::hooks::ram(e.addr, e.length as u64).is_none() {
-                    return refuse(format_args!("entry {i} at {:#x}, {} bytes, is not guest RAM", e.addr, e.length));
+                    return Err(refuse_blob(
+                        spec,
+                        h.ctx,
+                        format_args!("entry {i} at {:#x}, {} bytes, is not guest RAM", e.addr, e.length),
+                    ));
                 }
                 total += e.length as u64;
                 entries.push(e);
             }
-            if total < size {
-                return refuse(format_args!("the entries hold {total} bytes"));
+            if total < spec.size {
+                return Err(refuse_blob(spec, h.ctx, format_args!("the entries hold {total} bytes")));
             }
         }
+        Ok(entries)
+    }
+
+    /// Invokes `Gpu3d::create_blob` when a host blob or guest-handle display blob requires renderer registration.
+    fn call_create_blob(
+        b: Option<&dyn Gpu3d>,
+        h: &Hdr,
+        spec: &CreateBlobSpec,
+        entries: &[Entry],
+    ) -> Result<(), gpu3d::Errno> {
+        // The renderer makes every blob of a context, and a display blob it may be asked to attach to one later.
+        match b {
+            Some(b) if spec.host || spec.flags & gpu3d::BLOB_FLAG_GUEST_HANDLE != 0 => b.create_blob(
+                if spec.host { h.ctx } else { 0 },
+                spec.res,
+                spec.mem,
+                spec.flags,
+                spec.blob_id,
+                spec.size,
+                entries,
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// Commits a created blob into `Core` (preserving `!host` error-ignore semantics from the locked path).
+    fn finish_create_blob(
+        c: &mut Core,
+        h: &Hdr,
+        spec: &CreateBlobSpec,
+        entries: Vec<Entry>,
+        made: Result<(), gpu3d::Errno>,
+    ) -> u32 {
+        if let (Err(e), true) = (made, spec.host) {
+            return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
+        }
+        let slow_used = spec.host && c.ctx_find(h.ctx).is_some_and(|i| !c.ctx[i].fast);
+        if let Some(t) = c.blobs.as_mut() {
+            t.insert(spec.res, Blob { mem: spec.mem, size: spec.size, entries, slow_used });
+        }
+        c.blob_bytes += spec.size;
+        c.blobs_made += 1;
+        RESP_OK_NODATA
+    }
+
+    /// Removes blob `id` from `Core` before calling `Gpu3d::unref`, returning `false` if `id` is not a live blob.
+    fn prepare_blob_unref(c: &mut Core, id: u32) -> bool {
+        if c.blob(id).is_none() {
+            return false;
+        }
+        if c.scanout_resource == id {
+            c.scanout_resource = 0;
+            c.scan.width = 0;
+        }
+        if c.last_posted_blob == id {
+            c.last_posted_blob = 0;
+        }
+        c.blob_del(id);
+        c.blobs_unref += 1;
+        true
+    }
+
+    fn unref_2d(c: &mut Core, id: u32) -> u32 {
+        let Some(i) = c.find(id) else { return RESP_ERR_INVALID_RESOURCE_ID };
+        if c.scanout_resource == id {
+            c.scanout_resource = 0;
+        }
+        if c.last_posted_blob == id {
+            c.last_posted_blob = 0;
+        }
+        c.res.swap_remove(i);
+        RESP_OK_NODATA
+    }
+
+    fn create_blob(&self, c: &mut Core, h: &Hdr, body: &[u8]) -> u32 {
+        let spec = match Self::prepare_create_blob(c, h, body, false) {
+            Ok(spec) => spec,
+            Err(status) => return status,
+        };
+        let entries = match Self::parse_blob_entries(&spec, h, body) {
+            Ok(entries) => entries,
+            Err(status) => return status,
+        };
         if c.blobs.as_ref().is_some_and(|t| t.len() >= MAX_BLOBS) {
             return RESP_ERR_OUT_OF_MEMORY;
         }
-        // The renderer makes every blob of a context, and a display blob it may be asked to attach to one later.
-        let made = match b {
-            Some(b) if host || flags & gpu3d::BLOB_FLAG_GUEST_HANDLE != 0 => {
-                b.create_blob(if host { h.ctx } else { 0 }, res, mem, flags, blob_id, size, &entries)
-            }
-            _ => Ok(()),
-        };
-        if let (Err(e), true) = (made, host) {
-            return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
-        }
-        let slow_used = host && c.ctx_find(h.ctx).is_some_and(|i| !c.ctx[i].fast);
-        if let Some(t) = c.blobs.as_mut() {
-            t.insert(res, Blob { mem, size, entries, slow_used });
-        }
-        c.blob_bytes += size;
-        c.blobs_made += 1;
-        RESP_OK_NODATA
+        let made = Self::call_create_blob(self.b.as_deref(), h, &spec, &entries);
+        Self::finish_create_blob(c, h, &spec, entries, made)
     }
 
     fn command(&self, c: &mut Core, req: &[u8], resp: &mut [u8], resp_size: &mut usize) -> u32 {
@@ -1687,16 +1807,7 @@ impl Gpu {
                 if left < 4 {
                     return RESP_ERR_INVALID_PARAMETER;
                 }
-                let id = a(0);
-                let Some(i) = c.find(id) else { return RESP_ERR_INVALID_RESOURCE_ID };
-                if c.scanout_resource == id {
-                    c.scanout_resource = 0;
-                }
-                if c.last_posted_blob == id {
-                    c.last_posted_blob = 0;
-                }
-                c.res.swap_remove(i);
-                RESP_OK_NODATA
+                Self::unref_2d(c, a(0))
             }
             CMD_RESOURCE_ATTACH_BACKING => {
                 if left < 8 {
@@ -1873,8 +1984,10 @@ impl Gpu {
         c.last_posted_rect = Rect::default();
         c.last_posted_gen = 0;
         c.last_posted_ns = 0;
+        c.last_posted_direct = false;
         c.elided_flushes = 0;
         c.elided_since_ns = 0;
+        c.creating_blobs.clear();
         let Some(blobs) = c.blobs.as_mut() else { return };
         // Destroy contexts first so KGSL draw contexts detach and drain any in-flight GPU work before guest blobs are
         // unbound/freed on a device reset.
@@ -1950,8 +2063,113 @@ impl Gpu {
         status
     }
 
-    /// Executes `CMD_SUBMIT_3D` outside `self.core` so slow-lane submits never block the fast lane or display flushes.
-    fn work_concurrent_submit(&self, b: &dyn Gpu3d, head: u16, iov: &[Viov], gen: u64) -> Option<u32> {
+    fn should_hold(input: &Hdr, status: u32, ctx_ok: bool) -> bool {
+        status < RESP_ERR_UNSPEC && input.flags & FLAG_FENCE != 0 && input.flags & FLAG_RING_IDX != 0 && ctx_ok
+    }
+
+    fn run_concurrent_create_blob(&self, b: &dyn Gpu3d, h: &Hdr, body: &[u8]) -> (u32, bool) {
+        let spec = {
+            let mut c = lock(&self.core);
+            c.blob_note();
+            match Self::prepare_create_blob(&mut c, h, body, true) {
+                Ok(spec) => spec,
+                Err(status) => return (status, c.ctx_find(h.ctx).is_some()),
+            }
+        };
+        let (entries_res, made) = match Self::parse_blob_entries(&spec, h, body) {
+            Ok(entries) => {
+                let made = Self::call_create_blob(Some(b), h, &spec, &entries);
+                (Ok(entries), made)
+            }
+            Err(status) => (Err(status), Ok(())),
+        };
+        let mut c = lock(&self.core);
+        c.creating_blobs.remove(&spec.res);
+        let status = match entries_res {
+            Ok(entries) => Self::finish_create_blob(&mut c, h, &spec, entries, made),
+            Err(status) => status,
+        };
+        let ctx_ok = c.ctx_find(h.ctx).is_some();
+        (status, ctx_ok)
+    }
+
+    fn run_concurrent_attach(&self, b: &dyn Gpu3d, h: &Hdr, body: &[u8]) -> (u32, bool) {
+        if body.len() < 4 {
+            return (RESP_ERR_INVALID_PARAMETER, false);
+        }
+        let id = le::u32(body, 0);
+        let slow_ctx = {
+            let mut c = lock(&self.core);
+            c.blob_note();
+            let Some(ctx_idx) = c.ctx_find(h.ctx) else {
+                return (RESP_ERR_INVALID_CONTEXT_ID, false);
+            };
+            if c.blob(id).is_none() {
+                return (RESP_ERR_INVALID_RESOURCE_ID, false);
+            }
+            !c.ctx[ctx_idx].fast
+        };
+        match b.attach(h.ctx, id, h.kind == CMD_CTX_ATTACH_RESOURCE) {
+            Ok(()) => {
+                if slow_ctx {
+                    let mut c = lock(&self.core);
+                    if let Some(bl) = c.blobs.as_mut().and_then(|t| t.get_mut(&id)) {
+                        bl.slow_used = true;
+                    }
+                    let ctx_ok = c.ctx_find(h.ctx).is_some();
+                    return (RESP_OK_NODATA, ctx_ok);
+                }
+                (RESP_OK_NODATA, true)
+            }
+            Err(_) => (RESP_ERR_UNSPEC, false),
+        }
+    }
+
+    fn run_concurrent_unref(&self, b: &dyn Gpu3d, h: &Hdr, body: &[u8]) -> (u32, bool) {
+        if body.len() < 4 {
+            return (RESP_ERR_INVALID_PARAMETER, false);
+        }
+        let id = le::u32(body, 0);
+        let (was_blob, status, ctx_ok) = {
+            let mut c = lock(&self.core);
+            c.blob_note();
+            if Self::prepare_blob_unref(&mut c, id) {
+                (true, RESP_OK_NODATA, c.ctx_find(h.ctx).is_some())
+            } else {
+                let status = Self::unref_2d(&mut c, id);
+                let ctx_ok = status < RESP_ERR_UNSPEC && c.ctx_find(h.ctx).is_some();
+                (false, status, ctx_ok)
+            }
+        };
+        if was_blob {
+            b.unref(id);
+        }
+        (status, ctx_ok)
+    }
+
+    fn run_concurrent_ctx_destroy(&self, b: &dyn Gpu3d, h: &Hdr) -> (u32, bool) {
+        let found = {
+            let mut c = lock(&self.core);
+            c.blob_note();
+            if let Some(i) = c.ctx_find(h.ctx) {
+                c.ctx.remove(i);
+                true
+            } else {
+                false
+            }
+        };
+        if !found {
+            return (RESP_ERR_INVALID_CONTEXT_ID, false);
+        }
+        b.ctx_destroy(h.ctx);
+        self.retire(h.ctx, None, 0); // its rings are gone: nothing would retire these
+        (RESP_OK_NODATA, false)
+    }
+
+    /// Executes blocking 3D renderer commands (`SUBMIT_3D`, `RESOURCE_CREATE_BLOB`, `CTX_ATTACH/DETACH_RESOURCE`,
+    /// `RESOURCE_UNREF`, `CTX_DESTROY`) outside `self.core` so slow-lane renderer calls never block the fast lane or
+    /// display flushes.
+    fn work_concurrent(&self, b: &dyn Gpu3d, head: u16, iov: &[Viov], gen: u64, may_wait: bool) -> Option<u32> {
         let _gate = self.submit_gate.read().unwrap_or_else(|e| e.into_inner());
         let (req_size, resp_max) = (virtio::readable_len(iov), virtio::writable_len(iov));
         if !(HDR..=1 << 20).contains(&req_size) || resp_max < HDR {
@@ -1963,15 +2181,27 @@ impl Gpu {
         virtio::read_chain(iov, 0, req_bytes);
         let input = Hdr::decode(req_bytes);
         let body = &req_bytes[HDR..];
-        let ctx_ok = lock(&self.core).ctx_find(input.ctx).is_some();
-        let status = Self::run_submit_3d(Some(b), &input, body, ctx_ok);
+        let (status, ctx_ok) = match input.kind {
+            CMD_SUBMIT_3D => {
+                let ctx_ok = lock(&self.core).ctx_find(input.ctx).is_some();
+                (Self::run_submit_3d(Some(b), &input, body, ctx_ok), ctx_ok)
+            }
+            CMD_RESOURCE_CREATE_BLOB => self.run_concurrent_create_blob(b, &input, body),
+            CMD_CTX_ATTACH_RESOURCE | CMD_CTX_DETACH_RESOURCE => self.run_concurrent_attach(b, &input, body),
+            CMD_RESOURCE_UNREF => self.run_concurrent_unref(b, &input, body),
+            CMD_CTX_DESTROY => self.run_concurrent_ctx_destroy(b, &input),
+            _ => {
+                drop(_gate);
+                return self.work_locked(head, iov, gen, may_wait);
+            }
+        };
+        if may_wait && status == RESP_ERR_INVALID_RESOURCE_ID && self.slow_pending() {
+            return None;
+        }
         let mut resp = [0u8; HDR];
         self.answer(&input, status).encode(&mut resp);
         virtio::write_chain(iov, 0, &resp);
-        let hold = status < RESP_ERR_UNSPEC
-            && input.flags & FLAG_FENCE != 0
-            && input.flags & FLAG_RING_IDX != 0
-            && ctx_ok;
+        let hold = Self::should_hold(&input, status, ctx_ok);
         let p = Pending { head, written: HDR as u32, ctx: input.ctx, ring: input.ring as u32, fence: input.fence, gen };
         Some(self.finish_cmd(p, hold, status))
     }
@@ -1979,11 +2209,17 @@ impl Gpu {
     /// Serves a chain and answers it (now, or when its fence retires). With `may_wait`, a command that names a
     /// resource the slow lane may still be making is not answered: None, and the caller runs it again later.
     fn work(&self, head: u16, iov: &[Viov], gen: u64, may_wait: bool) -> Option<u32> {
-        if let Some(b) =
-            self.b.as_deref().filter(|b| b.concurrent_submit() && peek_hdr(iov).is_some_and(|h| h.kind == CMD_SUBMIT_3D))
+        if let Some(b) = self
+            .b
+            .as_deref()
+            .filter(|b| b.concurrent_submit() && peek_hdr(iov).is_some_and(|h| is_concurrent_cmd(h.kind)))
         {
-            return self.work_concurrent_submit(b, head, iov, gen);
+            return self.work_concurrent(b, head, iov, gen, may_wait);
         }
+        self.work_locked(head, iov, gen, may_wait)
+    }
+
+    fn work_locked(&self, head: u16, iov: &[Viov], gen: u64, may_wait: bool) -> Option<u32> {
         let mut c = lock(&self.core);
         let (written, input, status) = self.serve(&mut c, iov);
         // A command of the fast lane that names a resource the slow lane has not made yet (an app's IOSurface the render
@@ -1994,11 +2230,7 @@ impl Gpu {
         }
         // A command fenced on a context's ring is returned when the ring passes the fence; any other at once (a fence
         // on the device's own ring has nothing to wait for: the 2D commands are done when they return).
-        let hold = written > 0
-            && status < RESP_ERR_UNSPEC
-            && input.flags & FLAG_FENCE != 0
-            && input.flags & FLAG_RING_IDX != 0
-            && c.ctx_find(input.ctx).is_some();
+        let hold = written > 0 && Self::should_hold(&input, status, c.ctx_find(input.ctx).is_some());
         let mut p = Pending { head, written, ctx: input.ctx, ring: input.ring as u32, fence: input.fence, gen };
         if let Some(post) = c.post.take() {
             // A frame for the helper: its flush is answered when the helper has it in the layer. Held before it is
@@ -2385,6 +2617,7 @@ pub fn create_in(
         scanout_resource: 0,
         first_frame: false,
         blobs: three_d.then(HashMap::new),
+        creating_blobs: HashSet::new(),
         ctx: Vec::new(),
         blob_bytes: 0,
         blobs_made: 0,
@@ -2399,6 +2632,7 @@ pub fn create_in(
         last_posted_rect: Rect::default(),
         last_posted_gen: 0,
         last_posted_ns: 0,
+        last_posted_direct: false,
         elided_flushes: 0,
         elided_since_ns: 0,
         flush_note: FlushNote::default(),
@@ -2500,3 +2734,447 @@ pub fn fast_waiting(dev: &GpuDev) -> u32 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod concurrent_tests {
+    use super::*;
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use xh_core::mmio::MmioDevice;
+    use xh_core::pixels::BGRX8;
+    use xh_core::virtio::testing::{self, Driver, GuestRam};
+
+    use crate::display::Frame;
+    use crate::gpu3d::{self, Entry, Errno, Gpu3d};
+
+    #[derive(Default)]
+    struct TestBoardState {
+        frame: Option<Frame>,
+        buffers: Vec<Box<[u8]>>,
+        flushes: u32,
+        flush_rect: [u32; 4],
+        kms: Option<Box<[u8]>>,
+        kms_writes: u32,
+    }
+
+    #[derive(Default)]
+    struct TestBoard(Mutex<TestBoardState>);
+
+    impl TestBoard {
+        fn st(&self) -> std::sync::MutexGuard<'_, TestBoardState> {
+            self.0.lock().unwrap()
+        }
+
+        fn display(&self, w: u32, h: u32, stride: u32, format: u32) {
+            let mut s = self.st();
+            let mut b = vec![0u8; (stride * h) as usize].into_boxed_slice();
+            // SAFETY: the backing allocation stays in `s.buffers` for the lifetime of the test.
+            let frame = unsafe { Frame::new(NonNull::new(b.as_mut_ptr()).unwrap(), b.len(), w, h, stride, format) };
+            s.frame = Some(frame);
+            s.buffers.push(b);
+        }
+
+        #[allow(clippy::mut_from_ref)]
+        fn pixels(&self) -> &mut [u8] {
+            // SAFETY: test inspects pixels only after the synchronous device command finishes.
+            unsafe { self.st().frame.unwrap().bytes_mut() }
+        }
+    }
+
+    impl Board for TestBoard {
+        fn frame(&self) -> Option<Frame> {
+            self.st().frame
+        }
+        fn flush(&self, x: u32, y: u32, w: u32, h: u32) {
+            let mut s = self.st();
+            s.flush_rect = [x, y, w, h];
+            s.flushes += 1;
+        }
+        fn scanout_write(&self, _damage: [u32; 4], write: &mut dyn FnMut(&Frame, [u32; 4]) -> bool) -> Option<bool> {
+            let view = {
+                let mut s = self.st();
+                let f = s.frame?;
+                let buf = s.kms.as_mut()?;
+                // SAFETY: `s.kms` remains allocated inside `TestBoardState` for the test's lifetime.
+                let view =
+                    unsafe { Frame::new(NonNull::new(buf.as_mut_ptr()).unwrap(), buf.len(), f.width, f.height, 64, BGRX8) };
+                s.kms_writes += 1;
+                view
+            };
+            Some(write(&view, [0, 0, view.width, view.height]))
+        }
+        fn direct(&self) -> bool {
+            false
+        }
+        fn post(
+            &self,
+            _entries: &[Entry],
+            _offset: u64,
+            _stride: u32,
+            _width: u32,
+            _height: u32,
+            _rect: [u32; 4],
+            _seq: u64,
+            _done: &Done,
+        ) -> bool {
+            false
+        }
+        fn guest_frame(&self, _lit: bool) -> bool {
+            true
+        }
+        fn boot_framebuffer(&self) -> u64 {
+            0
+        }
+    }
+
+    #[derive(Default)]
+    struct DestroyGateState {
+        block_ctx: u32,
+        entered: bool,
+        release: bool,
+    }
+
+    #[derive(Default)]
+    struct DestroyGate {
+        mu: Mutex<DestroyGateState>,
+        cv: Condvar,
+    }
+
+    #[derive(Default)]
+    struct ProbeGpu {
+        dev: OnceLock<Weak<Virtio<Gpu>>>,
+        retire: Mutex<Option<gpu3d::Retire>>,
+        scanout_gen_enabled: AtomicBool,
+        scanout_gen: AtomicU64,
+        records: Mutex<Vec<(&'static str, bool)>>,
+        destroy_gate: Option<Arc<DestroyGate>>,
+    }
+
+    impl ProbeGpu {
+        fn record_core_unlocked(&self, op: &'static str) {
+            if let Some(dev) = self.dev.get().and_then(Weak::upgrade) {
+                let unlocked = dev.device().core.try_lock().is_ok();
+                self.records.lock().unwrap().push((op, unlocked));
+            }
+        }
+    }
+
+    impl Gpu3d for Arc<ProbeGpu> {
+        fn capset_count(&self) -> u32 {
+            1
+        }
+        fn capset_info(&self, index: u32) -> Option<(u32, u32, u32)> {
+            (index == 0).then_some((6, 0, 64))
+        }
+        fn capset(&self, _id: u32, _version: u32, _out: &mut [u8]) -> usize {
+            0
+        }
+        fn ctx_create(&self, _ctx: u32, _capset: u32, _name: &[u8]) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn ctx_destroy(&self, ctx: u32) {
+            self.record_core_unlocked("ctx_destroy");
+            if let Some(gate) = &self.destroy_gate {
+                let mut g = gate.mu.lock().unwrap();
+                if ctx == g.block_ctx {
+                    g.entered = true;
+                    gate.cv.notify_all();
+                    while !g.release {
+                        g = gate.cv.wait(g).unwrap();
+                    }
+                }
+            }
+        }
+        fn submit(&self, _ctx: u32, _commands: &[u8]) -> Result<(), Errno> {
+            self.record_core_unlocked("submit");
+            Ok(())
+        }
+        fn submit_fence(&self, ctx: u32, ring: u32, fence: u64) -> Result<(), Errno> {
+            if let Some(r) = self.retire.lock().unwrap().clone() {
+                r(ctx, ring, fence);
+            }
+            Ok(())
+        }
+        fn create_blob(
+            &self,
+            _ctx: u32,
+            _res: u32,
+            _blob_mem: u32,
+            _flags: u32,
+            _blob_id: u64,
+            _size: u64,
+            _entries: &[Entry],
+        ) -> Result<(), Errno> {
+            self.record_core_unlocked("create_blob");
+            Ok(())
+        }
+        fn map_blob(&self, _res: u32) -> Result<(u64, u32), Errno> {
+            Err(Errno(libc::EINVAL))
+        }
+        fn attach(&self, _ctx: u32, _res: u32, _attach: bool) -> Result<(), Errno> {
+            self.record_core_unlocked("attach");
+            Ok(())
+        }
+        fn unref(&self, _res: u32) {
+            self.record_core_unlocked("unref");
+        }
+        fn set_retire(&self, retire: gpu3d::Retire) {
+            *self.retire.lock().unwrap() = Some(retire);
+        }
+        fn concurrent_submit(&self) -> bool {
+            true
+        }
+        fn scanout_write_gen(&self) -> Option<u64> {
+            self.scanout_gen_enabled.load(Ordering::Acquire).then(|| self.scanout_gen.load(Ordering::Acquire))
+        }
+    }
+
+    struct Harness {
+        ram: GuestRam,
+        d: Driver,
+        board: Arc<TestBoard>,
+        dev: GpuDev,
+    }
+
+    impl Harness {
+        fn new(spi: u32, probe: Arc<ProbeGpu>) -> Harness {
+            testing::install();
+            let ram = GuestRam::new(1 << 20);
+            let board = Arc::new(TestBoard::default());
+            board.display(8, 4, 32, BGRX8);
+            let reg = virtio::Registry::new();
+            let dev = create_in(&reg, 0, spi, 8, 4, Some(Box::new(probe.clone())), board.clone()).unwrap();
+            let _ = probe.dev.set(Arc::downgrade(&dev));
+            let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+            Harness { ram, d, board, dev }
+        }
+
+        fn run_cmd(&mut self, words: u32, extra: &[(u64, u64)]) -> u32 {
+            let (req, extra_off, resp) = (self.ram.pa(0x30000), self.ram.pa(0x32000), self.ram.pa(0x31000));
+            for (i, &(addr, len)) in extra.iter().enumerate() {
+                self.ram.set_u64(0x32000 + i * 16, addr);
+                self.ram.set_u64(0x32008 + i * 16, len);
+            }
+            self.ram.fill(0x31000, 0xee, 32);
+            if extra.is_empty() {
+                self.d.send(0, &[(req, words * 4, false), (resp, 24, true)], false);
+            } else {
+                self.d.send(
+                    0,
+                    &[(req, words * 4, false), (extra_off, (extra.len() * 16) as u32, false), (resp, 24, true)],
+                    false,
+                );
+            }
+            self.d.kick(0);
+            idle(&self.dev);
+            let mut n = 0;
+            while self.d.reap(0).is_some() {
+                n += 1;
+            }
+            assert_eq!(n, 1);
+            self.ram.u32(0x31000)
+        }
+
+        fn prep(&self, words: &[(usize, u32)]) {
+            self.ram.fill(0x30000, 0, 256);
+            for &(i, v) in words {
+                self.ram.set_u32(0x30000 + i * 4, v);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_3d_ops_release_core_during_renderer_calls() {
+        let gate = Arc::new(DestroyGate {
+            mu: Mutex::new(DestroyGateState { block_ctx: 5, entered: false, release: false }),
+            cv: Condvar::new(),
+        });
+        let probe = Arc::new(ProbeGpu { destroy_gate: Some(gate.clone()), ..Default::default() });
+        let mut h = Harness::new(146, probe.clone());
+
+        for (ctx, name) in [(5u32, b"test".as_slice()), (6u32, b"xnu:backboardd".as_slice())] {
+            h.prep(&[(0, CMD_CTX_CREATE), (4, ctx), (6, name.len() as u32), (7, 6)]);
+            h.ram.write(0x30000 + 32, name);
+            assert_eq!(h.run_cmd(24, &[]), RESP_OK_NODATA);
+        }
+
+        // HOST3D blob (ctx 5, res 10) and HOST3D_GUEST blob (ctx 6, res 11).
+        h.prep(&[(0, CMD_RESOURCE_CREATE_BLOB), (4, 5), (6, 10), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 16384)]);
+        assert_eq!(h.run_cmd(14, &[]), RESP_OK_NODATA);
+
+        let backing = h.ram.pa(0x40000);
+        h.prep(&[
+            (0, CMD_RESOURCE_CREATE_BLOB),
+            (4, 6),
+            (6, 11),
+            (7, gpu3d::BLOB_HOST3D_GUEST),
+            (8, gpu3d::BLOB_FLAG_MAPPABLE | gpu3d::BLOB_FLAG_GUEST_HANDLE),
+            (9, 1),
+            (12, 0x1000),
+        ]);
+        assert_eq!(h.run_cmd(14, &[(backing, 0x1000)]), RESP_OK_NODATA);
+
+        // Attach (fast and slow ctx), detach, submit, and unref (blob + 2D + missing).
+        h.prep(&[(0, CMD_CTX_ATTACH_RESOURCE), (4, 6), (6, 11)]);
+        assert_eq!(h.run_cmd(8, &[]), RESP_OK_NODATA);
+        h.prep(&[(0, CMD_CTX_ATTACH_RESOURCE), (4, 5), (6, 11)]);
+        assert_eq!(h.run_cmd(8, &[]), RESP_OK_NODATA);
+        h.prep(&[(0, CMD_CTX_DETACH_RESOURCE), (4, 5), (6, 11)]);
+        assert_eq!(h.run_cmd(8, &[]), RESP_OK_NODATA);
+        h.prep(&[(0, CMD_SUBMIT_3D), (4, 5), (6, 4), (8, 0x1234_5678)]);
+        assert_eq!(h.run_cmd(9, &[]), RESP_OK_NODATA);
+
+        h.prep(&[(0, CMD_RESOURCE_UNREF), (6, 11)]);
+        assert_eq!(h.run_cmd(8, &[]), RESP_OK_NODATA);
+        h.prep(&[(0, CMD_RESOURCE_UNREF), (6, 10)]);
+        assert_eq!(h.run_cmd(8, &[]), RESP_OK_NODATA);
+
+        h.prep(&[(0, CMD_RESOURCE_CREATE_2D), (6, 12), (7, FMT_RGBA), (8, 8), (9, 4)]);
+        assert_eq!(h.run_cmd(10, &[]), RESP_OK_NODATA);
+        h.prep(&[(0, CMD_RESOURCE_UNREF), (6, 12)]);
+        assert_eq!(h.run_cmd(8, &[]), RESP_OK_NODATA);
+        h.prep(&[(0, CMD_RESOURCE_UNREF), (6, 999)]);
+        assert_eq!(h.run_cmd(8, &[]), RESP_ERR_INVALID_RESOURCE_ID);
+
+        // Set up a scanout blob (res 20) so we can verify fast-lane flush proceeds while slow ctx_destroy blocks.
+        h.prep(&[
+            (0, CMD_RESOURCE_CREATE_BLOB),
+            (6, 20),
+            (7, gpu3d::BLOB_GUEST),
+            (8, gpu3d::BLOB_FLAG_GUEST_HANDLE),
+            (9, 1),
+            (12, 0x1000),
+        ]);
+        assert_eq!(h.run_cmd(14, &[(backing, 0x1000)]), RESP_OK_NODATA);
+        h.prep(&[(0, CMD_SET_SCANOUT_BLOB), (8, 8), (9, 4), (11, 20), (12, 8), (13, 4), (14, FMT_BGRX), (16, 32)]);
+        assert_eq!(h.run_cmd(24, &[]), RESP_OK_NODATA);
+
+        let (req0, resp0) = (0x33000usize, 0x34000usize);
+        let (req1, resp1) = (0x33400usize, 0x34100usize);
+        h.ram.fill(req0, 0, 64);
+        h.ram.fill(resp0, 0xee, 32);
+        h.ram.set_u32(req0, CMD_CTX_DESTROY);
+        h.ram.set_u32(req0 + 16, 5);
+        h.d.send_at(0, 0, &[(h.ram.pa(req0), 6 * 4, false), (h.ram.pa(resp0), 24, true)], false);
+        h.d.kick(0);
+
+        {
+            let mut st = gate.mu.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !st.entered {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "slow ctx_destroy did not enter ProbeGpu::ctx_destroy");
+                let (guard, _) = gate.cv.wait_timeout(st, rem).unwrap();
+                st = guard;
+            }
+        }
+
+        h.ram.fill(req1, 0, 64);
+        h.ram.fill(resp1, 0xee, 32);
+        for (i, v) in [(0, CMD_RESOURCE_FLUSH), (8, 8), (9, 4), (10, 20)] {
+            h.ram.set_u32(req1 + i * 4, v);
+        }
+        h.d.send_at(0, 2, &[(h.ram.pa(req1), 12 * 4, false), (h.ram.pa(resp1), 24, true)], false);
+        h.d.kick(0);
+
+        let mut reaped = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !reaped.contains(&2) && std::time::Instant::now() < deadline {
+            if let Some((head, _)) = h.d.reap(0) {
+                reaped.push(head);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        assert_eq!(reaped, vec![2], "fast-lane flush must finish while slow ctx_destroy blocks");
+        assert_eq!(h.ram.u32(resp1), RESP_OK_NODATA);
+        assert_eq!(h.board.st().flushes, 1);
+
+        {
+            let mut st = gate.mu.lock().unwrap();
+            st.release = true;
+            gate.cv.notify_all();
+        }
+        idle(&h.dev);
+        while let Some((head, _)) = h.d.reap(0) {
+            reaped.push(head);
+        }
+        assert!(reaped.contains(&0));
+        assert_eq!(h.ram.u32(resp0), RESP_OK_NODATA);
+
+        h.prep(&[(0, CMD_CTX_DESTROY), (4, 6)]);
+        assert_eq!(h.run_cmd(6, &[]), RESP_OK_NODATA);
+
+        let records = probe.records.lock().unwrap();
+        assert!(records.iter().all(|&(_, unlocked)| unlocked), "self.core held during callback: {records:?}");
+        for expected in ["create_blob", "attach", "submit", "unref", "ctx_destroy"] {
+            assert!(records.iter().any(|&(op, _)| op == expected), "missing callback record for {expected}");
+        }
+        drop(records);
+        shutdown(&h.dev);
+    }
+
+    #[test]
+    fn non_direct_bgrx_flush_elided_until_scanout_gen_advances() {
+        let probe = Arc::new(ProbeGpu::default());
+        probe.scanout_gen_enabled.store(true, Ordering::Release);
+        let mut h = Harness::new(147, probe.clone());
+
+        h.ram.fill(0x40000, 0x22, 0x1000);
+        let backing = h.ram.pa(0x40000);
+        h.prep(&[
+            (0, CMD_RESOURCE_CREATE_BLOB),
+            (6, 20),
+            (7, gpu3d::BLOB_GUEST),
+            (8, gpu3d::BLOB_FLAG_GUEST_HANDLE),
+            (9, 1),
+            (12, 0x1000),
+        ]);
+        assert_eq!(h.run_cmd(14, &[(backing, 0x1000)]), RESP_OK_NODATA);
+        h.prep(&[(0, CMD_SET_SCANOUT_BLOB), (8, 8), (9, 4), (11, 20), (12, 8), (13, 4), (14, FMT_BGRX), (16, 32)]);
+        assert_eq!(h.run_cmd(24, &[]), RESP_OK_NODATA);
+
+        let flush = |h: &mut Harness, x: u32, y: u32, w: u32, hh: u32| {
+            h.prep(&[(0, CMD_RESOURCE_FLUSH), (6, x), (7, y), (8, w), (9, hh), (10, 20)]);
+            assert_eq!(h.run_cmd(12, &[]), RESP_OK_NODATA);
+        };
+
+        // gen = 0: never elided (2 flushes -> 2 board flushes).
+        flush(&mut h, 0, 0, 8, 4);
+        flush(&mut h, 0, 0, 8, 4);
+        assert_eq!(h.board.st().flushes, 2);
+        assert_eq!(h.board.pixels()[0], 0x22);
+
+        // gen = 1: first flush copies and flushes; consecutive flushes within 250 ms elide copy + board.flush().
+        probe.scanout_gen.store(1, Ordering::Release);
+        flush(&mut h, 0, 0, 8, 4);
+        assert_eq!(h.board.st().flushes, 3);
+        assert_eq!(h.board.pixels()[0], 0x22);
+
+        h.ram.fill(0x40000, 0x77, 0x1000);
+        flush(&mut h, 0, 0, 8, 4);
+        flush(&mut h, 1, 1, 4, 2);
+        assert_eq!(h.board.st().flushes, 3, "unchanged non-direct BGRX flushes must elide within 250 ms");
+        assert_eq!(h.board.pixels()[0], 0x22, "elided flush must skip pixel copy");
+
+        // Advancing scanout_write_gen to 2 forces a fresh copy and board.flush().
+        probe.scanout_gen.store(2, Ordering::Release);
+        flush(&mut h, 0, 0, 8, 4);
+        assert_eq!(h.board.st().flushes, 4);
+        assert_eq!(h.board.pixels()[0], 0x77);
+
+        // Non-direct DRM scanout_write() path also elides within 250 ms until gen advances.
+        h.board.st().kms = Some(vec![0u8; 64 * 4].into_boxed_slice());
+        probe.scanout_gen.store(3, Ordering::Release);
+        flush(&mut h, 0, 0, 8, 4);
+        flush(&mut h, 0, 0, 8, 4);
+        assert_eq!(h.board.st().kms_writes, 1);
+
+        probe.scanout_gen.store(4, Ordering::Release);
+        flush(&mut h, 0, 0, 8, 4);
+        assert_eq!(h.board.st().kms_writes, 2);
+
+        shutdown(&h.dev);
+    }
+}

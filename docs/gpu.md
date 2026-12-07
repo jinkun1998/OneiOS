@@ -887,7 +887,7 @@ Host tests: `guards_cover_known_fault_addresses_yield_to_bos_and_come_back`, `a_
     `pm4_walk_handles_contiguous_and_split_guest_entries_outside_state_lock`,
     `sync_pool_lpt_orders_large_chunks_first_and_preserves_data`.
 
-### 2.4f Zero-copy KGSL VBO renderer without `/dev/udmabuf` (`kgsl-vbo`, 2026-12-07; host-tested only, not yet booted on Fold4)
+### 2.4f Zero-copy KGSL VBO renderer without `/dev/udmabuf` (`kgsl-vbo`, 2026-12-07; phone-verified on Fold4)
 
 For stock Android 5.x+ Qualcomm kernels that lack `/dev/udmabuf` (such as SM8475 / Galaxy Z Fold4 on Linux 5.10)
 yet support `KGSL_MEMFLAGS_VBO` and `IOCTL_KGSL_GPUMEM_BIND_RANGES` with non-zero `child_offset`,
@@ -902,37 +902,64 @@ yet support `KGSL_MEMFLAGS_VBO` and `IOCTL_KGSL_GPUMEM_BIND_RANGES` with non-zer
        `/proc/self/fd/<fd>` VMA via `KGSL_USER_MEM_TYPE_ADDR`, binds swapped 512 KiB halves + a dual alias into a VBO,
        and verifies single-alias `UNBIND`. On success `mem.rs` keeps normal `memfd` guest RAM and `Arena` lazily maps
        and imports 256 MiB closed-view slices on demand (`USERADDR_SLICE_BYTES`).
-    2. **Route 2A (`ArenaBacking::DmaHeap`, `/dev/dma_heap/system`)**: `probe_vbo_dma_heap_support()` allocates 1 MiB
-       from `/dev/dma_heap/system`, checks `PROT_READ | PROT_WRITE | PROT_EXEC` + ARM64 `ret` execution, imports via
-       `KGSL_USER_MEM_TYPE_DMABUF`, and verifies swapped/dual-alias `BIND_RANGES`. When Route 1 fails and Route 2A
-       passes, `mem::create_with_backing(..., DmaHeap)` backs guest RAM with one RWX dma-buf fd (pinned, non-swappable,
-       setting `XH_FEATURE_RAM_FIXED` in `session/memory.rs`) and a separate sparse 68 MiB `memfd` (`cssc_fd`) on
+    2. **Route 2A (`ArenaBacking::DmaHeapSlices` / `DmaHeap`, `/dev/dma_heap/system`)**:
+       `probe_vbo_dma_heap_support()` allocates 1 MiB from `/dev/dma_heap/system`, checks `PROT_READ | PROT_WRITE | PROT_EXEC`
+       + ARM64 `ret` execution, imports via `KGSL_USER_MEM_TYPE_DMABUF`, and verifies swapped/dual-alias `BIND_RANGES`.
+       When Route 1 fails and Route 2A passes (`SM-F936B` returns `EINVAL` on Route 1 `USER_MEM_TYPE_ADDR` and
+       passes Route 2A in `~1 ms`), `mem::create_with_backing(..., DmaHeap)` backs guest RAM with fixed `4 MiB` chunks
+       (`DMA_HEAP_CHUNK_SHIFT = 22`, `961–1025 x 4 MiB` slices across `3840–4096 MiB` guest RAM + `2 MiB` head),
+       setting `XH_FEATURE_RAM_FIXED` in `session/memory.rs`, plus a separate sparse 68 MiB `memfd` (`cssc_fd`) on
        non-CSSC hosts (passed via `XsConfig.cssc_fd`, routed by `XS_PROT_CSSC_FD = 1 << 3` in `stub/src/main.rs` and
-       checked in `filter_with_cssc` inside `task.rs`).
+       checked in `filter_with_cssc` inside `task.rs`). `Arena::ensure_dmabuf_slice` imports each `4 MiB` chunk fd into
+       KGSL lazily on first bind.
     3. Both `ram-backing=auto|memfd|dma-heap` and `gpu-kgsl=auto|vbo|svm` can be overridden explicitly in config/CLI.
     - If `kgsl-vbo` fails to open under `gpu-kgsl=auto`, `kgsl_open_with_mode` falls back cleanly to `kgsl-svm`.
-- **Single VBO + slice geometry + safe unbound reads:**
-  - `Arena::new` reserves one process-wide VBO along `VBO_LADDER` (`[192, 128, 64, 16, 4]` GiB) **without**
-    `KGSL_MEMFLAGS_VBO_NO_MAP_ZERO` so unbound reads hit KGSL's zero page, immediately imports the child (or slice 0)
-    to verify IOMMU VA headroom, and partitions `[vbo_base, vbo_base + vbo_size)` into up to 32 context slices.
-- **Batched bind, rollback, deferred unbind, and IB layout:**
-  - `Arena::bind_bo` splits guest `Entry` lists across 256 MiB `UserAddrSlices` boundaries when needed and submits
-    `BIND_RANGES` in batches of `MAX_BIND_BATCH = 512`, unbinding completed batches on mid-call failure.
-  - `CmdIb` sets `id = vbo_id`, `gpuaddr = bo.iova + submit_offset`, `offset = 0`, `flags = KGSL_CMDLIST_IB` (matching
-    `drm2kgsl_renderer.c`). Active `VboMapping`s stay alive in `PendingSubmit.keep_alive` and `Context.retired_mappings`
-    until `Waiter` retires fences; overlapping retired or superseded active bindings flush before reuse.
-  - `concurrent_submit() -> true`, `scanout_write_gen() -> None` (writes land directly in guest RAM scanout pages),
-    optional `sync_cache` runs automatically when KGSL rejects `IOCOHERENT` (`!child_iocoherent && child_writeback`),
-    and `Arena::drop` frees `vbo_id` before child gpuobjs before `munmap`.
+- **Per-context VBOs, headroom probe, and safe unbound reads (`CtxVbo`):**
+  - `Arena::new` probes [`VBO_LADDER`] (`[192, 128, 64, 16, 4]` GiB), verifies child / slice-0 import headroom beside
+    the probe VBO, frees the probe VBO immediately, and partitions `total_vbo_budget` into up to `32 x 6144 MiB` slices.
+  - Each `ctx_create` allocates its own `6144 MiB` `CtxVbo` **without** `KGSL_MEMFLAGS_VBO_NO_MAP_ZERO` so unbound reads
+    hit KGSL's safe zero page, isolating per-context VA ranges instead of contending on one process-wide `192 GiB` VBO
+    rb-tree. On `ctx_destroy` and `KgslVbo::drop`, `mark_skip_unbind` bypasses per-BO `UNBIND` ioctls, cancels queued
+    background unbinds, and frees the context's `CtxVbo` in one `free_gpuobj`.
+- **Batched bind, wildcard & async background unbind, unlocked concurrent 3D, and scanout tracking:**
+  - `Arena::bind_bo` splits guest `Entry` lists across chunk boundaries when needed and submits `BIND_RANGES` in
+    batches of `MAX_BIND_BATCH = 512`, rolling back completed batches on mid-call failure.
+  - `CmdIb` sets `id = c.ctx_vbo.vbo_id`, `gpuaddr = bo.iova + submit_offset`, `offset = 0`, `flags = KGSL_CMDLIST_IB`.
+    Active `VboMapping`s stay alive in `PendingSubmit.keep_alive` and `Context.retired_mappings` until `Waiter` retires fences.
+  - Dropping a `VboMapping` enqueues a single wildcard range `(target_offset, alloc_size)` (`child_id = 0`) onto `CtxVbo`'s
+    pending unbind queue instead of issuing synchronous per-segment `UNBIND` ioctls on the worker thread. Background thread
+    `kgsl-vbo-unbind` (`unbind_worker`) drains pending ranges in `UNBIND_SLICE_BYTES = 2 MiB` slices whenever `active_binds == 0`
+    (`BindGuard`), yielding cleanly between slices. When `Arena::bind_bo` reuses a VA range, `drain_overlapping_unbinds`
+    waits only for an overlapping `in_flight` slice and synchronously unbinds overlapping `pending` entries (telemetry
+    reports `unbind {sync} ({us}) + bg {async} ({us})`).
+  - `virtio_gpu::Gpu::work_concurrent` releases `self.core` across `CMD_SUBMIT_3D`, `CMD_RESOURCE_CREATE_BLOB` (reserving
+    the ID in `creating_blobs`), `CMD_CTX_ATTACH_RESOURCE`/`DETACH`, `CMD_RESOURCE_UNREF`, and `CMD_CTX_DESTROY`, while
+    `KgslVbo::note_scanout` / `scanout_write_gen` track scanout BO uploads (`ccmd_gem_upload`) and retired scanout submits
+    so non-direct `BGRX`/`BGRA` flushes still elide unchanged frames within 250 ms. Optional `sync_cache` runs automatically
+    when KGSL rejects `IOCOHERENT` (`!child_iocoherent && child_writeback`), and `Arena::drop` joins `kgsl-vbo-unbind`
+    before freeing child gpuobjs and unmapping user slices.
 - **Lasting diagnostic probes (`tools/gpuctl.rs` `routes`):**
-  - `room_child` now falls back from `udmabuf` to `/dev/dma_heap/system` and closed-view `useraddr` when measuring the
-    largest VBO that still leaves IOMMU import room.
+  - `room_child` falls back from `udmabuf` to `/dev/dma_heap/system` and closed-view `useraddr` when measuring the
+    largest VBO that still leaves IOMMU import room (`192 GiB` on Fold4).
   - `routes_child` prints `/proc/sys/kernel/{osrelease,modules_disabled}`, tests both zero-copy routes end-to-end with
-    a real `CP_MEM_WRITE` (`0x5a3cf00d`) at swapped `child_offset` + dual-alias + single-alias `UNBIND`, measures
-    1 MiB `/dev/dma_heap/system` cached RW throughput + RWX ARM64 `ret` exec, and runs a guarded `64..4096 MiB`
-    `dma_heap` allocation ladder.
-- **Verification (offline host only; not yet booted on Fold4):** covered by 6 mock `FakeVboKgsl` unit tests in
-  `gpu3d_kgsl_vbo::tests`, `xnuhost-abi` + `oneios-switches` host tests, `config::tests`, and `aarch64` clippy/build.
+    `CP_MEM_WRITE` (`0x5a3cf00d`) at swapped `child_offset`, dual-alias, and wildcard `UNBIND` (`child_id=0`), benchmarks
+    `BIND_RANGES` scaling (`512K..4096K` at `b512..b8192`) and `32 x 6G` per-context VBO `GPUOBJ_FREE`, stresses multi-child
+    imports (`4500/4500` children), measures 1 MiB `/dev/dma_heap/system` cached RW throughput + RWX ARM64 `ret` exec, and
+    runs a guarded `64..4096 MiB` `dma_heap` allocation ladder.
+- **Verification (`SM-F936B`, 2026-12-07):**
+  - `gpuctl-bench routes -v` on Fold4: Route 1 skipped cleanly (`EINVAL`); Route 2A + multi-child (`4500/4500`, `nofile=32768`),
+    `4096K` bind at `b512` (`1.00 us/op`), wildcard `child_id=0` `UNBIND` (`11,422 us` vs `7,982 us`), and `32 x 6G` per-ctx
+    VBO + `GPUOBJ_FREE` (`2,481 us`) all passed.
+  - Phone boots (Boots 25–27, iOS 27.2.1 `24B91034`, `0` panics / `unbacked 0, refused 0, not retired 0`): Boot 26 cut
+    steady-state `oneios-gpu-report` to `3.31–3.51 ms`, peak `KGSL kernel_max` from `1,757 MiB` (Boot 23 `kgsl-svm`) to
+    `1.50 MiB`, and `xnuhost` fallback display flushes to `0` after startup; Boot 27 added async `2 MiB`-sliced background
+    unbind, dropping sync `unbind` during bursts to `1` op (`81 us`) + `881` bg slices (`1.55 s`), cutting gesture
+    `oneios-gpu-report` peak from `1,581.0 ms` (Boot 26) to `910.9 ms` (`worst 10 s mean` `259.3 ms -> 76.2 ms`), and
+    settling at `host CPU 200%`, `xnuhost 48%`, `SoC 49.5 C`, `KGSL kernel_max 1.88 MiB`. See [docs/zfold4.md](zfold4.md)
+    for the Boot 23–27 comparison table.
+  - Unit tests: `gpu3d_kgsl_vbo::tests` (`12/12` on Fold4), `virtio_gpu` incl. `concurrent_tests` (`13/13` on Fold4),
+    `oneios-display` (`40` passed / `1` manual bench ignored on Fold4), `display::tests` (`24/24` on Fold4), `mem::tests` +
+    `hostmem::tests` (`6/6` on Fold4), `task::tests` (`11/11` on Fold4), and `xnuhost-abi` (`18/18` on macOS).
 
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 

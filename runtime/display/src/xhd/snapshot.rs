@@ -55,6 +55,28 @@ struct UpdateTask {
     hash_len: usize,
 }
 
+struct UpdateDirectTask {
+    ram: SendConstPtr,
+    ram_len: usize,
+    segs: SendConstPtr,
+    segs_len: usize,
+    slot: Slot,
+    start_at: u32,
+    start_off: u64,
+    width: u32,
+    y0: u32,
+    y1: u32,
+    tile: u32,
+    tiles_x: u32,
+    dst_stride: usize,
+    dst: SendMutPtr<u8>,
+    dst_len: usize,
+    hash: SendMutPtr<u64>,
+    hash_len: usize,
+    swap_rb: bool,
+    stale: Rect,
+}
+
 struct CopyTask {
     dst: SendMutPtr<u8>,
     dst_len: usize,
@@ -68,6 +90,7 @@ struct CopyTask {
 
 enum StripWork {
     Update(UpdateTask),
+    UpdateDirect(UpdateDirectTask),
     Copy(CopyTask),
 }
 
@@ -210,6 +233,33 @@ fn run_strip_work(task: StripWork, scratch: &mut [u8]) -> StripOutcome {
             );
             StripOutcome::Update(r, res)
         }
+        StripWork::UpdateDirect(t) => {
+            // SAFETY: `Snapshot::update_direct_into_buffer` keeps `ram`/`segs` valid and disjoint `dst`/`hash` slices live until `wait_and_collect()`.
+            let (ram, segs, dst_strip, hash_strip) = unsafe {
+                (
+                    std::slice::from_raw_parts(t.ram.0, t.ram_len),
+                    std::slice::from_raw_parts(t.segs.0, t.segs_len),
+                    std::slice::from_raw_parts_mut(t.dst.0, t.dst_len),
+                    std::slice::from_raw_parts_mut(t.hash.0, t.hash_len),
+                )
+            };
+            let mut walk = Walk::from_raw_parts_at(ram, segs, t.slot, t.start_at, t.start_off);
+            let (r, res) = update_direct_strip(
+                &mut walk,
+                t.width,
+                t.y0,
+                t.y1,
+                t.tile,
+                t.tiles_x,
+                t.dst_stride,
+                dst_strip,
+                hash_strip,
+                scratch,
+                t.swap_rb,
+                t.stale,
+            );
+            StripOutcome::Update(r, res)
+        }
         StripWork::Copy(t) => {
             // SAFETY: `Snapshot::copy_to` keeps `src` valid and assigns each band a disjoint `dst` slice until `wait_and_collect()`.
             let (dst_band, src_band) = unsafe {
@@ -272,6 +322,8 @@ pub struct Snapshot {
     pub tile: u32,
     tiles_x: u32,
     pub full: bool,
+    /// True once `update_direct_into_buffer` bypassed `pixels` while updating `hash` directly against write-only AHB.
+    direct_ahb_dirty_pixels: bool,
     pool: Option<StripPool>,
 }
 
@@ -281,6 +333,43 @@ fn zeroed<T: Copy + Default>(n: usize) -> Result<Vec<T>> {
     v.try_reserve_exact(n).map_err(|_| Errno(libc::ENOMEM))?;
     v.resize(n, T::default());
     Ok(v)
+}
+
+#[inline]
+fn use_crc32() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        has_crc32()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn hash_tile_mode(tile_bytes: &[u8], w: u32, crc32: bool) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    if crc32 {
+        // SAFETY: `tile_bytes` has `w as usize * 4` readable bytes and `crc32` verified `has_crc32()`.
+        return unsafe { hash_tile_crc32(tile_bytes.as_ptr(), w as usize) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = crc32;
+    hash_tile(tile_bytes, w)
+}
+
+#[inline]
+fn copy_swap_and_hash_tile(dst: &mut [u8], src: &[u8], pixels: usize, swap_rb: bool, crc32: bool) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    if crc32 {
+        debug_assert!(src.len() >= pixels * 4 && dst.len() >= pixels * 4);
+        // SAFETY: `src` and `dst` are disjoint buffers of at least `pixels * 4` bytes and `crc32` verified `has_crc32()`.
+        return unsafe { copy_swap_and_hash_tile_crc32(dst.as_mut_ptr(), src.as_ptr(), pixels, swap_rb) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = crc32;
+    copy_swap_and_hash_tile_scalar(dst, src, pixels, swap_rb)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -300,18 +389,7 @@ fn update_strip(
     let mut result = Ok(());
     let row_bytes = width as usize * 4;
     let scratch_row = &mut scratch[..row_bytes];
-    let use_crc32 = {
-        #[cfg(target_arch = "aarch64")]
-        {
-            has_crc32()
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            false
-        }
-    };
-    #[cfg(not(target_arch = "aarch64"))]
-    let _ = use_crc32;
+    let crc32 = use_crc32();
     for row in y0..y1 {
         let read = match k.row_or_copy(row, row_bytes, scratch_row) {
             Ok(r) => r,
@@ -339,48 +417,108 @@ fn update_strip(
                 unsafe { prefetch_stream(line.as_ptr().add(at + len)) };
             }
             let tile_bytes = &line[at..at + len];
-            #[cfg(target_arch = "aarch64")]
-            let h = if use_crc32 {
-                // SAFETY: `tile_bytes` has `w as usize * 4` readable bytes and `use_crc32` verified `has_crc32()`.
-                unsafe { hash_tile_crc32(tile_bytes.as_ptr(), w as usize) }
-            } else {
-                hash_tile(tile_bytes, w)
-            };
-            #[cfg(not(target_arch = "aarch64"))]
-            let h = hash_tile(tile_bytes, w);
+            let h = hash_tile_mode(tile_bytes, w, crc32);
             let slot = &mut hash_strip[hash_row + t as usize];
             if *slot == h {
                 continue;
             }
             let dst = &mut pixels_strip[pix_row + at..pix_row + at + len];
-            #[cfg(target_arch = "aarch64")]
-            if use_crc32 && is_direct {
-                // SAFETY: `dst` and `tile_bytes` have `w as usize * 4` valid bytes and `use_crc32` verified `has_crc32()`.
-                *slot = unsafe { copy_and_hash_tile_crc32(dst.as_mut_ptr(), tile_bytes.as_ptr(), w as usize) };
+            *slot = if is_direct {
+                copy_swap_and_hash_tile(dst, tile_bytes, w as usize, false, crc32)
             } else {
                 dst.copy_from_slice(tile_bytes);
-                // If `Direct` read live guest RAM concurrently with guest writes, re-hash `dst` so `hash` always matches `pixels`.
-                *slot = if is_direct {
-                    if use_crc32 {
-                        // SAFETY: `dst` has `w as usize * 4` readable bytes and `use_crc32` verified `has_crc32()`.
-                        unsafe { hash_tile_crc32(dst.as_ptr(), w as usize) }
-                    } else {
-                        hash_tile(dst, w)
-                    }
-                } else {
-                    h
-                };
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                dst.copy_from_slice(tile_bytes);
-                // If `Direct` read live guest RAM concurrently with guest writes, re-hash `dst` so `hash` always matches `pixels`.
-                *slot = if is_direct { hash_tile(dst, w) } else { h };
-            }
+                h
+            };
             x0 = x0.min(x);
             x1 = x1.max(x + w);
             cy0 = cy0.min(row);
             cy1 = row + 1;
+        }
+    }
+    let changed = if cy0 != u32::MAX { Rect::new(x0, cy0, x1 - x0, cy1 - cy0) } else { Rect::EMPTY };
+    (changed, result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_direct_strip(
+    k: &mut Walk<'_>,
+    width: u32,
+    y0: u32,
+    y1: u32,
+    tile: u32,
+    tiles_x: u32,
+    dst_stride: usize,
+    dst_strip: &mut [u8],
+    hash_strip: &mut [u64],
+    scratch: &mut [u8],
+    swap_rb: bool,
+    stale: Rect,
+) -> (Rect, Result<()>) {
+    let (mut x0, mut x1, mut cy0, mut cy1) = (u32::MAX, 0, u32::MAX, 0);
+    let mut result = Ok(());
+    let row_bytes = width as usize * 4;
+    let scratch_row = &mut scratch[..row_bytes];
+    let crc32 = use_crc32();
+    let stale_x1 = stale.x.saturating_add(stale.w);
+    let stale_y1 = stale.y.saturating_add(stale.h);
+    for row in y0..y1 {
+        let read = match k.row_or_copy(row, row_bytes, scratch_row) {
+            Ok(r) => r,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        };
+        let is_direct = matches!(read, RowBytes::Direct(_));
+        let line = read.as_slice();
+        let rel_row = (row - y0) as usize;
+        let dst_row = rel_row * dst_stride;
+        let hash_row = rel_row * tiles_x as usize;
+        let row_stale = !stale.is_empty() && row >= stale.y && row < stale_y1;
+        for t in 0..tiles_x {
+            let x = t * tile;
+            let w = if x >= width { 0 } else { (width - x).min(tile) };
+            if w == 0 {
+                continue;
+            }
+            let at = x as usize * 4;
+            let len = w as usize * 4;
+            #[cfg(target_arch = "aarch64")]
+            if at + len < row_bytes {
+                // SAFETY: `at + len < row_bytes == line.len()`, so `line.as_ptr().add(at + len)` is within `line`.
+                unsafe { prefetch_stream(line.as_ptr().add(at + len)) };
+            }
+            let tile_bytes = &line[at..at + len];
+            let in_stale = row_stale && x < stale_x1 && x + w > stale.x;
+            let slot = &mut hash_strip[hash_row + t as usize];
+            let old_h = *slot;
+            let new_h = if in_stale {
+                let dst = &mut dst_strip[dst_row + at..dst_row + at + len];
+                copy_swap_and_hash_tile(dst, tile_bytes, w as usize, swap_rb, crc32)
+            } else {
+                let h = hash_tile_mode(tile_bytes, w, crc32);
+                if h == old_h {
+                    continue;
+                }
+                let dst = &mut dst_strip[dst_row + at..dst_row + at + len];
+                if is_direct {
+                    copy_swap_and_hash_tile(dst, tile_bytes, w as usize, swap_rb, crc32)
+                } else {
+                    if swap_rb {
+                        super::swap_bgrx(dst, tile_bytes);
+                    } else {
+                        dst.copy_from_slice(tile_bytes);
+                    }
+                    h
+                }
+            };
+            if new_h != old_h {
+                *slot = new_h;
+                x0 = x0.min(x);
+                x1 = x1.max(x + w);
+                cy0 = cy0.min(row);
+                cy1 = row + 1;
+            }
         }
     }
     let changed = if cy0 != u32::MAX { Rect::new(x0, cy0, x1 - x0, cy1 - cy0) } else { Rect::EMPTY };
@@ -397,7 +535,8 @@ impl Snapshot {
         let tile = if width >= WIDE_WIDTH { width.div_ceil(WIDE_TILES) } else { width.div_ceil(TILES) };
         let tiles_x = width.div_ceil(tile);
         let pool = if height >= PARALLEL_MIN_HEIGHT {
-            let workers = std::thread::available_parallelism().map(|n| n.get().saturating_sub(4).clamp(1, 3)).unwrap_or(1);
+            let workers =
+                std::thread::available_parallelism().map(|n| n.get().saturating_sub(4).clamp(1, 3)).unwrap_or(1);
             StripPool::new(workers, stride)
         } else {
             None
@@ -412,6 +551,7 @@ impl Snapshot {
             tile,
             tiles_x,
             full: false,
+            direct_ahb_dirty_pixels: false,
             pool,
         })
     }
@@ -425,6 +565,11 @@ impl Snapshot {
     /// rectangle of changed tiles (empty: the snapshot already holds the frame) and any error from Direct slot reads.
     /// Rows completed before a fault are in the snapshot; the incomplete row is ignored.
     pub fn update(&mut self, d: &Direct) -> (Rect, Result<()>) {
+        if self.direct_ahb_dirty_pixels {
+            self.hash.fill(0);
+            self.full = false;
+            self.direct_ahb_dirty_pixels = false;
+        }
         let mut k = match d.walk() {
             Ok(k) => k,
             Err(e) => return (Rect::EMPTY, Err(e)),
@@ -541,6 +686,163 @@ impl Snapshot {
         (changed, result)
     }
 
+    /// Reads guest RAM directly in one pass, compares tile hashes against `self.hash`, and writes changed or `stale`
+    /// tiles straight into write-only `dst` (`BUFFER_BGRA_8888` or `BUFFER_RGBX_8888`, never reading from `dst`).
+    /// Returns the bounding rectangle of changed tiles (ignoring unchanged `stale` tiles) and any error. On error,
+    /// clears `self.hash`, `self.full`, and `self.direct_ahb_dirty_pixels` so partial updates never leave stale hashes.
+    pub fn update_direct_into_buffer(
+        &mut self,
+        d: &Direct,
+        dst: &mut [u8],
+        dst_stride: usize,
+        buffer: i32,
+        stale: Rect,
+    ) -> (Rect, Result<()>) {
+        let swap_rb = match buffer {
+            super::BUFFER_BGRA_8888 => false,
+            super::BUFFER_RGBX_8888 => true,
+            _ => return (Rect::EMPTY, Err(Errno(libc::EINVAL))),
+        };
+        let mut k = match d.walk() {
+            Ok(k) => k,
+            Err(e) => return (Rect::EMPTY, Err(e)),
+        };
+        let width = k.s.width.min(self.width);
+        let height = k.s.height.min(self.height);
+        if width == 0 || height == 0 {
+            return (Rect::EMPTY, Ok(()));
+        }
+        let row_bytes = width as usize * 4;
+        let dst_need = (height as usize - 1).checked_mul(dst_stride).and_then(|off| off.checked_add(row_bytes));
+        if dst_stride < row_bytes || dst_need.is_none_or(|need| dst.len() < need) {
+            return (Rect::EMPTY, Err(Errno(libc::EINVAL)));
+        }
+        self.direct_ahb_dirty_pixels = true;
+        self.full = false;
+        let (changed, result) = match self.pool.as_ref() {
+            Some(pool) if height >= PARALLEL_MIN_HEIGHT => {
+                let _call = pool.call_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let strips = (pool.worker_count() + 1).min(height as usize);
+                let rows_per = (height as usize).div_ceil(strips);
+                let (ram, segs, slot) = k.raw_parts();
+                let ram_ptr = SendConstPtr(ram.as_ptr());
+                let ram_len = ram.len();
+                let segs_ptr = SendConstPtr(segs.as_ptr());
+                let segs_len = segs.len();
+
+                let hash_all = &mut self.hash[..height as usize * self.tiles_x as usize];
+                let strip0_rows = rows_per.min(height as usize);
+                let (dst0, mut dst_rest) = if strip0_rows < height as usize {
+                    dst.split_at_mut(strip0_rows * dst_stride)
+                } else {
+                    (dst, &mut [][..])
+                };
+                let (hash0, mut hash_rest) = hash_all.split_at_mut(strip0_rows * self.tiles_x as usize);
+
+                let tile = self.tile;
+                let tiles_x = self.tiles_x;
+                let dispatched = pool.dispatch(|work| {
+                    let mut cur_at = 0u32;
+                    let mut cur_start = 0u64;
+                    let mut y = strip0_rows as u32;
+                    let mut n = 0usize;
+                    while y < height {
+                        let n_rows = (height - y).min(rows_per as u32);
+                        let is_last = y + n_rows == height;
+                        let (start_at, start_off) = k.advance_to_row(y, cur_at, cur_start);
+                        cur_at = start_at;
+                        cur_start = start_off;
+                        let cur_d = std::mem::take(&mut dst_rest);
+                        let (d_slice, d_next) = if is_last {
+                            (cur_d, &mut [][..])
+                        } else {
+                            cur_d.split_at_mut(n_rows as usize * dst_stride)
+                        };
+                        dst_rest = d_next;
+                        let hash_n = n_rows as usize * tiles_x as usize;
+                        let (h_slice, h_next) = std::mem::take(&mut hash_rest).split_at_mut(hash_n);
+                        hash_rest = h_next;
+                        work[n] = Some(StripWork::UpdateDirect(UpdateDirectTask {
+                            ram: ram_ptr,
+                            ram_len,
+                            segs: segs_ptr,
+                            segs_len,
+                            slot,
+                            start_at,
+                            start_off,
+                            width,
+                            y0: y,
+                            y1: y + n_rows,
+                            tile,
+                            tiles_x,
+                            dst_stride,
+                            dst: SendMutPtr(d_slice.as_mut_ptr()),
+                            dst_len: d_slice.len(),
+                            hash: SendMutPtr(h_slice.as_mut_ptr()),
+                            hash_len: hash_n,
+                            swap_rb,
+                            stale,
+                        }));
+                        n += 1;
+                        y += n_rows;
+                    }
+                    n
+                });
+
+                let res0 = update_direct_strip(
+                    &mut k,
+                    width,
+                    0,
+                    strip0_rows as u32,
+                    tile,
+                    tiles_x,
+                    dst_stride,
+                    dst0,
+                    hash0,
+                    &mut self.row,
+                    swap_rb,
+                    stale,
+                );
+                let mut rect = res0.0;
+                let mut first_err = res0.1;
+                pool.wait_and_collect(dispatched, |outcome| {
+                    let StripOutcome::Update(r, res) = outcome else {
+                        unreachable!("UpdateDirect task returned non-Update outcome");
+                    };
+                    if !r.is_empty() {
+                        rect.union(&r);
+                    }
+                    if first_err.is_ok() {
+                        if let Err(e) = res {
+                            first_err = Err(e);
+                        }
+                    }
+                });
+                (rect, first_err)
+            }
+            _ => update_direct_strip(
+                &mut k,
+                width,
+                0,
+                height,
+                self.tile,
+                self.tiles_x,
+                dst_stride,
+                dst,
+                &mut self.hash,
+                &mut self.row,
+                swap_rb,
+                stale,
+            ),
+        };
+        if result.is_err() {
+            self.hash.fill(0);
+            self.full = false;
+            self.direct_ahb_dirty_pixels = false;
+        }
+        (changed, result)
+    }
+
     /// Copies rectangle `r` from the snapshot (`FORMAT_BGRX`) into `dst` laid out as `buffer` (`BUFFER_*`),
     /// parallelized across disjoint horizontal bands on [`StripPool`] when `r.h >= 256` and bounds check out cleanly.
     pub fn copy_to(&self, dst: &mut [u8], dst_stride: usize, buffer: i32, r: Rect) -> Result<()> {
@@ -643,6 +945,11 @@ impl Snapshot {
     /// xnuhost's own pixels (the memfd, B,G,R,X) over rectangle r of the snapshot; those tiles' hashes are dropped, so
     /// the next direct frame copies them again. EINVAL for another format.
     pub fn put(&mut self, f: &FrameRef<'_>, mut r: Rect) -> Result<()> {
+        if self.direct_ahb_dirty_pixels {
+            self.hash.fill(0);
+            self.full = false;
+            self.direct_ahb_dirty_pixels = false;
+        }
         if f.pixels.is_empty() || f.format != FORMAT_BGRX {
             return Err(Errno(libc::EINVAL));
         }
@@ -761,15 +1068,24 @@ unsafe fn hash_tile_crc32(p: *const u8, pixels: usize) -> u64 {
     finalize_tile_crc32(c0, c1, c2, c3, pixels)
 }
 
-/// Copies `pixels` BGRX pixels from `src` to `dst` while computing the exact same 4-lane ARMv8.1 CRC32C hash as
-/// `hash_tile_crc32` from the register values stored to `dst` (so `hash` matches `dst` without re-reading `dst`).
-///
-/// # Safety
-/// `src` must be valid for reads of `pixels * 4` bytes, `dst` must be valid for writes of `pixels * 4` bytes (and
-/// non-overlapping with `src`), and caller must have verified `has_crc32()`.
+/// Swaps B <-> R and sets alpha to 0xff on two packed little-endian BGRX pixels in register.
+#[inline(always)]
+const fn swap_bgrx_pair(w: u64) -> u64 {
+    ((w & 0x0000_00ff_0000_00ff) << 16)
+        | ((w & 0x00ff_0000_00ff_0000) >> 16)
+        | (w & 0x0000_ff00_0000_ff00)
+        | 0xff00_0000_ff00_0000
+}
+
+/// Swaps B <-> R and sets alpha to 0xff on a single packed little-endian BGRX pixel in register.
+#[inline(always)]
+const fn swap_bgrx_pixel(w: u32) -> u32 {
+    ((w & 0x0000_00ff) << 16) | ((w & 0x00ff_0000) >> 16) | (w & 0x0000_ff00) | 0xff00_0000
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "crc")]
-pub(super) unsafe fn copy_and_hash_tile_crc32(dst: *mut u8, src: *const u8, pixels: usize) -> u64 {
+unsafe fn copy_swap_and_hash_tile_crc32_inner<const SWAP_RB: bool>(dst: *mut u8, src: *const u8, pixels: usize) -> u64 {
     use core::arch::aarch64::__crc32cd;
 
     const MASK_PAIR: u64 = 0x00ff_ffff_00ff_ffff;
@@ -787,14 +1103,19 @@ pub(super) unsafe fn copy_and_hash_tile_crc32(dst: *mut u8, src: *const u8, pixe
             let w1 = src.add(at + 8).cast::<u64>().read_unaligned();
             let w2 = src.add(at + 16).cast::<u64>().read_unaligned();
             let w3 = src.add(at + 24).cast::<u64>().read_unaligned();
-            dst.add(at).cast::<u64>().write_unaligned(w0);
-            dst.add(at + 8).cast::<u64>().write_unaligned(w1);
-            dst.add(at + 16).cast::<u64>().write_unaligned(w2);
-            dst.add(at + 24).cast::<u64>().write_unaligned(w3);
             c0 = __crc32cd(c0, w0 & MASK_PAIR);
             c1 = __crc32cd(c1, w1 & MASK_PAIR);
             c2 = __crc32cd(c2, w2 & MASK_PAIR);
             c3 = __crc32cd(c3, w3 & MASK_PAIR);
+            let (o0, o1, o2, o3) = if SWAP_RB {
+                (swap_bgrx_pair(w0), swap_bgrx_pair(w1), swap_bgrx_pair(w2), swap_bgrx_pair(w3))
+            } else {
+                (w0, w1, w2, w3)
+            };
+            dst.add(at).cast::<u64>().write_unaligned(o0);
+            dst.add(at + 8).cast::<u64>().write_unaligned(o1);
+            dst.add(at + 16).cast::<u64>().write_unaligned(o2);
+            dst.add(at + 24).cast::<u64>().write_unaligned(o3);
         }
         i += 8;
     }
@@ -803,8 +1124,9 @@ pub(super) unsafe fn copy_and_hash_tile_crc32(dst: *mut u8, src: *const u8, pixe
         // SAFETY: `i + 2 <= pixels` guarantees 8 readable bytes at `src.add(at)` and 8 writable bytes at `dst.add(at)`.
         unsafe {
             let w = src.add(at).cast::<u64>().read_unaligned();
-            dst.add(at).cast::<u64>().write_unaligned(w);
             c0 = __crc32cd(c0, w & MASK_PAIR);
+            let out = if SWAP_RB { swap_bgrx_pair(w) } else { w };
+            dst.add(at).cast::<u64>().write_unaligned(out);
         }
         i += 2;
     }
@@ -813,11 +1135,43 @@ pub(super) unsafe fn copy_and_hash_tile_crc32(dst: *mut u8, src: *const u8, pixe
         // SAFETY: `i < pixels` guarantees 4 readable bytes at `src.add(at)` and 4 writable bytes at `dst.add(at)`.
         unsafe {
             let w = src.add(at).cast::<u32>().read_unaligned();
-            dst.add(at).cast::<u32>().write_unaligned(w);
             c1 = __crc32cd(c1, u64::from(w & 0x00ff_ffff));
+            let out = if SWAP_RB { swap_bgrx_pixel(w) } else { w };
+            dst.add(at).cast::<u32>().write_unaligned(out);
         }
     }
     finalize_tile_crc32(c0, c1, c2, c3, pixels)
+}
+
+/// Copies `pixels` BGRX pixels from `src` to `dst` (never reading `dst`), optionally swapping B <-> R with alpha `0xff`,
+/// while computing the exact same 4-lane ARMv8.1 CRC32C hash of the source BGRX pixels as `hash_tile_crc32`.
+///
+/// # Safety
+/// `src` must be valid for reads of `pixels * 4` bytes, `dst` must be valid for writes of `pixels * 4` bytes (and
+/// non-overlapping with `src`), and caller must have verified `has_crc32()`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+pub(super) unsafe fn copy_swap_and_hash_tile_crc32(dst: *mut u8, src: *const u8, pixels: usize, swap_rb: bool) -> u64 {
+    if swap_rb {
+        // SAFETY: forwarded from caller preconditions.
+        unsafe { copy_swap_and_hash_tile_crc32_inner::<true>(dst, src, pixels) }
+    } else {
+        // SAFETY: forwarded from caller preconditions.
+        unsafe { copy_swap_and_hash_tile_crc32_inner::<false>(dst, src, pixels) }
+    }
+}
+
+/// Copies `pixels` BGRX pixels from `src` to `dst` while computing the exact same 4-lane ARMv8.1 CRC32C hash as
+/// `hash_tile_crc32` from the register values stored to `dst` (so `hash` matches `dst` without re-reading `dst`).
+///
+/// # Safety
+/// `src` must be valid for reads of `pixels * 4` bytes, `dst` must be valid for writes of `pixels * 4` bytes (and
+/// non-overlapping with `src`), and caller must have verified `has_crc32()`.
+#[cfg(all(test, target_arch = "aarch64"))]
+#[target_feature(enable = "crc")]
+pub(super) unsafe fn copy_and_hash_tile_crc32(dst: *mut u8, src: *const u8, pixels: usize) -> u64 {
+    // SAFETY: forwarded from caller preconditions.
+    unsafe { copy_swap_and_hash_tile_crc32_inner::<false>(dst, src, pixels) }
 }
 
 /// Four lanes of two pixels each (one 64-bit word, the X bytes masked off), a rotate and a multiply a step: the four
@@ -827,6 +1181,58 @@ pub(super) unsafe fn copy_and_hash_tile_crc32(dst: *mut u8, src: *const u8, pixe
 fn hash_step(lane: u64, w: u64) -> u64 {
     let lane = lane.wrapping_add((w & 0x00ff_ffff_00ff_ffff).wrapping_add(1));
     lane.rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+#[inline(always)]
+fn finalize_tile_scalar(a: u64, b: u64, c: u64, e: u64, pixels: usize) -> u64 {
+    let mut h = a ^ b.wrapping_mul(3) ^ c.wrapping_mul(5) ^ e.wrapping_mul(7) ^ ((pixels as u64) << 48);
+    h ^= h >> 31;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 29;
+    h | 1
+}
+
+/// Scalar single-pass copy/swap-and-hash matching [`hash_tile`]'s scalar mix without reading from `dst`.
+fn copy_swap_and_hash_tile_scalar(dst: &mut [u8], src: &[u8], pixels: usize, swap_rb: bool) -> u64 {
+    let (mut a, mut b, mut c, mut e) = (1u64, 2u64, 3u64, 4u64);
+    let mut i = 0;
+    while i + 8 <= pixels {
+        let at = i * 4;
+        let w0 = le::u64(src, at);
+        let w1 = le::u64(src, at + 8);
+        let w2 = le::u64(src, at + 16);
+        let w3 = le::u64(src, at + 24);
+        a = hash_step(a, w0);
+        b = hash_step(b, w1);
+        c = hash_step(c, w2);
+        e = hash_step(e, w3);
+        let (o0, o1, o2, o3) = if swap_rb {
+            (swap_bgrx_pair(w0), swap_bgrx_pair(w1), swap_bgrx_pair(w2), swap_bgrx_pair(w3))
+        } else {
+            (w0, w1, w2, w3)
+        };
+        dst[at..at + 8].copy_from_slice(&o0.to_le_bytes());
+        dst[at + 8..at + 16].copy_from_slice(&o1.to_le_bytes());
+        dst[at + 16..at + 24].copy_from_slice(&o2.to_le_bytes());
+        dst[at + 24..at + 32].copy_from_slice(&o3.to_le_bytes());
+        i += 8;
+    }
+    while i + 2 <= pixels {
+        let at = i * 4;
+        let w = le::u64(src, at);
+        a = hash_step(a, w);
+        let out = if swap_rb { swap_bgrx_pair(w) } else { w };
+        dst[at..at + 8].copy_from_slice(&out.to_le_bytes());
+        i += 2;
+    }
+    if i < pixels {
+        let at = i * 4;
+        let w = le::u32(src, at);
+        b = hash_step(b, w as u64);
+        let out = if swap_rb { swap_bgrx_pixel(w) } else { w };
+        dst[at..at + 4].copy_from_slice(&out.to_le_bytes());
+    }
+    finalize_tile_scalar(a, b, c, e, pixels)
 }
 
 /// The hash of a tile of `pixels` B,G,R,X pixels at the start of p. Never 0 (0: no hash, a tile xnuhost drew or not
@@ -856,11 +1262,7 @@ pub fn hash_tile(p: &[u8], pixels: u32) -> u64 {
     if i < pixels_n {
         b = hash_step(b, le::u32(p, i * 4) as u64);
     }
-    let mut h = a ^ b.wrapping_mul(3) ^ c.wrapping_mul(5) ^ e.wrapping_mul(7) ^ ((pixels_n as u64) << 48);
-    h ^= h >> 31;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 29;
-    h | 1
+    finalize_tile_scalar(a, b, c, e, pixels_n)
 }
 
 #[cfg(test)]
@@ -1051,5 +1453,278 @@ mod tests {
             "BENCH bench_snapshot_update_1440x3120: {FRAMES} frames (1440x3120, 5% dirty) in {ms:.2} ms \
              ({ms_per_frame:.2} ms/frame, {mb_s:.1} MB/s)"
         );
+    }
+
+    #[test]
+    fn copy_swap_and_hash_matches_hash_tile_and_swaps() {
+        let lengths = [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 60, 75, 84, 360];
+        for &pixels in &lengths {
+            let nbytes = pixels * 4;
+            let mut src = vec![0u8; nbytes + 3];
+            for (i, b) in src[1..1 + nbytes].iter_mut().enumerate() {
+                *b = (i.wrapping_mul(19).wrapping_add(11) ^ (i >> 4)) as u8;
+            }
+            let src_slice = &src[1..1 + nbytes];
+            let h_ref = hash_tile(src_slice, pixels as u32);
+            assert_ne!(h_ref, 0);
+
+            for swap_rb in [false, true] {
+                let mut dst = vec![0xeeu8; nbytes + 3];
+                let h = if has_crc32_or_false() {
+                    #[cfg(target_arch = "aarch64")]
+                    // SAFETY: `src_slice` and `dst[1..1 + nbytes]` are valid disjoint buffers and `has_crc32()` is true.
+                    unsafe {
+                        copy_swap_and_hash_tile_crc32(dst[1..].as_mut_ptr(), src_slice.as_ptr(), pixels, swap_rb)
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    unreachable!()
+                } else {
+                    copy_swap_and_hash_tile_scalar(&mut dst[1..1 + nbytes], src_slice, pixels, swap_rb)
+                };
+                assert_eq!(h, h_ref, "hash mismatch for pixels={pixels} swap_rb={swap_rb}");
+                assert_eq!(dst[0], 0xee);
+                assert_eq!(dst[1 + nbytes], 0xee);
+                for px in 0..pixels {
+                    let s = &src_slice[px * 4..px * 4 + 4];
+                    let d = &dst[1 + px * 4..1 + px * 4 + 4];
+                    if swap_rb {
+                        assert_eq!(d, &[s[2], s[1], s[0], 0xff], "swap mismatch px={px}/{pixels}");
+                    } else {
+                        assert_eq!(d, s, "copy mismatch px={px}/{pixels}");
+                    }
+                }
+            }
+
+            // Scalar path directly (even on CRC32 targets, verify exact scalar hash parity).
+            #[cfg(target_arch = "aarch64")]
+            if has_crc32() {
+                for swap_rb in [false, true] {
+                    let mut dst = vec![0xaau8; nbytes];
+                    let h_s = copy_swap_and_hash_tile_scalar(&mut dst, src_slice, pixels, swap_rb);
+                    assert_ne!(h_s, 0);
+                    for px in 0..pixels {
+                        let s = &src_slice[px * 4..px * 4 + 4];
+                        let d = &dst[px * 4..px * 4 + 4];
+                        if swap_rb {
+                            assert_eq!(d, &[s[2], s[1], s[0], 0xff]);
+                        } else {
+                            assert_eq!(d, s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_crc32_or_false() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            has_crc32()
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            false
+        }
+    }
+
+    #[test]
+    fn update_direct_into_buffer_equivalence_stale_and_errors() {
+        use crate::xhd::{BUFFER_BGRA_8888, BUFFER_RGBA_FP16, BUFFER_RGBX_8888};
+
+        const MW: u32 = 320;
+        const MH: u32 = 320; // >= PARALLEL_MIN_HEIGHT (256)
+        const GSTRIDE: u64 = MW as u64 * 4 + 16;
+        const MRAM: usize = 0x10_0000;
+        const SLOTS: u32 = 2;
+        const SLOT_BYTES: usize = 64 + 8 * 16;
+        let segs_spec: [(u64, u64); 4] =
+            [(0x1_0000, 100_000), (0x4_0000, 120_000), (0x7_0000, 100_000), (0xa_0000, 94_720)];
+        let guest_at = |row: u32, col_byte: usize| -> usize {
+            let mut rem = row as u64 * GSTRIDE + col_byte as u64;
+            for &(off, len) in &segs_spec {
+                if rem < len {
+                    return (off + rem) as usize;
+                }
+                rem -= len;
+            }
+            panic!("out of scattered segments");
+        };
+
+        let ram = memfd("test-ud-ram", MRAM).unwrap();
+        let tab = memfd("test-ud-tab", SLOTS as usize * SLOT_BYTES).unwrap();
+        let (x, helper) = sys::seqpacket_pair().unwrap();
+        let mut ram_map = Map::new(ram.as_fd(), MRAM, true).unwrap();
+        let mut tab_map = Map::new(tab.as_fd(), SLOTS as usize * SLOT_BYTES, true).unwrap();
+        for (i, b) in ram_map.bytes_mut().iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(13) ^ (i >> 8)) as u8;
+        }
+        for (i, &(offset, length)) in segs_spec.iter().enumerate() {
+            let at = Slot::BYTES + i * Seg::BYTES;
+            tab_map.bytes_mut()[at..at + Seg::BYTES].copy_from_slice(&Seg { offset, length }.encode());
+        }
+        let slot0 = Slot {
+            seq: 1,
+            offset: 0,
+            stride: GSTRIDE as u32,
+            width: MW,
+            height: MH,
+            nsegs: segs_spec.len() as u32,
+            x: 0,
+            y: 0,
+            w: MW,
+            h: MH,
+            format: 1,
+        };
+        tab_map.bytes_mut()[0..Slot::BYTES].copy_from_slice(&slot0.encode());
+        Message::new(Kind::Memory, MRAM as u32, 0, SLOTS, SLOT_BYTES as u32)
+            .send(x.as_fd(), &[ram.as_fd(), tab.as_fd()], 0)
+            .unwrap();
+        Message::new(Kind::Frame, 0, 1, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+
+        let mut d = Direct::new();
+        let mut damage = Rect::EMPTY;
+        assert!(drain_direct(helper.as_fd(), MW, MH, &mut damage, Some(&mut d)));
+
+        // Reference two-pass snapshot & copy_to outputs.
+        let mut ref_snap = Snapshot::new(MW, MH).unwrap();
+        let (rr, re) = ref_snap.update(&d);
+        assert_eq!((rr, re), (Rect::whole(MW, MH), Ok(())));
+
+        let dst_stride = MW as usize * 4 + 32;
+        // Tight last row (no trailing padding after width * 4 on final row) verifies last-strip splitting.
+        let tight_len = (MH as usize - 1) * dst_stride + MW as usize * 4;
+
+        for (buf_fmt, tag) in [(BUFFER_RGBX_8888, "rgbx"), (BUFFER_BGRA_8888, "bgra")] {
+            let mut expected = vec![0xeeu8; tight_len];
+            assert_eq!(ref_snap.copy_to(&mut expected, dst_stride, buf_fmt, Rect::whole(MW, MH)), Ok(()));
+
+            let mut direct_snap = Snapshot::new(MW, MH).unwrap();
+            let mut dst = vec![0xeeu8; tight_len];
+            let (ch, res) =
+                direct_snap.update_direct_into_buffer(&d, &mut dst, dst_stride, buf_fmt, Rect::whole(MW, MH));
+            assert_eq!((ch, res), (Rect::whole(MW, MH), Ok(())), "{tag} initial");
+            assert_eq!(dst, expected, "{tag} pixel mismatch vs Snapshot::update + copy_to");
+            assert!(direct_snap.direct_ahb_dirty_pixels && !direct_snap.full);
+
+            // Unchanged frame with empty stale touches nothing and reports Rect::EMPTY.
+            let mut dst_untouched = vec![0xeeu8; tight_len];
+            assert_eq!(
+                direct_snap.update_direct_into_buffer(&d, &mut dst_untouched, dst_stride, buf_fmt, Rect::EMPTY),
+                (Rect::EMPTY, Ok(()))
+            );
+            assert!(dst_untouched.iter().all(|&b| b == 0xee), "{tag} empty stale wrote to dst");
+
+            // Mutating X bytes only stays unchanged.
+            let x_off = guest_at(275, 100 * 4 + 3);
+            ram_map.bytes_mut()[x_off] ^= 0xff;
+            assert_eq!(
+                direct_snap.update_direct_into_buffer(&d, &mut dst_untouched, dst_stride, buf_fmt, Rect::EMPTY),
+                (Rect::EMPTY, Ok(()))
+            );
+            assert!(dst_untouched.iter().all(|&b| b == 0xee));
+            ram_map.bytes_mut()[x_off] ^= 0xff;
+
+            // Unchanged frame with partial stale fills ONLY the stale tiles and still reports Rect::EMPTY!
+            let stale = Rect::new(20, 260, 40, 20);
+            let mut dst_stale = vec![0xeeu8; tight_len];
+            assert_eq!(
+                direct_snap.update_direct_into_buffer(&d, &mut dst_stale, dst_stride, buf_fmt, stale),
+                (Rect::EMPTY, Ok(())),
+                "{tag} stale-only frame must report empty changed"
+            );
+            for y in 0..MH as usize {
+                for px in 0..MW as usize {
+                    let at = y * dst_stride + px * 4;
+                    let tx = (px as u32 / direct_snap.tile) * direct_snap.tile;
+                    let tw = direct_snap.tile.min(MW - tx);
+                    let in_stale = (y as u32) >= stale.y
+                        && (y as u32) < stale.y + stale.h
+                        && tx < stale.x + stale.w
+                        && tx + tw > stale.x;
+                    if in_stale {
+                        assert_eq!(&dst_stale[at..at + 4], &expected[at..at + 4], "{tag} stale pixel ({px}, {y})");
+                    } else {
+                        assert_eq!(&dst_stale[at..at + 4], &[0xee; 4], "{tag} non-stale pixel ({px}, {y})");
+                    }
+                }
+            }
+
+            // Disjoint changed tile + stale fills BOTH, returns ONLY the changed tile!
+            let ch_off = guest_at(15, 190 * 4);
+            ram_map.bytes_mut()[ch_off] ^= 0x55;
+            let mut dst_both = vec![0xeeu8; tight_len];
+            let (ch2, res2) = direct_snap.update_direct_into_buffer(&d, &mut dst_both, dst_stride, buf_fmt, stale);
+            assert_eq!(res2, Ok(()));
+            let tx_ch = (190 / direct_snap.tile) * direct_snap.tile;
+            let want_ch = Rect::new(tx_ch, 15, direct_snap.tile.min(MW - tx_ch), 1);
+            assert_eq!(ch2, want_ch, "{tag} changed rect must exclude unchanged stale region");
+            // Check changed pixel in dst_both matches new guest RAM.
+            let mut expected_px = [
+                ram_map.bytes()[guest_at(15, 190 * 4)],
+                ram_map.bytes()[guest_at(15, 190 * 4 + 1)],
+                ram_map.bytes()[guest_at(15, 190 * 4 + 2)],
+                ram_map.bytes()[guest_at(15, 190 * 4 + 3)],
+            ];
+            if buf_fmt == BUFFER_RGBX_8888 {
+                expected_px = [expected_px[2], expected_px[1], expected_px[0], 0xff];
+            }
+            assert_eq!(&dst_both[15 * dst_stride + 190 * 4..][..4], &expected_px);
+            // Restore guest byte so the next iteration matches ref_snap.
+            ram_map.bytes_mut()[ch_off] ^= 0x55;
+        }
+
+        // Validation errors, mid-frame error hash reset, and transition back to Snapshot::update / put.
+        let mut s = Snapshot::new(MW, MH).unwrap();
+        let mut dst = vec![0u8; tight_len];
+        assert_eq!(
+            s.update_direct_into_buffer(&d, &mut dst, dst_stride, BUFFER_RGBA_FP16, Rect::whole(MW, MH)),
+            (Rect::EMPTY, Err(Errno(libc::EINVAL)))
+        );
+        assert_eq!(
+            s.update_direct_into_buffer(
+                &d,
+                &mut dst[..tight_len - 1],
+                dst_stride,
+                BUFFER_RGBX_8888,
+                Rect::whole(MW, MH)
+            ),
+            (Rect::EMPTY, Err(Errno(libc::EINVAL)))
+        );
+        assert_eq!(
+            s.update_direct_into_buffer(&d, &mut dst, dst_stride, BUFFER_RGBX_8888, Rect::whole(MW, MH)),
+            (Rect::whole(MW, MH), Ok(()))
+        );
+        assert!(s.direct_ahb_dirty_pixels);
+
+        // Transition to Snapshot::update resets hashes and populates Snapshot::pixels completely.
+        let (u_rect, u_res) = s.update(&d);
+        assert_eq!((u_rect, u_res), (Rect::whole(MW, MH), Ok(())));
+        assert!(!s.direct_ahb_dirty_pixels && s.full);
+        assert_eq!(s.pixels()[..MW as usize * 4], ram_map.bytes()[0x1_0000..0x1_0000 + MW as usize * 4]);
+
+        // Back to direct AHB, then transition to Snapshot::put clears hashes and direct_ahb_dirty_pixels.
+        assert_eq!(
+            s.update_direct_into_buffer(&d, &mut dst, dst_stride, BUFFER_BGRA_8888, Rect::whole(MW, MH)),
+            (Rect::EMPTY, Ok(()))
+        );
+        assert!(s.direct_ahb_dirty_pixels && !s.full);
+        let mem = vec![0x33u8; MW as usize * 4 * MH as usize];
+        let fref = FrameRef { width: MW, height: MH, stride: MW * 4, format: FORMAT_BGRX, pixels: &mem };
+        assert_eq!(s.put(&fref, Rect::new(0, 0, 10, 10)), Ok(()));
+        assert!(!s.direct_ahb_dirty_pixels && !s.full);
+        assert!(s.hash.iter().all(|&h| h == 0));
+
+        // Mid-frame fault in update_direct_into_buffer resets hashes, full, and direct_ahb_dirty_pixels.
+        assert_eq!(
+            s.update_direct_into_buffer(&d, &mut dst, dst_stride, BUFFER_RGBX_8888, Rect::whole(MW, MH)),
+            (Rect::whole(MW, MH), Ok(()))
+        );
+        tab_map.bytes_mut()[0..Slot::BYTES].copy_from_slice(&Slot { seq: 2, nsegs: 2, ..slot0 }.encode());
+        Message::new(Kind::Frame, 0, 2, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+        assert!(drain_direct(helper.as_fd(), MW, MH, &mut damage, Some(&mut d)));
+        let (f_rect, f_res) = s.update_direct_into_buffer(&d, &mut dst, dst_stride, BUFFER_RGBX_8888, Rect::EMPTY);
+        assert_eq!((f_rect, f_res), (Rect::EMPTY, Err(Errno(libc::EINVAL))));
+        assert!(s.hash.iter().all(|&h| h == 0));
+        assert!(!s.full && !s.direct_ahb_dirty_pixels);
     }
 }

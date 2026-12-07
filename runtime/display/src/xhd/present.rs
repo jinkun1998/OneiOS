@@ -473,6 +473,10 @@ impl<W: Layer, B: Backend> Layer for Present<W, B> {
         self.window.lock(width, height)
     }
 
+    fn direct_ahb_ready(&self) -> bool {
+        matches!(self.inner().mode, Mode::Ahb)
+    }
+
     fn unlock_and_post(&self, changed: &Rect) {
         let mut i = self.inner();
         if i.locked.is_some() {
@@ -485,6 +489,18 @@ impl<W: Layer, B: Backend> Layer for Present<W, B> {
         drop(i);
         self.window.unlock_and_post(changed)
     }
+
+    fn unlock_discard(&self) {
+        let mut i = self.inner();
+        if let Some(slot) = i.locked.take() {
+            if let Err(e) = i.backend.unlock(slot) {
+                self.give_up(&mut i, format!("a buffer could not be unlocked ({e})"));
+            }
+            return;
+        }
+        drop(i);
+        self.window.unlock_discard();
+    }
 }
 
 impl<W: Layer, B: Backend> Drop for Present<W, B> {
@@ -494,5 +510,179 @@ impl<W: Layer, B: Backend> Drop for Present<W, B> {
             self.end_ahb(&mut i);
             i.mode = Mode::Window;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xhd::DATASPACE_SRGB;
+
+    #[derive(Default)]
+    struct MockWinState {
+        buffers: Vec<Vec<u8>>,
+        posts: usize,
+        discards: usize,
+        dataspace: i32,
+    }
+
+    struct MockWin {
+        w: u32,
+        h: u32,
+        state: Mutex<MockWinState>,
+    }
+
+    impl MockWin {
+        fn new(w: u32, h: u32) -> Self {
+            Self {
+                w,
+                h,
+                state: Mutex::new(MockWinState {
+                    buffers: vec![vec![0u8; (w * h * 4) as usize]; 2],
+                    ..Default::default()
+                }),
+            }
+        }
+    }
+
+    impl Layer for MockWin {
+        fn set_geometry(&self, _: u32, _: u32, _: i32) {}
+        fn set_dataspace(&self, d: i32) -> i32 {
+            self.state.lock().unwrap().dataspace = d;
+            0
+        }
+        fn dataspace(&self) -> i32 {
+            self.state.lock().unwrap().dataspace
+        }
+        fn lock(&self, _: u32, _: u32) -> Result<Locked, i32> {
+            let mut s = self.state.lock().unwrap();
+            let bits = s.buffers[0].as_mut_ptr();
+            Ok(Locked {
+                width: self.w as i32,
+                height: self.h as i32,
+                stride: self.w as i32,
+                format: BUFFER_BGRA_8888,
+                bits,
+                key: bits as usize,
+            })
+        }
+        fn unlock_and_post(&self, _: &Rect) {
+            self.state.lock().unwrap().posts += 1;
+        }
+        fn unlock_discard(&self) {
+            self.state.lock().unwrap().discards += 1;
+        }
+    }
+
+    #[derive(Default)]
+    struct MockAhbState {
+        buffers: Vec<Vec<u8>>,
+        unlock_calls: usize,
+        unlock_fails_at: Option<usize>,
+        post_calls: usize,
+        closed: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockAhb(Arc<Mutex<MockAhbState>>);
+
+    impl Backend for MockAhb {
+        fn supported(&mut self, _: u32, _: u32, format: i32) -> bool {
+            format == BUFFER_BGRA_8888 || format == BUFFER_RGBX_8888
+        }
+        fn open_child(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn allocate(&mut self, _: usize, w: u32, h: u32, _: i32) -> Result<u32, i32> {
+            self.0.lock().unwrap().buffers.push(vec![0u8; (w * h * 4) as usize]);
+            Ok(w)
+        }
+        fn lock(&mut self, slot: usize) -> Result<*mut u8, i32> {
+            Ok(self.0.lock().unwrap().buffers[slot].as_mut_ptr())
+        }
+        fn unlock(&mut self, _: usize) -> Result<Option<OwnedFd>, i32> {
+            let mut s = self.0.lock().unwrap();
+            let n = s.unlock_calls;
+            s.unlock_calls += 1;
+            if s.unlock_fails_at == Some(n) {
+                return Err(-5);
+            }
+            Ok(None)
+        }
+        fn post(&mut self, _: usize, _: Option<OwnedFd>, _: Rect, _: Option<i32>, done: Done) -> Result<(), i32> {
+            self.0.lock().unwrap().post_calls += 1;
+            done(None);
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.0.lock().unwrap().closed = true;
+        }
+    }
+
+    #[test]
+    fn direct_ahb_ready_and_unlock_discard_behavior() {
+        let win = MockWin::new(8, 4);
+        let ahb = MockAhb::default();
+        let p = Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+        p.set_geometry(8, 4, BUFFER_BGRA_8888);
+        assert_eq!(p.set_dataspace(DATASPACE_SRGB), 0);
+        assert!(!p.direct_ahb_ready(), "Mode::Open is not yet ready");
+
+        p.choose(OPTION_PRESENT_AHB);
+        assert!(p.direct_ahb_ready());
+
+        // Lock slot 0 and discard without posting: 0 posts, on_screen unchanged, slot 0 stays free.
+        let b0 = p.lock(8, 4).unwrap();
+        assert_eq!(b0.key, 1);
+        p.unlock_discard();
+        assert_eq!(ahb.0.lock().unwrap().unlock_calls, 1);
+        assert_eq!(ahb.0.lock().unwrap().post_calls, 0);
+        assert_eq!(p.inner().posts, 0);
+        assert_eq!(p.flights.lock().on_screen, None);
+        assert!(p.flights.lock().pending.is_empty());
+
+        // Same slot 0 is immediately reusable and posts cleanly.
+        let b0_again = p.lock(8, 4).unwrap();
+        assert_eq!(b0_again.key, 1);
+        p.unlock_and_post(&Rect::whole(8, 4));
+        assert_eq!(ahb.0.lock().unwrap().post_calls, 1);
+        assert_eq!(p.inner().posts, 1);
+        assert_eq!(p.flights.lock().on_screen, Some(0));
+
+        // Lock slot 1 and discard: slot 0 stays on_screen, slot 1 stays free and reusable.
+        let b1 = p.lock(8, 4).unwrap();
+        assert_eq!(b1.key, 2);
+        p.unlock_discard();
+        assert_eq!(ahb.0.lock().unwrap().post_calls, 1);
+        assert_eq!(p.inner().posts, 1);
+        assert_eq!(p.flights.lock().on_screen, Some(0));
+        let b1_again = p.lock(8, 4).unwrap();
+        assert_eq!(b1_again.key, 2);
+
+        // Error on backend.unlock during unlock_discard falls back to Window.
+        let next_unlock = ahb.0.lock().unwrap().unlock_calls;
+        ahb.0.lock().unwrap().unlock_fails_at = Some(next_unlock);
+        p.unlock_discard();
+        assert!(!p.direct_ahb_ready());
+        assert!(ahb.0.lock().unwrap().closed);
+
+        // Subsequent unlock_discard delegates to Window.
+        let _bw = p.lock(8, 4).unwrap();
+        p.unlock_discard();
+        assert_eq!(p.window.state.lock().unwrap().discards, 1);
+        assert_eq!(p.window.state.lock().unwrap().posts, 0);
+    }
+
+    #[test]
+    fn direct_ahb_ready_false_when_window_chosen() {
+        let win = MockWin::new(8, 4);
+        let ahb = MockAhb::default();
+        let p = Present::new(win, ahb, FORMAT_BGRX, None);
+        p.set_geometry(8, 4, BUFFER_BGRA_8888);
+        p.choose(0);
+        assert!(!p.direct_ahb_ready());
+        let _bw = p.lock(8, 4).unwrap();
+        p.unlock_discard();
+        assert_eq!(p.window.state.lock().unwrap().discards, 1);
     }
 }

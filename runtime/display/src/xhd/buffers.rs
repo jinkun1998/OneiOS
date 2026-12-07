@@ -58,6 +58,22 @@ impl Buffers {
         self.known.iter().position(|k| k.bits == bits)
     }
 
+    /// What the buffer at `bits` lacks (the whole frame when not seen yet or forgotten).
+    pub fn stale(&self, bits: usize) -> Rect {
+        match self.find(bits) {
+            None => Rect::whole(self.width, self.height),
+            Some(i) => self.known[i].stale,
+        }
+    }
+
+    /// Marks the buffer at `bits` as synced without posting (called only when a direct read succeeded with
+    /// `changed.is_empty()` and `exact` dimensions, so its stale region was filled and discarded).
+    pub fn clear_stale(&mut self, bits: usize) {
+        if let Some(i) = self.find(bits) {
+            self.known[i].stale = Rect::EMPTY;
+        }
+    }
+
     /// The rectangle to fill in the buffer at `bits`: what it lacks, and `changed` (what this post changes).
     pub fn fill(&self, bits: usize, changed: &Rect) -> Rect {
         match self.find(bits) {
@@ -95,5 +111,41 @@ impl Buffers {
         self.clock += 1;
         self.known[i].stale = Rect::EMPTY;
         self.known[i].used = self.clock;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_and_clear_stale() {
+        let mut b = Buffers::new(100, 50);
+        let r1 = Rect::new(1, 2, 10, 12);
+        let r2 = Rect::new(40, 20, 8, 9);
+
+        assert_eq!(b.stale(0), Rect::whole(100, 50));
+        assert_eq!(b.stale(1), Rect::whole(100, 50));
+
+        // clear_stale on an unknown buffer is a safe no-op.
+        b.clear_stale(1);
+        assert!(b.is_empty());
+        assert_eq!(b.stale(1), Rect::whole(100, 50));
+
+        b.posted(1, &r1);
+        b.posted(2, &r2);
+        assert_eq!(b.stale(1), r2);
+        assert_eq!(b.stale(2), Rect::EMPTY);
+        assert_eq!(b.stale(3), Rect::whole(100, 50));
+
+        // Syncing buffer 1 without posting clears its stale region without affecting buffer 2.
+        b.clear_stale(1);
+        assert_eq!(b.stale(1), Rect::EMPTY);
+        assert_eq!(b.stale(2), Rect::EMPTY);
+        assert_eq!(b.len(), 2);
+
+        b.posted(2, &r1);
+        assert_eq!(b.stale(1), r1);
+        assert_eq!(b.stale(2), Rect::EMPTY);
     }
 }

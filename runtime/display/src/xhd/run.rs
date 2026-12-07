@@ -47,6 +47,14 @@ pub trait Layer {
     fn lock(&self, width: u32, height: u32) -> Result<Locked, i32>;
     /// Posts the locked buffer; `changed`: what this post changes against the last one (its damage).
     fn unlock_and_post(&self, changed: &Rect);
+    /// Discards a locked buffer without posting when supported (write-only AHB); defaults to posting an empty damage rect.
+    fn unlock_discard(&self) {
+        self.unlock_and_post(&Rect::EMPTY);
+    }
+    /// True when the layer presents into write-only AHB buffers and supports single-pass direct writes.
+    fn direct_ahb_ready(&self) -> bool {
+        false
+    }
     /// xnuhost's options (OPTION_*), before the first lock (xhd::present chooses its path by them). The window: nothing.
     fn choose(&self, _options: u32) {}
 }
@@ -171,6 +179,25 @@ impl Stats {
     }
 }
 
+const DIRECT_AHB_ENV: &str = "ONEIOS_DISPLAY_DIRECT_AHB";
+
+fn direct_ahb_enabled() -> bool {
+    std::env::var(DIRECT_AHB_ENV).ok().as_deref() != Some("0")
+}
+
+#[derive(Clone, Copy)]
+struct SendConstDirect(*const Direct);
+// SAFETY: `read_loop` owns `&mut Direct` and blocks synchronously on `pipe.posted` waiting for `direct_job` to finish
+// before touching `Direct` or leaving `read_loop`.
+unsafe impl Send for SendConstDirect {}
+// SAFETY: Shared only via immutable pointer while `read_loop` blocks synchronously on `pipe.posted`.
+unsafe impl Sync for SendConstDirect {}
+
+struct DirectJob {
+    direct: SendConstDirect,
+    sent_us: u32,
+}
+
 /// What the reader and the poster share, under one lock.
 struct Shared {
     /// The picture of 8-bit frames (18 MB at 1440x3120, and its tiles' hashes); None: the memfd is the picture.
@@ -190,6 +217,14 @@ struct Shared {
     held: Option<(f64, u64)>,
     /// xnuhost's options as the reader has them (the poster gives them to the layer before its first lock).
     options: u32,
+    /// True once `layer.choose` picked write-only AHB mode and `ONEIOS_DISPLAY_DIRECT_AHB != "0"`.
+    direct_ahb: bool,
+    /// Synchronous single-pass handoff from `read_loop` to `post_loop` while `read_loop` waits on `pipe.posted`.
+    direct_job: Option<DirectJob>,
+    /// Completion flags (`0`, `DONE_UNCHANGED`, or `DONE_FAILED`) written by `post_loop` for `direct_job`.
+    direct_result: Option<u32>,
+    /// Number of refused direct reads across both paths (so the first refusal logs once).
+    refused: u64,
 }
 
 struct Pipe {
@@ -233,6 +268,22 @@ pub fn run(
     signal: Option<BorrowedFd<'_>>,
     stopping: &(dyn Fn() -> bool + Sync),
 ) -> End {
+    run_with_direct_ahb(fd, f, direct, layer, format, dataspace, ready, signal, stopping, direct_ahb_enabled())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_direct_ahb(
+    fd: BorrowedFd<'_>,
+    f: &Frame,
+    direct: &mut Direct,
+    layer: &dyn Layer,
+    format: i32,
+    dataspace: i32,
+    ready: Option<PathBuf>,
+    signal: Option<BorrowedFd<'_>>,
+    stopping: &(dyn Fn() -> bool + Sync),
+    enable_direct_ahb: bool,
+) -> End {
     layer.set_geometry(f.width, f.height, format);
     set_dataspace(layer, dataspace);
     let snapshot = if f.format == FORMAT_BGRX { Snapshot::new(f.width, f.height).ok() } else { None };
@@ -254,6 +305,10 @@ pub fn run(
             forgotten: 0,
             held: None,
             options: 0,
+            direct_ahb: false,
+            direct_job: None,
+            direct_result: None,
+            refused: 0,
         }),
         work: Condvar::new(),
         posted: Condvar::new(),
@@ -274,7 +329,7 @@ pub fn run(
             eprintln!("oneios-display: the reader thread could not start");
             return End::PollFailed;
         };
-        let end = post_loop(f, layer, format, dataspace, &pipe);
+        let end = post_loop(f, layer, format, dataspace, &pipe, enable_direct_ahb);
         if end == End::LockFailed {
             let mut s = pipe.lock();
             if s.end.is_none() {
@@ -304,6 +359,35 @@ pub fn run(
     end
 }
 
+fn record_delay(stats: &mut Stats, now_us: i64, sent_us: u32) {
+    if sent_us == 0 {
+        return;
+    }
+    let delay = (now_us as u32).wrapping_sub(sent_us);
+    if delay < 10_000_000 {
+        stats.delays += 1;
+        stats.delay_us += delay as i64;
+        stats.delay_max = stats.delay_max.max(delay as i64);
+    }
+}
+
+fn record_read(stats: &mut Stats, read_us: i64) {
+    stats.reads += 1;
+    stats.read_us += read_us;
+    stats.read_max = stats.read_max.max(read_us);
+}
+
+fn copy_into_locked(f: &Frame, buffer: &Locked, snap: Option<&Snapshot>, fill: Rect, layout: i32, bytes: usize) -> i64 {
+    let dst_stride = buffer.stride as usize * bytes;
+    // SAFETY: the locked buffer is stride x height pixels of `bytes` each, ours until unlock_and_post.
+    let dst = unsafe { std::slice::from_raw_parts_mut(buffer.bits, dst_stride * buffer.height as usize) };
+    let _ = match snap {
+        Some(snap) => snap.copy_to(dst, dst_stride, layout, fill),
+        None => super::copy(dst, dst_stride, layout, f.pixels(), f.stride as usize, f.format, fill),
+    };
+    fill.h as i64
+}
+
 /// The direct frame is answered: done (flags), and no longer pending.
 fn answer(fd: BorrowedFd<'_>, direct: &mut Direct, flags: u32) {
     if let Some(p) = direct.pending.take() {
@@ -328,7 +412,7 @@ fn read_loop(
     let whole = Rect::whole(f.width, f.height);
     let mut pending = whole; // xnuhost's own damage (the memfd's flushes), not in the snapshot yet
     let mut unposted = Rect::EMPTY; // read by a refused direct frame: goes with the next post
-    let (mut refused, mut held_flushes, mut direct_frames) = (0u64, 0u64, 0u64);
+    let (mut held_flushes, mut direct_frames) = (0u64, 0u64);
     let (mut held, mut announced) = (false, false);
     let mut hold_start = 0i64;
     let end = loop {
@@ -397,8 +481,36 @@ fn read_loop(
             continue;
         }
         let mut s = pipe.lock();
+        s.options = direct.options;
+        if pending.w == 0 && unposted.w == 0 && s.frames > 0 && s.direct_ahb && s.changed.w == 0 {
+            if let Some(p) = direct.pending {
+                s.direct_job = Some(DirectJob { direct: SendConstDirect(direct as *const Direct), sent_us: p.sent_us });
+                pipe.work.notify_one();
+                while s.direct_job.is_some() && s.end.is_none() {
+                    s = pipe.posted.wait(s).unwrap_or_else(|e| e.into_inner());
+                }
+                if let Some(e) = s.end {
+                    s.direct_job = None;
+                    break e;
+                }
+                let flags = s.direct_result.take().unwrap_or(DONE_FAILED);
+                let (buffers_seen, forgotten) = (s.buffers_seen, s.forgotten);
+                s.stats.report(f.height, buffers_seen, forgotten);
+                drop(s);
+                answer(fd, direct, flags);
+                if flags == 0 {
+                    direct_frames += 1;
+                    if !announced {
+                        announced = true;
+                        eprintln!(
+                            "oneios-display: frames come straight from guest RAM now, straight into the write-only buffers"
+                        );
+                    }
+                }
+                continue;
+            }
+        }
         let sh = &mut *s;
-        sh.options = direct.options;
         // What this round changes against the snapshot: xnuhost's own damage, the direct frame's changed tiles, and
         // what an earlier refused read put into the snapshot.
         let mut changed = std::mem::take(&mut unposted);
@@ -421,28 +533,18 @@ fn read_loop(
             // The guest's pages, read once and at once (the time since xnuhost sent the frame is logged: a late start
             // is as bad as a long read).
             let t0 = sys::now_us();
-            if p.sent_us != 0 {
-                let delay = (t0 as u32).wrapping_sub(p.sent_us);
-                if delay < 10_000_000 {
-                    sh.stats.delays += 1;
-                    sh.stats.delay_us += delay as i64;
-                    sh.stats.delay_max = sh.stats.delay_max.max(delay as i64);
-                }
-            }
+            record_delay(&mut sh.stats, t0, p.sent_us);
             let (got, error) = match sh.snapshot.as_mut() {
                 Some(snap) => snap.update(direct),
                 None => (Rect::EMPTY, Err(Errno(libc::ENOMEM))),
             };
-            let read = sys::now_us() - t0;
-            sh.stats.reads += 1;
-            sh.stats.read_us += read;
-            sh.stats.read_max = sh.stats.read_max.max(read);
+            record_read(&mut sh.stats, sys::now_us() - t0);
             match error {
                 Err(e) => {
                     // Refused: xnuhost copies the frames itself from now on (they come as flushes of the memfd). What
                     // was read is in the snapshot and goes to the layer with the next post.
-                    refused += 1;
-                    if refused == 1 {
+                    sh.refused += 1;
+                    if sh.refused == 1 {
                         eprintln!("oneios-display: a direct frame could not be read from guest RAM ({e})");
                     }
                     flags = Some(DONE_FAILED);
@@ -506,28 +608,49 @@ fn read_loop(
     end
 }
 
-/// The poster: a buffer of the layer for each change, filled from the snapshot (or the memfd), posted.
-fn post_loop(f: &Frame, layer: &dyn Layer, mut format: i32, mut dataspace: i32, pipe: &Pipe) -> End {
+/// The poster: a buffer of the layer for each change, filled from the snapshot (or directly from guest RAM in AHB mode),
+/// and posted.
+fn post_loop(
+    f: &Frame,
+    layer: &dyn Layer,
+    mut format: i32,
+    mut dataspace: i32,
+    pipe: &Pipe,
+    enable_direct_ahb: bool,
+) -> End {
     sys::boost_pcore_fit_uclamp();
     let whole = Rect::whole(f.width, f.height);
     let mut buffers = Buffers::new(f.width, f.height);
     let mut frames = 0u64;
+    let mut chose = false;
     loop {
-        {
+        let is_direct_job = {
             let mut s = pipe.lock();
-            while s.changed.w == 0 && s.end.is_none() {
+            while s.changed.w == 0 && s.direct_job.is_none() && s.end.is_none() {
                 s = pipe.work.wait(s).unwrap_or_else(|e| e.into_inner());
             }
             if let Some(e) = s.end {
                 return e;
             }
-            if frames == 0 {
+            if !chose {
                 // xnuhost's options come right after the hello, before any frame: the reader has them by now.
                 let options = s.options;
                 drop(s);
                 layer.choose(options);
+                chose = true;
+                let ahb_ready = enable_direct_ahb && layer.direct_ahb_ready();
+                let mut s = pipe.lock();
+                s.direct_ahb = ahb_ready;
+                if ahb_ready {
+                    eprintln!(
+                        "oneios-display: direct-ahb single-pass enabled (guest RAM -> write-only AHB, skipping snapshot copy)"
+                    );
+                }
+                s.direct_job.is_some()
+            } else {
+                s.direct_job.is_some()
             }
-        }
+        };
         // Locked whole: Surface then copies nothing back from the last buffer (xhd::buffers), and the poster fills
         // what this buffer lacks itself. No lock of ours is held while the layer hands out a buffer.
         let t0 = sys::now_us();
@@ -558,6 +681,7 @@ fn post_loop(f: &Frame, layer: &dyn Layer, mut format: i32, mut dataspace: i32, 
                 return End::LockFailed;
             }
         };
+        let ahb_ready = layer.direct_ahb_ready();
         let width = (buffer.width as u32).min(f.width);
         let height = (buffer.height as u32).min(f.height);
         let usable = buffer.width > 0 && buffer.height > 0 && buffer.stride >= buffer.width && !buffer.bits.is_null();
@@ -571,7 +695,218 @@ fn post_loop(f: &Frame, layer: &dyn Layer, mut format: i32, mut dataspace: i32, 
             BUFFER_RGBX_8888
         };
         let bytes = if layout == BUFFER_RGBA_FP16 { 8 } else { 4 };
+
+        if is_direct_job {
+            let mut s = pipe.lock();
+            let job = s.direct_job.take().expect("direct_job vanished while poster owned it");
+            record_delay(&mut s.stats, t0, job.sent_us);
+            // SAFETY: `read_loop` is blocked synchronously on `pipe.posted` until `direct_result` is signaled.
+            let direct_ref = unsafe { &*job.direct.0 };
+            let can_direct = ahb_ready
+                && usable
+                && (buffer.width as u32) >= f.width
+                && (buffer.height as u32) >= f.height
+                && (layout == BUFFER_BGRA_8888 || layout == BUFFER_RGBX_8888)
+                && s.snapshot.is_some();
+            if can_direct {
+                let stale = if frames < 4 { whole } else { buffers.stale(key) };
+                let dst_stride = buffer.stride as usize * 4;
+                // SAFETY: the locked buffer is stride x height pixels of 4 bytes each, ours until unlock.
+                let dst = unsafe { std::slice::from_raw_parts_mut(buffer.bits, dst_stride * buffer.height as usize) };
+                let t_r0 = sys::now_us();
+                let (changed, res) = s
+                    .snapshot
+                    .as_mut()
+                    .expect("checked above")
+                    .update_direct_into_buffer(direct_ref, dst, dst_stride, layout, stale);
+                let t_r1 = sys::now_us();
+                drop(s);
+                match res {
+                    Err(e) => {
+                        layer.unlock_discard();
+                        let still_ahb = layer.direct_ahb_ready();
+                        let mut s = pipe.lock();
+                        if !still_ahb {
+                            s.direct_ahb = false;
+                        }
+                        s.refused += 1;
+                        if s.refused == 1 {
+                            eprintln!("oneios-display: a direct frame could not be read from guest RAM ({e})");
+                        }
+                        record_read(&mut s.stats, t_r1 - t_r0);
+                        s.direct_result = Some(DONE_FAILED);
+                        pipe.posted.notify_all();
+                    }
+                    Ok(()) if changed.is_empty() => {
+                        layer.unlock_discard();
+                        let still_ahb = layer.direct_ahb_ready();
+                        if exact {
+                            buffers.clear_stale(key);
+                        }
+                        let mut s = pipe.lock();
+                        if !still_ahb {
+                            s.direct_ahb = false;
+                        }
+                        record_read(&mut s.stats, t_r1 - t_r0);
+                        s.stats.unchanged += 1;
+                        s.direct_result = Some(DONE_UNCHANGED);
+                        pipe.posted.notify_all();
+                    }
+                    Ok(()) => {
+                        layer.unlock_and_post(&changed);
+                        let t3 = sys::now_us();
+                        let still_ahb = layer.direct_ahb_ready();
+                        if exact {
+                            buffers.posted(key, &changed);
+                        } else {
+                            buffers.reset(f.width, f.height);
+                        }
+                        frames += 1;
+                        let mut filled_rect = stale;
+                        filled_rect.union(&changed);
+                        let mut s = pipe.lock();
+                        if !still_ahb {
+                            s.direct_ahb = false;
+                        }
+                        s.frames = frames;
+                        s.buffers_seen = buffers.len();
+                        s.forgotten = buffers.forgotten;
+                        s.direct_result = Some(0);
+                        let st = &mut s.stats;
+                        st.posted += 1;
+                        st.direct += 1;
+                        record_read(st, t_r1 - t_r0);
+                        st.rows_changed += changed.h as i64;
+                        st.rows_filled += filled_rect.h as i64;
+                        st.lock_us += t1 - t0;
+                        st.copy_us += t_r1 - t_r0;
+                        st.copy_max = st.copy_max.max(t_r1 - t_r0);
+                        st.shown_us += t3 - t0;
+                        st.shown_max = st.shown_max.max(t3 - t0);
+                        pipe.posted.notify_all();
+                    }
+                }
+                continue;
+            }
+
+            // Fallback when AHB gave up during lock() or buffer is non-BGRX/unusable: preserve the frame via Snapshot.
+            s.direct_ahb = false;
+            let t_r0 = sys::now_us();
+            let (got, err) = match s.snapshot.as_mut() {
+                Some(snap) => snap.update(direct_ref),
+                None => (Rect::EMPTY, Err(Errno(libc::ENOMEM))),
+            };
+            let t_r1 = sys::now_us();
+            record_read(&mut s.stats, t_r1 - t_r0);
+            match err {
+                Err(e) => {
+                    s.refused += 1;
+                    if s.refused == 1 {
+                        eprintln!("oneios-display: a direct frame could not be read from guest RAM ({e})");
+                    }
+                    if ahb_ready {
+                        if !got.is_empty() {
+                            s.changed.union(&got);
+                            if s.changed_at == 0 {
+                                s.changed_at = t_r1;
+                            }
+                        }
+                        drop(s);
+                        layer.unlock_discard();
+                        let mut s = pipe.lock();
+                        s.direct_result = Some(DONE_FAILED);
+                        pipe.posted.notify_all();
+                    } else {
+                        // Window cannot discard a locked buffer without posting; fill what it lacks so it never flashes garbage.
+                        let sh = &mut *s;
+                        let mut fill = if frames < 4 { whole } else { buffers.fill(key, &got) };
+                        let mut filled = 0;
+                        if usable && fill.clip(width, height) {
+                            filled = copy_into_locked(f, &buffer, sh.snapshot.as_ref(), fill, layout, bytes);
+                        }
+                        drop(s);
+                        let t2 = sys::now_us();
+                        layer.unlock_and_post(&got);
+                        if exact {
+                            buffers.posted(key, &got);
+                        } else {
+                            buffers.reset(f.width, f.height);
+                        }
+                        let t3 = sys::now_us();
+                        frames += 1;
+                        let mut s = pipe.lock();
+                        s.frames = frames;
+                        s.buffers_seen = buffers.len();
+                        s.forgotten = buffers.forgotten;
+                        s.direct_result = Some(DONE_FAILED);
+                        let st = &mut s.stats;
+                        st.posted += 1;
+                        st.rows_filled += filled;
+                        st.lock_us += t1 - t0;
+                        st.copy_us += t2 - t1;
+                        st.copy_max = st.copy_max.max(t2 - t1);
+                        st.shown_us += t3 - t_r1;
+                        st.shown_max = st.shown_max.max(t3 - t_r1);
+                        pipe.posted.notify_all();
+                    }
+                }
+                Ok(()) => {
+                    s.stats.rows_changed += got.h as i64;
+                    if got.is_empty() && ahb_ready {
+                        s.stats.unchanged += 1;
+                        drop(s);
+                        layer.unlock_discard();
+                        let mut s = pipe.lock();
+                        s.direct_result = Some(DONE_UNCHANGED);
+                        pipe.posted.notify_all();
+                    } else {
+                        let sh = &mut *s;
+                        let mut fill = if frames < 4 { whole } else { buffers.fill(key, &got) };
+                        let mut filled = 0;
+                        if usable && fill.clip(width, height) {
+                            filled = copy_into_locked(f, &buffer, sh.snapshot.as_ref(), fill, layout, bytes);
+                        }
+                        drop(s);
+                        let t2 = sys::now_us();
+                        layer.unlock_and_post(&got);
+                        if exact {
+                            buffers.posted(key, &got);
+                        } else {
+                            buffers.reset(f.width, f.height);
+                        }
+                        let t3 = sys::now_us();
+                        frames += 1;
+                        let mut s = pipe.lock();
+                        s.frames = frames;
+                        s.buffers_seen = buffers.len();
+                        s.forgotten = buffers.forgotten;
+                        let flags = if got.is_empty() {
+                            s.stats.unchanged += 1;
+                            DONE_UNCHANGED
+                        } else {
+                            s.stats.direct += 1;
+                            0
+                        };
+                        s.direct_result = Some(flags);
+                        let st = &mut s.stats;
+                        st.posted += 1;
+                        st.rows_filled += filled;
+                        st.lock_us += t1 - t0;
+                        st.copy_us += t2 - t1;
+                        st.copy_max = st.copy_max.max(t2 - t1);
+                        st.shown_us += t3 - t_r1;
+                        st.shown_max = st.shown_max.max(t3 - t_r1);
+                        pipe.posted.notify_all();
+                    }
+                }
+            }
+            continue;
+        }
+
         let mut s = pipe.lock();
+        if !ahb_ready {
+            s.direct_ahb = false;
+        }
         // The newest picture: every change since the last post, the ones that came while the buffer was awaited too.
         let changed = std::mem::take(&mut s.changed);
         let changed_at = std::mem::take(&mut s.changed_at);
@@ -580,14 +915,7 @@ fn post_loop(f: &Frame, layer: &dyn Layer, mut format: i32, mut dataspace: i32, 
         let mut fill = if frames < 4 { whole } else { buffers.fill(key, &changed) };
         let mut filled = 0;
         if usable && fill.clip(width, height) {
-            let dst_stride = buffer.stride as usize * bytes;
-            // SAFETY: the locked buffer is stride x height pixels of `bytes` each, ours until unlock_and_post.
-            let dst = unsafe { std::slice::from_raw_parts_mut(buffer.bits, dst_stride * buffer.height as usize) };
-            let _ = match s.snapshot.as_ref() {
-                Some(snap) => snap.copy_to(dst, dst_stride, layout, fill),
-                None => super::copy(dst, dst_stride, layout, f.pixels(), f.stride as usize, f.format, fill),
-            };
-            filled = fill.h as i64;
+            filled = copy_into_locked(f, &buffer, s.snapshot.as_ref(), fill, layout, bytes);
         }
         drop(s);
         let t2 = sys::now_us();
@@ -635,5 +963,501 @@ fn post_loop(f: &Frame, layer: &dyn Layer, mut format: i32, mut dataspace: i32, 
             st.shown_us += t3 - changed_at;
             st.shown_max = st.shown_max.max(t3 - changed_at);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::{self, Map};
+    use crate::xhd::direct::{Seg, Slot};
+    use crate::xhd::present;
+    use crate::xhd::protocol::{memfd, recv_hello, send_flush, send_hello, Kind, Message};
+    use crate::xhd::{swap_bgrx, OPTION_PRESENT_AHB};
+    use std::os::fd::OwnedFd;
+    use std::sync::Arc;
+
+    const TW: u32 = 64;
+    const TH: u32 = 48;
+    const TSLOT: usize = 64 + 4 * 16;
+
+    struct TestWinState {
+        buffers: Vec<Vec<u8>>,
+        fail_after: usize,
+        locks: usize,
+        locked: Option<usize>,
+        posts: Vec<Vec<u8>>,
+    }
+
+    #[derive(Clone)]
+    struct TestWin(Arc<Mutex<TestWinState>>);
+
+    impl TestWin {
+        fn new(fail_after: usize) -> Self {
+            Self(Arc::new(Mutex::new(TestWinState {
+                buffers: vec![vec![0u8; (TW * TH * 4) as usize]; 3],
+                fail_after,
+                locks: 0,
+                locked: None,
+                posts: Vec::new(),
+            })))
+        }
+        fn st(&self) -> MutexGuard<'_, TestWinState> {
+            self.0.lock().unwrap()
+        }
+    }
+
+    impl Layer for TestWin {
+        fn set_geometry(&self, _: u32, _: u32, _: i32) {}
+        fn set_dataspace(&self, _: i32) -> i32 {
+            0
+        }
+        fn dataspace(&self) -> i32 {
+            DATASPACE_SRGB
+        }
+        fn lock(&self, _: u32, _: u32) -> Result<Locked, i32> {
+            let mut s = self.0.lock().unwrap();
+            if s.locks >= s.fail_after {
+                return Err(-22);
+            }
+            let idx = s.locks % 3;
+            s.locks += 1;
+            s.locked = Some(idx);
+            let bits = s.buffers[idx].as_mut_ptr();
+            Ok(Locked {
+                width: TW as i32,
+                height: TH as i32,
+                stride: TW as i32,
+                format: BUFFER_BGRA_8888,
+                bits,
+                key: bits as usize,
+            })
+        }
+        fn unlock_and_post(&self, _: &Rect) {
+            let mut s = self.0.lock().unwrap();
+            let idx = s.locked.take().unwrap();
+            let copy = s.buffers[idx].clone();
+            s.posts.push(copy);
+        }
+    }
+
+    #[derive(Clone)]
+    struct AhbPost {
+        slot: usize,
+        damage: Rect,
+        bytes: Vec<u8>,
+    }
+
+    struct TestAhbState {
+        supported: Vec<i32>,
+        lock_fails_at: Option<usize>,
+        buffers: Vec<Vec<u8>>,
+        locks: usize,
+        unlocks: usize,
+        posts: Vec<AhbPost>,
+    }
+
+    #[derive(Clone)]
+    struct TestAhb(Arc<Mutex<TestAhbState>>);
+
+    impl TestAhb {
+        fn new(supported: Vec<i32>) -> Self {
+            Self(Arc::new(Mutex::new(TestAhbState {
+                supported,
+                lock_fails_at: None,
+                buffers: Vec::new(),
+                locks: 0,
+                unlocks: 0,
+                posts: Vec::new(),
+            })))
+        }
+        fn st(&self) -> MutexGuard<'_, TestAhbState> {
+            self.0.lock().unwrap()
+        }
+        fn unlocks_without_post(&self) -> usize {
+            let s = self.st();
+            s.unlocks.saturating_sub(s.posts.len())
+        }
+    }
+
+    impl present::Backend for TestAhb {
+        fn supported(&mut self, _: u32, _: u32, format: i32) -> bool {
+            self.st().supported.contains(&format)
+        }
+        fn open_child(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn allocate(&mut self, _: usize, w: u32, h: u32, _: i32) -> Result<u32, i32> {
+            self.st().buffers.push(vec![0x55; (w * h * 4) as usize]);
+            Ok(w)
+        }
+        fn lock(&mut self, slot: usize) -> Result<*mut u8, i32> {
+            let mut s = self.st();
+            let n = s.locks;
+            s.locks += 1;
+            if s.lock_fails_at == Some(n) {
+                return Err(-22);
+            }
+            Ok(s.buffers[slot].as_mut_ptr())
+        }
+        fn unlock(&mut self, _: usize) -> Result<Option<OwnedFd>, i32> {
+            self.st().unlocks += 1;
+            Ok(None)
+        }
+        fn post(
+            &mut self,
+            slot: usize,
+            _: Option<OwnedFd>,
+            damage: Rect,
+            _: Option<i32>,
+            done: present::Done,
+        ) -> Result<(), i32> {
+            let mut s = self.st();
+            let bytes = s.buffers[slot].clone();
+            s.posts.push(AhbPost { slot, damage, bytes });
+            drop(s);
+            done(None);
+            Ok(())
+        }
+        fn close(&mut self) {}
+    }
+
+    fn pattern(seed: u32, bytes: usize) -> Vec<u8> {
+        (0..bytes).map(|i| if i % 4 == 3 { 0x12 } else { (seed as usize * 37 + i * 7 + (i >> 8)) as u8 }).collect()
+    }
+
+    fn swapped(bgrx: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; bgrx.len()];
+        swap_bgrx(&mut out, bgrx);
+        out
+    }
+
+    struct TestGuest {
+        x: OwnedFd,
+        ram: Map,
+        table: Map,
+        shm: Map,
+        bytes: usize,
+    }
+
+    fn spawn_guest() -> (TestGuest, OwnedFd, Frame) {
+        let bytes = (TW * TH * 4) as usize;
+        let ram = memfd("run-test-ram", bytes).unwrap();
+        let tab = memfd("run-test-tab", 4 * TSLOT).unwrap();
+        let shm = memfd("run-test-shm", bytes).unwrap();
+        let shm_map = Map::new(shm.as_fd(), bytes, true).unwrap();
+        let (x, helper) = sys::seqpacket_pair().unwrap();
+        send_hello(x.as_fd(), TW, TH, TW * 4, FORMAT_BGRX, shm.as_fd()).unwrap();
+        let frame = recv_hello(helper.as_fd(), 1000).unwrap();
+        Message::new(Kind::Memory, bytes as u32, 0, 4, TSLOT as u32)
+            .send(x.as_fd(), &[ram.as_fd(), tab.as_fd()], 0)
+            .unwrap();
+        Message::new(Kind::Options, OPTION_PRESENT_AHB, 0, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+        let g = TestGuest {
+            x,
+            ram: Map::new(ram.as_fd(), bytes, true).unwrap(),
+            table: Map::new(tab.as_fd(), 4 * TSLOT, true).unwrap(),
+            shm: shm_map,
+            bytes,
+        };
+        (g, helper, frame)
+    }
+
+    impl TestGuest {
+        fn write_frame_and_send(&mut self, seq: u32, pixels: &[u8]) {
+            self.ram.bytes_mut().copy_from_slice(pixels);
+            self.send_current(seq);
+        }
+
+        fn send_current(&mut self, seq: u32) {
+            let base = (seq as usize % 4) * TSLOT;
+            let s = Slot {
+                seq: seq as u64,
+                offset: 0,
+                stride: TW * 4,
+                width: TW,
+                height: TH,
+                nsegs: 1,
+                x: 0,
+                y: 0,
+                w: TW,
+                h: TH,
+                format: 1,
+            };
+            self.table.bytes_mut()[base..base + Slot::BYTES].copy_from_slice(&s.encode());
+            let seg = Seg { offset: 0, length: self.bytes as u64 };
+            self.table.bytes_mut()[base + Slot::BYTES..base + Slot::BYTES + Seg::BYTES].copy_from_slice(&seg.encode());
+            Message::new(Kind::Frame, seq % 4, seq, 0, sys::now_us() as u32).send(self.x.as_fd(), &[], 0).unwrap();
+        }
+
+        fn wait_done(&self, seq: u32) -> u32 {
+            let revents = sys::poll_one(self.x.as_fd(), libc::POLLIN, 5000, true).unwrap();
+            assert_ne!(revents, 0, "timed out waiting for Done seq={seq}");
+            let mut buf = [0u8; Message::BYTES];
+            let got = sys::recv_packet(self.x.as_fd(), &mut buf, 0).unwrap();
+            assert_eq!(got.length, Message::BYTES);
+            let m = Message::parse(&buf).unwrap();
+            assert!(m.is(Kind::Done) && m.a == seq, "unexpected message {m:?} for seq={seq}");
+            m.c
+        }
+    }
+
+    #[test]
+    fn direct_ahb_single_pass_changed_frames_rgbx_8888() {
+        let (mut g, helper, frame) = spawn_guest();
+        let win = TestWin::new(usize::MAX);
+        let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
+        let p = present::Present::new(win.clone(), ahb.clone(), FORMAT_BGRX, None);
+
+        let end = std::thread::scope(|s| {
+            let poster = s.spawn(|| {
+                let mut d = Direct::new();
+                run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
+            });
+            for seq in 1..=6 {
+                let px = pattern(seq, g.bytes);
+                g.write_frame_and_send(seq, &px);
+                assert_eq!(g.wait_done(seq), 0);
+            }
+            drop(g);
+            poster.join().unwrap()
+        });
+        assert_eq!(end, End::Closed);
+        assert!(p.direct_ahb_ready());
+        assert!(win.st().posts.is_empty());
+        let posts = &ahb.st().posts;
+        assert_eq!(posts.len(), 6);
+        for (idx, post) in posts.iter().enumerate() {
+            let want = swapped(&pattern(idx as u32 + 1, (TW * TH * 4) as usize));
+            assert_eq!(post.bytes, want, "post {idx} RGBX swap mismatch");
+        }
+    }
+
+    #[test]
+    fn direct_ahb_unchanged_frame_calls_unlock_discard() {
+        let (mut g, helper, frame) = spawn_guest();
+        let win = TestWin::new(usize::MAX);
+        let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
+        let p = present::Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+
+        let end = std::thread::scope(|s| {
+            let poster = s.spawn(|| {
+                let mut d = Direct::new();
+                run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
+            });
+            // Prime 4 frames so `frames == 4` (entering incremental stale tracking) and all 3 AHB slots are filled.
+            let steady = pattern(10, g.bytes);
+            for seq in 1..=4 {
+                let px = if seq < 4 { pattern(seq, g.bytes) } else { steady.clone() };
+                g.write_frame_and_send(seq, &px);
+                assert_eq!(g.wait_done(seq), 0);
+            }
+            let posts_before = ahb.st().posts.len();
+            assert_eq!(posts_before, 4);
+
+            // Unchanged frames must discard without posting and return DONE_UNCHANGED.
+            g.send_current(5);
+            assert_eq!(g.wait_done(5), DONE_UNCHANGED);
+            g.send_current(6);
+            assert_eq!(g.wait_done(6), DONE_UNCHANGED);
+            assert_eq!(ahb.st().posts.len(), posts_before);
+            assert_eq!(ahb.unlocks_without_post(), 2);
+
+            // Next changed frame posts accurately.
+            let next_px = pattern(99, g.bytes);
+            g.write_frame_and_send(7, &next_px);
+            assert_eq!(g.wait_done(7), 0);
+            assert_eq!(ahb.st().posts.len(), posts_before + 1);
+            assert_eq!(ahb.st().posts.last().unwrap().bytes, swapped(&next_px));
+
+            drop(g);
+            poster.join().unwrap()
+        });
+        assert_eq!(end, End::Closed);
+    }
+
+    #[test]
+    fn direct_ahb_3slot_stale_propagation() {
+        let (mut g, helper, frame) = spawn_guest();
+        let win = TestWin::new(usize::MAX);
+        let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
+        let p = present::Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+
+        let mutate_rect = |buf: &mut [u8], r: Rect, val: u8| {
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    let at = (y * TW + x) as usize * 4;
+                    buf[at] = val;
+                    buf[at + 1] = val.wrapping_add(1);
+                    buf[at + 2] = val.wrapping_add(2);
+                    buf[at + 3] = 0;
+                }
+            }
+        };
+
+        let end = std::thread::scope(|s| {
+            let poster = s.spawn(|| {
+                let mut d = Direct::new();
+                run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
+            });
+            // Prime 4 distinct frames -> slots 0, 1, 2, 0 posted (`frames == 4`).
+            let mut img = Vec::new();
+            for seq in 1..=4 {
+                img = pattern(seq, g.bytes);
+                g.write_frame_and_send(seq, &img);
+                assert_eq!(g.wait_done(seq), 0);
+            }
+            assert_eq!(ahb.st().posts.last().unwrap().slot, 0);
+
+            // Tile layout for width=64: tile=16 -> tiles at x=0, 16, 32, 48.
+            let rect_a = Rect::new(2, 2, 4, 2); // tile x=0..16, y=2..4 -> posts on slot 1
+            mutate_rect(&mut img, rect_a, 0xaa);
+            g.write_frame_and_send(5, &img);
+            assert_eq!(g.wait_done(5), 0);
+            assert_eq!(ahb.st().posts.last().unwrap().slot, 1);
+
+            let rect_b = Rect::new(20, 20, 4, 2); // tile x=16..32, y=20..22 -> posts on slot 2
+            mutate_rect(&mut img, rect_b, 0xbb);
+            g.write_frame_and_send(6, &img);
+            assert_eq!(g.wait_done(6), 0);
+            assert_eq!(ahb.st().posts.last().unwrap().slot, 2);
+
+            // Unchanged frame 7: locks slot 0 (which lacked A and B), syncs A|B into slot 0, discards without
+            // posting, and clears slot 0's stale rect!
+            g.send_current(7);
+            assert_eq!(g.wait_done(7), DONE_UNCHANGED);
+            assert_eq!(ahb.unlocks_without_post(), 1);
+
+            // Frame 8 changes disjoint rect C: locks slot 0 again (now stale == EMPTY), writes ONLY C, and posts!
+            let rect_c = Rect::new(50, 40, 4, 2); // tile x=48..64, y=40..42 -> posts on slot 0
+            mutate_rect(&mut img, rect_c, 0xcc);
+            g.write_frame_and_send(8, &img);
+            assert_eq!(g.wait_done(8), 0);
+            let last_post = ahb.st().posts.last().unwrap().clone();
+            assert_eq!(last_post.slot, 0);
+            assert_eq!(last_post.damage, Rect::new(48, 40, 16, 2));
+            // Slot 0 must contain all of A, B, and C accurately!
+            assert_eq!(last_post.bytes, swapped(&img));
+
+            drop(g);
+            poster.join().unwrap()
+        });
+        assert_eq!(end, End::Closed);
+    }
+
+    #[test]
+    fn direct_ahb_interleaved_memfd_flush_transitions_cleanly() {
+        let (mut g, helper, frame) = spawn_guest();
+        let win = TestWin::new(usize::MAX);
+        let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
+        let p = present::Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+
+        let end = std::thread::scope(|s| {
+            let poster = s.spawn(|| {
+                let mut d = Direct::new();
+                run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
+            });
+
+            // 1. Direct AHB frames.
+            for seq in 1..=3 {
+                g.write_frame_and_send(seq, &pattern(seq, g.bytes));
+                assert_eq!(g.wait_done(seq), 0);
+            }
+            assert_eq!(ahb.st().posts.len(), 3);
+
+            // 2. Interleaved memfd Flush (partial damage sent, but Snapshot knows its pixels are dirty so full memfd
+            //    must be pushed cleanly).
+            let memfd_img = pattern(42, g.bytes);
+            g.shm.bytes_mut().copy_from_slice(&memfd_img);
+            send_flush(g.x.as_fd(), 8, 8, 16, 16).unwrap();
+            let want_memfd = swapped(&memfd_img);
+            let mut got_memfd = false;
+            for _ in 0..100 {
+                if ahb.st().posts.len() >= 4 && ahb.st().posts.last().unwrap().bytes == want_memfd {
+                    got_memfd = true;
+                    break;
+                }
+                sys::nap_ms(10);
+            }
+            assert!(got_memfd, "memfd flush did not update AHB buffer cleanly");
+
+            // 3. Resume direct AHB frames afterward.
+            for seq in 4..=5 {
+                g.write_frame_and_send(seq, &pattern(seq + 50, g.bytes));
+                assert_eq!(g.wait_done(seq), 0);
+            }
+            assert_eq!(ahb.st().posts.last().unwrap().bytes, swapped(&pattern(55, g.bytes)));
+
+            drop(g);
+            poster.join().unwrap()
+        });
+        assert_eq!(end, End::Closed);
+    }
+
+    #[test]
+    fn direct_ahb_lock_failed_wakes_read_loop_without_deadlock() {
+        let (mut g, helper, frame) = spawn_guest();
+        // Window also fails lock immediately so after AHB lock #1 fails and gives up to Window, post_loop returns
+        // LockFailed while read_loop is waiting on pipe.posted for direct_job seq=2.
+        let win = TestWin::new(0);
+        let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
+        ahb.st().lock_fails_at = Some(1);
+        let p = present::Present::new(win, ahb, FORMAT_BGRX, None);
+
+        let started = sys::now_us();
+        let end = std::thread::scope(|s| {
+            let poster = s.spawn(|| {
+                let mut d = Direct::new();
+                run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
+            });
+            g.write_frame_and_send(1, &pattern(1, g.bytes));
+            assert_eq!(g.wait_done(1), 0);
+
+            g.write_frame_and_send(2, &pattern(2, g.bytes));
+            assert_eq!(g.wait_done(2), DONE_FAILED);
+            poster.join().unwrap()
+        });
+        assert_eq!(end, End::LockFailed);
+        assert!(sys::now_us() - started < 3_000_000);
+    }
+
+    #[test]
+    fn direct_ahb_kill_switch_disables_direct_pass() {
+        let (mut g, helper, frame) = spawn_guest();
+        let win = TestWin::new(usize::MAX);
+        let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
+        let p = present::Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+
+        let end = std::thread::scope(|s| {
+            let poster = s.spawn(|| {
+                let mut d = Direct::new();
+                run_with_direct_ahb(
+                    helper.as_fd(),
+                    &frame,
+                    &mut d,
+                    &p,
+                    BUFFER_BGRA_8888,
+                    DATASPACE_SRGB,
+                    None,
+                    None,
+                    &|| false,
+                    false,
+                )
+            });
+            let steady = pattern(7, g.bytes);
+            for seq in 1..=4 {
+                let px = if seq < 4 { pattern(seq, g.bytes) } else { steady.clone() };
+                g.write_frame_and_send(seq, &px);
+                assert_eq!(g.wait_done(seq), 0);
+            }
+            // In 2-pass mode, unchanged frames never even lock/unlock an AHB slot.
+            g.send_current(5);
+            assert_eq!(g.wait_done(5), DONE_UNCHANGED);
+            assert_eq!(ahb.unlocks_without_post(), 0);
+            assert!(p.direct_ahb_ready());
+            drop(g);
+            poster.join().unwrap()
+        });
+        assert_eq!(end, End::Closed);
     }
 }

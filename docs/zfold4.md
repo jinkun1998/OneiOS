@@ -47,6 +47,18 @@ All four boots ran the 9-gesture UI benchmark (Home unlock, swipes, Control Cent
 | **`ioslog-health` (hangs / watchdog / jetsam / crashes)** | `133` (`173.6 s`) / `90` / `39` / `88` | `131` (`158.0 s`) / `88` / `19` / `20` | `55` (`108.6 s`) / `46` / `3` / `27` | **`79` (`85.6 s`, longest `11.65 s`, `12` `>1 s`) / `32` / `2` / `20`** |
 | **Errors (`unbacked` / `refused` / `not retired` / `panics`)** | `0` panics | `0 / 0 / 0 / 0` | `0 / 0 / 0 / 0` | `0 / 0 / 0 / 0` |
 
+### Boot 28 (Wave 2: softpin scanout elision, 2-worker slow lane, single-pass direct-to-AHB display)
+
+Phone-booted on the Fold4 (`out/session-logs/fold4-boot28-*`; same 9 gestures as Boot 27, but spaced ~10 s apart and with only ~160 s of settling, so the late-settle row is not comparable). Host-tested: `gpu3d_kgsl_vbo::tests` 12/12, `virtio_gpu` 17/17 (4 new `concurrent_tests`), `display::tests` 24/24, `oneios-display` 51 passed + 1 ignored (run as root on the phone), Android `clippy -D warnings` clean.
+
+| Change | Cause fixed | Boot 28 proof line |
+|---|---|---|
+| `kgsl-vbo` `ccmd_gem_submit`: a render-class submit counts as touching the scanout when a bound scanout BO is in the context, not only when it is listed in `bos[]` (Turnip soft-pins) | `scanout_write_gen` stayed `0`, so no unchanged flush was ever elided (Boots 26-27: `0` elided lines) | `display: 10 s: 86 / 173 / 225 unchanged no-GPU scanout flushes elided` |
+| `virtio_gpu`: `SLOW_WORKERS = 2`, per-context FIFO, `ctx 0` unref barrier, attach after create ordering, `fast_wait_res` context first | one slow thread bound every app's BOs; `BIND_RANGES` bursts of `540-922 ms` per 10 s serialised behind it | `kgsl-vbo` bg unbind and bind overlap; gesture `oneios-gpu-report` peak `700-711 ms` (Boot 27: `910.9 ms`) |
+| `oneios-display`: `Snapshot::update_direct_into_buffer` reads guest RAM once, CRC32C-hashes tiles, and writes only changed/stale tiles (B/R swap + alpha in register) straight into the write-only AHB; unchanged frames `unlock_discard` (no post) | two full-screen CPU copies (`~12 ms` mean, `34-55 ms` max) and `~74 MiB` DRAM traffic per scroll frame | `display.log`: `direct-ahb single-pass enabled`; read+copy `4.8-6.0 ms` mean (max `13.9-17.9 ms`) on `58-61%`-changed scroll frames; `16%` of a core (Boot 27: `21-23%`) |
+
+Not proven better: SoC peaked at `84.8-88.0 C` as in Boot 27 (`84.4 C`) under the same load; `ioslog-health` hangs `141` (`151.9 s`) vs `79` (`85.6 s`) in Boot 27, but this boot had a longer gesture window, so it is not a like-for-like regression or win. Touch-to-first-frame was `16.6-373 ms`, `4` of `~12` touch-downs got no frame. Next: an A/B boot with `ONEIOS_DISPLAY_DIRECT_AHB=0` and `SLOW_WORKERS=1` to attribute the hangs.
+
 ---
 
 ## Verified Device & Firmware Facts (`[F]`)

@@ -2604,3 +2604,7 @@ re-signed by both: the same bytes).
 showed it to iOS (section 5.1), and that patch has compiled but not run. Whether dyld and AMFI of this guest accept the binaries, whether the
 writes above have the effect they have on the iPad, and whether MetalCheck passes are all open.
 
+
+#### 2.4g Wave 2 (Fold4, Boot 28, 2026-12-07)
+
+`kgsl-vbo`: a render-class submit marks `scanout_write_gen` when a bound scanout BO is in the context (Turnip soft-pins, so the BO is not in `bos[]`); Boot 28 elided `86 / 173 / 225` unchanged flushes per 10 s (Boots 26-27: `0`). `virtio_gpu`: two slow-lane workers with per-context FIFO, a `ctx 0` unref barrier and the context that creates `fast_wait_res` first; gesture `oneios-gpu-report` peak `700-711 ms` (Boot 27 `910.9 ms`). Details and the A/B caveats (hangs `141` vs `79` over a longer window, SoC peak unchanged) are in `docs/zfold4.md`.

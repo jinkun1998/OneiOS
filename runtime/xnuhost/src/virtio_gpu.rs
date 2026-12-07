@@ -97,6 +97,7 @@ pub fn set_blob_entries(n: u32) {
 /// The live blobs at most (C: an open-addressed table of 1 << 15 slots, three quarters full at most).
 const MAX_BLOBS: usize = (1 << 15) / 4 * 3;
 const WORKER_IOV: usize = 256;
+const SLOW_WORKERS: usize = 2;
 const HDR: usize = 24;
 
 fn format_known(f: u32) -> bool {
@@ -912,8 +913,13 @@ struct Pending {
 }
 
 struct SlowJob {
+    seq: u64,
     head: u16,
     gen: u64,
+    ctx: u32,
+    kind: u32,
+    created_res: Option<u32>,
+    target_res: Option<u32>,
     iov: Vec<Viov>,
 }
 
@@ -927,14 +933,71 @@ struct Lanes {
     fast_waiting: u32,
     /// Active fast-lane wait for a slow-lane resource (`fast_wait_res == 0` falls back to `fast_wait_before`).
     /// `slow_worker` hands `fast_waiting += 1` back atomically under `lanes` the moment the target resource is
-    /// created (or `slow_done >= fast_wait_before`), preventing `slow_worker` from popping the next unrelated slow
-    /// `create_blob` and grabbing `core` ahead of `worker()`.
+    /// created (or `all_slow_before_done(fast_wait_before)`), preventing `slow_worker` from popping the next
+    /// non-concurrent slow command ahead of `worker()`.
     fast_wait_active: bool,
     fast_wait_res: u32,
     fast_wait_before: u64,
     slow: VecDeque<SlowJob>,
+    active_slow: Vec<(u64, u32, Option<u32>)>,
     slow_queued: u64,
     slow_done: u64,
+}
+
+impl Lanes {
+    fn can_pick(&self, idx: usize, concurrent_backend: bool) -> bool {
+        if !concurrent_backend {
+            return idx == 0 && self.active_slow.is_empty() && self.fast_waiting == 0;
+        }
+        let job = &self.slow[idx];
+        if !is_concurrent_cmd(job.kind) && self.fast_waiting != 0 {
+            return false;
+        }
+        if job.ctx == 0 {
+            return idx == 0 && self.active_slow.iter().all(|&(s, _, _)| s > job.seq);
+        }
+        if self.slow.iter().take(idx).any(|prev| prev.ctx == 0)
+            || self.active_slow.iter().any(|&(s, c, _)| c == 0 && s < job.seq)
+        {
+            return false;
+        }
+        if self.active_slow.iter().any(|&(_, c, _)| c == job.ctx)
+            || self.slow.iter().take(idx).any(|prev| prev.ctx == job.ctx)
+        {
+            return false;
+        }
+        if matches!(job.kind, CMD_CTX_ATTACH_RESOURCE | CMD_CTX_DETACH_RESOURCE) {
+            if let Some(res) = job.target_res {
+                if self.active_slow.iter().any(|&(s, _, cr)| s < job.seq && cr == Some(res))
+                    || self.slow.iter().take(idx).any(|prev| prev.created_res == Some(res))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn pick_slow_job(&mut self, concurrent_backend: bool) -> Option<SlowJob> {
+        let picked = if concurrent_backend && self.fast_wait_active && self.fast_wait_res != 0 {
+            let target_ctx =
+                self.slow.iter().find(|j| j.created_res == Some(self.fast_wait_res)).map(|j| j.ctx).filter(|&c| c != 0);
+            target_ctx
+                .and_then(|tctx| {
+                    (0..self.slow.len()).find(|&idx| self.slow[idx].ctx == tctx && self.can_pick(idx, true))
+                })
+                .or_else(|| (0..self.slow.len()).find(|&idx| self.can_pick(idx, true)))
+        } else {
+            (0..self.slow.len()).find(|&idx| self.can_pick(idx, concurrent_backend))
+        }?;
+        let job = self.slow.remove(picked)?;
+        self.active_slow.push((job.seq, job.ctx, job.created_res));
+        Some(job)
+    }
+
+    fn all_slow_before_done(&self, before: u64) -> bool {
+        self.slow.iter().all(|j| j.seq > before) && self.active_slow.iter().all(|&(s, _, _)| s > before)
+    }
 }
 
 /// The virtio-gpu device.
@@ -2375,6 +2438,7 @@ fn created_resource_id(iov: &[Viov]) -> Option<u32> {
 fn slow_worker(dev: Arc<Virtio<Gpu>>) {
     crate::gpu3d_kgsl_svm::boost_thread_if_active();
     let g = dev.device();
+    let concurrent_backend = g.b.as_deref().is_some_and(|b| b.concurrent_submit());
     loop {
         let job = {
             let mut l = lock(&g.lanes);
@@ -2382,40 +2446,27 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
                 if g.stopping.load(Ordering::Acquire) {
                     return;
                 }
-                if let Some(j) = l.slow.pop_front() {
+                if let Some(j) = l.pick_slow_job(concurrent_backend) {
                     break j;
                 }
                 l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner());
             }
         };
-        if g.stopping.load(Ordering::Acquire) {
-            return;
-        }
-        let current = {
+        let current = !g.stopping.load(Ordering::Acquire) && {
             let _d = dev.lock();
             job.gen == g.gen.load(Ordering::Acquire) // a chain from before a reset is the old queue's: dropped
         };
-        let mut created_res = None;
         if current {
-            {
-                let mut l = lock(&g.lanes);
-                while l.fast_waiting != 0 {
-                    if g.stopping.load(Ordering::Acquire) {
-                        return;
-                    }
-                    l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner()); // the fast lane first
-                }
-            }
-            if g.stopping.load(Ordering::Acquire) {
-                return;
-            }
             g.work(job.head, &job.iov, job.gen, false);
-            created_res = created_resource_id(&job.iov);
         }
         let mut l = lock(&g.lanes);
+        if let Some(pos) = l.active_slow.iter().position(|&(s, _, _)| s == job.seq) {
+            l.active_slow.swap_remove(pos);
+        }
         l.slow_done += 1;
         if l.fast_wait_active
-            && ((l.fast_wait_res != 0 && created_res == Some(l.fast_wait_res)) || l.slow_done >= l.fast_wait_before)
+            && ((l.fast_wait_res != 0 && current && job.created_res == Some(l.fast_wait_res))
+                || l.all_slow_before_done(l.fast_wait_before))
         {
             l.fast_wait_active = false;
             l.fast_wait_res = 0;
@@ -2465,10 +2516,22 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
             };
             let Some((head, n)) = popped else { break };
             let chain = &iov[..n];
-            if peek_hdr(chain).is_some_and(|h| g.slow_lane(&h, chain)) {
+            if let Some(h) = peek_hdr(chain).filter(|h| g.slow_lane(h, chain)) {
+                let created_res = created_resource_id(chain);
+                let target_res = peek_body_u32(chain);
                 let mut l = lock(&g.lanes);
-                l.slow.push_back(SlowJob { head, gen, iov: chain.to_vec() });
                 l.slow_queued += 1;
+                let seq = l.slow_queued;
+                l.slow.push_back(SlowJob {
+                    seq,
+                    head,
+                    gen,
+                    ctx: h.ctx,
+                    kind: h.kind,
+                    created_res,
+                    target_res,
+                    iov: chain.to_vec(),
+                });
                 g.slow_cv.notify_all();
                 continue;
             }
@@ -2489,9 +2552,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                         l.fast_wait_res = wanted_res.unwrap_or(0);
                         l.fast_wait_before = l.slow_queued;
                         l.fast_waiting -= 1;
-                        if l.fast_waiting == 0 {
-                            g.slow_cv.notify_all();
-                        }
+                        g.slow_cv.notify_all();
                         drop(c); // drop `core` before waiting on `slow_cv`
                         while l.fast_wait_active {
                             if g.stopping.load(Ordering::Acquire) {
@@ -2683,9 +2744,13 @@ pub fn create_in(
                 d.device().retire(ctx, Some(ring), fence)
             }
         }));
-        let (d1, d2) = (dev.clone(), dev.clone());
-        std::thread::Builder::new().spawn(move || worker(d1)).ok()?;
-        std::thread::Builder::new().spawn(move || slow_worker(d2)).ok()?;
+        let slow_workers = if b.concurrent_submit() { SLOW_WORKERS } else { 1 };
+        let d1 = dev.clone();
+        std::thread::Builder::new().name("virtio-gpu-f".into()).spawn(move || worker(d1)).ok()?;
+        for i in 0..slow_workers {
+            let d = dev.clone();
+            std::thread::Builder::new().name(format!("virtio-gpu-s{i}")).spawn(move || slow_worker(d)).ok()?;
+        }
     }
     Some(dev)
 }
@@ -2842,13 +2907,97 @@ mod concurrent_tests {
     }
 
     #[derive(Default)]
+    struct BlobBarrierState {
+        entered: usize,
+        in_flight: usize,
+        max_in_flight: usize,
+    }
+
+    #[derive(Default)]
+    struct BlobBarrier {
+        mu: Mutex<BlobBarrierState>,
+        cv: Condvar,
+    }
+
+    impl BlobBarrier {
+        fn enter_and_wait(&self) {
+            let mut s = self.mu.lock().unwrap();
+            s.entered += 1;
+            s.in_flight += 1;
+            s.max_in_flight = s.max_in_flight.max(s.in_flight);
+            self.cv.notify_all();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while s.entered < 2 {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (guard, _) = self.cv.wait_timeout(s, rem).unwrap();
+                s = guard;
+            }
+            s.in_flight -= 1;
+        }
+    }
+
+    #[derive(Default)]
+    struct ResHoldState {
+        held: HashSet<u32>,
+        entered: Vec<u32>,
+    }
+
+    #[derive(Default)]
+    struct ResHold {
+        mu: Mutex<ResHoldState>,
+        cv: Condvar,
+    }
+
+    impl ResHold {
+        fn hold(&self, res: u32) {
+            self.mu.lock().unwrap().held.insert(res);
+        }
+
+        fn release(&self, res: u32) {
+            let mut s = self.mu.lock().unwrap();
+            s.held.remove(&res);
+            self.cv.notify_all();
+        }
+
+        fn enter(&self, res: u32) {
+            let mut s = self.mu.lock().unwrap();
+            s.entered.push(res);
+            self.cv.notify_all();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while s.held.contains(&res) {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for release of res {res}");
+                let (guard, _) = self.cv.wait_timeout(s, rem).unwrap();
+                s = guard;
+            }
+        }
+
+        fn wait_entered(&self, res: u32) {
+            let mut s = self.mu.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !s.entered.contains(&res) {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "res {res} did not enter create_blob");
+                let (guard, _) = self.cv.wait_timeout(s, rem).unwrap();
+                s = guard;
+            }
+        }
+    }
+
+    #[derive(Default)]
     struct ProbeGpu {
         dev: OnceLock<Weak<Virtio<Gpu>>>,
         retire: Mutex<Option<gpu3d::Retire>>,
         scanout_gen_enabled: AtomicBool,
         scanout_gen: AtomicU64,
         records: Mutex<Vec<(&'static str, bool)>>,
+        events: Mutex<Vec<(&'static str, u32, u32)>>,
         destroy_gate: Option<Arc<DestroyGate>>,
+        blob_barrier: Option<Arc<BlobBarrier>>,
+        res_hold: Option<Arc<ResHold>>,
     }
 
     impl ProbeGpu {
@@ -2875,6 +3024,7 @@ mod concurrent_tests {
         }
         fn ctx_destroy(&self, ctx: u32) {
             self.record_core_unlocked("ctx_destroy");
+            self.events.lock().unwrap().push(("ctx_destroy", ctx, 0));
             if let Some(gate) = &self.destroy_gate {
                 let mut g = gate.mu.lock().unwrap();
                 if ctx == g.block_ctx {
@@ -2886,8 +3036,9 @@ mod concurrent_tests {
                 }
             }
         }
-        fn submit(&self, _ctx: u32, _commands: &[u8]) -> Result<(), Errno> {
+        fn submit(&self, ctx: u32, _commands: &[u8]) -> Result<(), Errno> {
             self.record_core_unlocked("submit");
+            self.events.lock().unwrap().push(("submit", ctx, 0));
             Ok(())
         }
         fn submit_fence(&self, ctx: u32, ring: u32, fence: u64) -> Result<(), Errno> {
@@ -2898,8 +3049,8 @@ mod concurrent_tests {
         }
         fn create_blob(
             &self,
-            _ctx: u32,
-            _res: u32,
+            ctx: u32,
+            res: u32,
             _blob_mem: u32,
             _flags: u32,
             _blob_id: u64,
@@ -2907,17 +3058,26 @@ mod concurrent_tests {
             _entries: &[Entry],
         ) -> Result<(), Errno> {
             self.record_core_unlocked("create_blob");
+            self.events.lock().unwrap().push(("create_blob", ctx, res));
+            if let Some(barrier) = &self.blob_barrier {
+                barrier.enter_and_wait();
+            }
+            if let Some(hold) = &self.res_hold {
+                hold.enter(res);
+            }
             Ok(())
         }
         fn map_blob(&self, _res: u32) -> Result<(u64, u32), Errno> {
             Err(Errno(libc::EINVAL))
         }
-        fn attach(&self, _ctx: u32, _res: u32, _attach: bool) -> Result<(), Errno> {
+        fn attach(&self, ctx: u32, res: u32, attach: bool) -> Result<(), Errno> {
             self.record_core_unlocked("attach");
+            self.events.lock().unwrap().push((if attach { "attach" } else { "detach" }, ctx, res));
             Ok(())
         }
-        fn unref(&self, _res: u32) {
+        fn unref(&self, res: u32) {
             self.record_core_unlocked("unref");
+            self.events.lock().unwrap().push(("unref", 0, res));
         }
         fn set_retire(&self, retire: gpu3d::Retire) {
             *self.retire.lock().unwrap() = Some(retire);
@@ -2981,6 +3141,37 @@ mod concurrent_tests {
             for &(i, v) in words {
                 self.ram.set_u32(0x30000 + i * 4, v);
             }
+        }
+
+        fn create_ctx(&mut self, ctx: u32, name: &[u8]) {
+            self.prep(&[(0, CMD_CTX_CREATE), (4, ctx), (6, name.len() as u32), (7, 6)]);
+            self.ram.write(0x30000 + 32, name);
+            assert_eq!(self.run_cmd(24, &[]), RESP_OK_NODATA);
+        }
+
+        fn send_slot(&mut self, slot: usize, req_words: u32, words: &[(usize, u32)]) -> (u16, usize) {
+            let req = 0x50000 + slot * 0x100;
+            let resp = 0x52000 + slot * 0x40;
+            let head = (slot * 2) as u16;
+            self.ram.fill(req, 0, 0x100);
+            self.ram.fill(resp, 0xee, 0x40);
+            for &(i, v) in words {
+                self.ram.set_u32(req + i * 4, v);
+            }
+            self.d.send_at(0, head, &[(self.ram.pa(req), req_words * 4, false), (self.ram.pa(resp), 24, true)], false);
+            (head, resp)
+        }
+
+        fn reap_until(&mut self, reaped: &mut Vec<u32>, head: u32) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !reaped.contains(&head) && std::time::Instant::now() < deadline {
+                if let Some((h, _)) = self.d.reap(0) {
+                    reaped.push(h);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            assert!(reaped.contains(&head), "timed out waiting for head {head}; got {reaped:?}");
         }
     }
 
@@ -3175,6 +3366,285 @@ mod concurrent_tests {
         flush(&mut h, 0, 0, 8, 4);
         assert_eq!(h.board.st().kms_writes, 2);
 
+        shutdown(&h.dev);
+    }
+
+    #[test]
+    fn concurrent_slow_contexts_run_create_blob_in_parallel() {
+        let barrier = Arc::new(BlobBarrier::default());
+        let probe = Arc::new(ProbeGpu { blob_barrier: Some(barrier.clone()), ..Default::default() });
+        let mut h = Harness::new(148, probe);
+        h.create_ctx(2, b"app2");
+        h.create_ctx(3, b"app3");
+
+        let (_, resp0) = h.send_slot(
+            0,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 2), (6, 10), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (_, resp1) = h.send_slot(
+            1,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 3), (6, 11), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        h.d.kick(0);
+        idle(&h.dev);
+
+        let mut reaped = Vec::new();
+        while let Some((head, _)) = h.d.reap(0) {
+            reaped.push(head);
+        }
+        assert_eq!(reaped.len(), 2);
+        assert_eq!(h.ram.u32(resp0), RESP_OK_NODATA);
+        assert_eq!(h.ram.u32(resp1), RESP_OK_NODATA);
+        let st = barrier.mu.lock().unwrap();
+        assert_eq!(st.entered, 2);
+        assert_eq!(st.max_in_flight, 2, "two slow contexts must run CREATE_BLOB concurrently");
+        drop(st);
+        shutdown(&h.dev);
+    }
+
+    #[test]
+    fn same_context_slow_cmds_stay_fifo() {
+        let hold = Arc::new(ResHold::default());
+        hold.hold(10);
+        let probe = Arc::new(ProbeGpu { res_hold: Some(hold.clone()), ..Default::default() });
+        let mut h = Harness::new(149, probe.clone());
+        h.create_ctx(2, b"app2");
+        h.create_ctx(3, b"app3");
+
+        let (_, resp0) = h.send_slot(
+            0,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 2), (6, 10), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (_, resp1) = h.send_slot(1, 9, &[(0, CMD_SUBMIT_3D), (4, 2), (6, 4), (8, 0x1234_5678)]);
+        let (head2, resp2) = h.send_slot(
+            2,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 3), (6, 20), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        h.d.kick(0);
+
+        hold.wait_entered(10);
+        let mut reaped = Vec::new();
+        h.reap_until(&mut reaped, u32::from(head2));
+        assert_eq!(h.ram.u32(resp2), RESP_OK_NODATA);
+        assert!(
+            !probe.events.lock().unwrap().contains(&("submit", 2, 0)),
+            "same-context SUBMIT_3D must wait behind blocked CREATE_BLOB even when second slow worker is idle"
+        );
+
+        hold.release(10);
+        idle(&h.dev);
+        while let Some((head, _)) = h.d.reap(0) {
+            reaped.push(head);
+        }
+        assert_eq!(reaped.len(), 3);
+        assert_eq!(h.ram.u32(resp0), RESP_OK_NODATA);
+        assert_eq!(h.ram.u32(resp1), RESP_OK_NODATA);
+
+        let ev = probe.events.lock().unwrap();
+        let pos_blob = ev.iter().position(|&e| e == ("create_blob", 2, 10)).unwrap();
+        let pos_submit = ev.iter().position(|&e| e == ("submit", 2, 0)).unwrap();
+        assert!(pos_blob < pos_submit, "expected FIFO order on ctx 2: {ev:?}");
+        drop(ev);
+        shutdown(&h.dev);
+    }
+
+    #[test]
+    fn fast_wait_res_prioritizes_target_slow_context() {
+        let hold = Arc::new(ResHold::default());
+        hold.hold(40);
+        hold.hold(50);
+        hold.hold(21);
+        let probe = Arc::new(ProbeGpu { res_hold: Some(hold.clone()), ..Default::default() });
+        let mut h = Harness::new(150, probe.clone());
+        h.create_ctx(1, b"xnu:backboardd");
+        h.create_ctx(2, b"app2");
+        h.create_ctx(3, b"app3");
+        h.create_ctx(4, b"app4");
+        h.create_ctx(5, b"app5");
+
+        let (head0, resp0) = h.send_slot(
+            0,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 4), (6, 40), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (head1, resp1) = h.send_slot(
+            1,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 5), (6, 50), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        h.d.kick(0);
+        hold.wait_entered(40);
+        hold.wait_entered(50);
+
+        let (head2, resp2) = h.send_slot(
+            2,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 2), (6, 21), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (head3, resp3) = h.send_slot(
+            3,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 2), (6, 22), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (_, resp4) = h.send_slot(4, 9, &[(0, CMD_SUBMIT_3D), (4, 3), (6, 4), (8, 0xabcd_0003)]);
+        let (_, resp5) = h.send_slot(
+            5,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 3), (6, 31), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (head6, resp6) = h.send_slot(6, 8, &[(0, CMD_CTX_ATTACH_RESOURCE), (4, 1), (6, 31)]);
+        h.d.kick(0);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            {
+                let l = lock(&h.dev.device().lanes);
+                if l.fast_wait_active && l.fast_wait_res == 31 {
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "fast lane did not start waiting on res 31");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        hold.release(50);
+        let mut reaped = Vec::new();
+        h.reap_until(&mut reaped, u32::from(head6));
+        assert!(reaped.contains(&u32::from(head1)));
+        assert!(!reaped.contains(&u32::from(head0)));
+        assert!(!reaped.contains(&u32::from(head2)));
+        assert!(!reaped.contains(&u32::from(head3)));
+        assert_eq!(h.ram.u32(resp1), RESP_OK_NODATA);
+        assert_eq!(h.ram.u32(resp4), RESP_OK_NODATA);
+        assert_eq!(h.ram.u32(resp5), RESP_OK_NODATA);
+        assert_eq!(h.ram.u32(resp6), RESP_OK_NODATA);
+
+        hold.release(21);
+        hold.release(40);
+        idle(&h.dev);
+        while let Some((head, _)) = h.d.reap(0) {
+            reaped.push(head);
+        }
+        assert_eq!(reaped.len(), 7);
+        for resp in [resp0, resp2, resp3] {
+            assert_eq!(h.ram.u32(resp), RESP_OK_NODATA);
+        }
+
+        let ev = probe.events.lock().unwrap();
+        let pos_submit3 = ev.iter().position(|&e| e == ("submit", 3, 0)).unwrap();
+        let pos_blob31 = ev.iter().position(|&e| e == ("create_blob", 3, 31)).unwrap();
+        let pos_blob21 = ev.iter().position(|&e| e == ("create_blob", 2, 21)).unwrap();
+        let pos_blob22 = ev.iter().position(|&e| e == ("create_blob", 2, 22)).unwrap();
+        assert!(
+            pos_submit3 < pos_blob31 && pos_blob31 < pos_blob21 && pos_blob21 < pos_blob22,
+            "ctx 3 work for fast_wait_res=31 must preempt unrelated ctx 2 queue: {ev:?}"
+        );
+        drop(ev);
+        shutdown(&h.dev);
+    }
+
+    #[test]
+    fn ctx_zero_unref_acts_as_slow_barrier_and_orders_cross_ctx_attach() {
+        let hold = Arc::new(ResHold::default());
+        hold.hold(11);
+        hold.hold(60);
+        let probe = Arc::new(ProbeGpu { res_hold: Some(hold.clone()), ..Default::default() });
+        let mut h = Harness::new(151, probe.clone());
+        h.create_ctx(2, b"app2");
+        h.create_ctx(3, b"app3");
+
+        h.prep(&[(0, CMD_RESOURCE_CREATE_BLOB), (4, 2), (6, 10), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)]);
+        assert_eq!(h.run_cmd(14, &[]), RESP_OK_NODATA);
+        probe.events.lock().unwrap().clear();
+
+        let (_, resp0) = h.send_slot(
+            0,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 2), (6, 11), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (head1, resp1) = h.send_slot(
+            1,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 3), (6, 12), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (_, resp2) = h.send_slot(2, 8, &[(0, CMD_RESOURCE_UNREF), (4, 0), (6, 10)]);
+        let (_, resp3) = h.send_slot(
+            3,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 3), (6, 13), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        h.d.kick(0);
+
+        hold.wait_entered(11);
+        let mut reaped = Vec::new();
+        h.reap_until(&mut reaped, u32::from(head1));
+        assert_eq!(h.ram.u32(resp1), RESP_OK_NODATA);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while lock(&h.dev.device().lanes).slow_queued < 4 {
+            assert!(std::time::Instant::now() < deadline, "slow jobs did not finish queuing");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        {
+            let ev = probe.events.lock().unwrap();
+            assert!(!ev.contains(&("unref", 0, 10)), "ctx=0 UNREF must wait behind active slow job: {ev:?}");
+            assert!(!ev.contains(&("create_blob", 3, 13)), "later slow job must wait behind ctx=0 barrier: {ev:?}");
+        }
+
+        hold.release(11);
+        idle(&h.dev);
+        while let Some((head, _)) = h.d.reap(0) {
+            reaped.push(head);
+        }
+        assert_eq!(reaped.len(), 4);
+        for resp in [resp0, resp2, resp3] {
+            assert_eq!(h.ram.u32(resp), RESP_OK_NODATA);
+        }
+        {
+            let ev = probe.events.lock().unwrap();
+            let pos11 = ev.iter().position(|&e| e == ("create_blob", 2, 11)).unwrap();
+            let pos12 = ev.iter().position(|&e| e == ("create_blob", 3, 12)).unwrap();
+            let pos_unref = ev.iter().position(|&e| e == ("unref", 0, 10)).unwrap();
+            let pos13 = ev.iter().position(|&e| e == ("create_blob", 3, 13)).unwrap();
+            assert!(pos11 < pos_unref && pos12 < pos_unref && pos_unref < pos13, "unexpected barrier order: {ev:?}");
+        }
+
+        // Cross-context dependency: ctx 2 CTX_ATTACH_RESOURCE(res=60) must wait for ctx 3 CREATE_BLOB(res=60).
+        probe.events.lock().unwrap().clear();
+        let (_, resp_c) = h.send_slot(
+            0,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 3), (6, 60), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (_, resp_a) = h.send_slot(1, 8, &[(0, CMD_CTX_ATTACH_RESOURCE), (4, 2), (6, 60)]);
+        h.d.kick(0);
+        hold.wait_entered(60);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while lock(&h.dev.device().lanes).slow_queued < 6 {
+            assert!(std::time::Instant::now() < deadline, "cross-ctx attach did not queue");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            !probe.events.lock().unwrap().contains(&("attach", 2, 60)),
+            "cross-context attach must wait until CREATE_BLOB(res=60) finishes"
+        );
+        hold.release(60);
+        idle(&h.dev);
+        reaped.clear();
+        while let Some((head, _)) = h.d.reap(0) {
+            reaped.push(head);
+        }
+        assert_eq!(reaped.len(), 2);
+        assert_eq!(h.ram.u32(resp_c), RESP_OK_NODATA);
+        assert_eq!(h.ram.u32(resp_a), RESP_OK_NODATA);
+        let ev = probe.events.lock().unwrap();
+        let pos_c = ev.iter().position(|&e| e == ("create_blob", 3, 60)).unwrap();
+        let pos_a = ev.iter().position(|&e| e == ("attach", 2, 60)).unwrap();
+        assert!(pos_c < pos_a, "expected CREATE_BLOB before cross-context ATTACH: {ev:?}");
+        drop(ev);
         shutdown(&h.dev);
     }
 }

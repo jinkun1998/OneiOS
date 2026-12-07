@@ -499,3 +499,7 @@ frame, the boot screen ends, and the panel is black as before. On the phone, rea
 frame of its own: all black ...` (where the old rule was ready) and `guest ready: first frame with content, T s and N
 frames after the guest's first (black) frame`; in `control/bootui.log` the feeder's `the boot screen ends` line at
 the same time, and on the glass the boot screen until the Apple logo.
+
+## Single-pass direct-to-AHB (2026-12-07, phone-booted on the Fold4, Boot 28)
+
+With `display-present=ahb` and a direct frame, the reader hands the poster a `direct_job`; the poster locks a write-only buffer and `Snapshot::update_direct_into_buffer` reads the guest's rows once, CRC32C-hashes each tile against the snapshot's hashes, and writes only the changed tiles plus what that buffer lacks (`Buffers::stale`) into the buffer (B,G,R,X to R,G,B,X swap and alpha 0xff in registers; the buffer is never read). An unchanged frame is `unlock_discard`ed: no post, answer `DONE_UNCHANGED`. Any memfd flush, fallback to the window path or read error resets the snapshot's hashes (`direct_ahb_dirty_pixels`), so the old two-pass path never trusts stale pixels. Kill switch: `ONEIOS_DISPLAY_DIRECT_AHB=0`. Boot 28 (1440x3120-class 2007x2412 frame): read+copy `4.8-6.0 ms` mean on 58-61% changed frames (was `~12 ms`), `16%` of a core (was `21-23%`). Log line: `direct-ahb single-pass enabled`.

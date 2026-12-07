@@ -1791,17 +1791,19 @@ impl KgslVbo {
             let keep_alive: Vec<Arc<VboMapping>> = c.objects.values().filter_map(|bo| bo.vbo.clone()).collect();
             let cls = c.cls;
             let is_render = cls == Class::Render;
-            let mut touches_scanout = false;
-            for i in 0..nr_bos {
-                let off = bos_off + i * 16;
-                let flags = le::u32(req, off);
-                let res_id = le::u32(req, off + 4);
-                if c.objects
-                    .get(&res_id)
-                    .is_some_and(|b| b.is_scanout_target && ((flags & MSM_SUBMIT_BO_WRITE) != 0 || is_render))
-                {
-                    touches_scanout = true;
-                    break;
+            let mut touches_scanout = is_render && c.objects.values().any(|b| b.is_scanout_target && b.vbo.is_some());
+            if !touches_scanout {
+                for i in 0..nr_bos {
+                    let off = bos_off + i * 16;
+                    let flags = le::u32(req, off);
+                    let res_id = le::u32(req, off + 4);
+                    if c.objects
+                        .get(&res_id)
+                        .is_some_and(|b| b.is_scanout_target && (flags & MSM_SUBMIT_BO_WRITE) != 0)
+                    {
+                        touches_scanout = true;
+                        break;
+                    }
                 }
             }
             let deadline_us = u32::from(c.hint[2]) * policy::HINT_DEADLINE_US;
@@ -3711,6 +3713,27 @@ mod tests {
         submit_bos(&r, 1, 8, q_render, 3, &[(MSM_SUBMIT_BO_READ, 200), (MSM_SUBMIT_BO_READ, 201)], 64);
         r.flush_ctx(1);
         assert_eq!(r.scanout_write_gen(), Some(4));
+
+        // Softpin Class::Render submit omitting scanout BO from bos[] still increments when a bound scanout BO exists.
+        submit_bos(&r, 1, 9, q_render, 4, &[(MSM_SUBMIT_BO_READ, 200)], 64);
+        assert_eq!(r.scanout_write_gen(), Some(4));
+        r.submit_fence(1, 1, 4).unwrap();
+        r.waiter.flush_all();
+        assert_eq!(r.scanout_write_gen(), Some(5));
+
+        // Detaching bound scanout BO 201 (leaving only unbound 204 with vbo: None) stops softpin increments.
+        r.attach(1, 201, false).unwrap();
+        submit_bos(&r, 1, 10, q_render, 5, &[(MSM_SUBMIT_BO_READ, 200)], 64);
+        r.submit_fence(1, 1, 5).unwrap();
+        r.waiter.flush_all();
+        assert_eq!(r.scanout_write_gen(), Some(5));
+
+        // Detaching 204 as well leaves no scanout target in ctx 1; render submit of cmdbuf BO 200 stays at 5.
+        r.attach(1, 204, false).unwrap();
+        submit_bos(&r, 1, 11, q_render, 6, &[(MSM_SUBMIT_BO_READ, 200)], 64);
+        r.submit_fence(1, 1, 6).unwrap();
+        r.waiter.flush_all();
+        assert_eq!(r.scanout_write_gen(), Some(5));
     }
 
     #[test]

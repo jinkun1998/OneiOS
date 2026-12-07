@@ -233,7 +233,11 @@ say_once(const char *what, CFStringRef key, CFTypeRef value)
 		CFStringRef d = CFCopyDescription(value);
 
 		if (d != NULL) {
-			CFStringGetCString(d, text, sizeof(text), kCFStringEncodingUTF8);
+			CFIndex used = 0;
+
+			CFStringGetBytes(d, CFRangeMake(0, CFStringGetLength(d)), kCFStringEncodingUTF8, '?', false,
+			    (UInt8 *)text, (CFIndex)(sizeof(text) - 1), &used);
+			text[used] = '\0';
 			CFRelease(d);
 		}
 		for (char *c = text; *c; c++) {
@@ -283,10 +287,34 @@ static const struct prop stream_props[] = {
 	{ "AutoFocusNow", "Collection", "WriteOnly" }, { "ContinuousAutoFocusNow", "Collection", "WriteOnly" },
 	{ "FocusNow", "Collection", "WriteOnly" }, { "LockAFNow", "Boolean", "WriteOnly" }, { "AFWindowParams", "Collection", "ReadWrite" },
 	{ "AutoFocusMode", "Number", "ReadWrite" },
+	/* BWMultiStreamCameraSourceNode + BWFigVideoCaptureDevice (iOS 27.2.1 24B156) query
+	 * SensorRawOutputBufferPoolRequirements and
+	 * ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements during
+	 * _updateOutputRequirements -> _supportedPixelFormatsForOutputID ("StillImageRaw"/"Raw") and
+	 * sensorRawPixelFormat, and configure the shared raw pool via SensorRawOutputBufferPool(s) and
+	 * SensorRawOutputRetainedBufferCount(s). */
+	{ "SensorRawOutputBufferPoolRequirements", "Collection", "ReadOnly" },
+	{ "ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements", "Collection", "ReadOnly" },
+	{ "SensorRawOutputBufferPool", "Collection", "ReadWrite" },
+	{ "SensorRawOutputBufferPools", "Collection", "ReadWrite" },
+	{ "SensorRawOutputRetainedBufferCount", "Number", "ReadWrite" },
+	{ "SensorRawOutputRetainedBufferCounts", "Collection", "ReadWrite" },
+	{ "MaximumFrameRateForSensorRawOutputBufferPoolRequirements", "Number", "ReadWrite" },
+	/* The still-image graph sets it with requireSupported once the source is up; BWFigCaptureStream answers -12787
+	 * itself for a name not listed here, and BWGraph's build then fails (BWGraph.m:1395, FigCaptureSession -16401,
+	 * AVFoundation -11800, the viewfinder closed with RuntimeError). Boot 15 (2026-12-06, the first boot past the
+	 * Boot 14 SIGABRT): "failed to set SceneClassifierVersion (err=-12787) to 1282" before each of its 71 graph
+	 * failures, never in a boot without them. Kept and read back as given; there is no scene classifier here. */
+	{ "SceneClassifierVersion", "Number", "ReadWrite" },
 }, device_props[] = {
 	{ "StreamArray", "Collection", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" }, { "ClientIsActive", "Boolean", "ReadWrite" },
 	{ "SupportedSynchronizedStreamsGroups", "Collection", "ReadOnly" }, { "MemoryPoolID", "Number", "ReadWrite" },
 	{ "SupportedISPProcessionSessionTypes", "Collection", "ReadOnly" },
+	/* BWMultiStreamCameraSourceNode's intrinsic-matrix delivery asks the characterization through the source
+	 * attributes CMCapture derives from the device (kFigCaptureSourceAttributeKey_FocalLengthCharacterization, read
+	 * in CMCapture's csu_createSourceInfoDictionaries...); answering it keeps FigMotionGetCameraCharacterizationData
+	 * (FigMotionProcessingUtilities.c:1756) out of its -12783 bail (see device_copy_property). */
+	{ "FocalLengthCharacterization", "Collection", "ReadOnly" },
 };
 
 static CFDictionaryRef
@@ -313,6 +341,20 @@ supported(const struct prop *p, size_t n)
 #define PF_XF22 0x78663232u     /* 'xf22': 10-bit 4:2:2 full range */
 #define PF_BGRA 0x42475241u     /* 'BGRA' */
 #define PF_L008 0x4c303038u     /* 'L008': 8-bit single-channel semantic mask */
+#define PF_BGG4 0x62676734u     /* 'bgg4': kCVPixelFormatType_14Bayer_BGGR (StillImageRaw / Raw) */
+#define PF_RGG4 0x72676734u     /* 'rgg4': kCVPixelFormatType_14Bayer_RGGB */
+#define PF_GBR4 0x67627234u     /* 'gbr4': kCVPixelFormatType_14Bayer_GBRG */
+#define PF_GRB4 0x67726234u     /* 'grb4': kCVPixelFormatType_14Bayer_GRBG */
+#define PF_BGP2 0x62677032u     /* 'bgp2': packed Bayer raw */
+#define PF_BP16 0x62703136u     /* 'bp16': 16-bit packed Bayer raw (H16ISP::getCVPixelFormat) */
+#define PF_BVC8 0x62766338u     /* 'bvc8': regrouped (versatile) Bayer raw, H16ISP::getCVPixelFormat's sensor raw */
+#define PF_BXC8 0x62786338u     /* 'bxc8': its sibling layout (FigCapturePixelFormatEquivalentRegroupedLayoutPixelFormat) */
+/* The sensor-raw format a stream reports (SensorRawPixelFormat, SensorRawOutputBufferPoolRequirements, the raw outputs'
+ * configurations). Boot 15f/15g (2026-12-06): with bgg4 every Photo-mode graph failed -16401, the source's raw output
+ * (bgg4) meeting the still pipeline's raw consumer behind the Still Image Coordinator, which takes only [bxc8, bvc8]
+ * with WidthAlignment 16. A real iPhone18,2 ISP hands out bvc8 (H16ISP::getCVPixelFormat; CoreVideo registers it), so
+ * the stream reports bvc8 too. The raw outputs stay passive: the software ISP never writes them. */
+#define PF_SENSOR_RAW PF_BVC8
 #define MAX_STREAMS 2
 #define OUTPUTS 4
 static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage", "IntermediateTap" };
@@ -511,16 +553,17 @@ first_stream_formats(const struct camera *c, char *name, size_t room)
 }
 
 static CFDictionaryRef
-output_info(int width, int height)
+output_info_for_formats(int width, int height, const uint32_t *formats, size_t n_formats)
 {
 	CFMutableDictionaryRef o = new_dict();
-	CFNumberRef pf[7] = {
-		number_i(PF_420F), number_i(PF_420V), number_i(PF_X420), number_i(PF_X422),
-		number_i(PF_XF20), number_i(PF_XF22), number_i(PF_BGRA)
-	};
+	CFNumberRef pf[16];
+	size_t count = n_formats < 16 ? n_formats : 16;
 
-	put(o, "SupportedPixelFormats", CFArrayCreate(NULL, (const void **)pf, 7, &kCFTypeArrayCallBacks));
-	for (int i = 0; i < 7; i++) {
+	for (size_t i = 0; i < count; i++) {
+		pf[i] = number_i((int64_t)formats[i]);
+	}
+	put(o, "SupportedPixelFormats", CFArrayCreate(NULL, (const void **)pf, (CFIndex)count, &kCFTypeArrayCallBacks));
+	for (size_t i = 0; i < count; i++) {
 		CFRelease(pf[i]);
 	}
 	put(o, "NativeWidth", number_i(width));
@@ -530,6 +573,37 @@ output_info(int width, int height)
 	put(o, "MinScaleFactor", number_f(1.0 / 32));
 	put(o, "OutputWidthAlignmentRequirement", number_i(16));
 	return o;
+}
+
+static CFDictionaryRef
+output_info(int width, int height)
+{
+	static const uint32_t video_pf[] = {
+		PF_420F, PF_420V, PF_X420, PF_X422, PF_XF20, PF_XF22, PF_BGRA
+	};
+
+	return output_info_for_formats(width, height, video_pf, sizeof(video_pf) / sizeof(video_pf[0]));
+}
+
+/* Bayer raw output capabilities for StillImageRaw / Raw / StillImageQuadra (deliberately excludes 'btp2' ProRes RAW). */
+static CFDictionaryRef
+raw_output_info(int width, int height)
+{
+	static const uint32_t raw_pf[] = {
+		PF_BVC8, PF_BXC8, PF_BGG4, PF_RGG4, PF_GBR4, PF_GRB4, PF_BGP2, PF_BP16, PF_420F, PF_420V
+	};
+
+	return output_info_for_formats(width, height, raw_pf, sizeof(raw_pf) / sizeof(raw_pf[0]));
+}
+
+static CFDictionaryRef
+huemap_output_info(int width, int height)
+{
+	static const uint32_t huemap_pf[] = {
+		PF_L008, PF_420F, PF_420V, PF_BGRA
+	};
+
+	return output_info_for_formats(width, height, huemap_pf, sizeof(huemap_pf) / sizeof(huemap_pf[0]));
 }
 
 static CFDictionaryRef
@@ -684,6 +758,7 @@ format(CFStringRef name, CFDictionaryRef entry, struct ocf_format *k)
 	put(f, "VideoMinIntegrationTime", number_i(100));
 	put(f, "VideoMaxIntegrationTime", number_i(1000000 / 15));
 	put(f, "VideoRawBitDepth", number_i(10));
+	put(f, "SensorRawPixelFormat", number_i((int64_t)PF_SENSOR_RAW));
 	put(f, "VideoMaxWidth", number_i(native_w));
 	put(f, "VideoMaxHeight", number_i(native_h));
 	put(f, "ISOBase", number_f(32));
@@ -704,11 +779,23 @@ format(CFStringRef name, CFDictionaryRef entry, struct ocf_format *k)
 	 * an absent entry returns 0 and throws NSInternalInconsistencyException "Unknown pixel format ()" (Batch 12 crash). */
 	put(outputs, "IntermediateTap", output_info(native_w, native_h));
 	put(outputs, "StillImageIntermediateTap", output_info(w, h));
-	/* Depth must be listed too: the FrontVirtualWide multi-stream node (the only source every Camera.app session
-	 * configures, 108 of 108 graph builds on the overnight 2026-12-04 boot) wires a Depth output through
-	 * VideoOutputHandlers -> VideoOutputConfigurations, and with no "Depth" in SupportedOutputs the node bails
-	 * BWMultiStreamCameraSourceNode.m:1777 err=-12780 ("Error (-12780) is fatal"), resetting the session and
-	 * spinning Camera.app's recovery loop forever (Idle -> Starting Running -> Idle, 108 times, never Running). */
+	/* StillImageRaw must be listed: in iOS 27.2.1 (24B156), Camera.app Photo mode enables
+	 * sensorRawStillImageOutputEnabled on both Back and Front streams, _updateOutputIDMappingsForOnDemandStills
+	 * assigns kFigCaptureStreamVideoOutputID_StillImageRaw ("StillImageRaw"), and _updateOutputRequirements
+	 * checks [[format["SupportedOutputs"] allKeys] containsObject:@"StillImageRaw"]. Without it the node
+	 * returns -12780 directly to configure: (BWMultiStreamCameraSourceNode.m:1781), tearing down the graph
+	 * and looping forever before stream_start() is ever called (boot12 black viewfinder, 160% CPU spin).
+	 * Raw/HueMap/StillImageQuadra/FrontEndPyramidScale0/1/SecureSurfaces cover the remaining stream outputs
+	 * checked in _updateOutputRequirements and _updateOutputIDMappingsForStreamingOutputs. */
+	put(outputs, "StillImageRaw", raw_output_info(w, h));
+	put(outputs, "Raw", raw_output_info(w, h));
+	put(outputs, "StillImageQuadra", raw_output_info(w, h));
+	put(outputs, "HueMap", huemap_output_info(native_w, native_h));
+	put(outputs, "FrontEndPyramidScale0", output_info(native_w, native_h));
+	put(outputs, "FrontEndPyramidScale1", output_info(native_w, native_h));
+	put(outputs, "SecureSurfaces", output_info(native_w, native_h));
+	/* Depth must be listed too: the FrontVirtualWide multi-stream node wires a Depth output through
+	 * VideoOutputHandlers -> VideoOutputConfigurations. */
 	put(outputs, "Depth", output_info(native_w, native_h));
 	put(outputs, "Metadata", metadata_output_info());
 	put(f, "SupportedOutputs", outputs);
@@ -996,7 +1083,13 @@ struct stream {
 	CFDictionaryRef supported, colour_info;
 	CFMutableDictionaryRef extra_configs;   /* VideoOutputConfigurations for non-video outputs (e.g. Metadata) */
 	CFMutableDictionaryRef extra_enabled;   /* VideoOutputsEnabled for non-video outputs */
-	CFMutableDictionaryRef extra_handlers;  /* PixelBufferHandlers of the non-video outputs (Depth, StillImageIntermediateTap, Metadata) */
+	CFMutableDictionaryRef extra_handlers;  /* Handler dicts of passive outputs (StillImageRaw, Raw, Depth, Metadata, ...) */
+	CFTypeRef raw_pool;                     /* SensorRawOutputBufferPool */
+	CFTypeRef raw_pools;                    /* SensorRawOutputBufferPools (array or dict) */
+	CFTypeRef raw_retained_counts;          /* SensorRawOutputRetainedBufferCounts (array or dict) */
+	int raw_retained_count;                 /* SensorRawOutputRetainedBufferCount */
+	double raw_pool_max_fps;                /* MaximumFrameRateForSensorRawOutputBufferPoolRequirements */
+	int64_t scene_classifier_version;       /* SceneClassifierVersion as CMCapture set it (0: not set) */
 	int sensor_id;                  /* ModuleInfo sensorID (CameraSetup.plist DefaultSensorIDs) */
 	int format_index;
 	double min_fps, max_fps, zoom;
@@ -1033,7 +1126,69 @@ stream_of(CMBaseObjRef o)
 static bool
 passive_output(CFTypeRef name)
 {
-	return key_is(name, "Metadata") || key_is(name, "Depth") || key_is(name, "StillImageIntermediateTap");
+	return key_is(name, "Metadata") || key_is(name, "Depth") || key_is(name, "StillImageIntermediateTap") ||
+	    key_is(name, "StillImageRaw") || key_is(name, "Raw") || key_is(name, "StillImageQuadra") ||
+	    key_is(name, "HueMap") || key_is(name, "FrontEndPyramidScale0") ||
+	    key_is(name, "FrontEndPyramidScale1") || key_is(name, "SecureSurfaces");
+}
+
+static void
+active_format_dims(const struct stream *s, int *out_w, int *out_h)
+{
+	int w = 0, h = 0;
+
+	if (s->formats != NULL && CFArrayGetCount(s->formats) > 0) {
+		CFIndex idx = (s->format_index >= 0 && s->format_index < CFArrayGetCount(s->formats)) ? s->format_index : 0;
+		const void *v = CFArrayGetValueAtIndex(s->formats, idx);
+
+		if (v != NULL && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
+			w = int_at((CFDictionaryRef)v, "SensorWidth");
+			h = int_at((CFDictionaryRef)v, "SensorHeight");
+		}
+	}
+	if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+		w = 1920;
+		h = 1080;
+	}
+	*out_w = w;
+	*out_h = h;
+}
+
+/*
+ * SensorRawOutputBufferPoolRequirements dictionary validated by -[BWFigVideoCaptureDevice sensorRawPixelFormat]
+ * (iOS 27.2.1 24B156 CMCapture 0x1b0651ba4..0x1b0651ce4): requires all 6 CoreVideo keys
+ * (MinimumBufferCount, Width, Height, BytesPerRowAlignment, PlaneAlignment, PixelFormatType).
+ */
+static CFDictionaryRef
+raw_pool_requirements(const struct stream *s)
+{
+	CFMutableDictionaryRef d = new_dict();
+	CFMutableDictionaryRef io = new_dict();
+	CFNumberRef n;
+	int w, h;
+
+	active_format_dims(s, &w, &h);
+	n = number_i(3);
+	CFDictionarySetValue(d, kCVPixelBufferPoolMinimumBufferCountKey, n);
+	CFRelease(n);
+	n = number_i(w);
+	CFDictionarySetValue(d, kCVPixelBufferWidthKey, n);
+	CFRelease(n);
+	n = number_i(h);
+	CFDictionarySetValue(d, kCVPixelBufferHeightKey, n);
+	CFRelease(n);
+	n = number_i(64);
+	CFDictionarySetValue(d, kCVPixelBufferBytesPerRowAlignmentKey, n);
+	CFRelease(n);
+	n = number_i(64);
+	CFDictionarySetValue(d, kCVPixelBufferPlaneAlignmentKey, n);
+	CFRelease(n);
+	n = number_i((int64_t)PF_SENSOR_RAW);
+	CFDictionarySetValue(d, kCVPixelBufferPixelFormatTypeKey, n);
+	CFRelease(n);
+	CFDictionarySetValue(d, kCVPixelBufferIOSurfacePropertiesKey, io);
+	CFRelease(io);
+	return d;
 }
 
 static int
@@ -1103,6 +1258,105 @@ is_thumbnail_config_key(CFStringRef key)
 {
 	return key_is(key, "LTMThumbnailConfiguration") || key_is(key, "PreLTMThumbnailConfiguration") ||
 	    key_is(key, "PostColorProcessingThumbnailConfiguration");
+}
+
+/*
+ * The colour each output was told to carry (Boot 15h, 2026-12-06). An ISP tags every output's buffers with the colour
+ * the source node asked for and reports those tags in VideoOutputsColorInfo; -[BWMultiStreamCameraSourceNode
+ * _verifyColorSpacePropertiesForAllOutputs] compares them with +[BWVideoFormat pixelBufferAttachmentsForColorSpace
+ * Properties:] for each output and fails the graph -12780 (BWMultiStreamCameraSourceNode.m:15630) on any mismatch.
+ * CMCapture never sets the property here, so the plug-in's check wrapper (OneiOSCamera.c) hands each output's
+ * expected attachments to oneios_camera_learn_output_colour(); the stream then reports them and tags that output's
+ * frames with them. Process-wide: every stream reports the one sRGB ColorSpace.
+ */
+static pthread_mutex_t colour_lock = PTHREAD_MUTEX_INITIALIZER;
+static CFMutableDictionaryRef learned_colour;
+
+void
+oneios_camera_learn_output_colour(const void *output, const void *attachments)
+{
+	if (output == NULL || attachments == NULL || CFGetTypeID(output) != CFStringGetTypeID() ||
+	    CFGetTypeID(attachments) != CFDictionaryGetTypeID()) {
+		return;
+	}
+	pthread_mutex_lock(&colour_lock);
+	if (learned_colour == NULL) {
+		learned_colour = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+	CFDictionarySetValue(learned_colour, output, attachments);
+	pthread_mutex_unlock(&colour_lock);
+}
+
+/* A copy of the learned colours (an empty dictionary when none), for VideoOutputsColorInfo. */
+static CFDictionaryRef
+learned_colour_copy(void)
+{
+	CFDictionaryRef d;
+
+	pthread_mutex_lock(&colour_lock);
+	d = learned_colour != NULL ? CFDictionaryCreateCopy(NULL, learned_colour) : NULL;
+	pthread_mutex_unlock(&colour_lock);
+	return d != NULL ? d : new_dict();
+}
+
+/* VideoOutputsColorInfo when CMCapture never set one: the source node's expected attachments of each of the stream's
+ * outputs (the rendered ones and the passive ones it configured), asked while the node allocates its pools
+ * (oneios_camera_node_colour_info); outside that, the colours learned before. With s->lock held. */
+static CFDictionaryRef
+node_colour_info(const struct stream *s)
+{
+	const char *names[OUTPUTS + 24];
+	char extra[24][64];
+	size_t n = 0;
+	const void *d;
+
+	for (int i = 0; i < OUTPUTS; i++) {
+		names[n++] = output_names[i];
+	}
+	if (s->extra_configs != NULL) {
+		CFIndex count = CFDictionaryGetCount(s->extra_configs);
+		const void **keys = calloc((size_t)count + 1, sizeof(void *));
+
+		if (keys != NULL) {
+			CFDictionaryGetKeysAndValues(s->extra_configs, keys, NULL);
+			for (CFIndex i = 0; i < count && n < OUTPUTS + 24; i++) {
+				if (CFGetTypeID(keys[i]) == CFStringGetTypeID() &&
+				    CFStringGetCString(keys[i], extra[n - OUTPUTS], sizeof(extra[0]), kCFStringEncodingUTF8)) {
+					names[n] = extra[n - OUTPUTS];
+					n++;
+				}
+			}
+			free(keys);
+		}
+	}
+	d = oneios_camera_node_colour_info(names, n);
+	return d != NULL ? d : learned_colour_copy();
+}
+
+/* Tags pb with the colour learned for output (true), or leaves it (false: the caller's defaults apply). */
+static bool
+tag_learned_colour(CVPixelBufferRef pb, const char *output)
+{
+	CFStringRef name = CFStringCreateWithCString(NULL, output, kCFStringEncodingUTF8);
+	CFDictionaryRef a = NULL;
+
+	pthread_mutex_lock(&colour_lock);
+	if (learned_colour != NULL && name != NULL) {
+		a = CFDictionaryGetValue(learned_colour, name);
+		if (a != NULL) {
+			CFRetain(a);
+		}
+	}
+	pthread_mutex_unlock(&colour_lock);
+	if (name != NULL) {
+		CFRelease(name);
+	}
+	if (a == NULL) {
+		return false;
+	}
+	CVBufferSetAttachments(pb, a, kCVAttachmentMode_ShouldPropagate);
+	CFRelease(a);
+	return true;
 }
 
 static CFMutableDictionaryRef
@@ -1256,24 +1510,54 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 		 * kFigCapturePropertyValue_SensorID) to locate tuning tables, and FigMotionProcessingUtilities.c:1893
 		 * (GetFocalLengthParametersFromArrayUsingModuleInfo, called from BWFigVideoCaptureStream init ->
 		 * FigMotionGetGravityFactor) asserts lensIDcf && actuatorIDcf && integratorIDcf (else err=-12783, aborting
-		 * graph build and spinning Camera.app in session recovery). Passing 0 for the module IDs satisfies the assert
-		 * and lets FigMotionGetGravityFactor fall back to the default FocalLengthCharacterization entry. */
+		 * graph build and spinning Camera.app in session recovery). Passing 0 for the module IDs satisfied the assert
+		 * and lets FigMotionGetGravityFactor fall back to the default FocalLengthCharacterization entry.
+		 *
+		 * Phone 2026-12-03/04 (out/session-logs/2026-12-04-owner-new): with all-zeros the characterization lookup
+		 * walked CMCapture's FocalLengthCharacterization array for LensID 0, found no lens-module entry for it, and
+		 * the coefficients walker asserted "value && ( CFNumberGetTypeID() == CFGetTypeID( value ) )" at
+		 * FigMotionProcessingUtilities.c:1860 (err=-12783 twice per graph build, once at :1756 in
+		 * FigMotionGetCameraCharacterizationData) -> BWMultiStreamCameraSourceNode.m:1777 err=-12780 -> the session
+		 * tore the graph down and recovered, forever; the Camera app stayed black. The IDs are the stream's real
+		 * sensor ID now (CameraSetup.plist DefaultSensorIDs: PortTypeBack 0x0903, PortTypeFrontSuperWide 0x0914),
+		 * equal above the first hex digit as CMCapture's IDsEqualAboveFirstHexDigit compares them, so V54's own
+		 * characterization entries match; the same values are answered in FocalLengthCharacterization (below). */
+		/* ModuleFocusID must be nonzero alongside ModuleActuatorID: FigMotionGetCameraCharacterizationData
+		 * (24B156 CMCapture 0x1b063e0d8..0x1b063e184) branches on ModuleFocusID != 0 && ModuleActuatorID != 0
+		 * to select GetFocalLengthParametersFromArrayUsingModuleInfo (which reads V54 CameraSetup.plist's
+		 * LensCoefficients/GravityFactor table and falls back cleanly to entry [0]). With ModuleFocusID == 0
+		 * it fell through to the legacy fixed-focus GetFocalLengthParametersFromArrayUsingModuleLensID and
+		 * asserted "value && ( CFNumberGetTypeID() == CFGetTypeID( value ) )" at FigMotionProcessingUtilities.c:1860
+		 * (err=-12783 on every graph build in boot12). */
 		static const char *const module_names[5] = {
 			"ModuleLensID", "ModuleActuatorID", "ModuleIntegratorID", "ModuleFocusID", "ModuleIRFilterID"
 		};
 		CFMutableDictionaryRef m = new_dict();
 		CFNumberRef id = number_i(s->sensor_id);
+		CFNumberRef focus_id = number_i(1);
 		CFNumberRef zero = number_i(0);
 
 		CFDictionarySetValue(m, md_sensor_id != NULL ? md_sensor_id : CFSTR("sensorID"), id);
-		for (int i = 0; i < 5; i++) {
+		for (int i = 0; i < 3; i++) {
 			CFStringRef k = md_module_keys[i] != NULL ? CFRetain(md_module_keys[i]) :
 			    CFStringCreateWithCString(NULL, module_names[i], kCFStringEncodingUTF8);
 
-			CFDictionarySetValue(m, k, zero);
+			CFDictionarySetValue(m, k, id);
 			CFRelease(k);
 		}
+		{
+			CFStringRef k3 = md_module_keys[3] != NULL ? CFRetain(md_module_keys[3]) :
+			    CFStringCreateWithCString(NULL, module_names[3], kCFStringEncodingUTF8);
+			CFStringRef k4 = md_module_keys[4] != NULL ? CFRetain(md_module_keys[4]) :
+			    CFStringCreateWithCString(NULL, module_names[4], kCFStringEncodingUTF8);
+
+			CFDictionarySetValue(m, k3, focus_id);
+			CFDictionarySetValue(m, k4, zero);
+			CFRelease(k3);
+			CFRelease(k4);
+		}
 		CFRelease(zero);
+		CFRelease(focus_id);
 		CFRelease(id);
 		value = m;
 	} else if (key_is(key, "WhiteBalanceGain")) {
@@ -1348,7 +1632,10 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 		value = d;
 	} else if (key_is(key, "VideoOutputsColorInfo")) {
 		pthread_mutex_lock(&s->lock);
-		value = s->colour_info != NULL ? CFRetain(s->colour_info) : new_dict();
+		value = s->colour_info != NULL ? CFRetain(s->colour_info) : NULL;
+		if (value == NULL) {
+			value = node_colour_info(s);
+		}
 		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
 		value = CFRetain(s->supported);
@@ -1386,6 +1673,49 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "DeferAdditionOfAttachments") ||
 	    key_is(key, "LTMThumbnailMetadataEnabled") || key_is(key, "DeliverLTMThumbnailMetadataOnStreamingOutputs")) {
 		value = CFRetain(kCFBooleanFalse);
+	} else if (key_is(key, "SensorRawOutputBufferPoolRequirements")) {
+		pthread_mutex_lock(&s->lock);
+		value = raw_pool_requirements(s);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements")) {
+		/* BWFigVideoCaptureDevice _copyActiveNondisruptiveSwitchingSensorRawBufferPoolRequirements (24B156
+		 * CMCapture 0x1b0651e10..0x1b0651fb0) fast-enumerates this property as an NSArray<NSDictionary *> and
+		 * subscripts each entry with the 6 CoreVideo keys; returning a bare CFDictionary causes an uncaught
+		 * -[__NSCFConstantString objectForKeyedSubscript:] NSInvalidArgumentException -> SIGABRT. */
+		CFDictionaryRef req;
+
+		pthread_mutex_lock(&s->lock);
+		req = raw_pool_requirements(s);
+		pthread_mutex_unlock(&s->lock);
+		value = CFArrayCreate(NULL, (const void **)&req, 1, &kCFTypeArrayCallBacks);
+		CFRelease(req);
+	} else if (key_is(key, "SensorRawOutputBufferPool")) {
+		pthread_mutex_lock(&s->lock);
+		value = s->raw_pool != NULL ? CFRetain(s->raw_pool) : NULL;
+		pthread_mutex_unlock(&s->lock);
+		if (value == NULL) {
+			return ERR_NOT_AVAILABLE;
+		}
+	} else if (key_is(key, "SensorRawOutputBufferPools")) {
+		pthread_mutex_lock(&s->lock);
+		value = s->raw_pools != NULL ? CFRetain(s->raw_pools) : new_dict();
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "SensorRawOutputRetainedBufferCount")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_i(s->raw_retained_count);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "SensorRawOutputRetainedBufferCounts")) {
+		pthread_mutex_lock(&s->lock);
+		value = s->raw_retained_counts != NULL ? CFRetain(s->raw_retained_counts) : new_dict();
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "MaximumFrameRateForSensorRawOutputBufferPoolRequirements")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_f(s->raw_pool_max_fps > 0 ? s->raw_pool_max_fps : s->max_fps);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "SceneClassifierVersion")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_i(s->scene_classifier_version);
+		pthread_mutex_unlock(&s->lock);
 	} else {
 		say_once("stream: no answer for", key, NULL);
 		return ERR_NOT_AVAILABLE;
@@ -1499,16 +1829,12 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 					}
 				} else if (enabled && s->extra_enabled != NULL && values[i] != NULL) {
 					CFDictionarySetValue(s->extra_enabled, keys[i], values[i]);
-				} else if (!configs && !enabled && s->extra_handlers != NULL &&
-				    CFGetTypeID(values[i]) == CFDictionaryGetTypeID()) {
-					/* The graph hands the Depth/StillImageIntermediateTap/Metadata taps over as
-					 * {"PixelBufferHandler": block}: keep them. Dropping the graph's registrations desyncs
-					 * the output negotiation and the FrontVirtualWide graph build died -12780
-					 * (BWMultiStreamCameraSourceNode.m:1777, overnight 2026-12-04, 108/108 attempts). */
-					CFTypeRef h = CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler"));
-
-					if (h != NULL) {
-						CFDictionarySetValue(s->extra_handlers, keys[i], h);
+				} else if (!configs && !enabled && s->extra_handlers != NULL) {
+					/* Retain the full handler dictionary for passive outputs (StillImageRaw, Raw,
+					 * Depth, StillImageIntermediateTap, Metadata, HueMap, ...), removing it on clear. */
+					if (values[i] != NULL && CFGetTypeID(values[i]) == CFDictionaryGetTypeID() &&
+					    CFDictionaryGetCount(values[i]) > 0) {
+						CFDictionarySetValue(s->extra_handlers, keys[i], values[i]);
 					} else {
 						CFDictionaryRemoveValue(s->extra_handlers, keys[i]);
 					}
@@ -1563,6 +1889,52 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 		}
 		s->colour_info = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ? CFRetain(value) : NULL;
 		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "SensorRawOutputBufferPool")) {
+		pthread_mutex_lock(&s->lock);
+		if (s->raw_pool != NULL) {
+			CFRelease(s->raw_pool);
+		}
+		s->raw_pool = value != NULL ? CFRetain(value) : NULL;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "SensorRawOutputBufferPools")) {
+		pthread_mutex_lock(&s->lock);
+		if (s->raw_pools != NULL) {
+			CFRelease(s->raw_pools);
+		}
+		s->raw_pools = value != NULL ? CFRetain(value) : NULL;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "SensorRawOutputRetainedBufferCount")) {
+		pthread_mutex_lock(&s->lock);
+		s->raw_retained_count = (int)number_of(value, 0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "SensorRawOutputRetainedBufferCounts")) {
+		pthread_mutex_lock(&s->lock);
+		if (s->raw_retained_counts != NULL) {
+			CFRelease(s->raw_retained_counts);
+		}
+		s->raw_retained_counts = value != NULL ? CFRetain(value) : NULL;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "MaximumFrameRateForSensorRawOutputBufferPoolRequirements")) {
+		pthread_mutex_lock(&s->lock);
+		s->raw_pool_max_fps = number_of(value, s->max_fps);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "SceneClassifierVersion")) {
+		pthread_mutex_lock(&s->lock);
+		s->scene_classifier_version = (int64_t)number_of(value, 0);
+		pthread_mutex_unlock(&s->lock);
+		say_once("stream: set (kept, no scene classifier)", key, value);
 		return 0;
 	}
 	say_once("stream: set (taken, not used)", key, value);
@@ -1655,11 +2027,13 @@ deliver_locked(struct stream *s, struct output *out, bool still, const struct on
 	}
 	/* Clear recycled pool buffer attachments so metadata from prior frames cannot leak across frames. */
 	CVBufferRemoveAllAttachments(pb);
-	if (pf != PF_BGRA) {
-		CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
+	if (!tag_learned_colour(pb, out->name)) {
+		if (pf != PF_BGRA) {
+			CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
+		}
+		CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+		CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 	}
-	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-	CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 	if (md_attachment != NULL) {
 		CFMutableDictionaryRef m = new_dict();
 
@@ -1967,6 +2341,15 @@ stream_finalize(CMBaseObjRef o)
 	if (s->extra_handlers) {
 		CFRelease(s->extra_handlers);
 	}
+	if (s->raw_pool) {
+		CFRelease(s->raw_pool);
+	}
+	if (s->raw_pools) {
+		CFRelease(s->raw_pools);
+	}
+	if (s->raw_retained_counts) {
+		CFRelease(s->raw_retained_counts);
+	}
 	if (s->formats) {
 		CFRelease(s->formats);
 	}
@@ -2022,23 +2405,30 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera)
 	}
 	s->out[0].enabled = true;       /* PrimaryScaler defaults enabled unless VideoOutputsEnabled turns it off */
 	s->formats = formats_for(camera);
-	/* Depth/StillImageIntermediateTap read back as known, currently-disabled outputs (with default
-	 * configurations sized from the stream's largest format) even before the graph configures them:
-	 * BWMultiStreamCameraSourceNode walks every SupportedOutputs entry while it builds the FrontVirtualWide
-	 * graph, and a read that misses an advertised output tears the graph down (phone overnight 2026-12-04). */
-	const void *v0 = s->formats != NULL && CFArrayGetCount(s->formats) > 0 ? CFArrayGetValueAtIndex(s->formats, 0) : NULL;
-	CFDictionaryRef f0 = v0 != NULL && CFGetTypeID(v0) == CFDictionaryGetTypeID() ? (CFDictionaryRef)v0 : NULL;
-	int dw = int_at(f0, "SensorWidth");
-	int dh = int_at(f0, "SensorHeight");
+	/* Seed passive advertised outputs in VideoOutputConfigurations/VideoOutputsEnabled (disabled by default,
+	 * sized from the stream's first format) so BWMultiStreamCameraSourceNode never sees an absent read when
+	 * walking SupportedOutputs on Back or Front streams. */
+	int dw = 0, dh = 0;
 
-	if (dw <= 0 || dh <= 0 || dw > 8192 || dh > 8192) {
-		dw = 1024;
-		dh = 768;
-	}
+	active_format_dims(s, &dw, &dh);
 	put(s->extra_configs, "Depth", make_metadata_feature_cfg(dw, dh, PF_420F));
 	put(s->extra_configs, "StillImageIntermediateTap", make_metadata_feature_cfg(dw, dh, PF_420F));
-	put(s->extra_enabled, "Depth", kCFBooleanFalse);
-	put(s->extra_enabled, "StillImageIntermediateTap", kCFBooleanFalse);
+	put(s->extra_configs, "StillImageRaw", make_metadata_feature_cfg(dw, dh, PF_SENSOR_RAW));
+	put(s->extra_configs, "Raw", make_metadata_feature_cfg(dw, dh, PF_SENSOR_RAW));
+	put(s->extra_configs, "StillImageQuadra", make_metadata_feature_cfg(dw, dh, PF_SENSOR_RAW));
+	put(s->extra_configs, "HueMap", make_metadata_feature_cfg(dw, dh, PF_L008));
+	put(s->extra_configs, "FrontEndPyramidScale0", make_metadata_feature_cfg(dw, dh, PF_420F));
+	put(s->extra_configs, "FrontEndPyramidScale1", make_metadata_feature_cfg(dw, dh, PF_420F));
+	put(s->extra_configs, "SecureSurfaces", make_metadata_feature_cfg(dw, dh, PF_420F));
+	put(s->extra_enabled, "Depth", CFRetain(kCFBooleanFalse));
+	put(s->extra_enabled, "StillImageIntermediateTap", CFRetain(kCFBooleanFalse));
+	put(s->extra_enabled, "StillImageRaw", CFRetain(kCFBooleanFalse));
+	put(s->extra_enabled, "Raw", CFRetain(kCFBooleanFalse));
+	put(s->extra_enabled, "StillImageQuadra", CFRetain(kCFBooleanFalse));
+	put(s->extra_enabled, "HueMap", CFRetain(kCFBooleanFalse));
+	put(s->extra_enabled, "FrontEndPyramidScale0", CFRetain(kCFBooleanFalse));
+	put(s->extra_enabled, "FrontEndPyramidScale1", CFRetain(kCFBooleanFalse));
+	put(s->extra_enabled, "SecureSurfaces", CFRetain(kCFBooleanFalse));
 	s->supported = supported(stream_props, sizeof(stream_props) / sizeof(stream_props[0]));
 	return o;
 }
@@ -2062,6 +2452,53 @@ device_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 		value = CFRetain(CMClockGetHostTimeClock());
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
 		value = CFRetain(d->supported);
+	} else if (key_is(key, "FocalLengthCharacterization")) {
+		/* One entry per lens module, the shape FigMotionProcessingUtilities walks (read in the 24B156 shared cache):
+		 * every scalar a CFNumber - ModuleIDSchemeVersion, the module IDs (ours equal the stream's sensor ID, see
+		 * stream_copy_property's ModuleInfo), GravityFactor, and LensCoefficients [{LensID, LensCoefficient[2]}].
+		 * With it FigMotionGetCameraCharacterizationData (FigMotionProcessingUtilities.c:1756) finds a compliant
+		 * entry for the requested LensID instead of asserting "value && ( CFNumberGetTypeID() == CFGetTypeID(
+		 * value ) )" (:1860, err=-12783), which made BWMultiStreamCameraSourceNode.m:1777 fail -12780 and spin
+		 * Camera.app's session recovery on a black viewfinder (phone 2026-12-03/04, 11 assert pairs per session).
+		 * The coefficients are the gravitational default's shape, not calibration: Camera.app's field of view is
+		 * driven by the stream's FocalLength and the formats, as before. */
+		struct stream *s = d->streams != NULL && CFArrayGetCount(d->streams) > 0 ?
+		    stream_of((CMBaseObjRef)(uintptr_t)CFArrayGetValueAtIndex(d->streams, 0)) : NULL;
+		CFMutableDictionaryRef coeffs, entry;
+		CFMutableArrayRef coeff_list, all;
+		CFArrayRef lc;
+		CFNumberRef id, grav, num[2];
+
+		id = number_i(s != NULL ? s->sensor_id : 0);
+		grav = number_f(1.0);
+		num[0] = number_f(s != NULL ? s->camera->focal_length : 3.0);
+		num[1] = number_f(0.0);
+		coeffs = new_dict();
+		CFDictionarySetValue(coeffs, CFSTR("LensID"), id);
+		lc = CFArrayCreate(NULL, (const void **)num, 2, &kCFTypeArrayCallBacks);
+		CFDictionarySetValue(coeffs, CFSTR("LensCoefficient"), lc);
+		CFRelease(lc);
+		coeff_list = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+		CFArrayAppendValue(coeff_list, coeffs);
+		entry = new_dict();
+		CFNumberRef ver = number_i(1);
+		CFDictionarySetValue(entry, CFSTR("ModuleIDSchemeVersion"), ver);
+		CFRelease(ver);
+		CFDictionarySetValue(entry, CFSTR("ModuleLensID"), id);
+		CFDictionarySetValue(entry, CFSTR("ModuleActuatorID"), id);
+		CFDictionarySetValue(entry, CFSTR("ModuleIntegratorID"), id);
+		CFDictionarySetValue(entry, CFSTR("GravityFactor"), grav);
+		CFDictionarySetValue(entry, CFSTR("LensCoefficients"), coeff_list);
+		all = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+		CFArrayAppendValue(all, entry);
+		CFRelease(coeffs);
+		CFRelease(coeff_list);
+		CFRelease(entry);
+		CFRelease(grav);
+		CFRelease(num[0]);
+		CFRelease(num[1]);
+		CFRelease(id);
+		value = all;
 	} else if (key_is(key, "SupportedSynchronizedStreamsGroups") || key_is(key, "SupportedISPProcessionSessionTypes")) {
 		value = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
 	} else if (key_is(key, "ClientIsActive")) {
@@ -2224,6 +2661,7 @@ H9ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef options, CMBa
 	if (oneios_camera_off()) {
 		return ERR_NOT_AVAILABLE;
 	}
+	oneios_camera_disable_ane_smartstyle();
 	if (!usable) {
 		static bool tried;
 

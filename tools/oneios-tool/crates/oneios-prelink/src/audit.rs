@@ -97,7 +97,6 @@ fn leaf(image: &Image, va: u64) -> Option<Vec<u32>> {
 }
 
 struct Original<'a> {
-    raw: &'a [u8],
     sha256: String,
     top: Image<'a>,
     kernel: Image<'a>,
@@ -131,7 +130,7 @@ impl<'a> Original<'a> {
                 }
             }
         }
-        Ok(Original { raw, sha256: oneios_common::sha256_hex(raw), top, kernel, sites })
+        Ok(Original { sha256: oneios_common::sha256_hex(raw), top, kernel, sites })
     }
     fn is_function(&self, target: u64) -> bool {
         self.kernel.section(target).is_some_and(|s| s.segment == "__TEXT_EXEC")

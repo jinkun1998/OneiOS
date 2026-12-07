@@ -288,14 +288,16 @@ impl<'a> Walk<'a> {
         Seg::decode(&self.segs[i as usize * Seg::BYTES..][..Seg::BYTES])
     }
 
-    /// Returns a zero-copy borrow of guest RAM when `len` bytes at `(row, 0)` lie within a single validated segment,
-    /// falling back to [`Walk::row_into`] into `scratch[..len]` when a row spans a segment boundary.
-    pub(crate) fn row_or_copy<'b>(&mut self, row: u32, len: usize, scratch: &'b mut [u8]) -> Result<RowBytes<'a, 'b>> {
+    /// Zero-copy view `&'a [u8]` of `len` bytes starting at `(row, x)` when they lie inside a single segment (or
+    /// physically contiguous segments) of guest RAM; `Ok(None)` when the row crosses a non-contiguous segment
+    /// boundary (caller falls back to [`Self::row_into`]); `Err(EINVAL)` when out of range.
+    pub(crate) fn row_view(&mut self, row: u32, x: u32, len: usize) -> Result<Option<&'a [u8]>> {
         let invalid = Errno(libc::EINVAL);
-        if scratch.len() < len {
-            return Err(invalid);
-        }
-        let want = (row as u64).checked_mul(self.s.stride as u64).and_then(|v| v.checked_add(self.s.offset)).ok_or(invalid)?;
+        let want = (row as u64)
+            .checked_mul(self.s.stride as u64)
+            .and_then(|v| v.checked_add(self.s.offset))
+            .and_then(|v| v.checked_add(x as u64 * 4))
+            .ok_or(invalid)?;
         while self.at < self.s.nsegs {
             let end = self.start.checked_add(self.seg(self.at).length).ok_or(invalid)?;
             if want < end {
@@ -304,16 +306,50 @@ impl<'a> Walk<'a> {
             self.start = end;
             self.at += 1;
         }
-        if self.at < self.s.nsegs {
-            let g = self.seg(self.at);
-            let ram_size = self.ram.len() as u64;
-            if g.offset <= ram_size && g.length <= ram_size - g.offset && want >= self.start {
-                let inside = want - self.start;
-                if g.length - inside >= len as u64 {
-                    let from = (g.offset + inside) as usize;
-                    return Ok(RowBytes::Direct(&self.ram[from..from + len]));
-                }
+        if self.at >= self.s.nsegs {
+            return Err(invalid);
+        }
+        let g = self.seg(self.at);
+        let ram_size = self.ram.len() as u64;
+        if g.offset > ram_size || g.length > ram_size - g.offset || want < self.start {
+            return Err(invalid);
+        }
+        let inside = want - self.start;
+        let from = (g.offset + inside) as usize;
+        let mut avail = g.length - inside;
+        if avail >= len as u64 {
+            return Ok(Some(&self.ram[from..from + len]));
+        }
+        // Also allow zero-copy across consecutive segments that are physically contiguous in guest RAM.
+        let mut i = self.at + 1;
+        let mut expected_off = g.offset + g.length;
+        while avail < len as u64 {
+            if i >= self.s.nsegs {
+                return Err(invalid);
             }
+            let ng = self.seg(i);
+            if ng.offset > ram_size || ng.length > ram_size - ng.offset {
+                return Err(invalid);
+            }
+            if ng.offset != expected_off {
+                return Ok(None);
+            }
+            avail += ng.length;
+            expected_off += ng.length;
+            i += 1;
+        }
+        Ok(Some(&self.ram[from..from + len]))
+    }
+
+    /// Returns a zero-copy borrow of guest RAM when `len` bytes at `(row, 0)` lie within a single validated segment
+    /// (or physically contiguous consecutive segments), falling back to [`Walk::row_into`] into `scratch[..len]`
+    /// otherwise.
+    pub(crate) fn row_or_copy<'b>(&mut self, row: u32, len: usize, scratch: &'b mut [u8]) -> Result<RowBytes<'a, 'b>> {
+        if scratch.len() < len {
+            return Err(Errno(libc::EINVAL));
+        }
+        if let Some(view) = self.row_view(row, 0, len)? {
+            return Ok(RowBytes::Direct(view));
         }
         self.row_into(row, 0, &mut scratch[..len])?;
         Ok(RowBytes::Copied(&scratch[..len]))

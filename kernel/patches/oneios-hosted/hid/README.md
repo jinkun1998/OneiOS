@@ -20,7 +20,9 @@ start is called from `oneios_drivers_start` (`drivers/bridge/OneiOSBridge.c`, a 
    -> IOHIDEventDriver -> locationd, CoreMotion, backboardd's rotation                    see "Motion sensors"
  OneiOSALSDevice (drivers/brightness)   Sensor / Ambient Light, same parent class, same archive; with oneios-als-spu=1
                                         an iPhone's SPU light sensor {0xff00, 4}, its driver's dispatch wrapped
-                                        (OneiOSALSEvents.cpp): see "The SPU light sensor"
+                                        (OneiOSALSEvents.cpp). Opt-in SPU proximity {0xff00, 0x08} (oneios-prox=1)
+                                        and SPU barometer {0x0020, 0x0031} (oneios-baro=1) share the same
+                                        IOHIDDevice subclass (no new OSMetaClass) and vtable wrapper.
 ```
 
 ## Files
@@ -34,7 +36,7 @@ start is called from `oneios_drivers_start` (`drivers/bridge/OneiOSBridge.c`, a 
 | `oneios-tool kernel gen hid` | Checks the header against the record, stages and compiles the sources, generates the bindings, makes the archive |
 | `OneiOSHidInput.cpp` | `oneios_hid_input_start`: loads IOHIDFamily and IOHIDEventDriver, registers the classes below the live `IOHIDDevice`, starts the transport, publishes the two devices under `IOHIDResource`, starts the light sensor's device; the log lines |
 | `OneiOSSideKeys.inc` | The side keys of the transport: evdev key codes to the buttons device's report bits |
-| `OneiOSALSEvents.cpp` | (oneios-als-spu=1) the light sensor's IOHIDEventDriver gets a copy of its vtable with `dispatchEvent` wrapped, as NativeHidInput's edge wrapper does for the touch screen (its slot table, exported by `staged/hid_motion.rs`): each accelerometer event of that driver (the lux in X and Y) becomes an ambient light event (`setType` 12; level, raw channel 0, illuminance) |
+| `OneiOSALSEvents.cpp` | (oneios-als-spu=1, oneios-prox=1, oneios-baro=1) clones the IOHIDEventDriver's vtable with `dispatchEvent` wrapped via PAC-verified slots (`setIntegerValue` `0x130e`, `getFixedValue` `0xf637`, `setFixedValue` `0x6e23`): SPU ALS converts each report into `kIOHIDEventTypeAmbientLightSensor` (12) with `kIsBuiltIn=1` and full millilux 16.16 `IOFixed` illuminance; SPU Proximity sets `kIsBuiltIn=1` + `0x42` (`LargeBodyContact \| Receiver`); SPU Barometer emits `kIOHIDEventTypeAtmosphericPressure` (31) with kPa 16.16 `IOFixed` and sequence |
 | `staged/hid_motion.rs` (in `tools/oneios-tool/crates/oneios-kernel/src`) | The motion edits: the transport keeps the magnetometer's axes and wakes the devices per frame; `DroidVMMotionHid.inc` gets the compass, frame-driven ticks and counts and becomes `DroidVMMotionHid.cpp`; NativeHidInput's slot table exported |
 | `OneiOSTouchTime.inc` | Each touch frame's scan time (xnuhost's `EV_MSC` / `MSC_TIMESTAMP`): kept while the frame is reported, so the touch report goes to the family with `handleReportWithTime(scan time)`; the latency counts of the log line |
 
@@ -301,11 +303,11 @@ the frame's seqlock and wakes the devices after each frame.
 
 | Part | What |
 |---|---|
-| `DroidVMMotionHid.cpp` (staged from `DroidVMMotionHid.inc`) | `AppleSPUHIDDevice`, one per kind: the accelerometer `{0xff00, 3}` and gyroscope `{0xff00, 9}` (Sensor page acceleration and angular velocity: milli-g, milliradians per second), the device orientation `{0x20, 0x8a}` (one bit per UIDeviceOrientation and the vendor timestamp child CoreMotion needs), and ours, the compass `{0xff00, 0x0a}` (ios-redfin 0971's pair; Sensor page Compass 3D, magnetic flux X/Y/Z 0x0485-0x0487, thousandths of a microtesla: IOHIDEventDriver's `parseCompassElement`). Each descriptor ends with an empty `{0xff0c, 3}` application collection, the pair of IOHIDFamily's "HID Sensor" personality |
+| `DroidVMMotionHid.cpp` (staged from `DroidVMMotionHid.inc`) | `AppleSPUHIDDevice`, one per kind: the accelerometer `{0xff00, 3}` and gyroscope `{0xff00, 9}` (Sensor page acceleration and angular velocity: milli-g, milliradians per second), the device orientation `{0x20, 0x8a}` (one bit per UIDeviceOrientation and the vendor timestamp child CoreMotion needs), and ours, the compass `{0xff00, 0x0a}` (ios-redfin 0971's pair; Sensor page Compass 3D, magnetic flux X/Y/Z 0x0485-0x0487, thousandths of a microtesla: IOHIDEventDriver's `parseCompassElement`). `staged/hid_motion.rs` strips upstream's trailing empty `{0xff0c, 3}` collection because on iPhone18,2 (`product-id=auto`) CoreMotion's `CMWakeGestureManager` (`CLGestureService`) opens `{0xff0c, 3}` and aborts SpringBoard in `+[CMWakeGestureManager toPropertyC:]` (`CMWakeGesturePhone.mm:591`) when it receives orientation's 8-byte vendor timestamp report (Boot 15j, 2026-12-06) |
 | `DroidVMSensorProcessor.cpp` | `AppleSPUHIDDeviceUserClient`, the SPU command channel (type `ashd`, selectors 0-6, all taken, none does anything) that CoreMotion's orientation notifier opens through AppleSPULib; without it backboardd and SpringBoard crashed with locationd on the iPad. Its own module load (`droidvm_sensor_processor_register`); when that fails the orientation device is left out |
 | `DroidVMMotion.c` | `kern.droidvm_motion` (read only): the latest frame and orientation, registered when the transport finds the device (it replaces our old empty `droidvm_motion_register`) |
 | Registration (`OneiOSHidInput.cpp` `oneios_motion_register`) | In a module load of its own after the touch screen's, on bsd_init's thread like the others, only when `oneios-motion` is not 0 and neither class name exists yet. The class names are the iPhone's own (the platform sandbox lets backboardd and SpringBoard open only the services and user clients it names): `com.apple.driver.AppleSPU` has both. Since 2026-11-25 the registration also refuses a collection that has that kext at all (`OSKext::lookupKextWithIdentifier`; state 4): the name check sees only loaded kexts, and AppleSPU in the collection loads later (next row). A clash or a failed registration leaves the touch screen's classes as they were and says so |
-| Personality `{"SPU", 0xff0c, 3}` (`oneios_hid_personalities`) | IOHIDEventDriver at score 100000: it is the driver that starts. It does **not** keep Apple's personalities of the same pair from being tried: `IOService::probeCandidates` loads the kext of every candidate that passes `matchPassive` (`IOCatalogue::isModuleLoaded`), whatever its score. v0.1.29 (S24 Ultra, 2026-11-25 05:05, 24B156) panicked so 15 ms after the devices were published: `AppleSPUGestureDriver` (`{0xff0c, 3}`, Transport SPU) matched, com.apple.driver.AppleSPU loaded, "class AppleSPUHIDDevice is a duplicate". The fix is in the prelink: `prelink roots` leaves AppleSPU out of both collections, with AppleALSColorSensor (its `AppleSPUCT7xx` match the SPU light sensor's `{0xff00, 4}` on any transport), AppleEmbeddedLightSensor, AOPTouchKext and AppleHIDTransportSCMCommon, which link it and would bring it back as a dependency (`kernel/prelink/README.md`, "Which kexts"). UniXNU-droidvm's iPad kernelcache has no AppleSPU either |
+| Personalities `{"SPU", 0xff00, 3|9|0xa}` & `{"SPU", 0x20, 0x8a}` (`oneios_hid_personalities`) | IOHIDEventDriver at score 100000 for each exact motion pair (replacing the old `{"SPU", 0xff0c, 3}`): it is the driver that starts, without matching `CLGestureService`'s Wake Gesture pair `{0xff0c, 3}`. `prelink roots` still leaves AppleSPU out of both collections, with AppleALSColorSensor (its `AppleSPUCT7xx` match the SPU light sensor's `{0xff00, 4}` on any transport), AppleEmbeddedLightSensor, AOPTouchKext and AppleHIDTransportSCMCommon, which link it and would bring it back as a dependency (`kernel/prelink/README.md`, "Which kexts"). UniXNU-droidvm's iPad kernelcache has no AppleSPU either |
 
 Guest wake-ups: the iPad's source ticks every 10 ms per device whatever happens (100 a second per kind). Staged, a device
 ticks when the transport publishes a frame (`oneios_motion_kick` re-arms each published device's timer at once) and
@@ -466,3 +468,17 @@ the buttons' event service when its event driver attaches (and re-publishes up t
 `oneios-hid-lock-key-delay=N` sets another delay in ms (`150` restores iOS's own hold). Not booted on a phone here:
 proof is `oneios-hid: buttons: LockKeyDelay 0 ms published in ...` and no ~150 ms `Event latency` on power key-down in
 iOS's log.
+
+## SPU Barometer, Proximity, and fast SPU wrap watch (2026-12-06; host-tested, opt-in)
+
+- `OneiOSHidInput.cpp` adds `IOHIDEventDriver` personalities for SPU Proximity (`{"SPU", 0xff00, 0x08}`) and SPU
+  Barometer (`{"SPU", 0x0020, 0x0031}`), and polls `watchLightSensor()` every **100 ms** during the first 10 s while any
+  enabled SPU sensor driver is waiting to be wrapped (eliminating the previous 5 s startup gap before `backboardd` and
+  `CoreBrightness` attach).
+- `drivers/brightness/OneiOSALSDevice.cpp` reuses its existing `IOHIDDevice` metaclass (`OneiOSSensorRole`: ALS,
+  Proximity, Barometer) gated by `oneios-prox=1` and `oneios-baro=1` (both **default 0** until phone-booted). Proximity
+  publishes `Placement=1` (top) and `HIDDefaultBehavior=true`; Barometer publishes `{0x0020, 0x0031}` for `CMAltimeter`.
+- `OneiOSALSEvents.cpp` sets `kIsBuiltIn=1` and full millilux 16.16 `IOFixed` illuminance (`IOHIDEvent::setFixedValue`,
+  slot 26, discriminator `0x6e23`) on SPU ALS events, plus `oneios_prox_spu_wrap` and `oneios_baro_spu_wrap`.
+- Host-tested via `kernel/tests/host.sh` (`drivers/brightness/test_als_hid.c` validates all 4 HID descriptors and
+  fixed-point conversions + verifies default-off gates and PAC discriminator).

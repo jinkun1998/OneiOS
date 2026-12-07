@@ -241,6 +241,17 @@ fn drawer(s: &Studio, p: &Pal) -> El {
         .children((!c.preview.is_empty()).then(|| {
             text(format!("$ {}", c.preview)).key("drawer-cmd").font(UI_SMALL.mono()).color(p.faint).px(16.0).pb(4.0).truncate()
         }))
+        .children((id == ConsoleId::Build && c.status == RunStatus::Running)
+            .then(|| {
+                if c.progress_lanes.is_empty() {
+                    c.progress.as_ref().map(|progress| progress.label())
+                } else {
+                    Some(c.progress_lanes.values().map(|progress| progress.label()).collect::<Vec<_>>().join("\n"))
+                }
+            })
+            .flatten()
+            .filter(|label| !label.is_empty())
+            .map(|label| text(label).key("drawer-progress").font(UI_SMALL).color(p.info.fg).px(16.0).pb(4.0).wrap()))
         .child(console::body(s, p, id, "drawer-lines", 220.0, "Run a phone, Treble or build command to stream its output here."))
 }
 

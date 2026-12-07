@@ -1,11 +1,11 @@
 #!/bin/bash
-# CI and release: the phone's oneios-tool that runtime/package.sh wrote (docs/releases.md, "oneios-tool for the phone").
+# CI and release: the phone's oneios-tool that oneios-tool build package wrote (docs/releases.md, "oneios-tool for the phone").
 #   .github/scripts/check-phone-tool.sh VERSION       reads out/release (OUT_DIR)
 # - out/release/oneios-tool-VERSION-android-arm64 and its .sha256: the line checks, and names that file;
 # - the same bytes as bin/oneios-tool of out/release/oneios-runtime-VERSION-arm64.tar.zst, listed in its runtime.json
 #   with mode 0755;
 # - an arm64 position-independent executable for /system/bin/linker64, stripped (no .symtab, no DWARF .debug_info/.debug_line/...; the allocated .debug_gdb_scripts stays).
-# The package's own checks (`oneios-tool package`, elf-check.sh) ran on it already in runtime/package.sh.
+# The package's own checks (`oneios-tool package`, elf-check.sh) ran on it already in oneios-tool build package.
 set -euo pipefail
 VERSION=${1:?usage: check-phone-tool.sh VERSION}
 OUT=${OUT_DIR:-out/release}

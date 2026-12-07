@@ -107,8 +107,8 @@ Ask the owner of a file before changing it; tell the lead when you land somethin
   step refuses (`oneios-imagebuild/src/lib.rs` "their Rust port is being written", README "serve" "Not in the
   tool yet" and "image build", oneos/interface.md "Until the root tweaks and the AEA decryption are in the tool").
   The fork: its keyless `tweaks` after `make-image` is now refused `usage`, not `not-ported` (interface.md).
-- image set -> booter/userland/kernel/oneos: `docs/image-format.md` (format 1). Build: `scripts/fetch/fetch.sh PROFILE`, then
-  `scripts/image/build.sh PROFILE`; profile `profiles/ios-27.0.1-iPhone18,2.toml` (24A446).
+- image set -> booter/userland/kernel/oneos: `docs/image-format.md` (format 1). Hosted build: `oneios-tool build fetch PROFILE`, then
+  `oneios-tool build image PROFILE --repo . --no-fetch --pack --kernel-kc out/kernel/24A446/kernel.kc`; profile `profiles/ios-27.0.1-iPhone18,2.toml` (24A446).
   - Files, under `--image` (`/data/image` in a session): `manifest.json`; `os.img`, `systemos.img`, `app.img` = Apple's OS,
     SystemOS and AppOS images byte for byte, **raw APFS containers** (`NXSB` at offset 0, no partition table), read-only, to be
     served as block devices to the guest's own APFS kext; `<image>.hashes` = SHA-256 per 1 MiB chunk (32-byte header, layout in
@@ -122,7 +122,7 @@ Ask the owner of a file before changing it; tell the lead when you land somethin
     (`1B7DB2B7-5ECA-4FDA-98AF-55DF8632E355`, the kernel mounts Data by it), `newfs_apfs -e -x`, unpack the seed as root, record
     the seed's SHA-256; a store with another seed hash starts over. (`build.sh --seed apfs` on a Mac gives a ready APFS seed.)
   - kernel -> image: `build.sh` takes the kernel collection from `out/kernel/<build>/kernel.kc` (or `--kernel FILE`).
-  - image -> kernel/booter inputs: `scripts/fetch/fetch.sh --only kernelcache,devicetree,buildmanifest PROFILE` (23 MB), then
+  - image -> kernel/booter inputs: `oneios-tool build fetch --only kernelcache,devicetree,buildmanifest PROFILE` (23 MB), then
     `scripts/image/kernel-inputs.sh PROFILE` -> `out/kernel-inputs/24A446/kernelcache.macho` (78135296 bytes, sha256
     `349c4692a6a85df0d396681f28d2d48dc04b95c6d60df0f94d84501e3d0c57e3`) and `devicetree.bin`. Both are on this machine now.
   - image (AEA) -> the `make-image` request (2026-11-21, image tool): the IPSW's AEA images are decrypted in the tool, no
@@ -307,7 +307,7 @@ Ask the owner of a file before changing it; tell the lead when you land somethin
   mistake; the delete of `scripts/lib/remotezip.py` is still yours to commit. Shared checkout: commit with a pathspec
   (`git commit -- <your paths>`) so another agent's staged files are never taken.
 - 2026-11-10, image-build -> oneos: `docs/image-format.md` matches `oneos/interface.md` section 2 (same keys, `manifest.json`
-  first in the tar, regular files and folders only, zstd `--long=27`). Extra keys are listed there; `scripts/image/verify.sh`
+  first in the tar, regular files and folders only, zstd `--long=27`). Extra keys are listed there; `oneios-tool image verify`
   is the reference verifier. The stage in the profile is `/data/local/tmp/oneios/image`.
 - 2026-11-10, image-build -> userland: please put the root tweaks in `userland/image-hook` (any language, executable; API in
   `docs/image-format.md` section 6). If you need something the hook cannot do (a changed file on the OS volume itself, another

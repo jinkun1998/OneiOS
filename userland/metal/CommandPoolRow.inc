@@ -93,11 +93,17 @@ extern "C" void oneios_gpu_pool_row_start(unsigned port) {
         void (*cacheStats)(uint64_t *) = nullptr;
         uint64_t (*cacheTrim)(uint64_t) = nullptr;
         uint64_t shown[6] = {}, memoryShown[16] = {}, passShown[4] = {}, trimmed = 0, tucShown = 0;
+        const char *prog = getprogname();
+        const bool poster = prog && strstr(prog, "Poster");
+        const unsigned sleepSec = poster ? 10 : 30;
+        const uint64_t trimIdleMs = poster ? 10000 : 30000;
+        const unsigned ticksPerMinute = 60 / sleepSec;
         // Trim idle Turnip BOs every 30 s (30 s idle age, matching v0.1.44's idle window so reading pauses keep hot
-        // BOs cached while post-boot bursts still return freed udmabufs within 30-60 s); log CP/GM rows every 60 s
-        // and RP rows every 5 minutes.
+        // BOs cached while post-boot bursts still return freed udmabufs within 30-60 s); poster processes trim every
+        // 10 s (10 s idle age) so finished wallpaper-gallery previews return wired Turnip BOs promptly instead of
+        // holding them across 6-9 concurrent gallery processes. Log CP/GM rows every 60 s and RP rows every 5 minutes.
         for (unsigned tick = 1;; ++tick) {
-            sleep(30);
+            sleep(sleepSec);
             if (!cacheStats) {
                 char path[1024];
                 if (turnip::libraryPath(path, sizeof path))
@@ -106,9 +112,9 @@ extern "C" void oneios_gpu_pool_row_start(unsigned port) {
                         cacheTrim = (uint64_t (*)(uint64_t))dlsym(library, "tu_darwin_bo_cache_trim_idle");
                     }
             }
-            if (cacheTrim && gOneiosBoCacheIdle) trimmed += cacheTrim(30000);
-            if (tick % 2 != 0) continue;
-            const unsigned minute = tick / 2;
+            if (cacheTrim && gOneiosBoCacheIdle) trimmed += cacheTrim(trimIdleMs);
+            if (tick % ticksPerMinute != 0) continue;
+            const unsigned minute = tick / ticksPerMinute;
             uint64_t now[6] = {};
             if (m2v_command_pool_census(now, 6) == 6) {
                 const uint64_t moved = now[1] > shown[1] ? now[1] - shown[1] : shown[1] - now[1];

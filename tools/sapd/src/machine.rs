@@ -68,10 +68,26 @@ impl Machine {
     /// Open the runtime: load the three images, resolve the entry points,
     /// map the guest regions and install the shims (the reference `machine.Open`).
     pub fn open(bundle: &Bundle) -> crate::Result<Machine> {
-        let mut core = Image::open("CoreFP", &bundle.core_fp)?;
-        let mut commerce_core = Image::open("CommerceCore", &bundle.commerce_core)?;
-        let mut commerce_kit = Image::open("CommerceKit", &bundle.commerce_kit)?;
+        let core = Image::open("CoreFP", &bundle.core_fp)?;
+        let commerce_core = Image::open("CommerceCore", &bundle.commerce_core)?;
+        let commerce_kit = Image::open("CommerceKit", &bundle.commerce_kit)?;
+        Self::open_images(core, commerce_core, commerce_kit, bundle.core_fp_icxs.clone())
+    }
 
+    /// Open the runtime taking ownership of `bundle` to avoid cloning the ~38 MiB Apple binaries.
+    pub fn open_owned(bundle: Bundle) -> crate::Result<Machine> {
+        let core = Image::open_owned("CoreFP", bundle.core_fp)?;
+        let commerce_core = Image::open_owned("CommerceCore", bundle.commerce_core)?;
+        let commerce_kit = Image::open_owned("CommerceKit", bundle.commerce_kit)?;
+        Self::open_images(core, commerce_core, commerce_kit, bundle.core_fp_icxs)
+    }
+
+    fn open_images(
+        mut core: Image,
+        mut commerce_core: Image,
+        mut commerce_kit: Image,
+        icxs: Vec<u8>,
+    ) -> crate::Result<Machine> {
         let mut exports: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         let mut core_exports: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         for name in CORE_EXPORT_NAMES {
@@ -100,7 +116,7 @@ impl Machine {
         let mut services = Box::new(Shims::new(
             &mut *engine as *mut Engine,
             core_exports,
-            bundle.core_fp_icxs.clone(),
+            icxs,
         )?);
         services.install_hook()?;
 
@@ -274,7 +290,7 @@ impl Machine {
     }
 
     fn scratch(&mut self, data: &[u8], size: u64) -> crate::Result<u64> {
-        let reserved = align(size.max(1), 16);
+        let reserved = crate::align(size.max(1), 16);
         if self.scratch_cursor > SCRATCH_SIZE || reserved > SCRATCH_SIZE - self.scratch_cursor {
             bail!("SAP guest scratch space exhausted");
         }
@@ -283,14 +299,14 @@ impl Machine {
         if !data.is_empty() {
             self.engine.mem_write(address, data)?;
         } else if size != 0 {
-            self.engine.mem_write(address, &vec![0u8; size as usize])?;
+            self.engine.mem_zero(address, size)?;
         }
         Ok(address)
     }
 
     fn clear_scratch(&mut self) {
         if self.scratch_cursor != 0 && !self.closed {
-            let _ = self.engine.mem_write(SCRATCH_BASE, &vec![0u8; self.scratch_cursor as usize]);
+            let _ = self.engine.mem_zero(SCRATCH_BASE, self.scratch_cursor);
         }
         self.scratch_cursor = 0;
     }
@@ -315,13 +331,15 @@ impl Machine {
     }
 
     fn read_u32(&self, address: u64) -> crate::Result<u32> {
-        let data = self.engine.mem_read(address, 4)?;
-        Ok(u32::from_le_bytes(data.try_into().unwrap()))
+        let mut buf = [0u8; 4];
+        self.engine.mem_read_into(address, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
     }
 
     fn read_u64(&self, address: u64) -> crate::Result<u64> {
-        let data = self.engine.mem_read(address, 8)?;
-        Ok(u64::from_le_bytes(data.try_into().unwrap()))
+        let mut buf = [0u8; 8];
+        self.engine.mem_read_into(address, &mut buf)?;
+        Ok(u64::from_le_bytes(buf))
     }
 
     fn write_u64(&self, address: u64, value: u64) -> crate::Result<()> {
@@ -346,16 +364,12 @@ impl Drop for Machine {
     }
 }
 
-fn hardware_block(hardware_id: &[u8]) -> crate::Result<Vec<u8>> {
+fn hardware_block(hardware_id: &[u8]) -> crate::Result<[u8; 24]> {
     if hardware_id.is_empty() || hardware_id.len() > 20 {
         bail!("hardware ID must contain between 1 and 20 bytes");
     }
-    let mut result = vec![0u8; 24];
+    let mut result = [0u8; 24];
     result[0..4].copy_from_slice(&(hardware_id.len() as u32).to_le_bytes());
     result[4..4 + hardware_id.len()].copy_from_slice(hardware_id);
     Ok(result)
-}
-
-fn align(value: u64, alignment: u64) -> u64 {
-    (value + alignment - 1) & !(alignment - 1)
 }

@@ -12,6 +12,10 @@ sha2.workspace = true
 libc.workspace = true
 oneios-common.workspace = true
 oneios-conf.workspace = true
+# `phone identity`: the identity-* rules (runtime/switches identity.rs), the ones xnuhost checks with
+oneios-switches.workspace = true
+# `phone sim`: Android telephony state parser and wifi=cell verdict (runtime/bridges/cell/parse, zero deps)
+onecell = { package = "onecell-parse", path = "../../../../runtime/bridges/cell/parse" }
 oneios-ioslog.workspace = true
 # `phone pull-data` and `phone sparse-write --gunzip`: the gzip stream the phone's busybox writes. zlib-rs (pure
 # Rust; flate2's default features keep its choice of AVX2 code at run time) unpacks a stream shaped like the Data

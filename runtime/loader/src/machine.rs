@@ -221,13 +221,29 @@ pub struct Machine {
     /// /product product-id when there is no identity tree: the 20 bytes iOS 16's MobileGestalt finds its product by
     /// (libMobileGestalt 20F66 copies IODeviceTree:/product product-id and looks it up in its table of 363 products; with
     /// none, MGGetProductType is -1, every MGIsDeviceOneOfType is false and bluetoothd's chip factory finds no chip).
-    /// xnuhost gives the iPhone X's for an iOS 16.5 image set (docs/userland.md, "The iOS 16.5 identity"); iOS 27 reads
-    /// none. With it, /product product-description is product-name too. None: no property, as before.
+    /// xnuhost gives the iPhone X's for an iOS 16.5 image set (docs/userland.md, "The iOS 16.5 identity") and, since
+    /// 2026-12-06, the iPhone18,2's for iOS 27 (its MGIsDeviceOfType compares it too: CoreMotion's platform, the motion
+    /// sensors; xnuhost's product-id=). With it, /product product-description is product-name too. None: no property.
     pub product_id: Option<[u8; 20]>,
-    /// The root's serial-number, as text: written in the layout XNU's IODTPlatformExpert (ArmDTPlatform's base) turns
-    /// into IOPlatformExpertDevice IOPlatformSerialNumber, which MobileGestalt answers SerialNumber from (Settings >
-    /// General > About). 11 characters of A-Z and 0-9 ([`serial_number_property`]). None: no property, as before.
+    /// The root's serial-number, as text: 32 bytes, the serial NUL-padded, as Apple's `syscfg/SrNm/0x20` fills it. On
+    /// ARM XNU's IOPlatformExpertDevice::configureDefaults (pe_init.c's ConfigureIOKit, before any platform expert)
+    /// publishes it as IOPlatformSerialNumber, which MobileGestalt answers SerialNumber from (Settings > General >
+    /// About). 8 to 20 characters of A-Z and 0-9 ([`serial_number_property`]). None: no property, as before.
     pub serial_number: Option<String>,
+    /// The root's mlb-serial-number (the main logic board's serial; libMobileGestalt reads it, MLBSerialNumber): 32
+    /// bytes, NUL-padded, as `syscfg/MLB#/0x20`. 12 to 20 characters of A-Z and 0-9. None: no property, as before.
+    pub mlb_serial_number: Option<String>,
+    /// /baseband device-imei: the IMEI's 15 digits, NUL-padded to 32 bytes (24A446 DeviceTree.v54ap has a 32-byte
+    /// device-imei in /baseband; libMobileGestalt names both `IODeviceTree:/baseband` and `device-imei`). The node
+    /// holds only this property (no compatible: nothing matches it). None: no /baseband, as before.
+    pub imei: Option<String>,
+    /// /product udid-version (24A446 V54's is 2: MobileGestalt's UniqueDeviceID is then CHIPID-ECID; without it adid
+    /// and MobileGestaltHelper log `missing value for property udid-version`). None: no property, as before.
+    pub udid_version: Option<u32>,
+    /// The root's model-number (the part number, e.g. `MXYZ3HN/A`): MobileGestalt answers ModelNumber and the region
+    /// of RegionInfo from it, and Settings > General > About shows it as "Model Number". 6 to 15 of A-Z, 0-9 and `/`
+    /// ([`model_number_property`]). None: no property, as before. (xnuhost's identity-model=.)
+    pub model_number: Option<String>,
     /// /product unique-model with the cameras (xnuhost's camera-model=): None gives an identity tree's own, else
     /// [`CAMERA_MODEL`]. A name that AVFCapture's AVGestalt knows ("V54AP") makes VirtualAudio build a webcam subport
     /// it has no DSP chain for, and audio never starts (2026-11-23); [`CAMERA_MODEL`] is in no such table, and the
@@ -308,6 +324,10 @@ impl Default for Machine {
             unique_model: None,
             product_id: None,
             serial_number: None,
+            mlb_serial_number: None,
+            imei: None,
+            udid_version: None,
+            model_number: None,
             text_fixups: None,
             host_vector: 0,
             host_io_base: 0,
@@ -499,18 +519,60 @@ impl Put for Node {
     }
 }
 
-/// The root's serial-number for `serial`, 11 characters of A-Z and 0-9 (None for any other text): 32 bytes laid out
-/// as XNU's IODTPlatformExpert::createSystemSerialNumberString reads a serial without a hyphen (iokit/Kernel/
-/// IOPlatformExpert.cpp): IOPlatformSerialNumber = bytes 13..21 then bytes 0..3. So bytes 0..3 are its last three
-/// characters, 13..21 its first eight, the rest zero (as on a Mac; a '-' anywhere would select the CTO layout).
+/// The root's serial-number for `serial`, 8 to 20 characters of A-Z and 0-9 (None for any other text): the text,
+/// NUL-padded to 32 bytes, as Apple's `syscfg/SrNm/0x20` fills the iPhone's. On ARM, XNU's
+/// IOPlatformExpertDevice::configureDefaults (iokit/Kernel/IOPlatformExpert.cpp, called by pexpert/arm/pe_init.c's
+/// ConfigureIOKit before any platform expert starts) publishes IOPlatformSerialNumber as this C string, and
+/// IOPlatformExpert::publishPlatformUUIDAndSerial keeps a key that is already there. (Until 2026-12-05 the loader
+/// wrote the Mac layout IODTPlatformExpert::createSystemSerialNumberString reads, bytes 13..21 then 0..3: on ARM that
+/// published the serial's last three characters only, "A56" for ONEIOS16A56.)
 pub fn serial_number_property(serial: &str) -> Option<[u8; 32]> {
-    let s = serial.as_bytes();
-    if s.len() != 11 || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+    text_field(serial, 8)
+}
+
+/// The root's mlb-serial-number for `mlb`, 12 to 20 characters of A-Z and 0-9, NUL-padded to 32 bytes (None for any
+/// other text).
+pub fn mlb_property(mlb: &str) -> Option<[u8; 32]> {
+    text_field(mlb, 12)
+}
+
+/// The root's model-number for `model`, 6 to 15 of A-Z, 0-9 and `/`, starting `M` and ending `/A`, NUL-padded to 32
+/// bytes (None for any other text). MobileGestalt reads ModelNumber and the RegionInfo region from it.
+pub fn model_number_property(model: &str) -> Option<[u8; 32]> {
+    let s = model.as_bytes();
+    if !(6..=15).contains(&s.len())
+        || !model.starts_with('M')
+        || !model.ends_with("/A")
+        || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'/')
+        || s.iter().filter(|c| **c == b'/').count() != 1
+    {
         return None;
     }
     let mut p = [0u8; 32];
-    p[..3].copy_from_slice(&s[8..]);
-    p[13..21].copy_from_slice(&s[..8]);
+    p[..s.len()].copy_from_slice(s);
+    Some(p)
+}
+
+/// /baseband device-imei for `imei`, 15 digits, NUL-padded to 32 bytes (None for any other text; the Luhn digit is
+/// xnuhost's config check, oneios_switches::identity).
+pub fn imei_property(imei: &str) -> Option<[u8; 32]> {
+    let s = imei.as_bytes();
+    if s.len() != 15 || !s.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut p = [0u8; 32];
+    p[..15].copy_from_slice(s);
+    Some(p)
+}
+
+/// A text of `min` to 20 characters of A-Z and 0-9, NUL-padded to 32 bytes.
+fn text_field(text: &str, min: usize) -> Option<[u8; 32]> {
+    let s = text.as_bytes();
+    if !(min..=20).contains(&s.len()) || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+        return None;
+    }
+    let mut p = [0u8; 32];
+    p[..s.len()].copy_from_slice(s);
     Some(p)
 }
 
@@ -570,7 +632,13 @@ impl Machine {
 
     fn check(&self) -> Result<(), Error> {
         if self.serial_number.as_deref().is_some_and(|s| serial_number_property(s).is_none()) {
-            return Err(Error("the serial number must be 11 characters of A-Z and 0-9"));
+            return Err(Error("the serial number must be 8 to 20 characters of A-Z and 0-9"));
+        }
+        if self.mlb_serial_number.as_deref().is_some_and(|s| mlb_property(s).is_none()) {
+            return Err(Error("the MLB serial must be 12 to 20 characters of A-Z and 0-9"));
+        }
+        if self.imei.as_deref().is_some_and(|s| imei_property(s).is_none()) {
+            return Err(Error("the IMEI must be 15 digits"));
         }
         if self.ncpu == 0 || self.ncpu as usize > MAX_CPUS {
             return Err(Error("1 to 8 CPUs"));
@@ -644,9 +712,18 @@ impl Machine {
         }
         compatible.extend_from_slice(b"oneios,xnuhost\0");
         root.put("compatible", compatible);
-        // The serial number Settings shows (xnuhost: an iOS 16.5 image set's; a made-up value, never an Apple serial).
+        // The serial number Settings shows (xnuhost: an iOS 16.5 image set's, or identity-serial=; a made-up value, never
+        // an Apple serial in the repo).
         if let Some(p) = self.serial_number.as_deref().and_then(serial_number_property) {
             root.put("serial-number", p);
+        }
+        // The device-identity profile (xnuhost's identity-mlb=; docs/userland.md "The device identity").
+        if let Some(p) = self.mlb_serial_number.as_deref().and_then(mlb_property) {
+            root.put("mlb-serial-number", p);
+        }
+        // identity-model=: the root's model-number (MobileGestalt ModelNumber/RegionInfo, About "Model Number").
+        if let Some(p) = self.model_number.as_deref().and_then(model_number_property) {
+            root.put("model-number", p);
         }
         root.put_u32("#address-cells", 2);
         root.put_u32("#size-cells", 2);
@@ -706,6 +783,10 @@ impl Machine {
             0
         };
         self.product(root.add("product"), id_product, cameras);
+        // xnuhost's identity-imei=: /baseband device-imei only (the node an iPhone keeps its IMEI in).
+        if let Some(p) = self.imei.as_deref().and_then(imei_property) {
+            root.add("baseband").put("device-imei", p);
+        }
         self.arm_io(root.add("arm-io"), cameras)?;
         Ok(root)
     }
@@ -904,9 +985,9 @@ impl Machine {
             // still drive `D77`, `<FloatingDock>`, and `STUIStatusBarVisualProvider_AxisAlignableSplit1878`.
         } else {
             product.put_str("product-name", "OneiOS guest");
-            // iOS 16's product (xnuhost, an iOS 16.5 image set): MobileGestalt finds it by product-id and reads the
-            // marketing name and the description from /product (product-name, product-description); iOS 27 reads no
-            // product-id, so its tree stays as it was.
+            // The product (xnuhost: the iPhone X's for an iOS 16.5 image set, the iPhone18,2's for iOS 27): MobileGestalt
+            // finds it by product-id (MGIsDeviceOfType compares it) and reads the marketing name and the description from
+            // /product (product-name, product-description).
             if let Some(id) = &self.product_id {
                 product.put("product-id", id);
                 product.put_str("product-description", "OneiOS guest");
@@ -962,6 +1043,11 @@ impl Machine {
         // width the identity's property has (4 bytes without one).
         if let Some((value, width)) = self.memory_class_value(id_product) {
             product.put("device-perf-memory-class", &u64::from(value).to_le_bytes()[..width]);
+        }
+        // /product udid-version (xnuhost's identity-udid-version=): 2 as on the iPhone18,2, so MobileGestalt's
+        // UniqueDeviceID is CHIPID-ECID. An identity tree's own value stays unless it is given.
+        if let Some(v) = self.udid_version {
+            product.put_u32("udid-version", v);
         }
         product.put_str("model", "oneios,xnuhost");
         // The cameras (with the camera device only, so a host without one keeps the tree it had). 24A446's
@@ -1132,6 +1218,11 @@ pub fn identity_hash(tree: &Node) -> u64 {
     }
     // /chosen's own properties (the chip ID, the MAC addresses, display-scale, the root's volume, ...) and the display
     // mode of /chosen/xnuhost; not its memory map (addresses of this boot) nor the host vector (xnuhost's own ASLR).
+    // /baseband (identity-imei=) only when present: a tree without one keeps the number it had.
+    if let Some(n) = tree.child("baseband") {
+        h = fnv(h, b"+baseband");
+        h = hash_node(h, n, true, None);
+    }
     let chosen = tree.child("chosen");
     let host = chosen.and_then(|c| c.child("xnuhost"));
     h = fnv(h, if chosen.is_some() { b"+" } else { b"-" });

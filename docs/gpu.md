@@ -1193,6 +1193,92 @@ What the A/B measures: the `frame:` line's interval p50 (16.8 -> 8.4 ms is the t
   8-10 to 60 - a mapping for the thermal agent's caps and a ceiling for any future auto-refresh policy (this
   switch keeps 120 fixed and leaves heat to the thermal bridge).
 
+### S24 Ultra frame pacing during the 24B156 upgrade (2026-12-04)
+
+The SM-S928B capture is `out/session-logs/2026-12-04-airfix/post-upgrade/fps-current.log`. Its
+`versions:` line identifies runtime `0.0.0-dev` (`1e33e8fa99ff` dirty) and kernel.kc
+`f4ad3c260fe0`. The DRM mode is 1440×3120 at 120 Hz with hardware LTPO LFD reporting 10–120 Hz
+(lines 34–37). Timestamps below use the host log clock. Report periods for `frame:`, `display:`,
+`gpu:`, and `thermal:` start independently, so use adjacent rows as corroboration and avoid
+subtracting their counts or percentiles.
+
+| Window | Guest flushes/s | Flush interval p50/p95 | Flush to next first GPU submit p50/p95 | GPU fence retirement p50/p95 |
+|---|---:|---:|---:|---:|
+| 70089.853, setup/migration, line 3332 | 119.1 | 8.4/12.6 ms | 6.3/10.5 ms | 2.6/3.1 ms |
+| 70492.158, setup with input, line 7590 | 69.6 | 10.5/50.3 ms | 6.3/50.3 ms | 2.1/6.3 ms |
+| 70585.017, quiet interval between gestures, line 8832 | 19.0 | 50.3/83.9 ms | 50.3/67.1 ms | 2.1/7.3 ms |
+| 70595.087, hot GPU stall, line 8976 | 16.3 | 67.1/117.4 ms | 8.4/67.1 ms | 58.7/117.4 ms |
+| 71053.395, touch-heavy, line 14058 | 79.7 | 10.5/29.4 ms | 6.3/25.2 ms | 5.2/10.5 ms |
+| 71095.915, touch-heavy, line 14722 | 62.6 | 10.5/41.9 ms | 7.3/33.6 ms | 5.2/12.6 ms |
+| 71105.921, touch-heavy, line 14872 | 50.8 | 14.7/50.3 ms | 10.5/50.3 ms | 10.5/16.8 ms |
+| 71614.904, idle, line 20331 | 10.1 | 100.7/134.2 ms | 100.7/117.4 ms | 2.6/11.2 ms |
+
+- **Setup/migration.** Guest output ran at 111.7–119.1 fps from the report at 69949.693 through
+  70390.275, before the first recorded gesture at 70441.577. Near the peak, `oneios-cpu:`
+  reported backboardd at 137%, installcoordinationd at 77%, lsd at 48%, and migration at 25%
+  (line 3342). The host used 738% of 800, had 0% guest idle on the sampled vCPUs and substantial
+  host runqueue wait, and logged 98–100% top CPU residency near the peak (lines 3223–3234).
+  The nearby KMS window queued 1,190 frames, replaced 13 before commit and observed 1,177
+  completions with 8.4/10.5 ms p50/p95 inter-retire timing. No copies waited for a buffer and no
+  flip exceeded 50 ms (line 3331). Commit-to-retire p50 was 16.8 ms. The pipelined path can
+  sustain near-120 output with roughly two beats of display latency.
+- **Touch and heat.** The later touch-heavy reports above contain 142, 228 and 331 touch-to-flush
+  samples, with p95 values of 41.9, 50.3 and 50.3 ms. These are delivered input samples and
+  include multiple events per gesture. The broad tail usually opens before the first submission,
+  with an additional sustained GPU cost in the 71105.921 window. The host GPU log shows
+  459 backboardd fences and 322 other fences, all policy samples requesting Top, and no
+  governor misses (lines 14867–14868). Top is a request. These rows do not identify actual GPU
+  clock residency or distinguish GPU execution from queue/fence wait. The helper's answer p95
+  was 0.2 ms in all three touch-heavy reports. Adjacent KMS windows show no buffer waits
+  or flips after 50 ms (lines 14170, 14720, 14870). The slow 70595.087 window follows a
+  quiet window and occurs before the 70603.248 thermal affinity restriction. The GPU retirement
+  spike was already present with Top requested and no governor misses in the adjacent report
+  (line 8986). While the case was in thermal `sleeping`, touch scans still arrived around 8 ms,
+  but guest input buffers backed up and events merged (e.g. lines 9095–9107 and 9212).
+  The P-vCPU mask returned from `0x63` to `0xfc` at 70633.399 (line 9232).
+- **Idle / VRR.** The final no-touch stretch is stable at about 10 guest fps. KMS follows it
+  with about 100 completions per report and zero replacements, buffer waits, or late flips.
+  The 100.7 ms pre-submission median is expected idle cadence, consistent with the panel's
+  available LFD range. Exclude this stretch and other untouched windows from the interaction
+  baseline. The earlier owner capture (`2026-12-04-owner-new/xnuhost.log`) also shows long
+  idle stretches and 50.3 ms pre-submission medians. Those medians alone do not identify a cold
+  core, timer slip, or runqueue delay.
+
+**CPU hold configuration fix.** The saved session file requested `cpu-ui-hold-ms=250` and
+`frame-gap-probe=1`. The staged r3 binary contains both option names, and its SHA-256 matches
+the saved preboot sums. xnuhost parsed both keys but omitted them from `GIVEN_KEYS`; the
+merge from the session file therefore left both at zero. The capture has no `frame-gap:` lines.
+The normal file merge now applies both settings and still gives explicit CLI settings priority.
+Both effective values appear early in the startup `switches:` line. `display-ack=send`,
+`sheng-vsync-grid=1`, and the 1500 ms GPU animation hold already have separate evidence in the
+captured boot (lines 23, 147 and 60).
+
+The opt-in probe now differences cumulative activity counters and uses the same counter clock
+for wall, busy and idle. It samples flush-to-flush across vCPUs and reports host runqueue wait
+separately. The residual includes work outside guest turns and idle, and the turn and idle
+counters are credited when those spans end. Use these as aggregate context for the independent
+`frame:` pre-submission metric. Each sample reads schedstat per vCPU on the flush path. Use the
+same probe setting on both A/B legs, and check the result once with the probe off if the active
+difference is small.
+
+**Phone A/B for the configuration fix.** On the phone operator's machine, use the current
+24B156 image and a runtime stage rebuilt from this change. After migration and Setup activity
+settle, return to One UI, stage with `oneios-tool phone stage runtime-asis STAGE` and set
+`oneios-tool phone conf set frame-gap-probe 1` and `oneios-tool phone conf set cpu-ui-hold-ms 0`.
+Use `phone switch --version-code N` with the installed app's code. Confirm the two effective
+values in the runtime's `switches:` line, then capture 30 s untouched, 30 s of repeated swipes
+in the same screen, and the same app opens. Save `phone log --save BASELINE` and
+`phone pull-log BASELINE_DIR`. Return to One UI, change only `cpu-ui-hold-ms` to `250` with
+`phone conf set`, and repeat with the same starting thermal state and interaction timing.
+Save separate logs, then unset both experimental keys.
+
+Compare active-window guest flushes/s, interval and pre-submission p95, GPU p95 and
+touch-to-next-flush p95. Use KMS completion counts and intervals for presentation, and the
+`perf:` runqueue and `thermal:` rows for placement, clock residency and cap state. A useful
+hold effect improves active pre-submission and touch tails without raising idle cadence or
+causing earlier thermal restriction. The 2D-only host build passed 268 xnuhost library tests,
+including configuration precedence and counter deltas. Phone validation is pending.
+
 
 
 ## 3. Tests on the PC
@@ -1590,6 +1676,20 @@ oneios-gpu-open-answer: backboardd[63] AGXAccelerator type 0x41476e23 -> answere
 Boot argument `oneios-gpu-open-answer=0` restores the plain refusal. Every other `0x4147xxxx` value keeps its
 by-design unsupported answer (the plug-in reads its own markers back); the audit lives in
 `kernel/patches/oneios-hosted/gpu/tests/test_open_answer.c` (kernel/tests/host.sh).
+
+**The plug-in and the image must be of one iOS build** (2026-12-04). The S24 Ultra was staged with a kernel collection
+and a Metal plug-in built for iOS 27.2.1 (`24B156`) while its `os.img`, `systemos.img` and `app.img` were still iOS
+27.0.1's (`24A446`: the phone's manifest named them). The plug-in loaded in every process (`code signature` and
+`library validation ... error 0`), the shader-graph compiler's open was answered as above, and the same instant
+`backboardd` took `EXC_BAD_ACCESS` on a read of an unmapped page at the end of the shared cache
+(`sheng-exc: backboardd[64] exception type=0x1 code=0x2 subcode=0x1fe91ebdc`, `far page 0x0`), every life, until
+launchd said `Too many corpses being created`; SpringBoard went with each respawn
+(`out/session-logs/2026-12-04-migration-final/boot-r3`). Every boot in the session logs that mixed builds this way
+crashed at that line, and every one whose plug-in was built for the image's build went on. So `oneios-tool build
+all`'s defaults are one build end to end (`--profile 24B156`: the kernel, the plug-in and the image), and a phone is
+staged with the whole set of that build, not only its kernel: `oneios-tool phone manifest SET --stage` takes the
+images, hash lists and trust caches of `SET` and renames the OS in the phone's manifest (leave the phone's own
+`data.seed` out of the folder: a new seed makes the kernel start the Data store over, docs/releases.md v0.1.31).
 
 **Is CoreAnimation drawing on the GPU?** (`gpu/OneiOSAdreno.cpp`, `report`). `oneios-iouc` cannot say: it prints the first
 call of each class and selector only, stops at 600 lines, and every Turnip op goes through one selector with the op in the
@@ -2214,7 +2314,7 @@ scripts/bg.sh metal userland/metal/build.sh      # stage, turnip, plugin, finish
 
 | Piece | Source | Notes |
 |---|---|---|
-| `libvulkan_freedreno.dylib` | `external/mesa-droidvm` cecc0e9 (Droid-VM/mesa, `droidvm`) + the 30 patches listed in Droid-VM-UniXNU `scripts/data/adreno-compiler-inputs.json` (`patches/mesa/`: `turnip-darwin-kmd`, `turnip-darwin-virtgpu`, ...), then this project's 12 patches (`userland/metal/`: `trace-turnip-init.patch`, `turnip-idle-bo-cache.patch`, `turnip-submit-split.patch`, `turnip-clear-unused-sp-xs-bases.patch`, `turnip-a8xx-no-fs-tex-prefetch.patch`, `turnip-a8xx-bindless-invalidate.patch`, `turnip-gmem-mutable-swap.patch` — including disabling `BLIT_EVENT_STORE_AND_CLEAR` on non-mutable swapped linear views — `turnip-darwin-lazy-mappable-and-ro.patch`, `turnip-descriptor-set-align.patch`, `turnip-dynamic-feedback-gmem.patch`, `turnip-a750-sysmem-clear-coherency.patch` — SYSMEM CCU flush before `tu7_emit_subpass_clear` and conditional `FD_CCU_CLEAN_BLIT_CACHE` at `tu6_sysmem_render_end` when `sysmem_blit_dirty` is set — and `turnip-a750-sysmem-prim-mode.patch` — dynamic `FLUSH_PER_OVERLAP` override on `TU_DRAW_STATE_PRIM_MODE_GMEM` for non-raster-order dynamic feedback/input-attachment draws on Adreno 750; appended to the staged list by `ios metal-stage-edit`, 42 patches total) | meson cross build, `-Dvulkan-drivers=freedreno -Dfreedreno-kmds=darwin`, release. Its 5633 weak flat-namespace imports are bound to the image itself (`macho-weak-self-binds.py`) |
+| `libvulkan_freedreno.dylib` | `external/mesa-droidvm` cecc0e9 (Droid-VM/mesa, `droidvm`) + the 30 patches listed in Droid-VM-UniXNU `scripts/data/adreno-compiler-inputs.json` (`patches/mesa/`: `turnip-darwin-kmd`, `turnip-darwin-virtgpu`, ...), then this project's 13 patches (`userland/metal/`: `trace-turnip-init.patch`, `turnip-idle-bo-cache.patch`, `turnip-submit-split.patch`, `turnip-clear-unused-sp-xs-bases.patch`, `turnip-a8xx-no-fs-tex-prefetch.patch`, `turnip-a8xx-bindless-invalidate.patch`, `turnip-a830-double-pvtmem.patch` — Mesa `791d6d0f` QCTDD10982019 per-wave private memory doubling on `a8xx_gen1` / Adreno 830 only — `turnip-gmem-mutable-swap.patch` — including disabling `BLIT_EVENT_STORE_AND_CLEAR` on non-mutable swapped linear views — `turnip-darwin-lazy-mappable-and-ro.patch`, `turnip-descriptor-set-align.patch`, `turnip-dynamic-feedback-gmem.patch`, `turnip-a750-sysmem-clear-coherency.patch` — SYSMEM CCU flush before `tu7_emit_subpass_clear` and conditional `FD_CCU_CLEAN_BLIT_CACHE` at `tu6_sysmem_render_end` when `sysmem_blit_dirty` is set — and `turnip-a750-sysmem-prim-mode.patch` — dynamic `FLUSH_PER_OVERLAP` override on `TU_DRAW_STATE_PRIM_MODE_GMEM` for non-raster-order dynamic feedback/input-attachment draws on Adreno 750; appended to the staged list by `ios metal-stage-edit`, 43 patches total) | meson cross build, `-Dvulkan-drivers=freedreno -Dfreedreno-kmds=darwin`, release. Its 5633 weak flat-namespace imports are bound to the image itself (`macho-weak-self-binds.py`) |
 | `libadreno_metal_bridge.a` | `external/metal2vulkan` 624bab3 + NativeMetal `bridge/patches` 0001-0024 (without 0020) + Droid-VM-UniXNU `patches/metal2vulkan` 0011-0038 + this project's `userland/metal/trace-metal-vulkan-init.patch`, `m2v-spare-command-pools.patch` and `m2v-idle-memory.patch` (appended to the bridge script's list by `ios metal-stage-edit`) + `userland/metal/patches/metal2vulkan/` 0101, 0102 and 0110 (staged as 9xxx and appended after those, the Adreno-generic shader-translation fixes of hakios-arm64e-dada and their switch, off without `oneios-m2v-shader-fix=1`; 0103 staged but in no list; `0104…NEEDS-REBASE` stays out, and the Mesa/nativemetal sets stay out as the wrong tree), behind `bridge/NativeMetalBridge.rs` | Rust 1.98.0, target `arm64e-apple-ios`, std built from `rust-src`, fat LTO. No `Cargo.lock` is pinned upstream: the crates are the newest that fit at build time |
 | `NativeAdrenoMetal` | `external/NativeMetal` b0d6a07 (`NativeAdrenoMetalPlugin.mm`, `NativeBridgeMetalFrontend.mm`), `external/AdrenoPM4`, the bridge | The Rust objects' callback imports go through `RustPacBoundary.c`; their indirect branches through its trampolines (`rust-pac-rewrite.py`) |
 
@@ -2296,6 +2396,74 @@ Ported onto `NativeMetal b0d6a07` and `metal2vulkan-rt` from `YumikoHayamato/One
 
 All new prewarm/archive/screenrec switches stay OFF by default on S24 Ultra (`RtSwitches.inc` and `abi/device.rs` defaults
 unchanged). Host-tested and cross-compiled on Linux for `METAL_RUNTIME=rt` (`24A446` and `24B156`); **not yet booted on a phone**.
+
+**Wallpaper gallery slowdown & Astronomy (`AegirPoster`) / `WeatherPoster` fixes (2026-12-06, from `boot11` S24 Ultra
+logs; awaiting host test verification & boot12 A/B phone boot):**
+1. **Non-render sub-frame isolation in GPU level policy (`runtime/xnuhost/src/gpu3d_kgsl/policy.rs`, `gpu3d_kgsl.rs`):**
+   In `boot11`, browsing the Add New Wallpaper gallery ran 207–573 short submits/10 s from poster/widget extensions
+   (`PosterBoard`, `MercuryPosterExtension`, `WeatherPoster`, `AegirPoster`) alongside 10–15 ms `backboardd` frames.
+   `Policy::frame_done()` averaged those sub-ms submits into `top_us`/`mid_us`/`gov_us` (pulling `top_us` down to
+   `648–845 us`, 11–15× below `backboardd`'s real 9.65–9.96 ms) and incremented `easy`/`mid_easy`, tripping `Top ->
+   Mid -> Governor` 4–9 times per 10 s; non-render submits bridging a `>= idle_us` render-server pause also poisoned
+   `interval_us` to `229 ms`. `Frame` now carries `render: bool` (`cls == Class::Render`): non-render submits still
+   escalate on misses and reset step-down progress when heavy, but never drag `top_us`/`mid_us`/`gov_us` downward or
+   accumulate easy step-down frames, and `interval_us` ignores render gaps `>= idle_us`.
+2. **Poster process GPU memory-footprint profile & 10 s Turnip BO-cache trim (`userland/metal/rt/RtSwitches.inc`,
+   `userland/metal/CommandPoolRow.inc`):** In `boot11`, 6–9 concurrent `*Poster*` processes under the generic client
+   profile drove host GPU blobs from `1,314 -> 2,583 MiB` (`1,834 MiB` wired IOKIT, `124 MiB` free RAM, 208 jetsam
+   kills, `kernel_task` 176%, `PosterBoard` 208k faults, starving `AegirPoster` into a 10 s `0x8BADF00D` `scene-create`
+   watchdog kill). `*Poster*` processes (`strstr(name, "Poster")`) now use `METAL2VULKAN_BLOCK_MIB=4`,
+   `FREE_RESERVE_MS=500`, `IDLE_MS=200`, `IDLE_MAX_MIB=4`, `TU_DARWIN_BO_CACHE_MB=8`, `TU_DARWIN_BO_CACHE_SMALL_MB=4`
+   (`overwrite=0`), and `CommandPoolRow.inc` trims idle Turnip BOs every 10 s (10 s idle age) for `*Poster*` processes
+   while keeping the 60 s `GM` log cadence and 30 s trim for all other processes. (**S24 Ultra default change: requires
+   boot12 A/B verification before any tagged release.**)
+3. **`WeatherPoster` Metal RT patches (`userland/metal/rt/patches/0034-reflection-rate-map-data.patch`,
+   `0035-texture-view-1d-and-ms-array-casts.patch`):** Reflect `constant metal::rasterization_rate_map_data &`
+   parameters (`custom_mesh_vert` / `particle_quad_vert`) and allow `1D <-> 1DArray` and `2DMultisample <->
+   2DMultisampleArray` texture view casts in `texture.rs::view_type_check`. (An observed `WeatherPoster`
+   `particle_quad_frag` translator refusal on `air.sample_texture_cube.v4f16` remains documented for AIR bitcode
+   inspection.)
+
+**Safari / YouTube Music lag, Sandbox denial storm & GPU clock ping-pong fixes (2026-12-06, from `boot13` S24 Ultra
+logs `out/boot13-ytmusic-{xnuhost,ioslog}.log`; host-tested only, awaiting boot14 A/B phone boot):**
+1. **Guard Metal frontend tracing/journal syscalls (`userland/metal/trace-metal-surfaces.patch`):** In `boot13`,
+   `NativeBridgeMetalFrontend.mm` called `threadCpuUs()` (`thread_info` Mach MIG RPC = `syscall-mig 254`),
+   `threadIdLow()` (`pthread_threadid_np`), and `traceNote()` unconditionally on every `NBCommandBuffer` `init`,
+   `commit`, `waitUntilCompleted` (x2), and `waitUntilScheduled` (x2) even though `tracePush()` discards all records
+   when `traceWanted()` (`SHENG_DIAG` && `backboardd`) is false, and called `NBCost::now()` (`mach_thread_self` =
+   `syscall-mach 27`, `thread_info`, `mach_port_deallocate`, `task_info`) unconditionally at the start of every
+   `newRenderPipelineStateWithDescriptor:` even when `gJournalPath` is empty. In `com.apple.WebKit.GPU[433]` this
+   caused **1,863 `syscall-mig 254` and 46 `syscall-mach 27` Sandbox denials** (plus 17 in `MapKit.SnapshotService`),
+   driving `WebKit.GPU` to `24,452` `-47` (`mach_msg2_trap`) calls/30 s and `logd`/`oneios-oslog` to 17–18% CPU even at
+   1 fps, while adding 4–6 dead syscalls per command buffer in every Metal client (`backboardd`, `MobileSafari`,
+   `SpringBoard`). `threadCpuUs()`, `threadIdLow()`, and `traceNote()` now short-circuit on `!traceWanted()`, and
+   `NBCost::now()` is skipped when `gJournalPath.empty()`.
+2. **KGSL clock policy stale `gov_x16` & 1 Hz playback ping-pong (`runtime/xnuhost/src/gpu3d_kgsl/policy.rs`):** In
+   `boot13`, Safari hit `up +10..11 down +10..11; missed at the governor's +7..8, over budget +7..12` during both active
+   browsing (`[134412..134423]`) and 1 Hz YouTube Music playback (`[134434..134454]`). Two bugs drove this: (a) a stale
+   low `gov_x16` (`x1.12 = 18/16`, measured on light warm-governor frames) fell below `mid_hw_x16` (`25/16`, 629 MHz),
+   so `at_governor_from_mid()` clamped `scale == mid_r` (`1.0x`) and dropped 5–6 ms Safari frames from `Mid` to
+   `Governor` (80 MHz) where they immediately missed without raising `gov_x16`; (b) across 1 Hz playback gaps
+   (`1000 ms >= quiet_us`), `interval_us` stayed frozen at `9239 us` (from an earlier 120 Hz swipe), grading
+   `WebKit.GPU`'s 13.9 ms 1 Hz follow-up draw against an 8.33 ms 120 Hz budget and bouncing `Mid -> Top -> Mid` every
+   second. `at_governor_from_mid()` now floors `gov_r` at `DOWN_GUESS_X16`, Governor misses lift stale `gov_x16 < guess`
+   to `guess`, genuine `>= quiet_us` idle gaps (without touch/anim hold) advance stale fast `interval_us` to `idle_us`
+   (restoring 120 Hz immediately on touch/anim hold or the fast-frame snap), and brief `100..500 ms` stalls keep `Top`
+   when already escalated with active miss backoff (`down_need > down_frames`).
+3. **`WebKit.GPU` BO-cache & idle-window tuning (`userland/metal/rt/RtSwitches.inc`):** `boot13` showed `WebKit.GPU`
+   holding `GM p 14/302M u 226M e 1/16M tuc 16M` (226 MiB actively placed, only 16 MiB idle pool) alongside 19 blobs in
+   `16–32 MiB` and `made +68..89 gone +68..97` (`blobs made 100–126 @ 5.7–5.9 ms mean`), because Turnip's default
+   `16+8 MiB` client BO cache could not cache `>16 MiB` long allocations or `>1` 16 MiB block across 1–2 s pauses.
+   `RtSwitches.inc` now sets `WebKit.GPU` `FREE_RESERVE_MS=5000`, `IDLE_MS=3000`, `IDLE_MAX_MIB=48`,
+   `TU_DARWIN_BO_CACHE_MB=32`, and `TU_DARWIN_BO_CACHE_SMALL_MB=8` (reclaimed after 30 s idle by
+   `tu_darwin_bo_cache_trim_idle`). (**S24 Ultra default change: requires boot14 A/B verification before any tagged
+   release.**)
+4. **Hardware decoder & `WebKit.WebContent` faults verified from `boot13`:** `ONEIOS CODEC` registered cleanly
+   (`H264, HEVC, VP9, AV1`), `WebKit.GPU[433]` opened it without sandbox denials (`'decs'` / `'dcap'`, 0 errors), and
+   YouTube Music played audio-only Opus after detaching a 20 s `vp09` preview element before decoding frames (no video
+   software-decode fallback). `WebKit.WebContent[442]`'s `38,794` `vm_fault`s (`fills 822`) reflect VM-compressor
+   decompression and JS heap churn under `2,859 MiB` guest wired memory (`1,961 MiB` compressed, `95 MiB` free) plus
+   host `task-trim=1`.
 
 **Lasting debug tooling, off by default** (`stage`): `userland/metal/trace-turnip-init.patch` (into
 `patches/mesa/` and the staged mesa-work tree, and appended to `adreno-compiler-inputs.json`),

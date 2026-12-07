@@ -8,7 +8,7 @@ use xnuhost_abi::{XH_FEATURE_PAC, XH_FEATURE_TASKS};
 use xnuloader::machine::{self as xm, ChipId, DeviceKind, Machine};
 use xnuloader::{BootRequest, Kernel, Node};
 
-use super::bridges::Bridges;
+use super::keystore::Keystore;
 use super::memory::MemoryWatch;
 use super::{read_file, BootFailed, Session};
 use crate::blk::Blk;
@@ -34,6 +34,23 @@ const SPU_KEXT: &str = "com.apple.driver.AppleSPU";
 /// only when the collection has no com.apple.driver.AppleSPU member. An MH_EXECUTE kernel has no kexts at all.
 fn motion_allowed(kernel: &Kernel) -> bool {
     !kernel.entries.iter().any(|e| e.name == SPU_KEXT)
+}
+
+/// Trailing Apple Wake Gesture HID application collection `{0xff0c, 3}` that hosted kernels built before commit
+/// `6cc8538f` (2026-12-07) still carry in `DroidVMMotionHid.inc` (4 copies: accel, gyro, compass, orientation). Once
+/// iOS 27 gets the iPhone18,2 `/product product-id` (`product-id=auto`), SpringBoard's `CMWakeGestureManager` matches
+/// `{0xff0c, 3}` on the orientation device and aborts 3x in `+[CMWakeGestureManager toPropertyC:]`, triggering a
+/// launchd recovery reboot (`initproc exited -- exit reason namespace 2 subcode 0xa`; v0.1.58 with kernel `7a5d4b40cdfd`).
+const LEGACY_WAKE_GESTURE_HID: &[u8] = &[0x06, 0x0c, 0xff, 0x09, 0x03, 0xa1, 0x01, 0xc0];
+
+/// Whether `kernel_bytes` still carries the pre-`6cc8538f` `{0xff0c, 3}` Wake Gesture HID collection.
+fn kernel_has_legacy_wake_gesture(kernel_bytes: &[u8]) -> bool {
+    kernel_bytes.windows(LEGACY_WAKE_GESTURE_HID.len()).any(|w| w == LEGACY_WAKE_GESTURE_HID)
+}
+
+/// Whether `boot_args` enables `oneios-motion` with a non-zero mask.
+fn motion_boot_arg_on(boot_args: &str) -> bool {
+    boot_args.split_whitespace().any(|w| w.starts_with("oneios-motion=") && w != "oneios-motion=0")
 }
 
 /// The video encoder's media pool (runtime/bridges/encoder): the V4L2 OUTPUT (NV12) and CAPTURE (bitstream) buffers
@@ -423,6 +440,17 @@ impl Session {
                     return Err(BootFailed);
                 }
             }
+        }
+        if let Some(alias) = &config.keystore_tee_alias {
+            // An older guest would ignore the boot argument and continue performing software wraps.
+            if xnuloader::macho::symbol(&image, kernel.kernel_header, "_oneios_keystore_tee_wrap").is_none() {
+                loge!("keystore-tee: kernel collection lacks the experimental guest keystore symbol");
+                return Err(BootFailed);
+            }
+            self.bridges.keystore = Some(Keystore::start(&config.runtime, alias).map_err(|e| {
+                loge!("keystore-tee: cannot start the helper ({})", e);
+                BootFailed
+            })?);
         }
         // A writable disk's flush on a thread of its own when the guest's driver takes it (virtio_blk.rs).
         logi!(
@@ -820,19 +848,24 @@ impl Session {
             machine.gpu_pool_base = phys + window;
             machine.gpu_pool_size = pool_bytes;
         }
+        // identity-ecid= (the device-identity profile) instead of the ID kept with the Data store; the file is left as is.
         let set_chip = self.image_set.as_ref().map_or(0, |s| s.chip_id);
-        machine.chip_id = chip_id(&config.data, set_chip);
+        machine.chip_id = match config.identity_ecid {
+            Some(unique) => Some(ChipId { unique, chip: 0x8150 }),
+            None => chip_id(&config.data, set_chip),
+        };
         machine.display_width = fb_width;
 
         // The bridges. Each one whose Linux side is missing says so and is left out; nothing else changes.
-        self.bridges = Bridges::start(
+        let has_motion_dev = motion_dev.is_some();
+        self.bridges.start(
             config,
             &mut machine,
             &mut slots,
             super::bridges::MediaPool { pa: media_pool_pa, bytes: media_bytes },
             self.pen_ic,
             self.sensors.clone().map(|hub| (hub, motion_dev)),
-        );
+        )?;
 
         // clusters=EEPPPPPP: the cluster types by hand (a bench run with no host topology to plan from).
         for (i, c) in config.clusters.bytes().take(config.ncpu as usize).enumerate() {
@@ -889,7 +922,8 @@ impl Session {
         self.bridges.describe_cameras(config, &mut machine);
         // iOS 16.5 (20F66) finds its product by /product product-id (the iPhone X's) and shows the root's serial-number:
         // without them bluetoothd had no chip and crashed every 10 s, and About had no model name and no serial
-        // (docs/userland.md, "The iOS 16.5 identity"). iOS 27 reads neither, so its tree is unchanged.
+        // (docs/userland.md, "The iOS 16.5 identity"). iOS 27 compares product-id too (MGIsDeviceOfType: CoreMotion's
+        // platform, the motion sensors): without an identity tree it gets the iPhone18,2's (product-id=auto, 2026-12-06).
         let build = self.image_set.as_ref().map(|s| s.build.as_str());
         if build == Some("20F66") {
             machine.product_id = Some(config::IOS16_PRODUCT_ID);
@@ -899,7 +933,39 @@ impl Session {
                 config::IOS16_PRODUCT_ID.iter().map(|b| format!("{b:02x}")).collect::<String>(),
                 config::IOS16_SERIAL
             );
+        } else if config.identity.is_empty() {
+            let motion_on = has_motion_dev || motion_boot_arg_on(&config.boot_args);
+            let legacy_wake_gesture = config.product_id && motion_on && kernel_has_legacy_wake_gesture(&image);
+            let set_product_id = config.product_id && !legacy_wake_gesture;
+            if set_product_id {
+                machine.product_id = Some(config::IOS27_PRODUCT_ID);
+            }
+            // One line that stays on: CoreMotion knows the motion sensors only through this id (docs/hardware.md 7i).
+            logi!(
+                "identity: /product product-id {} (product-id={}; MobileGestalt's MGIsDeviceOfType, CoreMotion's platform)",
+                if set_product_id {
+                    config::IOS27_PRODUCT_ID.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                        + " (the iPhone18,2's)"
+                } else if legacy_wake_gesture {
+                    "skipped: kernel still advertises {0xff0c, 3} Wake Gesture beside oneios-motion (pre-6cc8538f kernel; update the kernel to avoid SpringBoard's CMWakeGestureManager SIGABRT reboot)".to_string()
+                } else {
+                    "none: every MGIsDeviceOfType is NO, CoreMotion has no accelerometer".to_string()
+                },
+                if config.product_id { "auto" } else { "off" }
+            );
         }
+        // The device-identity profile (identity-*; docs/userland.md "The device identity"): what the session config gives,
+        // nothing when unset (the tree as before). The serial overrides the iOS 16 one. One line that stays on, the
+        // values masked to their last four characters (an IMEI is the owner's phone's).
+        let identity = config.identity_line(machine.chip_id);
+        if let Some(s) = &config.identity_serial {
+            machine.serial_number = Some(s.clone());
+        }
+        machine.mlb_serial_number = config.identity_mlb.clone();
+        machine.imei = config.identity_imei.clone();
+        machine.model_number = config.identity_model.clone();
+        machine.udid_version = config.identity_udid_version;
+        logi!("{identity}");
         machine.display_width = fb_width;
         machine.display_height = fb_height;
         machine.display_scale = config.scale;
@@ -1281,6 +1347,18 @@ mod tests {
         kernel.entries = vec![entry("com.apple.driver.AppleSPURose")]; // the exact identifier only
         assert!(motion_allowed(&kernel));
         assert!(motion_allowed(&Kernel::default())); // MH_EXECUTE: no kexts
+    }
+
+    #[test]
+    fn legacy_wake_gesture_guard_matches_pre_6cc8538f_descriptor() {
+        let mut old_kernel = vec![0x00, 0x75, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0, 0xc0];
+        assert!(!kernel_has_legacy_wake_gesture(&old_kernel));
+        old_kernel.extend_from_slice(LEGACY_WAKE_GESTURE_HID);
+        assert!(kernel_has_legacy_wake_gesture(&old_kernel));
+        assert!(!kernel_has_legacy_wake_gesture(&LEGACY_WAKE_GESTURE_HID[..7]));
+        assert!(motion_boot_arg_on("debug=0x14e oneios-motion=15 oneios-als-spu=1"));
+        assert!(!motion_boot_arg_on("debug=0x14e oneios-motion=0 oneios-als-spu=1"));
+        assert!(!motion_boot_arg_on("debug=0x14e oneios-als-spu=1"));
     }
 
     #[test]

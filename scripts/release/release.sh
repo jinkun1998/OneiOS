@@ -261,15 +261,17 @@ lane_runtime() {
     ext:Droid-VM-UniXNU ext:NativeAdreno ext:AdrenoPM4 ext:NativeMobileDisplay)
   case $METAL in
     build)
-      cached_build "metal-${METAL_RT:-default}-24A446" "$(plugin_key "${METAL_TARGETS[0]}" "$METAL_RT" "${metal_in[@]}")" "$g" \
-        env METAL_RUNTIME="$METAL_RT" METAL_OUT="$g" userland/metal/build.sh
-      cached_build camera "$(plugin_key camera userland/camera "${tools[@]}")" "$g/camera" userland/camera/build.sh "$g/camera"
       . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
+      local rt_args=()
+      [ "$METAL_RT" = rt ] || rt_args=(--no-metal-rt)
+      cached_build "metal-${METAL_RT:-default}-24A446" "$(plugin_key "${METAL_TARGETS[0]}" "$METAL_RT" "${metal_in[@]}")" "$g" \
+        "$ONEIOS_TOOL" build guest metal --build 24A446 --out "$g" "${rt_args[@]}"
+      cached_build camera "$(plugin_key camera userland/camera "${tools[@]}")" "$g/camera" "$ONEIOS_TOOL" build guest camera --build 24A446 --out "$g"
       "$ONEIOS_TOOL" ios addon "$g/NativeAdrenoMetal.gpuaddon" --metal "$g/NativeAdrenoMetal.bundle" --camera "$g/camera/H9ISP.mediacapture"
       for target in "${METAL_TARGETS[@]:1}"; do
         t=$g-${target#* }
         cached_build "metal-${METAL_RT:-default}-${target#* }" "$(plugin_key "$target" "$METAL_RT" "${metal_in[@]}")" "$t" \
-          env METAL_RUNTIME="$METAL_RT" ONEIOS_METAL_TARGET="$target" METAL_OUT="$t" userland/metal/build.sh
+          "$ONEIOS_TOOL" build guest metal --build "${target#* }" --out "$t" "${rt_args[@]}"
         rm -rf "$t/camera"; cp -R "$g/camera" "$t/camera"
         "$ONEIOS_TOOL" ios addon "$t/NativeAdrenoMetal.gpuaddon" --metal "$t/NativeAdrenoMetal.bundle" --camera "$t/camera/H9ISP.mediacapture"
         more_metal="$more_metal $t"
@@ -291,7 +293,8 @@ lane_runtime() {
     dir) guest+=(METAL_AMD_DIR="$METAL_AMD_FROM" REQUIRE_METAL_AMD=1) ;;
     none) echo "--no-metal-amd: no A56 GPU plug-ins in this runtime" ;;
   esac
-  env ${guest[@]+"${guest[@]}"} METAL_MORE_DIRS="$more_metal" KERNEL_MORE_DIRS="$more_kernels" OUT_DIR="$OUT/files" KERNEL_DIR="$KERNEL_DIR" runtime/package.sh "$VERSION"
+  . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
+  env ${guest[@]+"${guest[@]}"} METAL_MORE_DIRS="$more_metal" KERNEL_MORE_DIRS="$more_kernels" OUT_DIR="$OUT/files" KERNEL_DIR="$KERNEL_DIR" "$ONEIOS_TOOL" build package "$VERSION"
   local a=$OUT/files/oneios-runtime-$VERSION-arm64.tar.zst d=$OUT/runtime-unpacked b
   rm -rf "$d"; mkdir -p "$d"; zstd -dc "$a" | tar -x -C "$d"
   for b in bin/xnuhost bin/gpuctl; do

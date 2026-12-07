@@ -187,7 +187,7 @@ enum Command {
         #[arg(long = "ignore-owner")]
         ignore_owner: bool,
     },
-    /// the image build's userland hook, API 1: ONEIOS_* as scripts/image/build.sh sets them (userland/image-hook)
+    /// the image build's userland hook, API 1: ONEIOS_* as the Rust image builder sets them (userland/image-hook)
     Hook {
         /// the checkout: its out/userland/{helpers,NativeAdrenoMetal.bundle,camera} are the defaults, as
         /// image-hook's, and its userland/config is read

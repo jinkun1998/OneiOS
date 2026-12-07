@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! Placeholder for bin/xnuhost until the booter's build exists (runtime/package.sh, when there is no runtime/build.sh):
+//! Placeholder for bin/xnuhost until the booter's build exists (oneios-tool build package, when there is no runtime workspace):
 //! prints one line and exits 2. No libc: one static arm64 executable that runs on any Android kernel, so the OneOS fork
-//! can test download, verification, staging and the exec itself. Built by runtime/package.sh with rustc alone:
+//! can test download, verification, staging and the exec itself. Built by oneios-tool build package with rustc alone:
 //!   rustc --edition 2021 --target aarch64-linux-android -C opt-level=s -C panic=abort -C linker=<NDK clang>
 //!         -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-Wl,-e,_start -C link-arg=-Wl,--build-id=none -C strip=symbols
 #![no_std]

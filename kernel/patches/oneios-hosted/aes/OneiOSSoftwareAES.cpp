@@ -87,7 +87,8 @@ void oneios_software_aes_start(void)
     // The superclass the static initializer passed is the absolute symbol's value: the link address.
     MetaClassHead *native = reinterpret_cast<MetaClassHead *>(oneios_aes_native_meta);
     if (reinterpret_cast<uint64_t>(native->superClassLink) == oneios_aes_parent_meta_link) native->superClassLink = bound;
-    if (native->superClassLink != bound || OSMetaClass::postModLoad(module)) {
+    const OSReturn postStatus = OSMetaClass::postModLoad(module); // always: releases the class-loading lock preModLoad took
+    if (native->superClassLink != bound || postStatus != kOSReturnSuccess) {
         oneios_software_aes_stage = 0x82;
         IOLog("oneios-aes: NativeAES's class did not register (superclass %p, expected %p)\n", native->superClassLink, bound);
         return;

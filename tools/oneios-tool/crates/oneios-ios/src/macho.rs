@@ -23,19 +23,17 @@ pub const LC_BUILD_VERSION: u32 = 0x32;
 pub const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
 
 pub fn u32_at(d: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(d.get(at..at.checked_add(4)?)?.try_into().ok()?))
+    oneios_common::bytes::u32_le(d, at)
 }
 pub fn u64_at(d: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(d.get(at..at.checked_add(8)?)?.try_into().ok()?))
+    oneios_common::bytes::u64_le(d, at)
 }
 pub fn be32(d: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(d.get(at..at.checked_add(4)?)?.try_into().ok()?))
+    oneios_common::bytes::u32_be(d, at)
 }
 /// The NUL-ended string at `at` (to the end when there is no NUL).
 pub fn cstr(d: &[u8], at: usize) -> String {
-    let tail = d.get(at..).unwrap_or(&[]);
-    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-    String::from_utf8_lossy(&tail[..end]).into_owned()
+    String::from_utf8_lossy(oneios_common::bytes::cstr_at(d, at)).into_owned()
 }
 
 /// The load command's string at the offset its field `field` holds (a dylib's name, an umbrella's).

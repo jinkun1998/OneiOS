@@ -10,7 +10,6 @@
 use crate::drivers_build::{self, Record};
 use anyhow::{anyhow, bail, Context, Result};
 use oneios_common::json::{self, Value};
-use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -153,9 +152,9 @@ pub fn write_json(path: &Path, value: &Value, indent: usize) -> Result<()> {
     write_text(path, &(json::dumps(value, Some(indent), false) + "\n"))
 }
 
-/// `hashlib.sha256(path.read_bytes()).hexdigest()`.
+/// `hashlib.sha256(path.read_bytes()).hexdigest()`, streamed without holding the whole file in RAM.
 pub fn sha256(path: &Path) -> Result<String> {
-    Ok(oneios_common::hex(&Sha256::digest(read_bytes(path)?)))
+    Ok(oneios_common::sha256_file(path)?.1)
 }
 
 /// `int(text, 16)` of a record's address or size ("0x..." or bare hex).

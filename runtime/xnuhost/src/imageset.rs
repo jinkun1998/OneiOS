@@ -12,13 +12,16 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use xh_core::bytes::le;
 use xnuloader::adt::Node;
 
 /// The files of a manifest xnuhost reads at most.
 pub const MAX_FILES: usize = 64;
+/// A manifest path is bounded, but deep service-addon cache paths are valid too (sapd's are 99 bytes).
+/// The file reader independently enforces its whole-path limit in `slurp`.
+const MANIFEST_PATH_MAX: usize = 384;
 
 /// Why the image set cannot be used (the C's *error texts).
 pub type Error = &'static str;
@@ -62,75 +65,151 @@ mod cpu {
         std::arch::is_aarch64_feature_detected!("sha2")
     }
 
-    /// One block with the SHA2 instructions.
+    /// Processes `chunks` (64-byte SHA-256 blocks) keeping `abcd`/`efgh` in NEON registers across the batch.
     ///
     /// # Safety
     /// The CPU has the SHA2 extension ([`available`]).
     #[target_feature(enable = "sha2")]
-    pub unsafe fn block(h: &mut [u32; 8], p: &[u8; 64]) {
-        // SAFETY: the loads read 16 bytes inside `h` (8 u32) and `p` (64 bytes) and K (64 u32); the caller checked
+    pub unsafe fn blocks(h: &mut [u32; 8], chunks: &[[u8; 64]]) {
+        // SAFETY: the loads read 16 bytes inside `h` (8 u32), each 64-byte chunk, and K (64 u32); the caller checked
         // the extension.
         unsafe {
             let mut abcd = vld1q_u32(h.as_ptr());
             let mut efgh = vld1q_u32(h.as_ptr().add(4));
-            let (abcd0, efgh0) = (abcd, efgh);
-            let mut w = [vdupq_n_u32(0); 4];
-            for (i, wi) in w.iter_mut().enumerate() {
-                *wi = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p.as_ptr().add(16 * i))));
-            }
-            for i in 0..16 {
-                let t = vaddq_u32(w[i & 3], vld1q_u32(K.as_ptr().add(4 * i)));
-                let a = abcd;
-                abcd = vsha256hq_u32(abcd, efgh, t);
-                efgh = vsha256h2q_u32(efgh, a, t);
-                if i < 12 {
-                    w[i & 3] =
-                        vsha256su1q_u32(vsha256su0q_u32(w[i & 3], w[(i + 1) & 3]), w[(i + 2) & 3], w[(i + 3) & 3]);
+            let kp = K.as_ptr();
+            for p in chunks {
+                let (abcd0, efgh0) = (abcd, efgh);
+                let mut w0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p.as_ptr())));
+                let mut w1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p.as_ptr().add(16))));
+                let mut w2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p.as_ptr().add(32))));
+                let mut w3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p.as_ptr().add(48))));
+                macro_rules! round4 {
+                    ($k:expr, $wa:ident, $wb:ident, $wc:ident, $wd:ident, $update:expr) => {{
+                        let t = vaddq_u32($wa, vld1q_u32(kp.add($k)));
+                        let a = abcd;
+                        abcd = vsha256hq_u32(abcd, efgh, t);
+                        efgh = vsha256h2q_u32(efgh, a, t);
+                        if $update {
+                            $wa = vsha256su1q_u32(vsha256su0q_u32($wa, $wb), $wc, $wd);
+                        }
+                    }};
                 }
+                round4!(0, w0, w1, w2, w3, true);
+                round4!(4, w1, w2, w3, w0, true);
+                round4!(8, w2, w3, w0, w1, true);
+                round4!(12, w3, w0, w1, w2, true);
+                round4!(16, w0, w1, w2, w3, true);
+                round4!(20, w1, w2, w3, w0, true);
+                round4!(24, w2, w3, w0, w1, true);
+                round4!(28, w3, w0, w1, w2, true);
+                round4!(32, w0, w1, w2, w3, true);
+                round4!(36, w1, w2, w3, w0, true);
+                round4!(40, w2, w3, w0, w1, true);
+                round4!(44, w3, w0, w1, w2, true);
+                round4!(48, w0, w1, w2, w3, false);
+                round4!(52, w1, w2, w3, w0, false);
+                round4!(56, w2, w3, w0, w1, false);
+                round4!(60, w3, w0, w1, w2, false);
+                abcd = vaddq_u32(abcd, abcd0);
+                efgh = vaddq_u32(efgh, efgh0);
             }
-            vst1q_u32(h.as_mut_ptr(), vaddq_u32(abcd, abcd0));
-            vst1q_u32(h.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+            vst1q_u32(h.as_mut_ptr(), abcd);
+            vst1q_u32(h.as_mut_ptr().add(4), efgh);
         }
     }
 }
 
-fn block_portable(h: &mut [u32; 8], p: &[u8; 64]) {
-    let mut w = [0u32; 64];
-    for (i, word) in p.chunks_exact(4).enumerate() {
-        w[i] = u32::from_be_bytes(word.try_into().expect("4 bytes"));
+fn blocks_portable(h: &mut [u32; 8], chunks: &[[u8; 64]]) {
+    macro_rules! round {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $w:expr) => {{
+            let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+            let ch = ($e & $f) ^ (!$e & $g);
+            let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add($k).wrapping_add($w);
+            let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+            let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+            let t2 = s0.wrapping_add(maj);
+            $d = $d.wrapping_add(t1);
+            $h = t1.wrapping_add(t2);
+        }};
     }
-    for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    macro_rules! sched {
+        ($w:ident, $i:expr) => {{
+            let w15 = $w[($i + 1) & 15];
+            let w2 = $w[($i + 14) & 15];
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            let next = $w[$i & 15].wrapping_add(s0).wrapping_add($w[($i + 9) & 15]).wrapping_add(s1);
+            $w[$i & 15] = next;
+            next
+        }};
     }
-    let mut v = *h;
-    for i in 0..64 {
-        let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-        let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
-        let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-        let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-        let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-        let t2 = s0.wrapping_add(maj);
-        v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+    let [mut h0, mut h1, mut h2, mut h3, mut h4, mut h5, mut h6, mut h7] = *h;
+    for p in chunks {
+        let mut w = [0u32; 16];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([p[i * 4], p[i * 4 + 1], p[i * 4 + 2], p[i * 4 + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (h0, h1, h2, h3, h4, h5, h6, h7);
+        for base in [0usize, 8] {
+            round!(a, b, c, d, e, f, g, hh, K[base], w[base]);
+            round!(hh, a, b, c, d, e, f, g, K[base + 1], w[base + 1]);
+            round!(g, hh, a, b, c, d, e, f, K[base + 2], w[base + 2]);
+            round!(f, g, hh, a, b, c, d, e, K[base + 3], w[base + 3]);
+            round!(e, f, g, hh, a, b, c, d, K[base + 4], w[base + 4]);
+            round!(d, e, f, g, hh, a, b, c, K[base + 5], w[base + 5]);
+            round!(c, d, e, f, g, hh, a, b, K[base + 6], w[base + 6]);
+            round!(b, c, d, e, f, g, hh, a, K[base + 7], w[base + 7]);
+        }
+        for base in [16usize, 24, 32, 40, 48, 56] {
+            let w0 = sched!(w, base);
+            round!(a, b, c, d, e, f, g, hh, K[base], w0);
+            let w1 = sched!(w, base + 1);
+            round!(hh, a, b, c, d, e, f, g, K[base + 1], w1);
+            let w2 = sched!(w, base + 2);
+            round!(g, hh, a, b, c, d, e, f, K[base + 2], w2);
+            let w3 = sched!(w, base + 3);
+            round!(f, g, hh, a, b, c, d, e, K[base + 3], w3);
+            let w4 = sched!(w, base + 4);
+            round!(e, f, g, hh, a, b, c, d, K[base + 4], w4);
+            let w5 = sched!(w, base + 5);
+            round!(d, e, f, g, hh, a, b, c, K[base + 5], w5);
+            let w6 = sched!(w, base + 6);
+            round!(c, d, e, f, g, hh, a, b, K[base + 6], w6);
+            let w7 = sched!(w, base + 7);
+            round!(b, c, d, e, f, g, hh, a, K[base + 7], w7);
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+        h5 = h5.wrapping_add(f);
+        h6 = h6.wrapping_add(g);
+        h7 = h7.wrapping_add(hh);
     }
-    for (a, b) in h.iter_mut().zip(v) {
-        *a = a.wrapping_add(b);
-    }
+    *h = [h0, h1, h2, h3, h4, h5, h6, h7];
 }
 
-fn block(h: &mut [u32; 8], p: &[u8; 64]) {
+#[cfg(test)]
+fn block_portable(h: &mut [u32; 8], p: &[u8; 64]) {
+    blocks_portable(h, std::slice::from_ref(p));
+}
+
+fn blocks(h: &mut [u32; 8], chunks: &[[u8; 64]]) {
+    if chunks.is_empty() {
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         use std::sync::OnceLock;
         static CPU: OnceLock<bool> = OnceLock::new();
         if *CPU.get_or_init(cpu::available) {
-            // SAFETY: the CPU has the SHA2 extension (checked once above).
-            unsafe { cpu::block(h, p) };
+            // SAFETY: the CPU has the SHA2 extension (checked once per batch above).
+            unsafe { cpu::blocks(h, chunks) };
             return;
         }
     }
-    block_portable(h, p);
+    blocks_portable(h, chunks);
 }
 
 impl Sha256 {
@@ -154,14 +233,15 @@ impl Sha256 {
                 return;
             }
             let b = self.block;
-            block(&mut self.h, &b);
+            blocks(&mut self.h, std::slice::from_ref(&b));
             self.fill = 0;
         }
-        let mut chunks = data.chunks_exact(64);
-        for c in &mut chunks {
-            block(&mut self.h, c.try_into().expect("64 bytes"));
-        }
-        let rest = chunks.remainder();
+        let whole = data.len() / 64;
+        let (head, rest) = data.split_at(whole * 64);
+        // SAFETY: `head` is `whole * 64` bytes and `[u8; 64]` has alignment 1 (slice::as_chunks, stable only since
+        // 1.88; the MSRV is 1.85).
+        let chunks = unsafe { std::slice::from_raw_parts(head.as_ptr().cast::<[u8; 64]>(), whole) };
+        blocks(&mut self.h, chunks);
         self.block[..rest.len()].copy_from_slice(rest);
         self.fill = rest.len();
     }
@@ -457,7 +537,10 @@ impl ImageSet {
             }
             let e = Some(entry);
             let mut f = ImageFile {
-                path: j.str(j.get(e, "path"), 96).filter(|p| path_ok(p)).ok_or("manifest.json: a file's path")?,
+                path: j
+                    .str(j.get(e, "path"), MANIFEST_PATH_MAX)
+                    .filter(|p| path_ok(p))
+                    .ok_or("manifest.json: a file's path")?,
                 size: j.u64(j.get(e, "size")).ok_or("manifest.json: a file's size")?,
                 ..ImageFile::default()
             };
@@ -469,7 +552,10 @@ impl ImageSet {
                 f.role = j.str(Some(role), 24).ok_or("manifest.json: a file's role")?;
             }
             if let Some(hashes) = j.get(e, "hashes") {
-                f.hashes = j.str(Some(hashes), 96).filter(|p| path_ok(p)).ok_or("manifest.json: a file's hash list")?;
+                f.hashes = j
+                    .str(Some(hashes), MANIFEST_PATH_MAX)
+                    .filter(|p| path_ok(p))
+                    .ok_or("manifest.json: a file's hash list")?;
             }
             let volume = j.first(j.get(j.get(e, "apfs"), "volumes"));
             if volume.is_some() {
@@ -664,8 +750,8 @@ pub struct Verify {
     count: u64,
     chunk: u32,
     digest: [u8; 32],
-    /// one bit per verified chunk
-    done: Mutex<Vec<u8>>,
+    /// one bit per verified chunk (lock-free Acquire/Release bitmap)
+    done: Box<[AtomicU8]>,
 }
 
 impl Verify {
@@ -691,22 +777,16 @@ impl Verify {
             return Err("the chunk hash list does not describe its image");
         }
         let digest = set.find(&file.hashes).expect("listed").sha256;
-        Ok(Verify {
-            list,
-            size: image,
-            count,
-            chunk,
-            digest,
-            done: Mutex::new(vec![0; (count as usize).div_ceil(8) + 1]),
-        })
+        let bytes = (count as usize).div_ceil(8) + 1;
+        Ok(Verify { list, size: image, count, chunk, digest, done: (0..bytes).map(|_| AtomicU8::new(0)).collect() })
     }
 
     /// xh_verify_range: checks every chunk that [offset, offset + length) touches and that was not checked before, by
     /// reading it whole from `file`. Err: a chunk differs or cannot be read.
     ///
     /// Several vCPUs read at once (the guest hashes the shared cache on all of them): the chunk is read and hashed
-    /// outside the lock, in a buffer of the calling thread; the lock covers only the bits. Two threads that meet on one
-    /// unchecked chunk both check it.
+    /// outside any lock, in a buffer of the calling thread; the verified bitmap is lock-free (`AtomicU8`). Two threads
+    /// that meet on one unchecked chunk both check it.
     pub fn range(&self, file: &File, offset: u64, length: u64) -> Result<(), IoFailed> {
         thread_local! {
             static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -735,13 +815,14 @@ impl Verify {
             if digest.ok().as_ref().map(|d| &d[..]) != Some(&self.list[i..i + 32]) {
                 return Err(IoFailed);
             }
-            self.done.lock().unwrap_or_else(|e| e.into_inner())[c as usize / 8] |= 1 << (c % 8);
+            self.done[c as usize / 8].fetch_or(1 << (c % 8), Ordering::Release);
         }
         Ok(())
     }
 
+    #[inline]
     fn is_done(&self, c: u64) -> bool {
-        self.done.lock().unwrap_or_else(|e| e.into_inner())[c as usize / 8] & (1 << (c % 8)) != 0
+        self.done[c as usize / 8].load(Ordering::Acquire) & (1 << (c % 8)) != 0
     }
 
     /// The list's SHA-256: what the kernel publishes as the identity of a verified disk.
@@ -894,7 +975,7 @@ pub fn versions_line(runtime: &str, image: &str, app: Option<&str>) -> String {
         } else {
             j.str(k, 96).and_then(|name| {
                 j.elements(j.get(root, "files"))
-                    .find(|&e| j.str(j.get(Some(e), "path"), 96).as_deref() == Some(name.as_str()))
+                    .find(|&e| j.str(j.get(Some(e), "path"), MANIFEST_PATH_MAX).as_deref() == Some(name.as_str()))
                     .and_then(|e| j.str(j.get(Some(e), "sha256"), 65))
                     .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
                     .map(|s| s[..12].to_string())

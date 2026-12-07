@@ -229,26 +229,28 @@ fn samples_reach_the_listeners_and_are_counted() {
     let l2 = Arc::clone(&lux);
     let light: LightFn = Arc::new(move |v| l2.lock().unwrap().push(v));
     let mut m = Motion::default();
+    let listeners = Listeners { motion: Some(motion), light: Some(light), ..Listeners::default() };
     // a gyro sample first (kept, no frame), then two accel samples (two frames)
     let gyro =
         sns_report(&ACC, &[(1025, Writer::new().float(1, 0.5).float(1, 0.0).float(1, -0.5).varint(2, 3).done())]);
-    h.take(Kind::Gyro, &gyro, &mut m, Some(&motion), Some(&light));
-    h.take(Kind::Accel, &hx(DATA_ACCEL), &mut m, Some(&motion), Some(&light));
+    h.take(Kind::Gyro, None, &gyro, &mut m, &listeners);
+    h.take(Kind::Accel, None, &hx(DATA_ACCEL), &mut m, &listeners);
     let got = frames.lock().unwrap().clone();
     assert_eq!(got.len(), 2);
     assert!(got[0].have_gyro && got[0].gyro == [0.5, 0.0, -0.5] && (got[0].accel[1] - 9.80665).abs() < 1e-4);
     let light_msg = sns_report(&ACC, &[(1025, Writer::new().float(1, 312.5).done())]);
-    h.take(Kind::Light, &light_msg, &mut m, Some(&motion), Some(&light));
+    h.take(Kind::Light, None, &light_msg, &mut m, &listeners);
     assert_eq!(*lux.lock().unwrap(), [312_500]);
     let c = &h.counts;
     assert_eq!((c.samples[0].load(Relaxed), c.samples[1].load(Relaxed), c.samples[3].load(Relaxed)), (2, 1, 1));
     assert_eq!((c.frames.load(Relaxed), c.dropped.load(Relaxed), c.last_millilux.load(Relaxed)), (1, 1, 312_500));
     // an attribute event or an empty sample is no sample
-    h.take(Kind::Light, &sns_report(&ACC, &[(128, vec![]), (1025, vec![])]), &mut m, None, None);
+    let empty = Listeners::default();
+    h.take(Kind::Light, None, &sns_report(&ACC, &[(128, vec![]), (1025, vec![])]), &mut m, &empty);
     assert_eq!(c.samples[3].load(Relaxed), 1);
     // the stats line says the minute's counts
     let log = crate::log::Capture::start();
-    let mut shown = [0u64; 7];
+    let mut shown = [0u64; 9];
     h.stats_line(&mut shown, 0);
     let lines = log.texts();
     assert!(
@@ -262,6 +264,82 @@ fn samples_reach_the_listeners_and_are_counted() {
     log.clear();
     h.stats_line(&mut shown, 60_000);
     assert!(log.texts().iter().all(|l| !l.contains("sensors: 60 s")));
+}
+
+#[test]
+fn barometer_and_proximity_decode_units_and_rates() {
+    // Barometer hPa -> Pa -> Apple IOFixed 16.16 kPa (CMAltimeter).
+    assert_eq!(pascals(1013.25), 101_325);
+    assert_eq!(pascals(0.0), 0);
+    assert_eq!(pascals(-5.0), 0);
+    assert_eq!(pascals(f32::NAN), 0);
+    assert_eq!(pascals(f32::INFINITY), 0);
+    assert_eq!(kpa_fixed16(101_325), 6_640_435); // 101.325 * 65536 = 6640435.2
+    assert_eq!(kpa_fixed16(0), 0);
+
+    // sns_proximity_event (msg_id 769): NEAR / FAR + raw_adc + status.
+    let near_pb = Writer::new().varint(1, u64::from(sns::PROX_NEAR)).varint(2, 412).varint(3, 3).done();
+    assert_eq!(sns::proximity_event(&near_pb), Some(sns::ProximityEvent { near: true, raw_adc: 412, status: 3 }));
+    let far_pb = Writer::new().varint(1, u64::from(sns::PROX_FAR)).varint(2, 22).varint(3, 3).done();
+    assert_eq!(sns::proximity_event(&far_pb), Some(sns::ProximityEvent { near: false, raw_adc: 22, status: 3 }));
+    assert_eq!(sns::proximity_event(&[]), None); // missing field 1
+
+    // Fallback distance-based proximity (msg_id 1025, cm).
+    assert!(proximity_near_from_distance(0.0, Some((0.0, 5.0))));
+    assert!(!proximity_near_from_distance(5.0, Some((0.0, 5.0))));
+    assert!(!proximity_near_from_distance(f32::NAN, Some((0.0, 5.0))));
+    assert!(proximity_near_from_distance(0.5, None));
+    assert!(!proximity_near_from_distance(2.0, None));
+
+    // Hardware rate selection avoids ODR overshoot (ak0991x: 25 Hz target -> 20 Hz, not 50 Hz).
+    let akm = Attrs { rates: vec![10.0, 20.0, 50.0, 100.0], ..Attrs::default() };
+    assert_eq!(sns::pick_rate(Some(&akm), 25.0), 20.0);
+    let imu = Attrs { rates: vec![30.0, 60.0, 120.0, 240.0], ..Attrs::default() };
+    assert_eq!(sns::pick_rate(Some(&imu), 50.0), 60.0);
+    let baro = Attrs { rates: vec![1.0, 5.0, 10.0, 25.0], ..Attrs::default() };
+    assert_eq!(sns::pick_rate(Some(&baro), 1.0), 1.0);
+    let baro_fast = Attrs { rates: vec![5.0, 10.0], ..Attrs::default() };
+    assert_eq!(sns::pick_rate(Some(&baro_fast), 1.0), 5.0);
+    assert_eq!(sns::pick_rate(None, 50.0), 50.0);
+
+    // SNS error names.
+    assert_eq!(sns::error_name(4), "INVALID_STATE");
+    assert_eq!(sns::error_name(6), "NOT_AVAILABLE");
+    assert_eq!(sns::error_name(99), "UNKNOWN");
+
+    // End-to-end Hub::take delivery for barometer (1025), proximity (769), fallback proximity (1025), and stats line.
+    let h = hub();
+    let baro_got = Arc::new(Mutex::new(Vec::new()));
+    let b2 = Arc::clone(&baro_got);
+    let prox_got = Arc::new(Mutex::new(Vec::new()));
+    let p2 = Arc::clone(&prox_got);
+    let listeners = Listeners {
+        pressure: Some(Arc::new(move |pa| b2.lock().unwrap().push(pa))),
+        proximity: Some(Arc::new(move |near, raw| p2.lock().unwrap().push((near, raw)))),
+        ..Listeners::default()
+    };
+    let mut m = Motion::default();
+    let p_msg = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, Writer::new().float(1, 1013.25).varint(2, 3).done())]);
+    h.take(Kind::Pressure, None, &p_msg, &mut m, &listeners);
+    h.take(Kind::Proximity, None, &sns_report(&ACC, &[(sns::MSG_PROXIMITY_EVENT, near_pb)]), &mut m, &listeners);
+    h.take(
+        Kind::Proximity,
+        Some((0.0, 5.0)),
+        &sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, Writer::new().float(1, 5.0).float(1, 18.0).done())]),
+        &mut m,
+        &listeners,
+    );
+    assert_eq!(*baro_got.lock().unwrap(), [101_325]);
+    assert_eq!(*prox_got.lock().unwrap(), [(true, 412), (false, 18)]);
+
+    let log = crate::log::Capture::start();
+    let mut shown = [0u64; 9];
+    h.stats_line(&mut shown, 0);
+    let lines = log.texts();
+    assert!(
+        lines.iter().any(|l| l.contains("barometer 1 samples, last 1013.25 hPa; proximity 2 events (far)")),
+        "{lines:?}"
+    );
 }
 
 /// A QMI report indication from `suid` with these (msg_id, payload) events.

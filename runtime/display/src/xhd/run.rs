@@ -358,14 +358,18 @@ fn read_loop(
         } else {
             -1
         };
-        let mut watched = vec![(fd, libc::POLLIN), (wake, libc::POLLIN)];
-        watched.extend(signal.map(|s| (s, libc::POLLIN)));
-        let (ready_count, revents) = match sys::poll(&watched, timeout, false) {
-            Ok((n, r)) => (n as i32, r),
-            Err(Errno(libc::EINTR)) => (-1, vec![0; watched.len()]),
+        let mut watched = [
+            libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: signal.map_or(-1, |s| s.as_raw_fd()), events: libc::POLLIN, revents: 0 },
+        ];
+        let n_watched = if signal.is_some() { 3 } else { 2 };
+        let ready_count = match sys::poll_slice(&mut watched[..n_watched], timeout, false) {
+            Ok(n) => n as i32,
+            Err(Errno(libc::EINTR)) => -1,
             Err(_) => break End::PollFailed,
         };
-        if stopping() || (ready_count > 0 && revents.get(2).is_some_and(|&r| r != 0)) {
+        if stopping() || (ready_count > 0 && signal.is_some() && watched[2].revents != 0) {
             break End::Stopped;
         }
         if let Some(e) = pipe.lock().end {

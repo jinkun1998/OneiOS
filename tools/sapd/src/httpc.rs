@@ -33,15 +33,18 @@ fn root_store() -> rustls::RootCertStore {
 }
 
 fn client_config() -> Arc<rustls::ClientConfig> {
-    Arc::new(
-        rustls::ClientConfig::builder()
-            .with_safe_default_cipher_suites()
-            .with_safe_default_kx_groups()
-            .with_safe_default_protocol_versions()
-            .expect("rustls protocol versions")
-            .with_root_certificates(root_store())
-            .with_no_client_auth(),
-    )
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    Arc::clone(CONFIG.get_or_init(|| {
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_safe_default_cipher_suites()
+                .with_safe_default_kx_groups()
+                .with_safe_default_protocol_versions()
+                .expect("rustls protocol versions")
+                .with_root_certificates(root_store())
+                .with_no_client_auth(),
+        )
+    }))
 }
 
 /// Connect to `host:port`, preferring IPv4 (the host's IPv6 is unreachable and
@@ -336,5 +339,28 @@ mod tests {
             }
             Err(e) => eprintln!("ERR: {e:#}"),
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_httpc_client_config() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ITERS: u64 = 100;
+        let t0 = Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..ITERS {
+            let cfg = client_config();
+            acc = acc.wrapping_add(Arc::strong_count(&cfg));
+            black_box(&cfg);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(acc);
+        println!(
+            "BENCH sapd_httpc_client_config_100: {:.2} ms ({:.0} calls/s)",
+            ms,
+            (ITERS as f64) / (ms / 1000.0)
+        );
     }
 }

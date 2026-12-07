@@ -57,7 +57,10 @@ rm -rf "$src/Src"/*.o "$src/Src/zsh" "$src/config.status" 2>/dev/null || true
   --with-tcsetpgrp --enable-multibyte --enable-unicode9 --enable-max-function-depth=700 \
   --disable-dynamic --disable-gdbm --disable-pcre --with-term-lib=ncurses \
   --cache-file="$cache" >/dev/null)
-make -C "$src/Src" -j"$(sysctl -n hw.ncpu)" zsh >/dev/null
+if [ -z "${JOBS:-}" ]; then
+  if command -v nproc >/dev/null; then JOBS=$(nproc); else JOBS=$(sysctl -n hw.ncpu); fi
+fi
+make -C "$src/Src" -j"$JOBS" zsh >/dev/null
 
 ENT=$OUT/zsh-entitlements.plist
 cat >"$ENT" <<'P'

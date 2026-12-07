@@ -60,10 +60,11 @@
 // with an Apple-issued key: here that stays refused (0xe00002c7) and logged.
 //
 // Per-device identity. The "device root" is SHA-256 of a label and the Data store's own identity (its APFS
-// volume UUID and seed hash, read from the `oneios,role = "data"` registry entry the booter provides). It is
+// volume UUID and seed hash, read from the device tree plane's /arm-io/data-store node xnuhost writes, else a
+// registered `oneios,role = "data"` service). It is
 // the same on every boot of that store and different on another phone with another store — a Data store is
-// per phone, and resetting it changes the identity, like a device restore on a real phone. If the store's node
-// is not in the registry at start (defensive), the root falls back to a constant in this file (stable, but the
+// per phone, and resetting it changes the identity, like a device restore on a real phone. If neither carries
+// the store's identity at start (defensive), the root falls back to a constant in this file (stable, but the
 // same on every phone) and the start line says so. The identity key is AES-256-CBC of a label+slot under the
 // root, exactly how keystore derives its class keys. Nothing secret ever leaves the service in a way this file
 // can stop (the root and identity key live in kernel memory; the blob returns only the public half and a
@@ -86,10 +87,11 @@
 // Honest limits (keystore/README.md's list, mirrored): no DRM key crypto, no Apple-signed cert, no Secure
 // Enclave, no playback keys.
 //
-// Default off: oneios-fairplay=1 starts it (no booted A/B comparison exists yet; an S24 Ultra default is not
-// flipped). The opt-in kit is built by `oneios-tool kernel gen fairplay` (the archive of this folder,
-// force-loaded like keystore) and staged by `oneios-tool image fairplay-patch` / build.sh --patch-fairplay;
+// Default on in this branch: oneios-fairplay=0 disables it. Do not publish the default before its S24 A/B boot.
+// The kit is built by `oneios-tool kernel gen fairplay` (the archive of this folder,
+// force-loaded like keystore) and staged by `oneios-tool image fairplay-patch` / build image --patch-fairplay;
 // the boot-log evidence it produces is the `oneios-fairplay: ...` lines and the per-selector accounting.
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -119,7 +121,7 @@ namespace {
 // answer kIOReturnBadArgument, undersized outputs kIOReturnNoSpace, and the logged 0xe00002c7 is reserved for
 // selectors outside the map or a service that lost its identity after opens began.
 constexpr IOReturn kFairPlayUnsupported = (IOReturn)0xe00002c7;   // "not answered by this service"
-constexpr uint32_t kMaxSelector = 32;                             // above it: logged, without the per-process table
+constexpr uint32_t kMaxSelector = 48;                             // real FairPlayIOKitUserClient spans 1..40; above 47: high-selector log cap
 
 // The software device-identity surface under the recovered wire shapes. Each recovered number's shape is a
 // binary fact (ABI-fairplayd.md); the operation assigned to it is ours [U] until the staged boot's
@@ -133,11 +135,14 @@ constexpr uint32_t kSelHwInfo         = 23;  // recovered NULL-input/byref-out q
 constexpr uint32_t kSelDeviceType     = 26;  // recovered 16-byte in-place control op: the device-type answer
 
 // The identity blob this service returns and verifies (4 magic, 4 version, 32 device id, 32 public half,
-// 32 self-signature = 104 bytes, fixed). Selector 22 returns it through the recovered NULL-input/byref-out
-// query shape; selector 8 (kept) verifies a presented one.
+// 32 self-signature = 104 bytes, fixed). Selector 22 returns it when the caller offers >= 104 bytes; when
+// real fairplayd.H2 / fairplaydeviceidentityd offers the 4-byte wire shape (in=0 out=4, confirmed in 24B156
+// kernelcache + S24 Ultra boot12), selector 22 returns a 4-byte OneiOS software version/status word instead
+// of failing with kIOReturnNoSpace. Selector 8 (kept) verifies a presented OFP1/OFS1 blob.
 constexpr uint32_t kIdentityMagic   = (uint32_t)'O' | ((uint32_t)'F' << 8) | ((uint32_t)'P' << 16) | ((uint32_t)'1' << 24);
 constexpr uint32_t kIdentityVersion = 1;
 constexpr uint32_t kIdentitySize    = 4 + 4 + 32 + 32 + 32;
+constexpr uint32_t kStatusWordSize  = 4;     // 4-byte wire shape of selectors 22 and 23 in fairplayd.H2 / fairplaydeviceidentityd
 constexpr uint32_t kMaxLabel        = 64;    // the longest keyseed label taken
 
 // The device-type answer (selector 26, the recovered 16-byte in-place control shape): word 0 = the OneiOS
@@ -207,6 +212,10 @@ const uint8_t kZeroIV[AES_BLOCK_SIZE] = {};
 
 volatile uint32_t gSelectorCount[kMaxSelector];
 volatile uint32_t gSelectorLogged[kMaxSelector];                  // 1 the first call was logged, 2 its first failure too
+constexpr uint32_t kMaxHighSelectorLogs = 64;
+volatile uint32_t gHighSelectorLogged;
+char gModel[kDeviceTypeModelLen];
+bool gModelValid;
 
 // The software device identity this service signs with. `storeKeyed`: the root came from the Data store's
 // identity (true) or the constant fallback (false); `keyed` is set when makeIdentity succeeded.
@@ -326,11 +335,37 @@ bool deriveKey(const uint8_t root[32], uint8_t slot, const uint8_t *label, size_
     return true;
 }
 
+// The root from one entry's oneios,volume-uuid and oneios,sha256 (both written by xnuhost's imageset.rs on the
+// Data store's node); false when either is missing or empty.
+bool rootFromEntry(IORegistryEntry *entry, uint8_t root[32])
+{
+    OSData *uuid = OSDynamicCast(OSData, entry->getProperty("oneios,volume-uuid"));
+    OSData *sha = OSDynamicCast(OSData, entry->getProperty("oneios,sha256"));
+    if (!uuid || uuid->getLength() == 0 || !sha || sha->getLength() == 0) return false;
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    static const char label[] = "OneiOSFairPlayDeviceRoot";
+    SHA256_Update(&ctx, label, sizeof label - 1);
+    SHA256_Update(&ctx, uuid->getBytesNoCopy(), uuid->getLength());
+    SHA256_Update(&ctx, sha->getBytesNoCopy(), sha->getLength());
+    SHA256_Final(root, &ctx);
+    return true;
+}
+
 // The per-device root from the Data store's own identity (SHA-256 of a label and the store's volume UUID and
-// seed hash), read from the `oneios,role = "data"` registry entry the loader provides; false when the node is
-// not there yet.
+// seed hash), read from the node the loader gives the Data store. First the device-tree plane's
+// /arm-io/data-store (xnuhost's board.rs names it so; the plane holds every node from InitIOKit on), then a
+// registered service whose oneios,role is "data". Until 2026-12-05 only the second, which found none at
+// oneios_board_late_start (likely: the /arm-io nubs are not registered yet then), so the phone boot of
+// 2026-12-04 17:27Z logged "constant fallback (the
+// Data store's node was not in the registry)" and every phone got the same root. False when neither has it.
 bool storeRoot(uint8_t root[32])
 {
+    if (IORegistryEntry *dt = IORegistryEntry::fromPath("/arm-io/data-store", gIODTPlane)) {
+        const bool ok = rootFromEntry(dt, root);
+        dt->release();
+        if (ok) return true;
+    }
     OSString *role = OSString::withCString("data");
     OSDictionary *match = OSDictionary::withCapacity(1);
     const bool made = role && match && match->setObject("oneios,role", role);
@@ -340,16 +375,7 @@ bool storeRoot(uint8_t root[32])
         OSPtr<OSIterator> it = IOService::getMatchingServices(match);
         if (it) {
             while (IOService *svc = OSDynamicCast(IOService, it->getNextObject())) {
-                OSData *uuid = OSDynamicCast(OSData, svc->getProperty("oneios,volume-uuid"));
-                OSData *sha = OSDynamicCast(OSData, svc->getProperty("oneios,sha256"));
-                if (uuid && uuid->getLength() > 0 && sha && sha->getLength() > 0) {
-                    SHA256_CTX ctx;
-                    SHA256_Init(&ctx);
-                    static const char label[] = "OneiOSFairPlayDeviceRoot";
-                    SHA256_Update(&ctx, label, sizeof label - 1);
-                    SHA256_Update(&ctx, uuid->getBytesNoCopy(), uuid->getLength());
-                    SHA256_Update(&ctx, sha->getBytesNoCopy(), sha->getLength());
-                    SHA256_Final(root, &ctx);
+                if (rootFromEntry(svc, root)) {
                     ok = true;
                     break;
                 }
@@ -587,7 +613,18 @@ bool selfTest()
     HwInfoBlob root;
     fillHwInfoKind(kHwInfoKindDefault, true, &root);
     if (root.value != kOneiOSDeviceType) return false;
+    // The 4-byte summary words returned for the live (in=0 out=4) wire shape of selectors 22 and 23 must be non-zero.
+    const uint32_t sel22Word = (kIdentityVersion << 24) | (gDevice.storeKeyed ? 1u : 0u);
+    const uint32_t sel23Word = (uint32_t)root.value;
+    if (sel22Word == 0 || sel23Word == 0) return false;
     return true;
+}
+
+IOByteCount outputCapacity(const IOExternalMethodArguments *args)
+{
+    if (args->structureOutputDescriptor) return args->structureOutputDescriptor->getLength();
+    if (args->structureOutput) return (IOByteCount)args->structureOutputSize;
+    return 0;
 }
 
 // Reads the input struct into a local. A NULL/absent input (the recovered selector 22/23 shape: NULL input,
@@ -628,15 +665,29 @@ IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *buf, size_t
     return kIOReturnNoSpace;
 }
 
+// Selector 22 (in=0, out=4 in real fairplayd.H2 / fairplaydeviceidentityd; out>=104 for OneiOS's full 'OFP1'
+// certificate): supports both wire shapes so real fairplayd.H2 does not hit kIOReturnNoSpace (0xe00002db) on
+// its 4-byte query while full-struct callers keep receiving the 104-byte self-signed 'OFP1' certificate.
+// In 24B156 kernelcache, com_apple_driver_FairPlayIOKitUserClient sel 22 returns a 4-byte uint32_t version/
+// capability word (unpacked bytewise >>24, >>16&0xff, >>8&0xff by fairplaydeviceidentityd). We report our own
+// honest OneiOS software version word (major=kIdentityVersion, bit0=storeKeyed) — never a faked Apple version.
 IOReturn fairplayDeviceIdentity(IOExternalMethodArguments *args)
 {
     if (oneios_fairplay_stage != 3) return kFairPlayUnsupported;
-    IdentityBlob blob;
-    memset(&blob, 0, sizeof blob);
-    signBlob(&blob);
-    const IOReturn rc = writeOutput(args, (const uint8_t *)&blob, sizeof blob);
+    const IOByteCount outCap = outputCapacity(args);
+    if (outCap < (IOByteCount)kStatusWordSize) return kIOReturnNoSpace;
+    IOReturn rc;
+    if (outCap >= (IOByteCount)sizeof(IdentityBlob)) {
+        IdentityBlob blob;
+        memset(&blob, 0, sizeof blob);
+        signBlob(&blob);
+        rc = writeOutput(args, (const uint8_t *)&blob, sizeof blob);
+        memset(&blob, 0, sizeof blob);
+    } else {
+        const uint32_t word = (kIdentityVersion << 24) | (gDevice.storeKeyed ? 1u : 0u);
+        rc = writeOutput(args, (const uint8_t *)&word, sizeof word);
+    }
     if (rc == kIOReturnSuccess) __atomic_add_fetch(&oneios_fairplay_identity, 1, __ATOMIC_RELAXED);
-    memset(&blob, 0, sizeof blob);
     return rc;
 }
 
@@ -690,34 +741,28 @@ IOReturn fairplayDeviceType(IOExternalMethodArguments *args)
     size_t inLen = 0;
     IOReturn rc = readInput(args, in, sizeof in, &inLen);
     if (rc != kIOReturnSuccess) { memset(in, 0, sizeof in); return rc; }
-    const IOByteCount outCap = args->structureOutputDescriptor
-        ? args->structureOutputDescriptor->getLength()
-        : (args->structureOutput ? (IOByteCount)args->structureOutputSize : 0);
+    const IOByteCount outCap = outputCapacity(args);
     if (outCap < (IOByteCount)kDeviceTypeCodeSize) { memset(in, 0, sizeof in); return kIOReturnNoSpace; }
     uint8_t out[kDeviceTypeWireSize];
     memset(out, 0, sizeof out);
     *(uint32_t *)out = kOneiOSDeviceType;
-    char model[kDeviceTypeModelLen];
-    memset(model, 0, sizeof model);
-    deviceModel(model);                          // absent -> zeros: the model prefix stays empty, the code stands
     const size_t outLen = outCap >= (IOByteCount)kDeviceTypeWireSize
         ? kDeviceTypeWireSize
         : kDeviceTypeCodeSize;
-    memcpy(out + kDeviceTypeCodeSize, model, outLen - kDeviceTypeCodeSize);
+    if (gModelValid) memcpy(out + kDeviceTypeCodeSize, gModel, outLen - kDeviceTypeCodeSize);
     rc = writeOutput(args, out, outLen);
     if (rc == kIOReturnSuccess) __atomic_add_fetch(&oneios_fairplay_types, 1, __ATOMIC_RELAXED);
     memset(in, 0, sizeof in);
     memset(out, 0, sizeof out);
-    memset(model, 0, sizeof model);
     return rc;
 }
 
-// Selector 23 (the recovered NULL-input/byref-out query shape), hardware info — the operation
-// ABI-applemediaservices.md evidences on the consumer side: `AMSFairPlayGetHardwareInfo` copies a 24-byte
-// kind-tagged struct and refuses to initialize the global FairPlay context unless kind ∈ 1..20. We return the
-// 'OHW1' record with OUR kind allocation (the table at kHwInfoMagic, filled by fillHwInfoKind above). Input:
-// none (the AMS call shape — answers the default kind 1, the root record) or exactly 4 bytes naming the
-// requested kind. The kind is bounds-checked BEFORE anything else consults it.
+// Selector 23 (in=0, out=4 in real fairplayd.H2 / fairplaydeviceidentityd; out>=24 for OneiOS's 24-byte
+// kind-tagged 'OHW1' record evidenced by AMSFairPlayGetHardwareInfo): supports both wire shapes.
+// Input: none (default kind 1, the root record) or 4 bytes naming a kind in 1..20 (bounds-checked before use).
+// Output: >=24 bytes returns the full 'OHW1' HwInfoBlob; 4..23 bytes (including live fairplayd.H2's out=4)
+// returns the 4-byte uint32_t summary value for that kind (kOneiOSDeviceType=1 for default kind 1); <4 bytes
+// returns kIOReturnNoSpace.
 IOReturn fairplayHwInfo(IOExternalMethodArguments *args)
 {
     if (oneios_fairplay_stage != 3) return kFairPlayUnsupported;
@@ -732,26 +777,32 @@ IOReturn fairplayHwInfo(IOExternalMethodArguments *args)
         memset(in, 0, sizeof in);
     }
     if (kind < kHwInfoKindMin || kind > kHwInfoKindMax) return kIOReturnBadArgument;  // outside the AMS-valid band
+    const IOByteCount outCap = outputCapacity(args);
+    if (outCap < (IOByteCount)kStatusWordSize) return kIOReturnNoSpace;
     __atomic_add_fetch(&oneios_fairplay_hwinfo, 1, __ATOMIC_RELAXED);   // kind 16's count includes this call
-    char model[kDeviceTypeModelLen];
-    memset(model, 0, sizeof model);
-    const bool modelPresent = deviceModel(model);
-    memset(model, 0, sizeof model);
     HwInfoBlob out;
-    fillHwInfoKind(kind, modelPresent, &out);
-    rc = writeOutput(args, (const uint8_t *)&out, sizeof out);
+    fillHwInfoKind(kind, gModelValid, &out);
+    if (outCap >= (IOByteCount)sizeof(out)) {
+        rc = writeOutput(args, (const uint8_t *)&out, sizeof out);
+    } else {
+        const uint32_t word = (uint32_t)out.value;
+        rc = writeOutput(args, (const uint8_t *)&word, sizeof word);
+    }
     memset(&out, 0, sizeof out);
     return rc;
 }
 
-// Selector 21 (the recovered 552-byte in-place workhorse shape), scoped identity sign: mirror the FairPlay
-// device-identity provider's sign(DataBufferView, IBag, BundleInfoWrapper, byte) — a request payload, a bag
-// (here a caller-scoped label), bundle info (not taken: the guest's bundle identity is not known to the
-// kernel, so it is not pretended) and the mode byte (0 basic / 1 full, like the client's "Handling FPDI
-// basic/full sign request"). The frame is parsed [mode][scope-len][scope][request...] out of the shared
-// in-place buffer BEFORE anything is written, then the 'OFS1' blob (device id + scope hash + request hash +
-// mode + HMAC self-signature) is written at the frame's head and its length reported byref; selector 8
-// verifies it. The request payload rides the remainder of the recovered 0x228 frame (up to 552 input bytes).
+// Selector 21 (the recovered 552-byte in-place workhorse shape), scoped identity sign:
+// - OneiOS software callers send [mode <= 1][scope-len <= 64][scope][request...] and receive the 140-byte
+//   self-signed 'OFS1' ScopedBlob (verified by selector 8).
+// - Real Apple fairplayd.H2 (24B156 kernelcache com_apple_driver_FairPlayIOKitUserClient sel 21, S24 Ultra
+//   boot12) sends a 552-byte (0x228) multiplexed FairPlay kernel RPC frame:
+//     [u32 arg0][u32 arg1][u32 arg2][u8 hdr[20]][u8 payload[512]][u32 payloadLen@544 <= 512][i32 status@548]
+//   which dispatches into Apple's obfuscated FairPlay kernel crypto/keybag engine (slot 175). Because that
+//   engine requires Apple's per-device SEP/hardware keys, non-OneiOS 552-byte frames stay honestly refused
+//   with kFairPlayUnsupported (0xe00002c7) — zero DRM bypass, never faking Apple hardware crypto.
+//   (Similarly, selector 40 from fairplaydeviceidentityd is a 32-byte user-buffer IOMemoryDescriptor crypto
+//   RPC and stays refused with 0xe00002c7, now deduplicated once per boot under kMaxSelector = 48.)
 IOReturn fairplayScopedSign(IOExternalMethodArguments *args)
 {
     if (oneios_fairplay_stage != 3) return kFairPlayUnsupported;
@@ -782,16 +833,30 @@ IOReturn fairplayScopedSign(IOExternalMethodArguments *args)
 }
 }  // namespace
 
-// Each selector is logged the first time it is called and the first time it fails, with the calling process
-// and, for the implemented surface, the function name: the boot log then names what fairplayd asks of
-// FairPlayIOKit that this service does not answer, and which of the software surface it reached.
-extern "C" void native_fairplay_call(uint32_t selector, int32_t result)
+// Log wire sizes once per unimplemented selector so a staged boot with real fairplayd.H2 /
+// fairplaydeviceidentityd records both the selector number and its exact input/output sizes.
+void logFairPlayCall(uint32_t selector, int32_t result, const IOExternalMethodArguments *args)
 {
     __atomic_add_fetch(&oneios_fairplay_calls, 1, __ATOMIC_RELAXED);
     const char *name = fairplaySelectorName(selector);
     const bool known = name[0] != '\0';
+    const uint32_t inSz = args ? (args->structureInputDescriptor
+        ? (uint32_t)args->structureInputDescriptor->getLength()
+        : (uint32_t)args->structureInputSize) : 0;
+    const uint32_t outSz = args ? (args->structureOutputDescriptor
+        ? (uint32_t)args->structureOutputDescriptor->getLength()
+        : (uint32_t)args->structureOutputSize) : 0;
     if (selector >= kMaxSelector) {
-        IOLog("oneios-fairplay: selector %u%s%s%s: 0x%x\n", selector, known ? " (" : "", known ? name : "", known ? ")" : "", (uint32_t)result);
+        const uint32_t n = __atomic_fetch_add(&gHighSelectorLogged, 1, __ATOMIC_RELAXED);
+        if (n < kMaxHighSelectorLogs) {
+            char pname[32] = "";
+            proc_selfname(pname, sizeof pname);
+            IOLog("oneios-fairplay: selector %u%s%s%s from %s (in=%u out=%u): 0x%x\n",
+                  selector, known ? " (" : "", known ? name : "", known ? ")" : "",
+                  pname, inSz, outSz, (uint32_t)result);
+        } else if (n == kMaxHighSelectorLogs) {
+            IOLog("oneios-fairplay: further selector >= %u logs suppressed\n", kMaxSelector);
+        }
         return;
     }
     __atomic_add_fetch(&gSelectorCount[selector], 1, __ATOMIC_RELAXED);
@@ -800,9 +865,14 @@ extern "C" void native_fairplay_call(uint32_t selector, int32_t result)
     if (before & level) return;
     char pname[32] = "";
     proc_selfname(pname, sizeof pname);
-    IOLog("oneios-fairplay: selector %u (%s) from %s: 0x%x%s\n", selector, known ? name : "unimplemented",
-          pname, (uint32_t)result,
+    IOLog("oneios-fairplay: selector %u (%s) from %s (in=%u out=%u): 0x%x%s\n",
+          selector, known ? name : "unimplemented", pname, inSz, outSz, (uint32_t)result,
           result == (int32_t)kFairPlayUnsupported ? " (not answered by this service)" : "");
+}
+
+extern "C" void native_fairplay_call(uint32_t selector, int32_t result)
+{
+    logFairPlayCall(selector, result, nullptr);
 }
 
 static void toHex(const uint8_t *b, size_t n, char *out)
@@ -849,7 +919,7 @@ public:
                 default:                      rc = kFairPlayUnsupported;            break;
             }
         }
-        native_fairplay_call(selector, (int32_t)rc);
+        logFairPlayCall(selector, (int32_t)rc, args);
         return rc;
     }
 };
@@ -891,16 +961,29 @@ void logFairPlayUCOpen(uint32_t index)
           kFairPlayUCSpellings[2]);
 }
 
-class FairPlayIOKit final : public IOService {
+// Base FairPlayIOKit IOService plus Apple's two concrete driver class names from the 24B156 kernelcache:
+// - `com_apple_driver_FairPlayIOKit` (Info.plist IOClass of com.apple.driver.FairPlayIOKit, matched on
+//   kern.hv_vmm_present == 0; opens `com_apple_driver_FairPlayIOKitUserClient`);
+// - `AvpFairPlayDriver` (matched on kern.hv_vmm_present == 1 by fairplayd.H2 and fairplaydeviceidentityd;
+//   opens `AvpFairPlayUserClient`).
+// Subclassing `FairPlayIOKit` means IOServiceMatching("com_apple_driver_FairPlayIOKit"),
+// IOServiceMatching("AvpFairPlayDriver"), AND IOServiceMatching("FairPlayIOKit") all match cleanly.
+class FairPlayIOKit : public IOService {
     OSDeclareDefaultStructors(FairPlayIOKit)
+protected:
+    virtual const char *driverRegistryName() const { return "FairPlayIOKit"; }
+    virtual const char *driverMatchCategory() const { return "FairPlayIOKit"; }
+    virtual const char *driverUCClassName() const { return "com_apple_driver_FairPlayIOKitUserClient"; }
+    virtual FairPlayIOKitUserClient *allocateUserClient() const {
+        return new com_apple_driver_FairPlayIOKitUserClient;
+    }
     IOReturn open(task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **out) {
         if (out) *out = nullptr;
         if (!native_fairplay_state_enabled() || !out) {
             native_fairplay_open_refused();
             return kIOReturnNotReady;
         }
-        // The served spelling: the main one (in every evidenced client's entitled list — see the leaf block).
-        FairPlayIOKitUserClient *client = new com_apple_driver_FairPlayIOKitUserClient;
+        FairPlayIOKitUserClient *client = allocateUserClient();
         if (!client) return kIOReturnNoMemory;
         if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
             client->release();
@@ -919,11 +1002,11 @@ class FairPlayIOKit final : public IOService {
 public:
     bool start(IOService *provider) override {
         if (!IOService::start(provider)) return false;
-        setName("FairPlayIOKit (software bridge)");
+        setName(driverRegistryName());
         if (!setProperty("CFBundleIdentifier", "com.apple.driver.FairPlayIOKit") ||
+            !setProperty("IOMatchCategory", driverMatchCategory()) ||
             !setProperty("OneiOSSoftwareFairPlay", true) ||
-            // the stock IOUserClient-class path (and any registry reader) sees the main spelling by default
-            !setProperty("IOUserClientClass", "com_apple_driver_FairPlayIOKitUserClient")) {
+            !setProperty("IOUserClientClass", driverUCClassName())) {
             IOService::stop(provider);
             return false;
         }
@@ -939,24 +1022,69 @@ public:
 };
 OSDefineMetaClassAndStructors(FairPlayIOKit, IOService)
 
-extern "C" IOService *native_fairplay_allocate(void) { return new FairPlayIOKit; }
+class com_apple_driver_FairPlayIOKit final : public FairPlayIOKit {
+    OSDeclareDefaultStructors(com_apple_driver_FairPlayIOKit)
+protected:
+    const char *driverRegistryName() const override { return "com_apple_driver_FairPlayIOKit"; }
+    const char *driverMatchCategory() const override { return "FairPlayIOKit"; }
+    const char *driverUCClassName() const override { return "com_apple_driver_FairPlayIOKitUserClient"; }
+    FairPlayIOKitUserClient *allocateUserClient() const override {
+        return new com_apple_driver_FairPlayIOKitUserClient;
+    }
+};
+OSDefineMetaClassAndStructors(com_apple_driver_FairPlayIOKit, FairPlayIOKit)
+
+class AvpFairPlayDriver final : public FairPlayIOKit {
+    OSDeclareDefaultStructors(AvpFairPlayDriver)
+protected:
+    const char *driverRegistryName() const override { return "AvpFairPlayDriver"; }
+    const char *driverMatchCategory() const override { return "AvpFairPlayDriver"; }
+    const char *driverUCClassName() const override { return "AvpFairPlayUserClient"; }
+    FairPlayIOKitUserClient *allocateUserClient() const override {
+        return new AvpFairPlayUserClient;
+    }
+};
+OSDefineMetaClassAndStructors(AvpFairPlayDriver, FairPlayIOKit)
+
+static void publishFairPlayProperties(IOService *service, const char *idHex)
+{
+    service->setProperty("OneiOSFairPlayDeviceId", idHex);
+    service->setProperty("OneiOSFairPlaySelfSigned", true);
+    service->setProperty("OneiOSFairPlayRootStoreKeyed", gDevice.storeKeyed);
+    service->setProperty("OneiOSFairPlayDeviceTypeModel", gModelValid ? gModel : "oneios-xnuhost");
+    service->setProperty("OneiOSFairPlayDeviceType", kOneiOSDeviceType);
+    OSArray *ucs = OSArray::withCapacity(3);
+    bool ucsOk = ucs != nullptr;
+    for (unsigned i = 0; ucsOk && i < 3; ++i) {
+        OSString *nm = OSString::withCString(kFairPlayUCSpellings[i]);
+        ucsOk = nm && ucs->setObject(nm);
+        OSSafeReleaseNULL(nm);
+    }
+    if (ucsOk) service->setProperty("OneiOSFairPlayUserClients", ucs);
+    OSSafeReleaseNULL(ucs);
+}
+
+extern "C" IOService *native_fairplay_allocate(void) { return new com_apple_driver_FairPlayIOKit; }
 
 void oneios_fairplay_start(void)
 {
     if (oneios_fairplay_stage) return;
-    uint32_t enabled = 0;
+    uint32_t enabled = 1;
     PE_parse_boot_argn("oneios-fairplay", &enabled, sizeof enabled);
     if (!enabled) {
         oneios_fairplay_stage = 0x40;
-        IOLog("oneios-fairplay: off (oneios-fairplay=1 starts it; no booted A/B comparison yet)\n");
+        IOLog("oneios-fairplay: off (oneios-fairplay=0; the branch default is on)\n");
         return;
     }
-    const OSSymbol *name = OSSymbol::withCString("FairPlayIOKit");
-    const bool taken = name && OSMetaClass::getMetaClassWithName(name);
-    OSSafeReleaseNULL(name);
+    const OSSymbol *realName = OSSymbol::withCString("com_apple_driver_FairPlayIOKit");
+    const OSSymbol *baseName = OSSymbol::withCString("FairPlayIOKit");
+    const bool taken = (realName && OSMetaClass::getMetaClassWithName(realName)) ||
+                       (baseName && OSMetaClass::getMetaClassWithName(baseName));
+    OSSafeReleaseNULL(realName);
+    OSSafeReleaseNULL(baseName);
     if (taken) {
         oneios_fairplay_stage = 0x81;
-        IOLog("oneios-fairplay: a class FairPlayIOKit exists already (the real kext is in the collection): not started\n");
+        IOLog("oneios-fairplay: a class com_apple_driver_FairPlayIOKit or FairPlayIOKit exists already (the real kext is in the collection): not started\n");
         return;
     }
     void *module = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
@@ -979,6 +1107,8 @@ void oneios_fairplay_start(void)
         return;
     }
     gDevice.keyed = true;
+    memset(gModel, 0, sizeof gModel);
+    gModelValid = deviceModel(gModel);
     oneios_fairplay_stage = 2;
     IOService *resources = IOService::getResourceService();
     IOService *service = native_fairplay_allocate();
@@ -999,31 +1129,28 @@ void oneios_fairplay_start(void)
     // The device identity in the registry, so userland and the phone tooling can read it without a call.
     char idHex[65];
     toHex(gDevice.deviceID, 32, idHex);
-    service->setProperty("OneiOSFairPlayDeviceId", idHex);
-    service->setProperty("OneiOSFairPlaySelfSigned", true);
-    service->setProperty("OneiOSFairPlayRootStoreKeyed", gDevice.storeKeyed);
-    char model[kDeviceTypeModelLen];
-    const bool modelKeyed = deviceModel(model);
-    service->setProperty("OneiOSFairPlayDeviceTypeModel", modelKeyed ? model : "oneios-xnuhost");
-    service->setProperty("OneiOSFairPlayDeviceType", kOneiOSDeviceType);
-    // The three entitled user-client spellings (the main one above is what opens by default); readable so a
-    // boot's ioreg row shows the alias registration without opening anything.
-    {
-        OSArray *ucs = OSArray::withCapacity(3);
-        bool ucsOk = ucs != nullptr;
-        for (unsigned i = 0; ucsOk && i < 3; ++i) {
-            OSString *nm = OSString::withCString(kFairPlayUCSpellings[i]);
-            ucsOk = nm && ucs->setObject(nm);
-            OSSafeReleaseNULL(nm);
-        }
-        if (ucsOk) service->setProperty("OneiOSFairPlayUserClients", ucs);
-        OSSafeReleaseNULL(ucs);
-    }
+    publishFairPlayProperties(service, idHex);
     service->release();
-    IOLog("oneios-fairplay: FairPlayIOKit started in software (device root %s): selector 21 scoped identity "
-          "sign (552-byte in-place frame), 22 device identity, 23 hardware info (24-byte kind-tagged, kinds "
-          "1..20 ours), 26 device type (16-byte frame) — recovered wire shapes, semantic assignment ours [U]; "
-          "7 keyseed, 8 verify identity (OneiOS numbers kept, uncontradicted); every other selector is a "
-          "logged refusal. Not a security boundary.\n",
-          gDevice.storeKeyed ? "derived from the Data store's identity" : "constant fallback (the Data store's node was not in the registry)");
+
+    // Also register AvpFairPlayDriver so clients taking the kern.hv_vmm_present == 1 branch
+    // (fairplayd.H2, fairplaydeviceidentityd) find and open AvpFairPlayUserClient cleanly.
+    bool avpStarted = false;
+    IOService *avp = new AvpFairPlayDriver;
+    if (avp && avp->init() && avp->attach(resources)) {
+        if (avp->start(resources)) {
+            publishFairPlayProperties(avp, idHex);
+            avpStarted = true;
+        } else {
+            avp->detach(resources);
+        }
+    }
+    OSSafeReleaseNULL(avp);
+
+    IOLog("oneios-fairplay: FairPlayIOKit started in software (classes com_apple_driver_FairPlayIOKit%s, "
+          "device root %s): selector 21 scoped identity sign (552-byte in-place frame), 22 device identity, "
+          "23 hardware info (24-byte kind-tagged, kinds 1..20 ours), 26 device type (16-byte frame) — "
+          "recovered wire shapes, semantic assignment ours [U]; 7 keyseed, 8 verify identity (OneiOS numbers "
+          "kept, uncontradicted); every other selector is a logged refusal. Not a security boundary.\n",
+          avpStarted ? " + AvpFairPlayDriver" : "",
+          gDevice.storeKeyed ? "derived from the Data store's identity" : "constant fallback (no oneios,volume-uuid and oneios,sha256 on /arm-io/data-store or a data-role service)");
 }

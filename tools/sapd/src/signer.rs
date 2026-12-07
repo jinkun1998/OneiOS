@@ -54,20 +54,21 @@ pub struct Signer {
     context: u64,
     hardware: Vec<u8>,
     closed: bool,
-    home_override: Option<std::path::PathBuf>,
 }
 
 impl Signer {
-    /// Build the signer: load assets, start the machine, initialize the SAP
-    /// session and complete the setup handshake with Apple.
+    /// Build the signer: fetch Apple's setup certificate first so offline retries
+    /// fail in milliseconds without spinning up Unicorn, then load assets, start
+    /// the machine, initialize the SAP session and complete the setup handshake.
     pub fn new(config: &Config, home_override: Option<std::path::PathBuf>) -> crate::Result<Signer> {
         config.validate()?;
-        let bundle = assets::load(home_override.as_deref())?;
-        let mut machine = Machine::open(&bundle)?;
-        let context = machine.initialize(&config.hardware_id)?;
-
         let protocol = SetupProtocol;
         let certificate = protocol.certificate(&config.certificate_url)?;
+
+        let bundle = assets::load(home_override.as_deref())?;
+        let mut machine = Machine::open_owned(bundle)?;
+        let context = machine.initialize(&config.hardware_id)?;
+
         let (request, state) = machine.exchange(config.version, &config.hardware_id, context, &certificate)?;
         if state != 1 {
             bail!("SAP setup entered unexpected state {state}");
@@ -86,7 +87,6 @@ impl Signer {
             context,
             hardware: config.hardware_id.clone(),
             closed: false,
-            home_override,
         })
     }
 

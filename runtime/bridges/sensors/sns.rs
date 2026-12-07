@@ -47,7 +47,13 @@ pub const MSG_ONCHANGE_CONFIG: u32 = 514;
 pub const MSG_SUID_EVENT: u32 = 768;
 /// The same number from a sensor's own SUID: sns_std_sensor_physical_config_event (ignored).
 pub const MSG_PHYS_CONFIG_EVENT: u32 = 768;
+/// SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT (sns_proximity.proto): { 1 enum type (0 FAR, 1 NEAR); 2 uint32 raw_adc; 3 status }.
+pub const MSG_PROXIMITY_EVENT: u32 = 769;
 pub const MSG_SENSOR_EVENT: u32 = 1025;
+
+/// sns_proximity_event_type (sns_proximity.proto).
+pub const PROX_FAR: u32 = 0;
+pub const PROX_NEAR: u32 = 1;
 
 const PROC_APSS: u64 = 1;
 /// Delivered while the AP sleeps too (the HAL's choice for a foreground client).
@@ -395,9 +401,69 @@ pub fn sensor_event(p: &[u8]) -> Option<(Vec<f32>, u32)> {
     Some((data, status))
 }
 
+/// 769 (sns_proximity_event): proximity state (FAR/NEAR), raw ADC count, and sample accuracy status (0-3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProximityEvent {
+    pub near: bool,
+    pub raw_adc: u32,
+    pub status: u32,
+}
+
+/// 769: decode sns_proximity_event; None when malformed or missing field 1 (proximity_event_type).
+pub fn proximity_event(p: &[u8]) -> Option<ProximityEvent> {
+    let (mut kind, mut raw_adc, mut status) = (None, 0u32, 0u32);
+    for f in pb::fields(p)? {
+        match (f.num, f.wire) {
+            (1, pb::VARINT) => kind = Some(f.v as u32),
+            (1, _) => return None,
+            (2, pb::VARINT) => raw_adc = f.v as u32,
+            (3, pb::VARINT) => status = f.v as u32,
+            _ => {}
+        }
+    }
+    Some(ProximityEvent { near: kind? == PROX_NEAR, raw_adc, status })
+}
+
 /// 130: the error.
 pub fn error_event(p: &[u8]) -> Option<u64> {
     pb::fields(p)?.iter().find(|f| f.num == 1 && f.wire == pb::VARINT).map(|f| f.v)
+}
+
+/// sns_std_error names (sns_std_type.proto) for human-readable error logs.
+pub fn error_name(code: u64) -> &'static str {
+    match code {
+        0 => "NO_ERROR",
+        1 => "FAILED",
+        2 => "NOT_SUPPORTED",
+        3 => "INVALID_TYPE",
+        4 => "INVALID_STATE",
+        5 => "INVALID_VALUE",
+        6 => "NOT_AVAILABLE",
+        7 => "POLICY",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Chooses a hardware-supported sample rate for `target_hz` from `attrs.rates` so the sensor hub does not step up to
+/// an unnecessarily fast ODR (e.g., asking ak0991x [10, 20, 50, 100] for 25 Hz would step up to 50 Hz; choosing 20 Hz
+/// cuts magnetometer wakeups by 60%). Prefers the lowest supported rate >= target_hz if within 1.5x of target_hz,
+/// else the highest supported rate <= target_hz, else the lowest supported rate overall.
+pub fn pick_rate(attrs: Option<&Attrs>, target_hz: f32) -> f32 {
+    let Some(a) = attrs else { return target_hz };
+    let mut rates: Vec<f32> = a.rates.iter().copied().filter(|r| r.is_finite() && *r > 0.0).collect();
+    if rates.is_empty() {
+        return target_hz;
+    }
+    rates.sort_by(|x, y| x.total_cmp(y));
+    if let Some(&ge) = rates.iter().find(|&&r| r >= target_hz) {
+        if ge <= target_hz * 1.5 {
+            return ge;
+        }
+    }
+    if let Some(&le) = rates.iter().rev().find(|&&r| r <= target_hz) {
+        return le;
+    }
+    rates[0]
 }
 
 /// For the tests and sensorctl's dump: one field per line.

@@ -642,7 +642,7 @@ fn save_state(state: &str, line: &str) -> std::io::Result<()> {
 }
 
 /// Free bytes of the volume that holds `path` (its nearest folder that exists).
-fn free_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
     let mut at = path;
     while !at.exists() {
         at = at.parent()?;

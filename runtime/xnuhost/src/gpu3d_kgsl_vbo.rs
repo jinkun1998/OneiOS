@@ -21,13 +21,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use xh_core::bytes::le;
 use xh_core::thread::lock;
 
-use crate::gpu3d::{self, Entry, Errno, Gpu3d, LogFn, Retire};
+use crate::gpu3d::{self, Entry, Errno, Gpu3d, LogFn, POOL_GUARD, Pool, Retire};
 use crate::gpu3d_kgsl::policy::{self, Action, Class, Frame};
 use crate::gpu3d_kgsl_svm::fences::{self, WaitJob, Waiter};
 use crate::gpu3d_kgsl_svm::uapi::*;
 use crate::gpu3d_kgsl_svm::{
     BoostSource, CCMD_NAMES, CCMD_REQ_SIZE, ConstraintOps, HDR, IOC_OUT, MAX_IOCTL_PAYLOAD, MAX_PRIORITIES,
-    MAX_QUERY_LEN, MSM_PREP_NOSYNC, PAGE_SIZE, PENDING_MAX, POOL_GUARD, PWR_RENEW_INTERVAL_NS, PolicyCtrl, Pool, Rsp,
+    MAX_QUERY_LEN, MSM_PREP_NOSYNC, PAGE_SIZE, PENDING_MAX, PWR_RENEW_INTERVAL_NS, PolicyCtrl, Rsp,
     align_up_page, apply_policy_action, assign_ctxt, boost_svm_thread_uclamp, clear_ctxt_constraint, coalesce_entries,
     compute_slice_geometry, init_kgsl_policy, iova_in_range, now_us, plan_policy_action, quiesce, ranges_overlap,
     select_cache_mode, trigger_interactive_boost, validate_entries, write_guest_entries,

@@ -77,22 +77,52 @@ pub fn cpu_ticks(stat: &str) -> Vec<(u64, u64)> {
     out
 }
 
+fn parse_time_in_state(text: &str) -> Vec<(u64, u64)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
 impl Clocks {
     pub fn read(root: &str) -> Clocks {
+        Self::read_with_stat(root, None, None)
+    }
+
+    /// Reads [`Clocks`] reusing an already-fetched `/proc/stat` text (when `Some`) and, when `prev` already discovered
+    /// the host's cpufreq policies, only re-reads `stats/time_in_state` for those policies instead of probing all
+    /// `policy0..policy15` and re-reading static `cpuinfo_max_freq`/`related_cpus` every 30 s.
+    pub(crate) fn read_with_stat(root: &str, stat_text: Option<&str>, prev: Option<&Clocks>) -> Clocks {
         let mut out = Clocks { ms: monotonic_ms(), ..Clocks::default() };
-        if let Some(text) = read_text(root, "/proc/stat", 16383) {
+        if let Some(text) = stat_text {
+            out.cpu = cpu_ticks(text);
+        } else if let Some(text) = read_text(root, "/proc/stat", 16383) {
             out.cpu = cpu_ticks(&text);
+        }
+        if let Some(p) = prev.filter(|p| !p.policies.is_empty()) {
+            for old in &p.policies {
+                let dir = format!("/sys/devices/system/cpu/cpufreq/policy{}", old.policy);
+                let Some(text) = read_text(root, &format!("{dir}/stats/time_in_state"), 4095) else { continue };
+                let time = parse_time_in_state(&text);
+                if time.is_empty() {
+                    continue;
+                }
+                let listed = time.iter().map(|&(k, _)| k).max().unwrap_or(0);
+                out.policies.push(PolicyClocks {
+                    policy: old.policy,
+                    cpus: old.cpus.clone(),
+                    top_khz: old.top_khz.max(listed),
+                    time,
+                });
+            }
+            return out;
         }
         for n in 0..MAX_POLICIES {
             let dir = format!("/sys/devices/system/cpu/cpufreq/policy{n}");
             let Some(text) = read_text(root, &format!("{dir}/stats/time_in_state"), 4095) else { continue };
-            let time: Vec<(u64, u64)> = text
-                .lines()
-                .filter_map(|l| {
-                    let mut w = l.split_whitespace();
-                    Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
-                })
-                .collect();
+            let time = parse_time_in_state(&text);
             if time.is_empty() {
                 continue;
             }

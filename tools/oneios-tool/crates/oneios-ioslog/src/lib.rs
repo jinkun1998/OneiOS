@@ -18,7 +18,7 @@ mod source;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use macos_unifiedlogs::log_entry::LogEntry;
+use macos_unifiedlogs::log_entry::{EventType, LogEntry, LogType};
 use macos_unifiedlogs::logarchive::{load_timesync_data, visit_provider};
 use macos_unifiedlogs::timesync::RawTimesyncBoot;
 use macos_unifiedlogs::traits::{FileProvider, VisitOutcome};
@@ -266,6 +266,8 @@ impl Clock {
                 let mut walls: Vec<i64> = boot.records.iter().map(|r| r.walltime).collect();
                 if walls.is_empty() {
                     walls.push(boot.boot_time);
+                } else {
+                    walls.sort_unstable();
                 }
                 Some((*uuid, (f64::from(numerator) / f64::from(denominator), walls)))
             })
@@ -276,13 +278,8 @@ impl Clock {
     /// The time of an entry of `boot` that the library gave as `time` (nanoseconds since 1970).
     pub(crate) fn time(&self, boot: &Uuid, time: f64) -> f64 {
         let Some((tick, walls)) = self.boots.get(boot) else { return time };
-        let mut base = walls[0] as f64;
-        for wall in walls.iter().map(|w| *w as f64) {
-            if wall > time {
-                break;
-            }
-            base = wall;
-        }
+        let idx = walls.partition_point(|&w| (w as f64) <= time);
+        let base = walls[idx.saturating_sub(1)] as f64;
         base + (time - base) * tick
     }
 }
@@ -437,6 +434,70 @@ pub(crate) fn base_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+#[inline]
+fn log_type_name(kind: LogType) -> &'static str {
+    match kind {
+        LogType::Debug => "Debug",
+        LogType::Info => "Info",
+        LogType::Default => "Default",
+        LogType::Error => "Error",
+        LogType::Fault => "Fault",
+        LogType::Create => "Create",
+        LogType::Useraction => "Useraction",
+        LogType::ProcessSignpostEvent => "ProcessSignpostEvent",
+        LogType::ProcessSignpostStart => "ProcessSignpostStart",
+        LogType::ProcessSignpostEnd => "ProcessSignpostEnd",
+        LogType::SystemSignpostEvent => "SystemSignpostEvent",
+        LogType::SystemSignpostStart => "SystemSignpostStart",
+        LogType::SystemSignpostEnd => "SystemSignpostEnd",
+        LogType::ThreadSignpostEvent => "ThreadSignpostEvent",
+        LogType::ThreadSignpostStart => "ThreadSignpostStart",
+        LogType::ThreadSignpostEnd => "ThreadSignpostEnd",
+        LogType::Simpledump => "Simpledump",
+        LogType::Statedump => "Statedump",
+        LogType::Loss => "Loss",
+    }
+}
+
+#[inline]
+fn log_type_lower(kind: LogType) -> &'static str {
+    match kind {
+        LogType::Debug => "debug",
+        LogType::Info => "info",
+        LogType::Default => "default",
+        LogType::Error => "error",
+        LogType::Fault => "fault",
+        LogType::Create => "create",
+        LogType::Useraction => "useraction",
+        LogType::ProcessSignpostEvent => "processsignpostevent",
+        LogType::ProcessSignpostStart => "processsignpoststart",
+        LogType::ProcessSignpostEnd => "processsignpostend",
+        LogType::SystemSignpostEvent => "systemsignpostevent",
+        LogType::SystemSignpostStart => "systemsignpoststart",
+        LogType::SystemSignpostEnd => "systemsignpostend",
+        LogType::ThreadSignpostEvent => "threadsignpostevent",
+        LogType::ThreadSignpostStart => "threadsignpoststart",
+        LogType::ThreadSignpostEnd => "threadsignpostend",
+        LogType::Simpledump => "simpledump",
+        LogType::Statedump => "statedump",
+        LogType::Loss => "loss",
+    }
+}
+
+#[inline]
+fn event_type_name(kind: EventType) -> &'static str {
+    match kind {
+        EventType::Unknown => "Unknown",
+        EventType::Log => "Log",
+        EventType::Activity => "Activity",
+        EventType::Trace => "Trace",
+        EventType::Signpost => "Signpost",
+        EventType::Simpledump => "Simpledump",
+        EventType::Statedump => "Statedump",
+        EventType::Loss => "Loss",
+    }
+}
+
 impl Filter {
     fn keeps(&self, entry: &LogEntry<'_, '_>) -> bool {
         if self.boot.is_some_and(|b| b != entry.boot_uuid)
@@ -463,8 +524,8 @@ impl Filter {
             }
         }
         if let Some(kinds) = &self.kinds {
-            let kind = format!("{:?}", entry.log_type).to_lowercase();
-            if !kinds.contains(&kind) {
+            let kind = log_type_lower(entry.log_type);
+            if !kinds.iter().any(|k| k == kind) {
                 return false;
             }
         }
@@ -500,60 +561,125 @@ const CSV_HEADER: [&str; 19] = [
     "System Timezone Name",
 ];
 
-fn csv_record(fields: &[&str]) -> Result<Vec<u8>> {
-    let mut writer = csv::Writer::from_writer(Vec::new());
-    writer.write_record(fields)?;
-    writer.into_inner().map_err(|e| anyhow!("csv: {e}"))
+#[inline]
+fn fmt_u64(buf: &mut [u8; 20], mut v: u64) -> &str {
+    let mut i = 20;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    // SAFETY: `buf[i..]` contains only ASCII digits.
+    unsafe { std::str::from_utf8_unchecked(&buf[i..]) }
 }
 
-/// One entry as bytes of the chosen format (with its line end).
-fn render(format: Format, entry: &LogEntry<'_, '_>) -> Result<Vec<u8>> {
-    Ok(match format {
-        // the fields and their order: unifiedlog_iterator's OutputWriter::write_record
-        Format::Csv => csv_record(&[
-            entry.timestamp().to_rfc3339_opts(SecondsFormat::Millis, true).as_str(),
-            &format!("{:?}", entry.event_type),
-            &format!("{:?}", entry.log_type),
-            entry.subsystem.unwrap_or_default(),
-            &entry.thread_id.to_string(),
-            &entry.pid.to_string(),
-            &entry.euid.to_string(),
-            &entry.persona_id.map(|id| id.to_string()).unwrap_or_default(),
-            entry.library.unwrap_or_default(),
-            &uuid_text(entry.library_uuid),
-            &entry.activity_id.to_string(),
-            &entry.parent_activity_id.unwrap_or(0).to_string(),
-            entry.category.unwrap_or_default(),
-            entry.process.unwrap_or_default(),
-            &uuid_text(entry.process_uuid),
-            &entry.message(),
-            entry.raw_message(),
-            &uuid_text(entry.boot_uuid),
-            entry.timezone_name,
-        ])?,
-        Format::Jsonl => {
-            let mut line = serde_json::to_vec(entry)?;
-            line.push(b'\n');
-            line
-        }
-        Format::Text => text_line(entry).into_bytes(),
-    })
+fn write_csv_entry<W: Write>(writer: &mut csv::Writer<W>, entry: &LogEntry<'_, '_>) -> Result<()> {
+    let ts = entry.timestamp().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let mut b_tid = [0u8; 20];
+    let mut b_pid = [0u8; 20];
+    let mut b_euid = [0u8; 20];
+    let mut b_persona = [0u8; 20];
+    let mut b_act = [0u8; 20];
+    let mut b_pact = [0u8; 20];
+    let mut u_lib = Uuid::encode_buffer();
+    let mut u_proc = Uuid::encode_buffer();
+    let mut u_boot = Uuid::encode_buffer();
+    let msg = entry.message();
+    // the fields and their order: unifiedlog_iterator's OutputWriter::write_record
+    writer.write_record([
+        ts.as_str(),
+        event_type_name(entry.event_type),
+        log_type_name(entry.log_type),
+        entry.subsystem.unwrap_or_default(),
+        fmt_u64(&mut b_tid, entry.thread_id),
+        fmt_u64(&mut b_pid, entry.pid),
+        fmt_u64(&mut b_euid, u64::from(entry.euid)),
+        entry.persona_id.map_or("", |id| fmt_u64(&mut b_persona, u64::from(id))),
+        entry.library.unwrap_or_default(),
+        entry.library_uuid.simple().encode_upper(&mut u_lib),
+        fmt_u64(&mut b_act, entry.activity_id),
+        fmt_u64(&mut b_pact, entry.parent_activity_id.unwrap_or(0)),
+        entry.category.unwrap_or_default(),
+        entry.process.unwrap_or_default(),
+        entry.process_uuid.simple().encode_upper(&mut u_proc),
+        msg.as_ref(),
+        entry.raw_message(),
+        entry.boot_uuid.simple().encode_upper(&mut u_boot),
+        entry.timezone_name,
+    ])?;
+    Ok(())
+}
+
+fn write_text_line(out: &mut impl Write, entry: &LogEntry<'_, '_>) -> std::io::Result<()> {
+    let time = DateTime::from_timestamp_nanos(entry.time as i64).format("%Y-%m-%d %H:%M:%S%.6fZ");
+    let proc_name = base_name(entry.process.unwrap_or("?"));
+    let kind = log_type_name(entry.log_type);
+    let msg = entry.message();
+    match (entry.subsystem, entry.category) {
+        (None, None) => writeln!(out, "{time} {proc_name}[{}] {kind} {msg}", entry.pid),
+        (s, c) => writeln!(
+            out,
+            "{time} {proc_name}[{}] {kind} [{}:{}] {msg}",
+            entry.pid,
+            s.unwrap_or_default(),
+            c.unwrap_or_default()
+        ),
+    }
 }
 
 /// `TIME PROCESS[PID] TYPE [SUBSYSTEM:CATEGORY] MESSAGE`.
 pub(crate) fn text_line(entry: &LogEntry<'_, '_>) -> String {
-    let scope = match (entry.subsystem, entry.category) {
-        (None, None) => String::new(),
-        (s, c) => format!(" [{}:{}]", s.unwrap_or_default(), c.unwrap_or_default()),
-    };
-    format!(
-        "{} {}[{}] {:?}{scope} {}\n",
-        time_text(entry.time),
-        base_name(entry.process.unwrap_or("?")),
-        entry.pid,
-        entry.log_type,
-        entry.message()
-    )
+    let mut buf = Vec::with_capacity(160);
+    let _ = write_text_line(&mut buf, entry);
+    // SAFETY: `write_text_line` writes only UTF-8.
+    unsafe { String::from_utf8_unchecked(buf) }
+}
+
+enum Sink<'a> {
+    Text(Box<dyn Write + 'a>),
+    Csv(csv::Writer<Box<dyn Write + 'a>>),
+    Jsonl(Box<dyn Write + 'a>),
+    SortText(Vec<u8>),
+    SortCsv(csv::Writer<Vec<u8>>),
+    SortJsonl(Vec<u8>),
+}
+
+impl<'a> Sink<'a> {
+    fn write_entry(&mut self, entry: &LogEntry<'_, '_>, kept: &mut Vec<(f64, usize, usize)>) -> Result<()> {
+        match self {
+            Sink::Text(w) => write_text_line(w, entry).map_err(Into::into),
+            Sink::Csv(w) => write_csv_entry(w, entry),
+            Sink::Jsonl(w) => {
+                serde_json::to_writer(&mut *w, entry)?;
+                w.write_all(b"\n")?;
+                Ok(())
+            }
+            Sink::SortText(buf) => {
+                let start = buf.len();
+                write_text_line(buf, entry)?;
+                kept.push((entry.time, start, buf.len()));
+                Ok(())
+            }
+            Sink::SortCsv(w) => {
+                let start = w.get_ref().len();
+                write_csv_entry(w, entry)?;
+                w.flush()?;
+                let end = w.get_ref().len();
+                kept.push((entry.time, start, end));
+                Ok(())
+            }
+            Sink::SortJsonl(buf) => {
+                let start = buf.len();
+                serde_json::to_writer(&mut *buf, entry)?;
+                buf.push(b'\n');
+                kept.push((entry.time, start, buf.len()));
+                Ok(())
+            }
+        }
+    }
 }
 
 fn cmd_show(show: Show) -> Result<()> {
@@ -572,14 +698,30 @@ fn cmd_show(show: Show) -> Result<()> {
         kinds: show.kind.as_ref().map(|k| k.split(',').map(|s| s.trim().to_lowercase()).collect()),
         grep: show.grep.as_deref().map(Regex::new).transpose().context("--grep")?,
     };
-    let mut out: Box<dyn Write> = match &show.output {
+    let out: Box<dyn Write> = match &show.output {
         Some(path) => Box::new(std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path).with_context(|| path.display().to_string())?)),
         None => Box::new(std::io::BufWriter::with_capacity(1 << 16, std::io::stdout().lock())),
     };
-    if show.format == Format::Csv {
-        out.write_all(&csv_record(&CSV_HEADER)?)?;
-    }
-    let mut kept: Vec<(f64, Vec<u8>)> = Vec::new();
+    let (mut sink, mut deferred_out) = if show.sort {
+        let s = match show.format {
+            Format::Text => Sink::SortText(Vec::new()),
+            Format::Csv => Sink::SortCsv(csv::WriterBuilder::new().buffer_capacity(4096).from_writer(Vec::new())),
+            Format::Jsonl => Sink::SortJsonl(Vec::new()),
+        };
+        (s, Some(out))
+    } else {
+        let s = match show.format {
+            Format::Text => Sink::Text(out),
+            Format::Csv => {
+                let mut w = csv::Writer::from_writer(out);
+                w.write_record(CSV_HEADER)?;
+                Sink::Csv(w)
+            }
+            Format::Jsonl => Sink::Jsonl(out),
+        };
+        (s, None)
+    };
+    let mut kept: Vec<(f64, usize, usize)> = Vec::new();
     let mut failure: Option<anyhow::Error> = None;
     let (mut seen, mut written) = (0u64, 0u64);
     visit(&source, show.library_times, |entry| {
@@ -596,15 +738,7 @@ fn cmd_show(show: Show) -> Result<()> {
             return ControlFlow::Continue(());
         }
         written += 1;
-        let done = render(show.format, &entry).and_then(|bytes| {
-            if show.sort {
-                kept.push((entry.time, bytes));
-                Ok(())
-            } else {
-                out.write_all(&bytes).map_err(Into::into)
-            }
-        });
-        match done {
+        match sink.write_entry(&entry, &mut kept) {
             Ok(()) => ControlFlow::Continue(()),
             Err(e) => {
                 failure = Some(e);
@@ -615,14 +749,33 @@ fn cmd_show(show: Show) -> Result<()> {
     if let Some(e) = failure {
         return Err(e);
     }
-    if show.sort {
-        // stable: entries of one time stay in the decoder's order
-        kept.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, bytes) in &kept {
-            out.write_all(bytes)?;
+    match sink {
+        Sink::Text(mut w) | Sink::Jsonl(mut w) => w.flush()?,
+        Sink::Csv(mut w) => w.flush()?,
+        Sink::SortText(buf) | Sink::SortJsonl(buf) => {
+            let mut out = deferred_out.take().expect("sort output writer");
+            // stable: entries of one time stay in the decoder's order
+            kept.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for &(_, start, end) in &kept {
+                out.write_all(&buf[start..end])?;
+            }
+            out.flush()?;
+        }
+        Sink::SortCsv(w) => {
+            let buf = w.into_inner().map_err(|e| anyhow!("csv: {e}"))?;
+            let mut out = deferred_out.take().expect("sort output writer");
+            {
+                let mut hdr = csv::Writer::from_writer(&mut out);
+                hdr.write_record(CSV_HEADER)?;
+                hdr.flush()?;
+            }
+            kept.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for &(_, start, end) in &kept {
+                out.write_all(&buf[start..end])?;
+            }
+            out.flush()?;
         }
     }
-    out.flush()?;
     if show.output.is_some() {
         eprintln!("ioslog: {written} of {seen} entries from {}", source.what);
     }

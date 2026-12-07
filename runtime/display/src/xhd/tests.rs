@@ -889,8 +889,8 @@ impl RunGuest {
 
     /// The helper's done for frame k: its flags, and how long after `sent` it came.
     fn done(&self, k: u32, sent: i64) -> (u32, i64) {
-        let (n, _) = sys::poll(&[(self.x.as_fd(), libc::POLLIN)], 5000, true).unwrap();
-        assert_eq!(n, 1, "no answer for frame {k} within 5 s");
+        let revents = sys::poll_one(self.x.as_fd(), libc::POLLIN, 5000, true).unwrap();
+        assert_ne!(revents, 0, "no answer for frame {k} within 5 s");
         let m = recv_message(self.x.as_fd());
         assert!(m.is(Kind::Done) && m.a == k, "the answer is for frame {k}: {m:?}");
         (m.c, sys::now_us() - sent)

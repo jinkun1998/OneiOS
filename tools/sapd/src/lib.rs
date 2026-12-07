@@ -67,3 +67,8 @@ pub const DEFAULT_USER_AGENT: &str = "OneiOS sapd/0.1 (SAP client)";
 
 /// A result alias for the crate.
 pub type Result<T> = std::result::Result<T, anyhow::Error>;
+
+/// Round `value` up to the next multiple of `alignment` (a power of two).
+pub(crate) fn align(value: u64, alignment: u64) -> u64 {
+    (value + alignment - 1) & !(alignment - 1)
+}

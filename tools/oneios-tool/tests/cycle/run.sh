@@ -11,8 +11,10 @@
 # on after the last line, a drop that comes back to a new file (same first line, another inode) reads it from its
 # start; status --watch.
 # cycle: --dry-run (nothing started, no adb call); the app's checkout (ONEOS_DIR, --oneos, app/ of the checkout
-# present, empty and missing, --force app with each, a failing app build); a whole cycle (kernel, prelink with the stubs check, runtime
-# package, host tests, stage of only what differs, switch, markers, hold, return, the folder with summary.md); a
+# present, empty and missing, --force app with each, a failing app build); a whole cycle (kernel, prelink with the
+# stubs check, runtime package, host tests, stage of only what differs, switch, markers, hold, return, the folder
+# with summary.md); the cycle's builder commands (`oneios-tool build kernel`, `build package`) are answered by the
+# stand-in checkout's tool-build.sh from inside its scripts/bg.sh, the real one otherwise; a
 # second cycle that stages nothing; a panic, a boot that never gets ready, Ctrl-C in the hold with and without
 # --stay; a failed collect step (summary.md's head names it, status 1); a split run (`--only stage,switch,watch`,
 # then `--only return,collect` with the same name: the summary reads the markers from the saved xnuhost.log and
@@ -56,7 +58,8 @@ plog > "$W/all.txt" 2>/dev/null && cmp -s "$W/all.txt" "$L" && ok "log: the whol
 [ "$(plog --tail 3 2>/dev/null)" = "$(tail -n 3 "$L")" ] && ok "log --tail 3" || bad "log --tail"
 check "log --file switch" 0 "=== OneOS app switch .* versionCode 115 ===" plog --file switch
 check "log --file return" 0 "One UI restored in place" plog --file return
-check "log --file of no known name" 1 "one of xnuhost, switch, return, outcome, display, watchdog, usb or logs/xnuhost-<epoch>.log" plog --file ../../etc/passwd
+check "log --file of no known name" 1 "one of xnuhost, treble-init, switch, return, outcome, display, bootui, watchdog, usb or logs/xnuhost-<epoch>.log" plog --file ../../etc/passwd
+check "log --file bootui reports a missing renderer log" 1 "reading .*/bootui/renderer.log failed" plog --file bootui
 m=$(plog --markers 2>/dev/null)
 [ "$(printf '%s\n' "$m" | grep -c 'backboardd\[')" = 1 ] && [ "$(printf '%s\n' "$m" | wc -l)" = 11 ] && printf '%s\n' "$m" | tail -n 1 | grep -q "xnuhost I exit 0" \
   && ok "log --markers: nine stages once each, the stop and the exit" || bad "log --markers" "$(printf '%s' "$m" | cut -c1-60 | tr '\n' '|')"
@@ -134,26 +137,67 @@ echo 0.1 > "$P/.fake/step"
 end_case
 
 # ---- a stand-in OneiOS checkout whose builds are stand-ins
-R=$W/repo; mkdir -p "$R/scripts" "$R/oneos" "$R/kernel/prelink" "$R/kernel/patches/oneios-hosted" "$R/runtime" "$R/out/image/24A446/overlay/userland"
-cp "$ROOT/scripts/bg.sh" "$R/scripts/bg.sh"; echo stand-in > "$R/oneos/interface.md"; echo "a patch" > "$R/kernel/patches/oneios-hosted/0001.patch"
-cat > "$R/kernel/build-hosted.sh" <<'B'
+# The cycle starts the Rust builder itself (`scripts/bg.sh cycle-kernel <oneios-tool> build kernel --profile
+# BUILD --out NAME --reference --no-prelink`, `cycle-prelink` the same with --kernel XNU.MACHO, `cycle-runtime <oneios-tool>
+# build package V`), so a stub kernel/build-hosted.sh is never run. The stand-in checkout's scripts/bg.sh is a
+# wrapper around the real one that answers `oneios-tool build kernel|package` with tool-build.sh: without it
+# the real builder runs (it finds a real checkout above out/ when out/ is a link into one).
+W=$(cd "$W" && pwd -P)   # the real path: a checkout of out/ that is a link would print the linked path elsewhere
+R=$W/repo; mkdir -p "$R/scripts" "$R/oneos" "$R/kernel/patches/oneios-hosted" "$R/runtime" "$R/out/image/24B156/overlay/userland"
+cp "$ROOT/scripts/bg.sh" "$R/scripts/bg.real.sh"; echo stand-in > "$R/oneos/interface.md"; echo "a patch" > "$R/kernel/patches/oneios-hosted/0001.patch"
+cat > "$R/scripts/bg.sh" <<'B'
 #!/bin/bash
-d=out/kernel/current-hosted-$HOSTED_OUT; mkdir -p "$d"
-echo "hosted kernel, reference=${XNU_FILESET_REFERENCE:-0}, build $(cat "$d/n" 2>/dev/null || echo 0)" > "$d/xnu.macho"; echo reference > "$d/reference.macho"
-echo "build-hosted: $d/xnu.macho"
+# The stand-in's scripts/bg.sh: the real one (bg.real.sh) for every job, except that the builder the cycle
+# starts (`<oneios-tool> build kernel ...`, `<oneios-tool> build package V`) is tool-build.sh, the stand-in.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+tool=$(cat "$here/../tool-path")
+if [ "${3:-}" = build ] && [ "$2" = "$tool" ]; then
+  set -- "$1" "$here/../tool-build.sh" "${@:3}"
+fi
+exec bash "$here/bg.real.sh" "$@"
 B
-cat > "$R/kernel/prelink/build.sh" <<'B'
+cat > "$R/tool-build.sh" <<'B'
 #!/bin/bash
+# A stand-in for `oneios-tool build kernel` (crates/oneios-tool/src/build_kernel.rs) and `build package`
+# (build_package.rs): the same arguments, files at the same paths, none of the work.
+case "$1 $2" in
+  "build package") exec "$(dirname "$0")"/runtime/package-stand-in.sh "${@:3}" ;;
+  "build kernel") shift 2 ;;
+  *) echo "tool-build.sh: not a build command: $*" >&2; exit 2 ;;
+esac
+# oneios-tool build kernel [--profile BUILD] [--out NAME] [--kernel XNU.MACHO] [--reference] [--no-prelink]
+profile=24B156 name=cli kernel= reference=0 no_prelink=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --profile) profile=$2; shift 2 ;; --out) name=$2; shift 2 ;; --kernel) kernel=$2; shift 2 ;;
+    --reference) reference=1; shift ;; --no-prelink) no_prelink=1; shift ;;
+    *) echo "build kernel: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+if [ -z "$kernel" ]; then
+  [ "$no_prelink" = 1 ] || { echo "cycle must compile without prelink" >&2; exit 2; }
+  # the hosted kernel's tree (hosted_build.rs: out/kernel/current-hosted-NAME-BUILD), the reference beside it
+  d=out/kernel/current-hosted-$name-$profile; mkdir -p "$d"
+  echo "hosted kernel, reference=$reference, build $(cat "$d/n" 2>/dev/null || echo 0)" > "$d/xnu.macho"
+  echo "build-hosted: $d/xnu.macho"
+  if [ "$reference" = 1 ]; then cp "$d/xnu.macho" "$d/reference.macho"; else rm -f "$d/reference.macho"; fi
+  exit 0
+fi
+# The Rust builder writes the collection under out/kernel/BUILD-NAME.
+[ "$no_prelink" = 0 ] || { echo "cycle must prelink its compiled kernel" >&2; exit 2; }
+d=out/kernel/$profile-$name
 [ ! -e audit-fails ] || { echo "audit: 3 failures"; echo "prelink: the audit failed" >&2; exit 1; }
-mkdir -p out/kernel/24A446
+mkdir -p "$d"
 # a made-up collection whose stubs `prelink stubs-check` reads: 666 good ones, or 6 of them bad
 if [ -e stubs-bad ]; then good=660 bad=6; else good=666 bad=0; fi
-"$(cat tool-path)" debug stub-kc out/kernel/24A446/kernel.kc $good $bad "collection of $(cat "$KERNEL") with $(basename "$REFERENCE")"; echo hashes > out/kernel/24A446/kernel.kc.hashes
-echo "audit: 2711 paired, 0 failures"; echo "prelink: out/kernel/24A446/kernel.kc"
+r=${kernel%/*}/reference.macho
+if [ "$reference" = 1 ]; then ref=" with $(basename "$r")"; else ref=; fi
+"$(cat "$(dirname "$0")/tool-path")" debug stub-kc "$d/kernel.kc" $good $bad "collection of $(cat "$kernel")$ref"; echo hashes > "$d/kernel.kc.hashes"
+echo "audit: 2711 paired, 0 failures"; echo "prelink: $d/kernel.kc"
 B
-echo "$TOOL" > "$R/tool-path"
-cat > "$R/runtime/package.sh" <<'B'
+cat > "$R/runtime/package-stand-in.sh" <<'B'
 #!/bin/bash
+# A stand-in for `oneios-tool build package VERSION`: out/release/oneios-runtime-VERSION-arm64.tar.zst
 d=$(mktemp -d); mkdir -p "$d/bin" out/release
 echo "xnuhost $1" > "$d/bin/xnuhost"
 printf '{"format": 1, "name": "oneios-runtime", "version": "%s", "arch": "arm64", "session_abi": 1, "image_formats": [1], "xnuhost": "bin/xnuhost", "files": [{"path": "bin/xnuhost", "size": %d, "sha256": "%s", "mode": "0755"}]}' \
@@ -161,20 +205,24 @@ printf '{"format": 1, "name": "oneios-runtime", "version": "%s", "arch": "arm64"
 tar -C "$d" -cf - runtime.json bin | zstd -q -f -o "out/release/oneios-runtime-$1-arm64.tar.zst"; rm -rf "$d"
 echo "package: out/release/oneios-runtime-$1-arm64.tar.zst"
 B
+echo "$TOOL" > "$R/tool-path"
 printf '#!/bin/bash\n[ ! -e tests-fail ] || { echo "loader FAIL"; exit 1; }\necho "all pass"\n' > "$R/runtime/host-tests.sh"
-chmod +x "$R"/kernel/*.sh "$R"/kernel/prelink/build.sh "$R"/runtime/*.sh
-cp "$S/image/manifest.json" "$R/out/image/24A446/manifest.json"; cp "$S/image/overlay/userland/xnuhost.conf" "$R/out/image/24A446/overlay/userland/xnuhost.conf"
+chmod +x "$R"/scripts/*.sh "$R"/tool-build.sh "$R"/runtime/*.sh
+cp "$S/image/manifest.json" "$R/out/image/24B156/manifest.json"; cp "$S/image/overlay/userland/xnuhost.conf" "$R/out/image/24B156/overlay/userland/xnuhost.conf"
 (cd "$R" && git init -q . && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m stand-in)
 export ONEIOS_ROOT=$R
 cycle() { (cd "$R" && "$TOOL" cycle "$@"); }
 D=$R/out/session-logs/$(date +%F)
 calls() { grep -c . "$W/adb.log"; }
+KC=$R/out/kernel/24B156-t/kernel.kc
+T=${TOOL//./\\.}   # the tool's path as grep -E wants it
+K=$R/out/kernel/current-hosted-t-24B156   # the hosted kernel's tree of --kernel-out t (BUILD appended)
 
 # ---- dry run
 before=$(calls)
 out=$(cycle --dry-run --kernel-out t --runtime-version 0.1.7 --tests --name dry 2>&1); st=$?
 [ $st = 0 ] && [ "$(calls)" = "$before" ] && [ ! -e "$R/logs" ] && [ ! -e "$D/dry" ] && ok "cycle --dry-run: status 0, no adb call, no job, no folder" || bad "cycle --dry-run touched something" "status $st"
-for want in "scripts/bg.sh cycle-kernel env HOSTED_OUT=t XNU_FILESET_REFERENCE=1 kernel/build-hosted.sh" "scripts/bg.sh cycle-prelink env KERNEL=.*/xnu.macho REFERENCE=.*/reference.macho kernel/prelink/build.sh" "scripts/bg.sh cycle-runtime runtime/package.sh 0.1.7" "scripts/bg.sh cycle-tests runtime/host-tests.sh" "phone sums; stage image \(only the files whose sha256 differs\)" "check the way back" "write session/return.request"; do
+for want in "scripts/bg.sh cycle-kernel $T build kernel --profile 24B156 --out t --reference --no-prelink" "scripts/bg.sh cycle-prelink $T build kernel --profile 24B156 --out t --kernel $K/xnu.macho --reference" "scripts/bg.sh cycle-runtime $T build package 0.1.7" "unpack $R/out/release/oneios-runtime-0.1.7-arm64.tar.zst into $R/out/cycle/runtime-0.1.7" "the audit: the Rust prelink stops on a failure; then oneios-tool prelink stubs-check" "scripts/bg.sh cycle-tests runtime/host-tests.sh" "phone sums; stage image \(only the files whose sha256 differs\)" "check the way back" "write session/return.request"; do
   printf '%s\n' "$out" | grep -Eq "^would: $want" && ok "cycle --dry-run: $(printf '%s' "$want" | cut -c1-60)" || bad "cycle --dry-run: $want" "$(printf '%s' "$out" | tr '\n' '|' | cut -c1-300)"
 done
 check "cycle --only with a word that is no step" 1 "boot is not a step \(build, tests, stage, switch, watch, hold, return, collect\)" cycle --only boot
@@ -207,13 +255,19 @@ grep -q "^$R/app/app-android: gradlew test assembleFullDebug$" "$W/gradle.log" 2
 rm -rf "$R/app"   # the rest of the suite runs with ONEOS_DIR and no app/, as before
 
 # ---- the whole cycle
-out=$(cycle --kernel-out t --runtime-version 0.1.7 --tests --hold 1 --name full 2>&1); st=$?
+# The cycle checks and stages the collection written by `build kernel --out t --kernel ...`.
+out=$(cycle --kernel-out t --only build --name kcwhere 2>&1); st=$?
+[ $st = 0 ] && printf '%s\n' "$out" | grep -q "^  stubs: 666 good, 0 bad$" && [ -s "$KC" ] \
+  && ok "cycle: the collection is read from where oneios-tool build kernel --out t wrote it (out/kernel/24B156-t/kernel.kc), stubs all good" \
+  || bad "cycle: the collection is read from where oneios-tool build kernel --out t wrote it (out/kernel/24B156-t/kernel.kc)" "status $st: $(printf '%s' "$out" | grep -E 'stubs|cycle:|exit' | tr '\n' '|' | cut -c1-300)"
+end_case
+out=$(cycle --kernel-out t --force kernel --runtime-version 0.1.7 --tests --hold 1 --name full 2>&1); st=$?
 [ $st = 0 ] && ok "cycle: the whole cycle ends with status 0" || bad "cycle: the whole cycle" "status $st: $(printf '%s' "$out" | tail -n 4 | tr '\n' '|')"
 for want in "cycle-kernel: exit 0" "cycle-prelink: exit 0" "stubs: 666 good, 0 bad" "cycle-runtime: exit 0" "cycle-tests: exit 0" "against the phone's sums: kernel.kc, kernel.kc.hashes differ; the runtime differs" "the phone's sums are the local files'" "switch started \(versionCode 115\)" "kernel +\[" "launchd +\[" "backboardd +\[" "SpringBoard +\[" "ready +\[" "ready after [0-9]+ s" "holding the session for 1 s" "One UI restored in place \(Enforcing\)\. \([0-9]+ s after the request\); return.outcome: inplace" "summary.md in"; do
   printf '%s\n' "$out" | grep -Eq "$want" && ok "cycle: $(printf '%s' "$want" | cut -c1-70)" || bad "cycle: $want" "$(printf '%s' "$out" | grep -E 'sums|stub|exit' | tr '\n' '|' | cut -c1-300)"
 done
-cmp -s "$R/out/kernel/24A446/kernel.kc" "$S/image/kernel.kc" && grep -q "^version=0.1.7" "$S/runtime.conf" && grep -q "reference=1" "$S/image/kernel.kc" && grep -q "reference.macho" "$S/image/kernel.kc" \
-  && ok "cycle: the phone has the new collection (built with XNU_FILESET_REFERENCE=1 and the reference) and the new runtime" || bad "cycle: what is staged"
+cmp -s "$KC" "$S/image/kernel.kc" && grep -q "^version=0.1.7" "$S/runtime.conf" && grep -q "reference=1" "$S/image/kernel.kc" && grep -q "reference.macho" "$S/image/kernel.kc" \
+  && ok "cycle: the phone has the new collection (built with --reference and the reference) and the new runtime" || bad "cycle: what is staged"
 [ "$(cat "$S/image/data.seed")" = "seed stand-in" ] && ok "cycle: data.seed is untouched" || bad "cycle: data.seed"
 no_session "$P" && ok "cycle: One UI is back, no session" || bad "cycle: a session is left"
 for f in xnuhost.log switch.log return.log return.outcome sums.txt summary.md; do [ -s "$D/full/$f" ] || bad "cycle: $f is missing in out/session-logs/DATE/full"; done
@@ -223,7 +277,7 @@ cmp -s "$D/full/xnuhost.log" "$S/session/xnuhost.log" && ok "cycle: out/session-
 # whose evaluation of both forms app.rs's unit tests check (source_version_*).
 src_name=$("$TOOL" app version --no-phone --oneos "$FORK" | sed -n 's/^versionName: \([^ ]*\) .*/\1/p')
 src_code=$("$TOOL" app version --no-phone --oneos "$FORK" | sed -n 's/^versionCode: //p')
-for want in "^# Cycle full" "every step that ran ended well" "prelink: audit 0 failures \(build.sh exit 0\), stubs: 666 good, 0 bad" "app source: $src_name \\(versionCode $src_code\\)" "app installed: 0.4.86 \(versionCode 115\)" "^\| stage \| [0-9.]+ \| ok \|" "^\| return \| [0-9.]+ \| ok \|" "^- \+[0-9]+ s ready: .*guest ready: first frame" "^## Panics" "^none$" "One UI restored in place \(Enforcing\)" "  image/kernel.kc$"; do
+for want in "^# Cycle full" "every step that ran ended well" "prelink: audit 0 failures \(Rust build exit 0\), stubs: 666 good, 0 bad" "app source: $src_name \\(versionCode $src_code\\)" "app installed: 0.4.86 \(versionCode 115\)" "^\| stage \| [0-9.]+ \| ok \|" "^\| return \| [0-9.]+ \| ok \|" "^- \+[0-9]+ s ready: .*guest ready: first frame" "^## Panics" "^none$" "One UI restored in place \(Enforcing\)" "  image/kernel.kc$"; do
   grep -Eq "$want" "$D/full/summary.md" && ok "summary.md: $(printf '%s' "$want" | cut -c1-60)" || bad "summary.md: $want"
 done
 end_case
@@ -298,13 +352,13 @@ mkdir -p "$D/health"; cp "$HERE/../ioslog/health.txt" "$D/health/ioslog.txt"
 out=$(cycle --only collect --name health 2>&1); st=$?
 H=$D/health/ioslog-health.txt; M=$D/health/summary.md
 [ $st = 0 ] && printf '%s\n' "$out" | grep -q "^--- ioslog health $D/health/ioslog.txt$" && printf '%s\n' "$out" | grep -q "^$D/health/ioslog.txt: .*, 42 entries, from .* (600 s)$" \
-  && [ "$(printf '%s\n' "$out" | grep -Ec '^(hangs|watchdog|xpc-timeouts|jetsam|crashes|stuck-idle|encode-fail|audio) +[0-9]+')" = 8 ] \
+  && [ "$(printf '%s\n' "$out" | grep -Ec '^(hangs|watchdog|xpc-timeouts|jetsam|crashes|stuck-idle|encode-fail|audio|sensors) +[0-9]+')" = 9 ] \
   && printf '%s\n' "$out" | grep -q "^hangs  *8  109.7 s in all, longest 61.27 s (Preferences), 5 over 1 s; Preferences 4 (64.9 s, longest 61.27 s, 2 over 1 s), SpringBoard 2 (40.1 s, longest 39.34 s, 1 over 1 s), MobileSafari 2 (4.8 s, longest 3.50 s, 2 over 1 s)$" \
   && ok "cycle --only collect: ioslog health of the folder's ioslog.txt, its head and one line per kind printed" || bad "cycle --only collect: ioslog health" "status $st: $(printf '%s' "$out" | tail -n 4 | cut -c1-200 | tr '\n' '|')"
-[ "$(grep -Ec '^(hangs|watchdog|xpc-timeouts|jetsam|crashes|stuck-idle|encode-fail|audio) +[0-9]+' "$H")" = 8 ] && grep -q "^watchdog  *5  chronod 3, SpringBoard 1, backboardd 1; named: com.example.clock.widget 2, com.example.weather.widget 2$" "$H" \
+[ "$(grep -Ec '^(hangs|watchdog|xpc-timeouts|jetsam|crashes|stuck-idle|encode-fail|audio|sensors) +[0-9]+' "$H")" = 9 ] && grep -q "^watchdog  *5  chronod 3, SpringBoard 1, backboardd 1; named: com.example.clock.widget 2, com.example.weather.widget 2$" "$H" \
   && grep -q "^    texts: initial call 2 (SpringBoard 2), default 1 (SpringBoard 1), timeout 1 (Preferences 1)$" "$H" && grep -q "^    by process: MobileSafari 2, Preferences 1, nfcd 1$" "$H" && grep -q "^    e.g. 2026-11-15 09:05:00.000000Z kernel\[0\] Default chronod\[87\] Corpse allowed 1 of 5$" "$H" \
   && ok "ioslog-health.txt in the session's folder: the lines, and under each kind its texts, every process and examples" || bad "ioslog-health.txt" "$(head -n 3 "$H" 2>&1 | cut -c1-200 | tr '\n' '|')"
-[ "$(sed -n '/^## iOS.s log: hangs, kills and timeouts/,$p' "$M" | grep -Ec '^(hangs|watchdog|xpc-timeouts|jetsam|crashes|stuck-idle|encode-fail|audio) +[0-9]+')" = 8 ] && grep -q "^xpc-timeouts  *4  SpringBoard 3, Preferences 1; services: " "$M" \
+[ "$(sed -n '/^## iOS.s log: hangs, kills and timeouts/,$p' "$M" | grep -Ec '^(hangs|watchdog|xpc-timeouts|jetsam|crashes|stuck-idle|encode-fail|audio|sensors) +[0-9]+')" = 9 ] && grep -q "^xpc-timeouts  *4  SpringBoard 3, Preferences 1; services: " "$M" \
   && grep -q "^$D/health/ioslog.txt: .*, 42 entries" "$M" && ! grep -q "^    texts: " "$M" && grep -q "the result: every step that ran ended well$" "$M" \
   && ok "summary.md: the health report's head and its eight lines (the details stay in ioslog-health.txt)" || bad "summary.md: the health lines" "$(sed -n '/^## iOS/,$p' "$M" | cut -c1-80 | tr '\n' '|')"
 out=$(cycle --only collect --name nohealth 2>&1); st=$?

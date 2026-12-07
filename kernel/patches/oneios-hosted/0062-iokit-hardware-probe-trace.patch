@@ -26,7 +26,7 @@ diff --git a/bsd/kern/kern_control.c b/bsd/kern/kern_control.c
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -2728,6 +2728,238 @@
+@@ -2728,6 +2728,262 @@
  	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
  }
  
@@ -42,7 +42,12 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 + *   oneios-iokit: bluetoothd[74] match {IONameMatch=AppleOLYHAL} -> none (call 16)
 + * The question it answers: what a daemon that never opens its transport looked for and did not find.
 + */
++#define HOSTED_IOKIT_LIMIT 800u
++#define HOSTED_IOKIT_MAX_TARGETS 16u
++struct hosted_iokit_target { const char *ptr; size_t len; };
 +static char hosted_iokit_names[128];
++static struct hosted_iokit_target hosted_iokit_targets[HOSTED_IOKIT_MAX_TARGETS];
++static uint32_t hosted_iokit_target_count;
 +static int hosted_iokit_state = -1;
 +static uint32_t hosted_iokit_lines;
 +struct hosted_iokit_entry { uint64_t key; uint32_t calls; int32_t last; };
@@ -51,25 +56,41 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +static bool
 +hosted_iokit_traced(char *name, size_t size)
 +{
-+	if (hosted_iokit_state < 0) {
++	if (__atomic_load_n(&hosted_iokit_lines, __ATOMIC_RELAXED) >= HOSTED_IOKIT_LIMIT) {
++		return false;
++	}
++	int state = __atomic_load_n(&hosted_iokit_state, __ATOMIC_ACQUIRE);
++	if (state < 0) {
 +		if (!PE_parse_boot_argn("oneios-iokit", hosted_iokit_names, sizeof(hosted_iokit_names))) {
 +			strlcpy(hosted_iokit_names, "bluetoothd,BlueTool", sizeof(hosted_iokit_names));
 +		}
-+		hosted_iokit_state = hosted_iokit_names[0] && strcmp(hosted_iokit_names, "-") && strcmp(hosted_iokit_names, "0");
++		uint32_t count = 0;
++		if (hosted_iokit_names[0] && strcmp(hosted_iokit_names, "-") && strcmp(hosted_iokit_names, "0")) {
++			for (const char *at = hosted_iokit_names; *at && count < HOSTED_IOKIT_MAX_TARGETS;) {
++				const char *end = strchr(at, ',');
++				size_t n = end ? (size_t)(end - at) : strlen(at);
++				if (n > 0) {
++					hosted_iokit_targets[count].ptr = at;
++					hosted_iokit_targets[count].len = n;
++					count++;
++				}
++				at += n + (end ? 1 : 0);
++			}
++		}
++		hosted_iokit_target_count = count;
++		state = count > 0 ? 1 : 0;
++		__atomic_store_n(&hosted_iokit_state, state, __ATOMIC_RELEASE);
 +	}
-+	if (hosted_iokit_state == 0) {
++	if (state == 0) {
 +		return false;
 +	}
 +	name[0] = 0;
-+	proc_name(proc_selfpid(), name, (int)size);
++	proc_selfname(name, (int)size);
 +	size_t length = strlen(name);
-+	for (const char *at = hosted_iokit_names; *at;) {
-+		const char *end = strchr(at, ',');
-+		size_t n = end ? (size_t)(end - at) : strlen(at);
-+		if (n == length && !strncmp(at, name, n)) {
++	for (uint32_t i = 0; i < hosted_iokit_target_count; i++) {
++		if (hosted_iokit_targets[i].len == length && !memcmp(hosted_iokit_targets[i].ptr, name, length)) {
 +			return true;
 +		}
-+		at += n + (end ? 1 : 0);
 +	}
 +	return false;
 +}
@@ -99,8 +120,8 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +	if (e) {
 +		e->last = answer;
 +	}
-+	if (say && hosted_iokit_lines < 800) {
-+		hosted_iokit_lines++;
++	if (say && __atomic_load_n(&hosted_iokit_lines, __ATOMIC_RELAXED) < HOSTED_IOKIT_LIMIT) {
++		__atomic_fetch_add(&hosted_iokit_lines, 1, __ATOMIC_RELAXED);
 +		IOLog("oneios-iokit: %s[%d] %s -> %s (call %u)\n", name, proc_selfpid(), request, answer_text, calls);
 +	}
 +}
@@ -249,13 +270,16 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +extern "C" void
 +hosted_iokit_vmm_read(int answer, int hidden)
 +{
++	if (__atomic_load_n(&hosted_iokit_lines, __ATOMIC_RELAXED) >= HOSTED_IOKIT_LIMIT) {
++		return;
++	}
 +	char name[33];
 +	if (!hosted_iokit_traced(name, sizeof(name))) {
 +		if (!hidden) {
 +			return;
 +		}
 +		name[0] = 0;
-+		proc_name(proc_selfpid(), name, (int)sizeof(name));
++		proc_selfname(name, (int)sizeof(name));
 +	}
 +	hosted_iokit_say(name, "sysctl kern.hv_vmm_present", answer + 2 * hidden,
 +	    hidden ? "0 (the virtual machine hidden by owner-hide-vmm)" : answer ? "1 (a virtual machine)" : "0");
@@ -265,7 +289,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  static kern_return_t
  internal_io_service_get_matching_services(
  	mach_port_t main_port,
-@@ -2750,6 +2963,9 @@
+@@ -2750,6 +3006,9 @@
  		IOTaskRegistryCompatibilityMatching(current_task(), dict);
  		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
  		kr = kIOReturnSuccess;
@@ -275,7 +299,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	} else {
  		kr = kIOReturnBadArgument;
  	}
-@@ -2833,6 +3049,9 @@
+@@ -2833,6 +3092,9 @@
  		IOTaskRegistryCompatibilityMatching(current_task(), dict);
  		*service = IOService::copyMatchingService( dict );
  		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
@@ -285,7 +309,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	} else {
  		kr = kIOReturnBadArgument;
  	}
-@@ -2963,6 +3182,9 @@
+@@ -2963,6 +3225,9 @@
  
  		notify = IOService::addMatchingNotification( sym, dict,
  		    &userNotify->_handler, userNotify );
@@ -295,7 +319,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  		if (notify) {
  			*notification = userNotify;
  			userNotify->setNotification( notify );
-@@ -3431,6 +3657,9 @@
+@@ -3431,6 +3696,9 @@
  		OSSafeReleaseNULL(matching);
  		OSSafeReleaseNULL(objects[1]);
  	}
@@ -305,7 +329,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  
  	*registry_entry = entry;
  
-@@ -3484,6 +3713,9 @@
+@@ -3484,6 +3752,9 @@
  	if ((KERN_SUCCESS == err) && (KERN_SUCCESS == res)) {
  		entry = IORegistryEntry::fromPath(cpath);
  		res = entry ? kIOReturnSuccess : kIOReturnNotFound;
@@ -315,7 +339,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	}
  
  	if (map_data) {
-@@ -3680,6 +3912,10 @@
+@@ -3680,6 +3951,10 @@
  }
  
  /* Routine io_registry_entry_get_property */
@@ -326,7 +350,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  kern_return_t
  is_io_registry_entry_get_property_bytes(
  	io_object_t registry_entry,
-@@ -3751,9 +3987,24 @@
+@@ -3751,9 +4026,24 @@
  
  	return ret;
  }
@@ -351,7 +375,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  kern_return_t
  is_io_registry_entry_get_property(
  	io_object_t registry_entry,
-@@ -3797,8 +4048,23 @@
+@@ -3797,8 +4087,23 @@
  
  	return err;
  }
@@ -375,7 +399,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  kern_return_t
  is_io_registry_entry_get_property_recursively(
  	io_object_t registry_entry,
-@@ -3845,6 +4111,17 @@
+@@ -3845,6 +4150,17 @@
  
  	return err;
  }
@@ -393,7 +417,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  
  /* Routine io_registry_entry_get_properties */
  kern_return_t
-@@ -3986,6 +4263,10 @@
+@@ -3986,6 +4302,10 @@
  }
  
  /* Routine io_registry_entry_get_property_bin_buf */
@@ -404,7 +428,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  kern_return_t
  is_io_registry_entry_get_property_bin_buf(
  	io_object_t registry_entry,
-@@ -4085,6 +4366,17 @@
+@@ -4085,6 +4405,17 @@
  
  	return err;
  }
@@ -422,7 +446,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  
  /* Routine io_registry_entry_get_property_bin */
  kern_return_t
-@@ -4628,6 +4920,10 @@
+@@ -4628,6 +4959,10 @@
  }
  #endif
  
@@ -433,7 +457,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  kern_return_t
  is_io_service_open_extended(
  	io_object_t _service,
-@@ -4890,6 +5186,17 @@
+@@ -4890,6 +5225,17 @@
  
  	return err;
  }
@@ -454,7 +478,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
 --- a/bsd/kern/hvg_sysctl.c
 +++ b/bsd/kern/hvg_sysctl.c
-@@ -170,6 +170,16 @@
+@@ -170,6 +170,22 @@
  #endif
  
  	vmm_present = !!vmm_present;
@@ -463,8 +487,14 @@ diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
 +	 * the processes oneios-iokit= traces (iokit/Kernel/IOUserClient.cpp). */
 +	if (req->p != kernproc) {
 +		extern void hosted_iokit_vmm_read(int answer, int hidden);
-+		int in_tree = 0;
-+		(void) IODTGetDefault("vmm-present", &in_tree, sizeof(in_tree));
++		static int in_tree_cached = -1;
++		int in_tree = __atomic_load_n(&in_tree_cached, __ATOMIC_RELAXED);
++		if (in_tree < 0) {
++			int val = 0;
++			(void) IODTGetDefault("vmm-present", &val, sizeof(val));
++			in_tree = (val != 0) ? 1 : 0;
++			__atomic_store_n(&in_tree_cached, in_tree, __ATOMIC_RELAXED);
++		}
 +		hosted_iokit_vmm_read(vmm_present, in_tree != 0 && vmm_present == 0);
 +	}
 +#endif

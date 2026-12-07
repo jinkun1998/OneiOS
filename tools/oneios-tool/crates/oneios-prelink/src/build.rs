@@ -145,7 +145,7 @@ fn step(name: &str, words: Vec<String>) -> Result<()> {
 }
 
 /// `--pin`'s value: the kernelcache SHA-256 the profile pins.
-fn pinned(profile: &str) -> Result<String> {
+pub fn pinned(profile: &str) -> Result<String> {
     let table: toml::Table = std::fs::read_to_string(profile).with_context(|| profile.to_string())?.parse().with_context(|| profile.to_string())?;
     let pin = table.get("kernel").and_then(|k| k.get("prelink")).and_then(|p| p.get("kernelcache_sha256")).and_then(|v| v.as_str());
     Ok(pin.ok_or_else(|| anyhow!("{profile}: no [kernel.prelink] kernelcache_sha256"))?.to_string())

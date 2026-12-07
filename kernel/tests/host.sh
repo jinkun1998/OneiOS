@@ -105,7 +105,8 @@ grep -q 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" || fail "0118: OneiOS
 [ "$(grep -n 'native_fairplay_allocate();' "$fairplay" | cut -d: -f1)" -gt "$(grep -n 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" | cut -d: -f1)" ] ||
   fail "0118: the gate must be checked before the service is allocated"
 grep -q '^0118-fairplayiokit\.patch$' kernel/patches/oneios-hosted/series || fail "0118 must be listed in kernel/patches/oneios-hosted/series"
-grep -q 'uint32_t enabled = 0;' "$fairplay" || fail "0118: oneios-fairplay must be off by default"
+grep -q 'uint32_t enabled = 1;' "$fairplay" || fail "0118: oneios-fairplay must be on by default in this branch"
+grep -q 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" || fail "0118: oneios-fairplay=0 must disable the bridge"
 # The software device-identity surface under the RECOVERED wire shapes (2026-12-03, ABI-fairplayd.md), mirrored
 # in the corefp crate: the selectors it answers (21 the 552-byte in-place workhorse, 22/23 NULL-input/byref-out
 # queries, 26 the 16-byte control op — shapes recovered, semantic assignment ours [U]; 7/8 kept OneiOS numbers),
@@ -122,6 +123,12 @@ grep -q 'kSelKeySeed        = 7' "$fairplay" && grep -q 'kSelVerifyIdentity = 8'
 ! grep -qE 'return[[:space:]]+kIOReturnUnsupported[[:space:]]*;' "$fairplay" ||
   fail "0118: the bridge must never return kIOReturnUnsupported (0xE00002BD is the lockdownd reopen trigger)"
 grep -q 'NOT 0xE00002BD' "$fairplay" || fail "0118: the reopen-doctrine comment must be in the source"
+# The device root (2026-12-05): the device-tree plane's /arm-io/data-store first, then the registered service; the
+# service lookup alone found nothing at oneios_board_late_start (the 2026-12-04 boot's "constant fallback").
+dt_line=$(grep -n 'fromPath("/arm-io/data-store", gIODTPlane)' "$fairplay" | head -1 | cut -d: -f1)
+svc_line=$(grep -n 'IOService::getMatchingServices(match)' "$fairplay" | head -1 | cut -d: -f1)
+[ -n "$dt_line" ] && [ -n "$svc_line" ] && [ "$dt_line" -lt "$svc_line" ] ||
+  fail "0118: storeRoot must read /arm-io/data-store from gIODTPlane before the registered-service lookup"
 # The three entitled user-client spellings (identityd's entitlement list) register as classes sharing the table.
 grep -q 'AvpFairPlayUserClient' "$fairplay" && grep -q 'com_apple_driver_TestIOKitUserClient' "$fairplay" \
   && grep -q 'FAIRPLAY_UC_LEAF' "$fairplay" && grep -q '"IOUserClientClass"' "$fairplay" ||
@@ -150,7 +157,7 @@ grep -q 'pub const SCOPED_SIGN: u32 = 21' "$sel" && grep -q 'pub const DEVICE_ID
 grep -q '(DEVICE_IDENTITY, "device identity")' "$sel" && grep -q '(KEY_SEED, "keyseed")' "$sel" && grep -q '(VERIFY_IDENTITY, "verify identity")' "$sel" \
   && grep -q '(DEVICE_TYPE, "device type")' "$sel" && grep -q '(SCOPED_SIGN, "scoped identity sign")' "$sel" ||
   fail "0118: selectors.rs must mirror OneiOSFairPlay.cpp's names"
-ok "0118: FairPlayIOKit bridge — archive in the build, gate before allocation and crypto, off by default, in the series; recovered wire shapes (21/22/23/26 + kept 7/8), never 0xE00002BD, three UC spellings, self-tested, mirrored in the tool"
+ok "0118: FairPlayIOKit bridge — archive in the build, gate before allocation and crypto, on by default with an explicit disable, in the series; recovered wire shapes (21/22/23/26 + kept 7/8), never 0xE00002BD, three UC spellings, self-tested, mirrored in the tool"
 # recount's readers of the current thread assert interrupts off (recount.c: recount_current_thread_time_mach, _times,
 # _usage, _perf_level_usage, _energy_nj). A patch's call of one must mask first: ml_set_interrupts_enabled(FALSE),
 # disable_ints*, hosted_irq_mask() in the 4 lines before it, or "interrupts off" written on the call's line (a caller
@@ -261,6 +268,19 @@ grep -qF '+TUNABLE(uint32_t, hosted_cpu_diag, "oneios-cpu-diag", 0);' kernel/pat
 grep -qF '+static TUNABLE(uint32_t, hosted_protect_runs, "oneios-protect-runs", 0);' kernel/patches/oneios-hosted/0080-shared-region-protect.patch ||
   fail "0080: oneios-protect-runs must default to 0 until a phone A/B boot"
 ok "CPU diagnostics: gate before the hooks' arguments, oneios-errno-summary, oneios-cpu-diag and oneios-protect-runs off by default"
+p0034=kernel/patches/oneios-hosted/0034-syscall-failures.patch
+awk '
+  /hosted_sysfail_state == 0 \|\| error <= 0/ { enabled = NR }
+  /hosted_sysfail_lines >= hosted_sysfail_max/ { capped = NR }
+  /if \(!wanted\)/ { matched = NR }
+  /copyinstr\(mac->policy/ { policy = NR }
+  /__mac_syscall\(.*%s.*%d\) errno %d/ { mac_log = NR }
+  /ops = cs->ops;/ { if (!ops) ops = NR }
+  /\(ops %u, size %llu\) errno %d/ { cs_log = NR }
+  END { exit !(enabled && capped > enabled && matched > capped &&
+    policy > matched && mac_log > policy && ops > matched && cs_log > ops) }' "$p0034" ||
+  fail "0034: named MAC and code-signing diagnostics must decode selectors after the gates"
+ok "0034: gated MAC policy and code-signing syscall details"
 # Hosted 0113 (ported from brunostjohn/ios-on-switch-lmao 0150b66424): NECP SIGNING_IDENTIFIER outside APP_ID with
 # session rewind on DROP flag 0x08 (needed for iOS 27 local-network / AirDrop policies).
 p0113=kernel/patches/oneios-hosted/0113-necp-signing-identifier-retry.patch
@@ -411,4 +431,240 @@ elif [ -n "${cc1:-}" ]; then
 else
   echo "skipped: clang-wrapper PAC flags (no clang with an arm64e-apple-ios target here)"
 fi
+# 0120 (the MACF audit): the root domain's sandbox grant. The grant 0033 consumes (NativeSandboxGrantProcess) is
+# set beside the user client class line (inside IOPMrootDomain::init, before that function's registerService())
+# and every entry is a process name native_sandbox_grant can match: printable, comma-free and within the 16
+# characters proc_selfname yields (0033 compares each entry by its full length against the caller's name; a
+# longer entry can never match, and a name the registry does not carry silences exactly the open it meant to
+# allow). Found: the 2026-12-04 boot's RootDomainUserClient refusals of the browser (README.md, "0120").
+p0120=kernel/patches/oneios-hosted/0120-root-domain-grant.patch
+grep -qF '+	setProperty("NativeSandboxGrantProcess", "backboardd,SpringBoard,MobileSafari,com.apple.Safari");' "$p0120" ||
+  fail "0120: the root domain must publish the grant with the audited processes"
+awk '
+    /^index |^--- |^\+\+\+ |^diff --git/ { next }
+    /\+\tsetProperty\("NativeSandboxGrantProcess"/ {
+      add = NR
+      if (match($0, /"[^"]*"\);/)) {
+        list = substr($0, RSTART + 1, RLENGTH - 4)
+        n = split(list, names, ",")
+        if (n < 2) { print FILENAME ": the grant must name the refusers, one name only is not the audit"; bad = 1 }
+        for (i = 1; i <= n; i++)
+          if (names[i] !~ /^[A-Za-z0-9._-]+$/ || length(names[i]) > 16) {
+            print FILENAME ": grant entry \"" names[i] "\" is not a 16-character-bound process name"; bad = 1
+          }
+      }
+    }
+    /^\+#if XNU_HOSTED/ { gate = NR }
+    /^[ \t]*.*[[:space:]]ucClassName = OSSymbol::withCStringNoCopy\("RootDomainUserClient"\)/ { uc = NR }
+    END {
+      if (!add) { print FILENAME ": no grant setProperty in the added lines"; exit 1 }
+      if (!gate || gate > add) { print FILENAME ": the grant is set outside #if XNU_HOSTED"; bad = 1 }
+      if (!uc || uc > add) { print FILENAME ": the grant is not beside the user client class"; bad = 1 }
+      exit bad
+    }
+' "$p0120" || fail "0120: the grant's placement or its names are wrong"
+grep -qF '0120-root-domain-grant.patch' kernel/patches/oneios-hosted/series ||
+  fail "0120 must stand in the series"
+ok "0120: the root domain's grant is gated beside the user client class and holds 16-character names"
+if command -v "${CXX:-c++}" > /dev/null; then
+  t=$(mktemp -d)
+  "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/migration.cpp \
+    -o "$t/migration" || fail "keystore migration: build"
+  "$t/migration" || fail "keystore migration: stash reply, SEP metadata or argument check"
+  "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/tee.cpp \
+    -o "$t/tee" || fail "keystore TEE: build"
+  "$t/tee" || fail "keystore TEE: gate, capacity, scope, failure or timeout"
+  rm -rf "$t"
+  ok "keystore migration: selectors 34 and 93 validate requests and return empty replies"
+  ok "keystore TEE: stock boot stays off and KeyMint errors preserve guest output"
+else
+  echo "skipped: keystore migration test (no C++ compiler)"
+fi
+# Compile the production RPC classifier out of the hosted patch, as for the other small patch helpers.
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  airfair=kernel/patches/oneios-hosted/0122-airfair-migration-deadline.patch
+  awk '/^\+static bool$/ { copy = 1 } copy && /^\+/ { print substr($0, 2) }
+    copy && /^\+}$/ { exit }' "$airfair" > "$t/airfair-deadline.h"
+  grep -q 'oneios-airfair-deadline", false' "$airfair" || fail "AirFair deadline is opt-in"
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$t" \
+    kernel/patches/oneios-hosted/tests/test_airfair_deadline.c -o "$t/airfair" || fail "AirFair deadline: build"
+  "$t/airfair" || fail "AirFair deadline: RPC classifier"
+  rm -rf "$t"
+  ok "AirFair migration: AirFair-shaped untimed RPCs and receive retries get the deadline"
+else
+  echo "skipped: AirFair migration RPC test (no C compiler)"
+fi
+
+# 0124: the sapd DYLD-inject hook must be gated (boot-arg kill-switch checked before any image field is read),
+# keep its opt-out, inject the Mescal dylib the stage installs, and gate on 0121's enabled marker.
+p0124=kernel/patches/oneios-hosted/0124-sapd-dyld-inject.patch
+grep -qF '0124-sapd-dyld-inject.patch' kernel/patches/oneios-hosted/series ||
+  fail "0124 must stand in the series"
+grep -qF 'TUNABLE(int, oneios_sapd_inject, "oneios-sapd-inject", 1)' "$p0124" ||
+  fail "0124 must keep the oneios-sapd-inject opt-out boot-arg (default on)"
+grep -qF 'DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhakios-mescal.dylib' "$p0124" ||
+  fail "0124 must inject the Mescal hook dylib from /System/Library/Extensions/"
+grep -qF 'DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-fairplay.dylib' "$p0124" ||
+  fail "0124 must inject the FairPlay fast-fail stub dylib from /System/Library/Extensions/"
+grep -qF '"fairplayd.H2"' "$p0124" ||
+  fail "0124 must cover fairplayd.H2 for the FairPlay fast-fail MIG responder"
+for app in AppStore Weather WeatherWidget Music; do
+  grep -qF "\"$app\"" "$p0124" ||
+    fail "0124 must cover $app for in-process Mescal signing"
+done
+grep -qF '/private/var/oneios/enabled/sapd' "$p0124" ||
+  fail "0124 must gate on 0121's sapd enabled marker"
+# The boot-arg kill-switch must be tested before the helper reads imgp->ip_strings (the owner's guard rule).
+awk '
+  /^\+.*oneios_sapd_inject_target\(struct image_params \*imgp\)$/ { infn = 1 }
+  infn && /^\+.*if \(oneios_sapd_inject == 0\)/ { gate = NR }
+  infn && /^\+.*imgp->ip_strings/ && !gate { print "0124: imgp field read before the boot-arg gate"; bad = 1 }
+  infn && /oneios_exec_leaf\(imgp\)/ && !gate { print "0124: leaf read before the boot-arg gate"; bad = 1 }
+  infn && /^\+}$/ { infn = 0 }
+  END { if (!gate) { print "0124: no oneios-sapd-inject gate inside the target helper"; bad = 1 } exit bad }
+' "$p0124" || fail "0124: the diagnostic/inject hook must check its boot-arg gate before dereferencing the image"
+# The csflags relaxation must sit inside the gated target check, never unconditionally.
+grep -qF 'imgp->ip_csflags |= CS_GET_TASK_ALLOW;' "$p0124" ||
+  fail "0124 must grant get-task-allow so dyld honours the insert for the platform daemons"
+awk '
+  /^\+.*if \(oneios_sapd_inject_target\(imgp\)\) \{$/ { guarded = NR }
+  /^\+.*imgp->ip_csflags \|= CS_GET_TASK_ALLOW;/ { if (!guarded || NR - guarded > 3) { bad = 1 } }
+  END { exit bad }
+' "$p0124" || fail "0124: CS_GET_TASK_ALLOW must be set only inside the gated oneios_sapd_inject_target() check"
+ok "0124: the sapd DYLD-inject hook is gated before any image read, keeps its opt-out, and scopes get-task-allow"
+
+# 0121 + OB_CH_OSLOG: the service boot addon accepts both oneios/bin/oneios-init and oneios/bin/oneios-oslog
+# (mode 0755, non-empty) and tracks the installed bin leaf for the mount probe; drivers/bridge defines OB_CH_OSLOG=8
+# and registers root-only /dev/oneios-oslog (0600, EPERM for non-root, ENXIO when host omits channel, drop on full).
+p0121=kernel/patches/oneios-hosted/0121-oneios-service-boot-addon.patch
+grep -qF '0121-oneios-service-boot-addon.patch' kernel/patches/oneios-hosted/series ||
+  fail "0121 must stand in the series"
+grep -qF '!strcmp(name, "oneios/bin/oneios-init") || !strcmp(name, "oneios/bin/oneios-oslog")' "$p0121" ||
+  fail "0121 must count both oneios/bin/oneios-init and oneios/bin/oneios-oslog in the bin mount"
+grep -qF 'oneios_service_bin_name, &oneios_service_manager_stage' "$p0121" ||
+  fail "0121 must probe the installed bin leaf rather than hardcoding oneios-init"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '/^\+oneios_service_leaf\(/ { print substr(prev, 2); copy = 1 }
+       copy && /^\+/ { print substr($0, 2) }
+       /^\+oneios_service_addon_valid\(/ { in_valid = 1 }
+       in_valid && /^\+}$/ { exit }
+       { prev = $0 }' "$p0121" > "$t/addon_valid.c"
+  grep -qF 'oneios_service_addon_valid(' "$t/addon_valid.c" || fail "0121: oneios_service_addon_valid not found"
+  cat > "$t/test_oslog.c" << 'EOF'
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "oneios_bridge_proto.h"
+#include "addon_valid.c"
+
+int main(void) {
+    assert(OB_CH_OSLOG == 8);
+    assert(OB_CH_COUNT == 9);
+    assert(OB_OSLOG_DATA == 1);
+    assert(OB_OSLOG_MAX_CHUNK == 3840);
+    assert(OB_OSLOG_MAX_CHUNK + sizeof(struct ob_header) <= OB_MAX_MESSAGE);
+
+    assert(oneios_service_addon_valid("oneios/bin/oneios-init", 0755, 4096) == 1);
+    assert(oneios_service_addon_valid("oneios/bin/oneios-oslog", 0755, 4096) == 1);
+    assert(oneios_service_addon_valid("oneios/bin/oneios-oslog", 0644, 4096) == 0);
+    assert(oneios_service_addon_valid("oneios/bin/oneios-oslog", 0755, 0) == 0);
+    assert(oneios_service_addon_valid("oneios/bin/other", 0755, 4096) == 0);
+    assert(oneios_service_addon_valid("oneios/services.d/oslog.conf", 0644, 64) == 1);
+    assert(oneios_service_addon_valid("oneios/enabled/oslog", 0644, 0) == 1);
+    return 0;
+}
+EOF
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I drivers/bridge -I "$t" "$t/test_oslog.c" -o "$t/test_oslog" ||
+    fail "0121/OB_CH_OSLOG: build"
+  "$t/test_oslog" || fail "0121/OB_CH_OSLOG: validator or wire constants"
+  rm -rf "$t"
+fi
+bridge_c=drivers/bridge/OneiOSBridge.c
+grep -qF 'kauth_cred_getuid(cred) != 0) return EPERM;' "$bridge_c" ||
+  fail "OneiOSBridge.c: /dev/oneios-oslog open must reject non-root with EPERM"
+grep -qF '0600, "oneios-oslog"' "$bridge_c" ||
+  fail "OneiOSBridge.c: /dev/oneios-oslog must be mode 0600 root-only"
+grep -qF '!(oneios_bridge_channels() & (1u << OB_CH_OSLOG))) return ENXIO;' "$bridge_c" ||
+  fail "OneiOSBridge.c: /dev/oneios-oslog write must return ENXIO if host omits OB_CH_OSLOG"
+grep -qF 'oneios_bridge_send(OB_CH_OSLOG, OB_OSLOG_DATA' "$bridge_c" ||
+  fail "OneiOSBridge.c: /dev/oneios-oslog write must send OB_CH_OSLOG / OB_OSLOG_DATA"
+grep -qF 'ONEIOS BRIDGE: /dev/oneios-oslog ready' "$bridge_c" ||
+  fail "OneiOSBridge.c: /dev/oneios-oslog must log ready on registration"
+ok "0121 + OB_CH_OSLOG: wire constants, root-only /dev/oneios-oslog, and bin/oneios-oslog boot addon validation"
+
+# Hosted 0125's oneios-disable-jobs-add: oneios_jobs_list_add as the patch adds it, with kernel/patches/oneios-hosted/tests.
+grep -q '^0125-disable-jobs-add\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0125 must stand in the series"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '/^\+oneios_jobs_list_add\(/ { print prev; on = 1 } on { print } on && /^\+}/ { exit } { prev = $0 }' \
+    kernel/patches/oneios-hosted/0125-disable-jobs-add.patch | sed 's/^+//' > "$t/add.c"
+  grep -q 'memcpy(labels + used, s, n)' "$t/add.c" || fail "0125: oneios_jobs_list_add not found in the patch"
+  "${CC:-cc}" -std=c11 -Wall -Wextra -I "$t" kernel/patches/oneios-hosted/tests/test_jobs_add.c -o "$t/test" || fail "0125: build"
+  "$t/test" || fail "0125: add"
+  rm -rf "$t"
+  ok "0125: oneios-disable-jobs-add appends whole labels to the disable list"
+else
+  echo "skipped: 0125's list (no ${CC:-cc})"
+fi
+
+# OSMetaClass::preModLoad() takes the global class-loading lock until OSMetaClass::postModLoad() releases it.
+# Short-circuiting postModLoad behind `||` or `&&` leaves the global lock held forever on a link mismatch.
+postmodload_short_circuit() {
+  awk '
+    /(\|\||&&)[[:space:]]*OSMetaClass::postModLoad[[:space:]]*\(/ {
+      print FILENAME ":" FNR ": " $0; bad = 1
+    }
+    END { exit bad }' "$@"
+}
+t=$(mktemp -d)
+printf '%s\n' 'if (!linked || OSMetaClass::postModLoad(module)) return false;' > "$t/or.cpp"
+printf '%s\n' 'if (linked && OSMetaClass::postModLoad(module)) return false;' > "$t/and.cpp"
+printf '%s\n' 'const OSReturn status = OSMetaClass::postModLoad(module);' 'if (!linked || status != kOSReturnSuccess) return false;' > "$t/ok.cpp"
+! postmodload_short_circuit "$t/or.cpp" > /dev/null || fail "postModLoad check: took || short-circuit"
+! postmodload_short_circuit "$t/and.cpp" > /dev/null || fail "postModLoad check: took && short-circuit"
+postmodload_short_circuit "$t/ok.cpp" || fail "postModLoad check: refused unconditional call"
+rm -rf "$t"
+hosted_files=()
+while IFS= read -r f; do hosted_files+=("$f"); done < <(find kernel/patches/oneios-hosted -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' -o -name '*.patch' \))
+postmodload_short_circuit "${hosted_files[@]}" ||
+  fail "a hosted source short-circuits OSMetaClass::postModLoad behind || or && (leaks global class-loading lock)"
+ok "hosted sources always call OSMetaClass::postModLoad unconditionally (no short-circuit lock leak)"
+
+# Hosted sensor HID descriptors & SPU gates (drivers/brightness/oneios_als_hid.h, OneiOSALSDevice.cpp,
+# kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp + OneiOSHidInput.cpp): legacy ALS, SPU ALS, SPU Barometer
+# ({0x0020, 0x0031}), and SPU Proximity ({0xff00, 0x08}) descriptors parse cleanly and new S24U sensor services stay
+# opt-in (default 0) until phone-booted.
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  als_test=(-std=c11 -O1 -g -Wall -Wextra $werror -I drivers/brightness drivers/brightness/test_als_hid.c -o "$t/test_als_hid")
+  "${CC:-cc}" -fsanitize=address,undefined "${als_test[@]}" 2> /dev/null || "${CC:-cc}" "${als_test[@]}" || fail "sensor HID descriptors: build"
+  "$t/test_als_hid" || fail "sensor HID descriptors"
+  rm -rf "$t"
+  ok "drivers/brightness: ALS, SPU ALS, Barometer and Proximity HID descriptors + fixed-point conversions"
+else
+  echo "skipped: sensor HID descriptors (no ${CC:-cc})"
+fi
+grep -q 'uint32_t spu = 0, prox = 0, baro = 0;' drivers/brightness/OneiOSALSDevice.cpp &&
+  grep -q 'oneios-prox' kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp &&
+  grep -q 'oneios-baro' kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp &&
+  grep -q '0x6e23' kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp ||
+  fail "SPU barometer/proximity: default-off gates (oneios-prox/oneios-baro=0) or PAC discriminator missing"
+ok "SPU barometer & proximity: opt-in boot-args default to 0, PAC discriminators pinned"
+
+reusable=kernel/patches/oneios-hosted/0126-reusable-keep-mapped.patch
+grep -qFx '0126-reusable-keep-mapped.patch' kernel/patches/oneios-hosted/series || fail "0126: missing from series"
+grep -qF '+TUNABLE(uint32_t, hosted_reusable_keep, "oneios-reusable-keep", 0);' "$reusable" ||
+  fail "0126: reusable mapping retention must be opt-in"
+grep -qF 'hosted_reusable_keep == 1 && (options & PMAP_OPTIONS_SET_REUSABLE)' "$reusable" &&
+  grep -qF 'ppattr_pa_set_bits(pa, PP_ATTR_MODIFIED);' "$reusable" &&
+  grep -qF 'arm_force_fast_fault_with_flush_range(pn, VM_PROT_ALL, options, flush_range)' "$reusable" &&
+  grep -qF 'hosted_reusable_keep != 1 && hosted_madv_reusable_skip != 0' "$reusable" &&
+  grep -qF 'hosted_madv_should_skip(ctx->vmlc_map, end - start, true)' "$reusable" ||
+  fail "0126: keeps reusable accounting and dirty state, or leaves 0116 in charge"
+ok "0126: reusable mapping retention preserves dirty accounting and leaves stock advice as the default"
 echo "all $pass tests passed"

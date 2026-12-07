@@ -157,8 +157,10 @@ fn stream(args: &[String]) -> i32 {
     for (kind, suid, what) in &hub.found().sensors {
         println!("stream: {}: {suid} {what}", kind.name());
     }
-    let last: Arc<Mutex<(Motion, u64, u32, u64)>> = Arc::new(Mutex::new((Motion::default(), 0, 0, 0)));
-    let (l1, l2) = (Arc::clone(&last), Arc::clone(&last));
+    // The last of each reading and its count: motion, light (mlx), pressure (Pa), proximity (near, raw).
+    type Last = (Motion, u64, u32, u64, u32, u64, bool, u32, u64);
+    let last: Arc<Mutex<Last>> = Arc::new(Mutex::new((Motion::default(), 0, 0, 0, 0, 0, false, 0, 0)));
+    let (l1, l2, l3, l4) = (Arc::clone(&last), Arc::clone(&last), Arc::clone(&last), Arc::clone(&last));
     let motion: sensors::MotionFn = Arc::new(move |m: &Motion| {
         let mut g = l1.lock().unwrap();
         g.0 = *m;
@@ -170,29 +172,52 @@ fn stream(args: &[String]) -> i32 {
         g.2 = mlx;
         g.3 += 1;
     });
-    if !hub.start(Some(motion), hub.has(Kind::Light).then_some(light)) {
+    let pressure: sensors::PressureFn = Arc::new(move |pa| {
+        let mut g = l3.lock().unwrap();
+        g.4 = pa;
+        g.5 += 1;
+    });
+    let proximity: sensors::ProximityFn = Arc::new(move |near, raw| {
+        let mut g = l4.lock().unwrap();
+        g.6 = near;
+        g.7 = raw;
+        g.8 += 1;
+    });
+    let listeners = sensors::Listeners {
+        motion: Some(motion),
+        light: hub.has(Kind::Light).then_some(light),
+        pressure: hub.has(Kind::Pressure).then_some(pressure),
+        proximity: hub.has(Kind::Proximity).then_some(proximity),
+    };
+    if !hub.start_with(listeners) {
         return 1;
     }
     let (gate, cv) = (Mutex::new(()), Condvar::new());
     let end = Instant::now() + Duration::from_secs(u64::from(seconds));
-    let mut seen = (0u64, 0u64);
+    let mut seen = (0u64, 0u64, 0u64, 0u64);
     while Instant::now() < end {
         // one line a second: a timed wait on a condition nobody signals (no busy loop)
         let g = gate.lock().unwrap();
         let _ = cv.wait_timeout(g, Duration::from_secs(1).min(end.saturating_duration_since(Instant::now())));
-        let (m, frames, mlx, lights) = *last.lock().unwrap();
+        let (m, frames, mlx, lights, pa, baros, near, raw, proxs) = *last.lock().unwrap();
         let a = sensors::axes(&m);
         println!(
-            "stream: {} frames/s, accel {:?} (256/g), gyro {:?} (16 per deg/s), mag {:?} (16/uT); light {} readings, {}.{:03} lux",
+            "stream: {} frames/s, accel {:?} (256/g), gyro {:?} (16 per deg/s), mag {:?} (16/uT); light {} readings, {}.{:03} lux; baro {} ({}.{:02} hPa); prox {} ({}, raw {})",
             frames - seen.0,
             &a[..3],
             &a[3..6],
             &a[6..],
             lights - seen.1,
             mlx / 1000,
-            mlx % 1000
+            mlx % 1000,
+            baros - seen.2,
+            pa / 100,
+            pa % 100,
+            proxs - seen.3,
+            if near { "near" } else { "far" },
+            raw
         );
-        seen = (frames, lights);
+        seen = (frames, lights, baros, proxs);
     }
     hub.close();
     println!("stream: every stream stopped on the hub");

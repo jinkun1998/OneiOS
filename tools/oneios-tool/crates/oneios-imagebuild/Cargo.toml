@@ -11,6 +11,8 @@ libc.workspace = true
 rayon.workspace = true
 oneios-common.workspace = true
 oneios-image.workspace = true
+oneios-corefp.workspace = true
+oneios-sapd.workspace = true
 oneios-prelink.workspace = true
 oneios-tweaks.workspace = true
 # the Galaxy A56's boot addon (a56gpu.rs: `ios gpuaddon`'s packing, the bundles' CDHashes)

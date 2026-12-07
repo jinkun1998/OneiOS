@@ -1,8 +1,10 @@
 use crate::device::ConnectedDevice;
-use std::sync::Arc;
-use std::fs;
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,6 +94,16 @@ impl LogEntry {
         }
     }
 
+    pub fn from_str(line_no: usize, text: &str) -> Self {
+        let (severity, flags) = classify_log_line(text);
+        Self {
+            line_no,
+            text: Arc::from(text),
+            severity,
+            flags,
+        }
+    }
+
     /// `search_lower` must already be ASCII-lowercased. Allocates nothing.
     pub fn matches(&self, filter: LogFilter, search_lower: &str) -> bool {
         self.flags.matches(filter) && contains_ignore_ascii_case(&self.text, search_lower)
@@ -133,13 +145,15 @@ pub const CHIP_COUNT: usize = 7;
 /// The log viewport's filtered rows and per-chip counts, kept up to date as lines arrive
 /// instead of being recomputed from every entry on every frame.
 ///
-/// `indices` holds positions into the entry buffer of the lines that pass the active filter and
-/// search. Appends are folded in incrementally ([`Self::append`]), dropping the oldest lines of a
-/// capped live buffer shifts them ([`Self::drop_front`]), and only a filter or search change
-/// rebuilds from scratch ([`Self::rebuild`]).
+/// `indices` stores monotonic positions (`base_idx + offset_in_entries`) of the lines that pass
+/// the active filter and search. Appends are folded in incrementally ([`Self::append`]), dropping
+/// the oldest lines of a capped live buffer advances `base_idx` and pops expired front entries in
+/// O(drop_n) without shifting or rewriting surviving indices ([`Self::drop_front`]), and only a
+/// filter or search change rebuilds from scratch ([`Self::rebuild`]).
 #[derive(Debug, Clone)]
 pub struct LogView {
-    pub indices: Vec<usize>,
+    pub indices: VecDeque<usize>,
+    pub base_idx: usize,
     pub counts: [usize; CHIP_COUNT],
     filter: LogFilter,
     query_lower: String,
@@ -148,7 +162,8 @@ pub struct LogView {
 impl Default for LogView {
     fn default() -> Self {
         Self {
-            indices: Vec::new(),
+            indices: VecDeque::new(),
+            base_idx: 0,
             counts: [0; CHIP_COUNT],
             filter: LogFilter::All,
             query_lower: String::new(),
@@ -170,6 +185,18 @@ impl LogView {
         self.filter == filter
             && self.query_lower.len() == query.len()
             && self.query_lower.eq_ignore_ascii_case(query)
+    }
+
+    /// Map a visible row index into the current position inside the entry buffer.
+    #[inline]
+    pub fn entry_index(&self, row: usize) -> Option<usize> {
+        self.indices.get(row).map(|&raw| raw - self.base_idx)
+    }
+
+    /// Iterate over current entry-buffer positions of all visible rows.
+    pub fn entry_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let base = self.base_idx;
+        self.indices.iter().map(move |&raw| raw - base)
     }
 
     fn count(&mut self, e: &LogEntry, add: bool) {
@@ -198,8 +225,18 @@ impl LogView {
         self.filter = filter;
         self.query_lower = query.to_ascii_lowercase();
         self.indices.clear();
+        self.base_idx = 0;
         self.counts = [0; CHIP_COUNT];
         self.append(entries, 0);
+    }
+
+    pub fn rebuild_deque(&mut self, entries: &VecDeque<LogEntry>, filter: LogFilter, query: &str) {
+        self.filter = filter;
+        self.query_lower = query.to_ascii_lowercase();
+        self.indices.clear();
+        self.base_idx = 0;
+        self.counts = [0; CHIP_COUNT];
+        self.append_deque(entries, 0);
     }
 
     /// Fold in `entries[start..]`, just appended to the buffer.
@@ -207,26 +244,42 @@ impl LogView {
         for (i, e) in entries.iter().enumerate().skip(start) {
             self.count(e, true);
             if e.matches(self.filter, &self.query_lower) {
-                self.indices.push(i);
+                self.indices.push_back(self.base_idx + i);
+            }
+        }
+    }
+
+    /// Fold in `entries[start..]` from a `VecDeque`, just appended to the buffer.
+    pub fn append_deque(&mut self, entries: &VecDeque<LogEntry>, start: usize) {
+        for (i, e) in entries.iter().enumerate().skip(start) {
+            self.count(e, true);
+            if e.matches(self.filter, &self.query_lower) {
+                self.indices.push_back(self.base_idx + i);
             }
         }
     }
 
     /// Account for `dropped`, the oldest lines, about to be drained from the buffer's front.
     pub fn drop_front(&mut self, dropped: &[LogEntry]) {
-        let n = dropped.len();
+        self.drop_front_iter(dropped.iter());
+    }
+
+    /// Account for `dropped` oldest lines from any iterator, in O(drop_n) without shifting surviving indices.
+    pub fn drop_front_iter<'a>(&mut self, dropped: impl IntoIterator<Item = &'a LogEntry>) {
+        let mut n = 0usize;
         for e in dropped {
             self.count(e, false);
+            n += 1;
         }
-        let keep_from = self.indices.partition_point(|&i| i < n);
-        self.indices.drain(..keep_from);
-        for i in &mut self.indices {
-            *i -= n;
+        self.base_idx += n;
+        while self.indices.front().is_some_and(|&raw| raw < self.base_idx) {
+            self.indices.pop_front();
         }
     }
 
     pub fn clear(&mut self) {
         self.indices.clear();
+        self.base_idx = 0;
         self.counts = [0; CHIP_COUNT];
     }
 }
@@ -239,17 +292,79 @@ pub struct LoadedLog {
 }
 
 /// Read and classify the last `max_lines` lines of `path`. Runs on a worker thread.
+/// Streams the file in 256 KiB chunks tracking only a ring of tail line offsets, then reads
+/// and parses only the final `max_lines` lines so multi-hundred-MB logs never sit whole in RAM.
 pub fn load_log_file(path: PathBuf, max_lines: usize) -> Result<LoadedLog, String> {
-    let bytes = fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-    let content = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = content.lines().collect();
-    let total_lines = lines.len();
+    let mut file = File::open(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let mut chunk = vec![0u8; 256 * 1024];
+    let mut ring = if max_lines > 0 { vec![0u64; max_lines] } else { Vec::new() };
+    let mut total_lines = 0usize;
+    let mut at_line_start = true;
+    let mut file_pos = 0u64;
+
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let slice = &chunk[..n];
+        let mut i = 0usize;
+        while i < n {
+            if at_line_start {
+                if max_lines > 0 {
+                    ring[total_lines % max_lines] = file_pos + i as u64;
+                }
+                total_lines += 1;
+                at_line_start = false;
+            }
+            match slice[i..].iter().position(|&b| b == b'\n') {
+                Some(rel) => {
+                    i += rel + 1;
+                    at_line_start = true;
+                }
+                None => break,
+            }
+        }
+        file_pos += n as u64;
+    }
+
+    if total_lines == 0 || max_lines == 0 {
+        return Ok(LoadedLog {
+            path,
+            entries: Vec::new(),
+            total_lines,
+        });
+    }
+
     let start = total_lines.saturating_sub(max_lines);
-    let entries = lines[start..]
-        .iter()
-        .enumerate()
-        .map(|(i, line)| LogEntry::parse(start + i + 1, *line))
-        .collect();
+    let keep = total_lines - start;
+    let tail_offset = ring[start % max_lines];
+    file.seek(SeekFrom::Start(tail_offset))
+        .map_err(|e| format!("Could not seek {}: {e}", path.display()))?;
+
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut line_buf = Vec::with_capacity(512);
+    let mut entries = Vec::with_capacity(keep);
+    for i in 0..keep {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        if line_buf.last() == Some(&b'\n') {
+            line_buf.pop();
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+        }
+        let text = String::from_utf8_lossy(&line_buf);
+        entries.push(LogEntry::from_str(start + i + 1, &text));
+    }
+
     Ok(LoadedLog {
         path,
         entries,
@@ -257,103 +372,193 @@ pub fn load_log_file(path: PathBuf, max_lines: usize) -> Result<LoadedLog, Strin
     })
 }
 
-/// Classify a single OneiOS/xnuhost/iOS log line by severity and subsystem tags.
+const BIT_ERROR: u8 = 1 << 0;
+const BIT_WARN: u8 = 1 << 1;
+const BIT_GPU: u8 = 1 << 2;
+const BIT_DISPLAY: u8 = 1 << 3;
+const BIT_CPU: u8 = 1 << 4;
+const BIT_NON_PAC: u8 = 1 << 5;
+const BIT_TOUCH: u8 = 1 << 6;
+
+const CLASSIFY_PATTERNS: &[(&str, u8)] = &[
+    // Error
+    ("panic(", BIT_ERROR),
+    ("anic(cpu", BIT_ERROR),
+    ("xnuhost e", BIT_ERROR),
+    ("sigill", BIT_ERROR | BIT_NON_PAC),
+    ("sigsegv", BIT_ERROR),
+    ("sigbus", BIT_ERROR),
+    ("sigabrt", BIT_ERROR),
+    ("fatal", BIT_ERROR),
+    ("error:", BIT_ERROR),
+    (" error ", BIT_ERROR),
+    ("[err]", BIT_ERROR),
+    ("fault", BIT_ERROR),
+    ("crash", BIT_ERROR),
+    ("watchdog", BIT_ERROR),
+    ("jetsam", BIT_ERROR),
+    ("failed", BIT_ERROR),
+    ("abort", BIT_ERROR),
+    // Warning
+    ("warn", BIT_WARN),
+    ("timeout", BIT_WARN),
+    ("hang detected", BIT_WARN),
+    ("refused", BIT_WARN),
+    ("short of memory", BIT_WARN),
+    // GPU / Metal
+    ("gpu", BIT_GPU),
+    ("metal", BIT_GPU),
+    ("vulkan", BIT_GPU),
+    ("agx", BIT_GPU),
+    ("kgsl", BIT_GPU),
+    ("drm2kgsl", BIT_GPU),
+    ("shader", BIT_GPU),
+    ("spirv", BIT_GPU),
+    // Display / KMS
+    ("display", BIT_DISPLAY),
+    ("frame:", BIT_DISPLAY),
+    ("kms", BIT_DISPLAY),
+    ("/dev/dri", BIT_DISPLAY),
+    ("drm", BIT_DISPLAY),
+    ("surfaceflinger", BIT_DISPLAY),
+    ("hwc", BIT_DISPLAY),
+    ("backlight", BIT_DISPLAY),
+    ("vsync", BIT_DISPLAY),
+    ("iosurface", BIT_DISPLAY),
+    // CPU / Perf
+    ("perf:", BIT_CPU),
+    ("oneios-cpu", BIT_CPU),
+    ("oneios-top", BIT_CPU),
+    ("oneios-mem", BIT_CPU),
+    ("oneios-disk", BIT_CPU),
+    ("thermal", BIT_CPU),
+    ("vcpu", BIT_CPU),
+    ("cpu:", BIT_CPU),
+    ("schedstat", BIT_CPU),
+    // Non-PAC
+    ("non-pac", BIT_NON_PAC),
+    ("non_pac", BIT_NON_PAC),
+    ("a64t", BIT_NON_PAC),
+    ("a64-patch", BIT_NON_PAC),
+    ("pac_emu", BIT_NON_PAC),
+    ("pac:", BIT_NON_PAC),
+    ("lse", BIT_NON_PAC),
+    ("rcpc", BIT_NON_PAC),
+    ("arm64e", BIT_NON_PAC),
+    // Touch / Input
+    ("touch", BIT_TOUCH),
+    ("hid", BIT_TOUCH),
+    ("pen:", BIT_TOUCH),
+    ("epen", BIT_TOUCH),
+    ("keyboard", BIT_TOUCH),
+    ("haptic", BIT_TOUCH),
+    ("input", BIT_TOUCH),
+    ("backboardd", BIT_TOUCH),
+];
+
+/// Compact ASCII-case-insensitive Aho-Corasick DFA over compressed byte classes (~26 KiB, fits in L1).
+struct ClassifierDfa {
+    class: [u8; 256],
+    stride: usize,
+    trans: Vec<u16>,
+    output: Vec<u8>,
+}
+
+fn classifier_dfa() -> &'static ClassifierDfa {
+    static DFA: OnceLock<ClassifierDfa> = OnceLock::new();
+    DFA.get_or_init(|| {
+        let mut class = [0u8; 256];
+        let mut next_class = 1u8;
+        for &(pat, _) in CLASSIFY_PATTERNS {
+            for &b in pat.as_bytes() {
+                let lo = b.to_ascii_lowercase();
+                if class[lo as usize] == 0 {
+                    class[lo as usize] = next_class;
+                    if lo.is_ascii_lowercase() {
+                        class[lo.to_ascii_uppercase() as usize] = next_class;
+                    }
+                    next_class += 1;
+                }
+            }
+        }
+        let stride = next_class as usize;
+        let mut trie: Vec<Vec<u16>> = vec![vec![0; stride]];
+        let mut output: Vec<u8> = vec![0];
+        for &(pat, bit) in CLASSIFY_PATTERNS {
+            let mut u = 0usize;
+            for &b in pat.as_bytes() {
+                let c = class[b as usize] as usize;
+                let next = trie[u][c] as usize;
+                if next == 0 {
+                    let id = trie.len() as u16;
+                    trie.push(vec![0; stride]);
+                    output.push(0);
+                    trie[u][c] = id;
+                    u = id as usize;
+                } else {
+                    u = next;
+                }
+            }
+            output[u] |= bit;
+        }
+        let n_states = trie.len();
+        let mut fail = vec![0usize; n_states];
+        let mut queue = VecDeque::new();
+        for c in 0..stride {
+            let v = trie[0][c] as usize;
+            if v != 0 {
+                fail[v] = 0;
+                queue.push_back(v);
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            let f = fail[u];
+            output[u] |= output[f];
+            for c in 0..stride {
+                let v = trie[u][c] as usize;
+                if v != 0 {
+                    fail[v] = trie[f][c] as usize;
+                    queue.push_back(v);
+                } else {
+                    trie[u][c] = trie[f][c];
+                }
+            }
+        }
+        let mut trans = Vec::with_capacity(n_states * stride);
+        for row in trie {
+            trans.extend_from_slice(&row);
+        }
+        ClassifierDfa {
+            class,
+            stride,
+            trans,
+            output,
+        }
+    })
+}
+
+/// Classify a single OneiOS/xnuhost/iOS log line by severity and subsystem tags in a single zero-alloc pass.
 pub fn classify_log_line(line: &str) -> (LogSeverity, CategoryFlags) {
-    let lower = line.to_ascii_lowercase();
-    let mut flags = CategoryFlags::default();
-
-    let is_error = lower.contains("panic(")
-        || lower.contains("anic(cpu")
-        || lower.contains("xnuhost e")
-        || lower.contains("sigill")
-        || lower.contains("sigsegv")
-        || lower.contains("sigbus")
-        || lower.contains("sigabrt")
-        || lower.contains("fatal")
-        || lower.contains("error:")
-        || lower.contains(" error ")
-        || lower.contains("[err]")
-        || lower.contains("fault")
-        || lower.contains("crash")
-        || lower.contains("watchdog")
-        || lower.contains("jetsam")
-        || lower.contains("failed")
-        || lower.contains("abort");
-
-    let is_warn = !is_error
-        && (lower.contains("warn")
-            || lower.contains("timeout")
-            || lower.contains("hang detected")
-            || lower.contains("refused")
-            || lower.contains("short of memory"));
-
-    flags.error_fault = is_error || is_warn;
-
-    if lower.contains("gpu")
-        || lower.contains("metal")
-        || lower.contains("vulkan")
-        || lower.contains("agx")
-        || lower.contains("kgsl")
-        || lower.contains("drm2kgsl")
-        || lower.contains("shader")
-        || lower.contains("spirv")
-    {
-        flags.gpu_metal = true;
+    let dfa = classifier_dfa();
+    let stride = dfa.stride;
+    let mut state = 0usize;
+    let mut bits = 0u8;
+    for &b in line.as_bytes() {
+        let cls = dfa.class[b as usize] as usize;
+        state = dfa.trans[state * stride + cls] as usize;
+        bits |= dfa.output[state];
     }
 
-    if lower.contains("display")
-        || lower.contains("frame:")
-        || lower.contains("kms")
-        || lower.contains("/dev/dri")
-        || lower.contains("drm")
-        || lower.contains("surfaceflinger")
-        || lower.contains("hwc")
-        || lower.contains("backlight")
-        || lower.contains("vsync")
-        || lower.contains("iosurface")
-    {
-        flags.display_kms = true;
-    }
-
-    if lower.contains("perf:")
-        || lower.contains("oneios-cpu")
-        || lower.contains("oneios-top")
-        || lower.contains("oneios-mem")
-        || lower.contains("oneios-disk")
-        || lower.contains("thermal")
-        || lower.contains("vcpu")
-        || lower.contains("cpu:")
-        || lower.contains("schedstat")
-    {
-        flags.cpu_perf = true;
-    }
-
-    if lower.contains("non-pac")
-        || lower.contains("non_pac")
-        || lower.contains("a64t")
-        || lower.contains("a64-patch")
-        || lower.contains("pac_emu")
-        || lower.contains("pac:")
-        || lower.contains("lse")
-        || lower.contains("rcpc")
-        || lower.contains("sigill")
-        || lower.contains("arm64e")
-    {
-        flags.non_pac = true;
-    }
-
-    if lower.contains("touch")
-        || lower.contains("hid")
-        || lower.contains("pen:")
-        || lower.contains("epen")
-        || lower.contains("keyboard")
-        || lower.contains("haptic")
-        || lower.contains("input")
-        || lower.contains("backboardd")
-    {
-        flags.touch_input = true;
-    }
-
+    let is_error = bits & BIT_ERROR != 0;
+    let is_warn = !is_error && (bits & BIT_WARN != 0);
+    let flags = CategoryFlags {
+        error_fault: is_error || is_warn,
+        gpu_metal: bits & BIT_GPU != 0,
+        display_kms: bits & BIT_DISPLAY != 0,
+        cpu_perf: bits & BIT_CPU != 0,
+        non_pac: bits & BIT_NON_PAC != 0,
+        touch_input: bits & BIT_TOUCH != 0,
+    };
     let severity = if is_error {
         LogSeverity::Error
     } else if is_warn {
@@ -377,13 +582,7 @@ pub struct SessionLogFile {
 
 impl SessionLogFile {
     pub fn human_size(&self) -> String {
-        if self.size_bytes >= 1024 * 1024 {
-            format!("{:.1} MiB", self.size_bytes as f64 / (1024.0 * 1024.0))
-        } else if self.size_bytes >= 1024 {
-            format!("{:.1} KiB", self.size_bytes as f64 / 1024.0)
-        } else {
-            format!("{} B", self.size_bytes)
-        }
+        crate::runner::byte_size(self.size_bytes as f64)
     }
 }
 
@@ -774,18 +973,18 @@ mod view_tests {
         view.append(&entries, 2);
         let mut full = LogView::default();
         full.rebuild(&entries, LogFilter::GpuMetal, "");
-        assert_eq!(view.indices, full.indices);
+        assert_eq!(view.entry_indices().collect::<Vec<_>>(), full.entry_indices().collect::<Vec<_>>());
         assert_eq!(view.counts, full.counts);
-        assert_eq!(view.indices, vec![1, 4]);
+        assert_eq!(view.entry_indices().collect::<Vec<_>>(), vec![1, 4]);
         assert_eq!(view.counts[0], 5);
 
         // Drop the two oldest lines the way a capped live buffer does.
         view.drop_front(&entries[..2]);
         entries.drain(..2);
         full.rebuild(&entries, LogFilter::GpuMetal, "");
-        assert_eq!(view.indices, full.indices);
+        assert_eq!(view.entry_indices().collect::<Vec<_>>(), full.entry_indices().collect::<Vec<_>>());
         assert_eq!(view.counts, full.counts);
-        assert_eq!(view.indices, vec![2]);
+        assert_eq!(view.entry_indices().collect::<Vec<_>>(), vec![2]);
     }
 
     #[test]
@@ -795,7 +994,46 @@ mod view_tests {
         view.rebuild(&entries, LogFilter::All, "TOUCH");
         assert!(view.is_for(LogFilter::All, "touch"));
         assert!(!view.is_for(LogFilter::GpuMetal, "touch"));
-        assert_eq!(view.indices, vec![0, 1]);
+        assert_eq!(view.entry_indices().collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    #[test]
+    fn dfa_classifier_matches_every_pattern_case_insensitively() {
+        for &(pat, bit) in CLASSIFY_PATTERNS {
+            for sample in [pat.to_string(), pat.to_ascii_uppercase(), format!("prefix {pat} suffix")] {
+                let (sev, flags) = classify_log_line(&sample);
+                if bit & BIT_ERROR != 0 {
+                    assert_eq!(sev, LogSeverity::Error, "{sample}");
+                    assert!(flags.error_fault, "{sample}");
+                } else if bit & BIT_WARN != 0 {
+                    assert_eq!(sev, LogSeverity::Warning, "{sample}");
+                    assert!(flags.error_fault, "{sample}");
+                }
+                if bit & BIT_GPU != 0 {
+                    assert!(flags.gpu_metal, "{sample}");
+                }
+                if bit & BIT_DISPLAY != 0 {
+                    assert!(flags.display_kms, "{sample}");
+                }
+                if bit & BIT_CPU != 0 {
+                    assert!(flags.cpu_perf, "{sample}");
+                }
+                if bit & BIT_NON_PAC != 0 {
+                    assert!(flags.non_pac, "{sample}");
+                }
+                if bit & BIT_TOUCH != 0 {
+                    assert!(flags.touch_input, "{sample}");
+                }
+            }
+        }
+        // Overlapping prefix patterns: "drm2kgsl" sets BOTH gpu_metal and display_kms ("drm").
+        let (sev, flags) = classify_log_line("DRM2KGSL ok");
+        assert_eq!(sev, LogSeverity::Info);
+        assert!(flags.gpu_metal && flags.display_kms);
+        // Non-ASCII UTF-8 bytes reset cleanly without crashing or false matching.
+        let (sev, flags) = classify_log_line("héllo 世界 panic(cpu 0)");
+        assert_eq!(sev, LogSeverity::Error);
+        assert!(flags.error_fault);
     }
 
     #[test]
@@ -808,5 +1046,125 @@ mod view_tests {
         assert_eq!(loaded.entries.len(), 2);
         assert_eq!(loaded.entries[0].line_no, 3);
         assert_eq!(&*loaded.entries[1].text, "d");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_gui_log_workbench() {
+        use std::fmt::Write as _;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mixed_templates = [
+            "[  100.123] xnuhost I metal2vulkan: Vulkan queue submit 14 cmdbufs (KGSL 60.0 fps, shader cache hit)\n",
+            "[  100.234] xnuhost I display: frame: 60.0 fps /dev/dri/card0 KMS scanout commit in 1.2 ms\n",
+            "[  100.345] xnuhost I perf: oneios-cpu vcpu0 22% vcpu1 18% thermal=38C frequency 2265 MHz\n",
+            "[  100.456] xnuhost I touch: HID finger down (x=720, y=1560) pen: hover pressure=0\n",
+            "[  100.567] xnuhost E non-pac: SIGILL at 0x18001234 (LSE fallback) fault recovered\n",
+            "[  100.678] xnuhost I virtio: gpu#0 q0 +1200 q1 +30 input#0 q0 +5400 normal tick\n",
+            "[  100.789] guest     SpringBoard[30] Default [com.apple.SpringBoard:Common] animation tick ok\n",
+            "[  100.890] guest     Preferences[512] Default [com.apple.hangtracer:] Hang detected: 0.42s warning\n",
+            "[  100.901] guest     backboardd[52] Default [com.apple.BackBoard:HID] delivered event batch\n",
+            "[  100.999] xnuhost I memory: host MemAvailable 2400 MiB of 11084 MiB (0 MiB given back)\n",
+        ];
+
+        // 1. load_log_file(&path, 30_000) on a ~40 MB (~400,000-line) synthetic xnuhost.log.
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("bench-xnuhost.log");
+        let target_bytes = 40 * 1024 * 1024;
+        let mut big = String::with_capacity(target_bytes + 4096);
+        let mut line_idx = 0usize;
+        while big.len() < target_bytes {
+            let tpl = mixed_templates[line_idx % mixed_templates.len()];
+            let _ = write!(big, "{:06} {}", line_idx, tpl);
+            line_idx += 1;
+        }
+        let file_mb = big.len() as f64 / (1024.0 * 1024.0);
+        fs::write(&log_path, &big).unwrap();
+        drop(big);
+
+        let t0 = Instant::now();
+        let loaded = black_box(load_log_file(log_path.clone(), 30_000).unwrap());
+        let load_elapsed = t0.elapsed();
+        let load_ms = load_elapsed.as_secs_f64() * 1000.0;
+        assert_eq!(loaded.entries.len(), 30_000);
+        assert_eq!(loaded.total_lines, line_idx);
+        println!(
+            "BENCH bench_gui_load_log_file: {:.2} ms ({:.1} MB/s, {:.1} MB, {} total lines -> 30000 kept)",
+            load_ms,
+            file_mb / load_elapsed.as_secs_f64(),
+            file_mb,
+            loaded.total_lines
+        );
+        drop(loaded);
+        drop(tmp);
+
+        // 2. classify_log_line over 30,000 realistic mixed lines x 5 = 150,000 classifications.
+        let sample_lines: Vec<String> = (0..30_000)
+            .map(|i| format!("[{:8.3}] {}", 10.0 + i as f64 * 0.01, mixed_templates[i % mixed_templates.len()].trim_end()))
+            .collect();
+        const CLASSIFY_REPS: usize = 5;
+        let t1 = Instant::now();
+        let mut err_hits = 0usize;
+        for _ in 0..CLASSIFY_REPS {
+            for line in &sample_lines {
+                let (sev, flags) = classify_log_line(line);
+                if sev == LogSeverity::Error || flags.gpu_metal {
+                    err_hits += 1;
+                }
+            }
+        }
+        black_box(err_hits);
+        let classify_elapsed = t1.elapsed();
+        let classify_ms = classify_elapsed.as_secs_f64() * 1000.0;
+        let total_classifications = sample_lines.len() * CLASSIFY_REPS;
+        println!(
+            "BENCH bench_gui_classify_log_line: {:.2} ms ({:.0} lines/s, {} classifications)",
+            classify_ms,
+            total_classifications as f64 / classify_elapsed.as_secs_f64(),
+            total_classifications
+        );
+
+        // 3. Pushing 80,000 live lines through LogView + drop_front matching append_live at 30,000 cap.
+        const MAX_LIVE: usize = 30_000;
+        const DROP_BLOCK: usize = 2_000;
+        const TOTAL_LIVE: usize = 80_000;
+        const BATCH_SIZE: usize = 200;
+        let prebuilt: Vec<LogEntry> = (0..TOTAL_LIVE)
+            .map(|i| LogEntry::parse(i + 1, sample_lines[i % sample_lines.len()].as_str()))
+            .collect();
+
+        let t2 = Instant::now();
+        let mut entries: Vec<LogEntry> = Vec::with_capacity(MAX_LIVE + BATCH_SIZE);
+        let mut view = LogView::default();
+        view.rebuild(&[], LogFilter::All, "");
+        for chunk in prebuilt.chunks(BATCH_SIZE) {
+            let incoming = chunk.len();
+            if entries.len() + incoming > MAX_LIVE {
+                let excess = entries.len() + incoming - MAX_LIVE;
+                let drop_n = excess
+                    .div_ceil(DROP_BLOCK)
+                    .saturating_mul(DROP_BLOCK)
+                    .min(entries.len());
+                view.drop_front(&entries[..drop_n]);
+                entries.drain(..drop_n);
+            }
+            let start = entries.len();
+            entries.extend(chunk.iter().cloned());
+            view.append(&entries, start);
+        }
+        let push_elapsed = t2.elapsed();
+        let push_ms = push_elapsed.as_secs_f64() * 1000.0;
+        black_box((&entries, &view));
+        assert!(entries.len() <= MAX_LIVE);
+        assert_eq!(view.counts[0], entries.len());
+        assert_eq!(view.indices.len(), entries.len());
+        println!(
+            "BENCH bench_gui_log_view_live_push: {:.2} ms ({:.0} lines/s, {} lines pushed, {} retained)",
+            push_ms,
+            TOTAL_LIVE as f64 / push_elapsed.as_secs_f64(),
+            TOTAL_LIVE,
+            entries.len()
+        );
     }
 }

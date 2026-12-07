@@ -34,7 +34,7 @@ paravirtualization service, exactly as the Metal and camera plug-ins are iOS-sid
 |---|---|
 | `DroidVMVirtioMedia.c` | the virtio-media transport (V4L2 stateful codec over virtio-mmio): `/arm-io/virtio-media-0`, `media-host-pool`. The device is xnuhost's (`runtime/bridges/encoder/media_device.rs`), not crosvm's. `-DDROIDVM_DEVICE_DYNAMIC=1`, Mach universe, as its iPadOS 27 board builds it. **Staged with one edit** since 2026-11-25 (7, `staged/codec_transport.rs`: the event queue on the device's interrupt, "The transport on the interrupt" below) |
 | `DroidVMVTHost.cpp` | the session logic: `encs`/`+enc`/`esta`/`efrm`/`Eemt`/`ecfr` (and, staged, iOS 27's tile session `ests`/`epti`/`etil`/`ecti` with `TEsa`/`TEcd`/`TEem`); the IOSurface lookup (IOCoreSurfaceRoot), NV12 copy into the OUTPUT buffer (staged: NV12 or P010), hvcC/avcC assembly, the sample-buffer atoms. Runs in the guest kernel over the virtio-media device. **Staged with six edits** (below; the sixth, the decoder's, is `staged/codec_decode.rs`) |
-| `DroidVMVTParavirt.cpp` | Apple's `AppleVideoToolboxParavirtualizationDriver` user client + the `IODataQueue` transport; publishes the service with `droidvm-vt-paravirt=1`. Unchanged; its static initializer is taken out of `__mod_init_func` and made global (`droidvm_vt_paravirt_attach` runs it in its own module load), as the audio archive's |
+| `DroidVMVTParavirt.cpp` | Apple's `AppleVideoToolboxParavirtualizationDriver` user client + the `IODataQueue` transport; publishes the service with `droidvm-vt-paravirt=1`. **Staged with one edit** since 2026-12-04 (8, `staged/codec_paravirt.rs`: the service's sandbox grant); its static initializer is taken out of `__mod_init_func` and made global (`droidvm_vt_paravirt_attach` runs it in its own module load), as the audio archive's |
 
 `OneiOSCodec.c` (this folder, OneiOS's own) is the start: `oneios_codec_start` → `droidvm_media_start()` +
 `droidvm_vt_paravirt_attach()`, the start line, and the report thread.
@@ -55,6 +55,9 @@ paravirtualization service, exactly as the Metal and camera plug-ins are iOS-sid
    `DroidVMVirtioMedia.c`; "The transport on the interrupt" below): the event queue on the media device's SPI with a
    guard timeout instead of the 1 ms poll, the command queue `NO_INTERRUPT`, events handed on without the transport's
    lock, the `transport:` counters; `oneios-codec-irq=0` keeps the poll.
+8. **The service's sandbox grant** (2026-12-04, `staged/codec_paravirt.rs`, "The sandbox grant" below):
+   `NativeSandboxGrantProcess = "com.apple.WebKit*,videocodecd"` on the service, so the WebKit GPU process's
+   VideoToolbox open is not left to a profile that refuses the paravirtualization class ("The sandbox grant" below).
 
 The hvcC's twelve bytes of profile, tier and level. Upstream copies them from the SPS as the stream has them
 (`memcpy(out + at, s->sps + 3, 12)`). Every
@@ -336,6 +339,44 @@ iOS's log (`oneios-tool phone pull-log DIR`, then `oneios-tool ioslog health` an
 - WidgetRenderer_Default **without** `Content load failed: unable to find or unarchive file for key: ...systemSmall...`;
 - `oneios-gpu-pixels: WidgetRenderer_ ... drawn`;
 - a screenshot saved as HEIC (its first bytes `....ftypheic`) [I: that iOS 27 saves a screenshot as HEIC].
+
+Playing a video in Safari (edit 8, "The sandbox grant" below): a `'decs'` from `com.apple.WebKit.GPU[N]` in the
+message lines, and a `ONEIOS CODEC: session:` line for its decoder session (a `lookup` ring like videocodecd's);
+the `decoded:` line moving with **avc1**/hvc1 figures in the hundreds a 30 s window while the video plays, not
+dozens (2026-12-04's WebKit-less 144 frames an evening was videocodecd alone); and, in `oneios-cpu`, **no**
+software-decode pattern — `com.apple.WebKit.Web` and `MobileSafari` each tens of percent at most while the video
+plays (the 2026-12-04 boot: `Web[808] 120%`, `MobileSafari[803] 97%` software-decoding a 480p stream),
+`kernel_task` below its 133-226% spikes. **No** `IOUC AppleVideoToolboxParavirtualizationUserClient failed MACF in
+process pid …, com.apple.WebKit` anywhere in the boot; no `native-sandbox-grant: … not in
+AppleVideoToolboxParavirtualizationDriver's grant` line for a WebKit or videocodecd process either (that line means
+a legitimate caller the grant misses: widen the list in `staged/codec_paravirt.rs`).
+
+## The sandbox grant (fix-120fps-latency, 2026-12-04)
+
+What the phone's boots showed (2026-12-04-owner-new, 2026-12-04-main1722, 2026-12-03-addon24446): the device up,
+`decs` answered (`ONEIOS CODEC: session: decoder codecs 0xf (avc1 hvc1 vp09 av01)`), videocodecd decoding avc1
+through MediaCodec — and yet one line the evening's boot,
+
+```
+IOUC AppleVideoToolboxParavirtualizationUserClient failed MACF in process pid 810, com.apple.WebKit
+```
+
+pid 810 is that boot's `com.apple.WebKit.GPU` (oneios-cpu: `Web[808] 120%`, `GPU[810] 102%`, `kernel_task 133%`
+while Safari played). The hosted IOUserClient.cpp's post-create check
+(kernel/patches/oneios-hosted/0033-gpu-grant-decides.patch: the service's grant `NativeSandboxGrantProcess`
+stands in for the sandbox's verdict on both gates) takes the **service's** property; upstream's `start()` set only
+`IOUserClientClass`, the grant was empty, `native_sandbox_grant` refused, and the open fell to 24A446's WebKit GPU
+profile — which names a real iPhone's codec user clients (AGX, IOMobileFramebuffer, the AVE classes), not a
+paravirtualization guest's, and refuses `AppleVideoToolboxParavirtualizationUserClient`. Every WebKit video then
+fell back to VideoToolbox's software decoders in WebContent: frames late, CPU saturated, heat, and a stalled tab
+watchdog on top of it — with the phone's hardware decoder idle behind a kernel refusal.
+
+The edit (staged/codec_paravirt.rs) sets `NativeSandboxGrantProcess = "com.apple.WebKit*,videocodecd"` on the
+service in its `start()`, before `registerService`. The name-list forms are zzw-native-sandbox-grant-patterns's
+(prefix `com.apple.WebKit*` matches the whole 32-character `p_name` — the GPU process's, the networking's and
+WebContent's, whichever the two gates compare; whole names for the rest), the same property the GPU's display
+publisher (`backboardd`), the Wi-Fi interface (`wifid,wifip2pd`, seen answering configd in the same boot's log)
+and the Droid-VM GPU carry. Processes the list does not name keep the sandbox's verdict, as before.
 
 ## Built and booted on the Linux PC (2026-11-15)
 

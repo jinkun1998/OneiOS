@@ -20,6 +20,8 @@ pub const SHIM_SIZE: u64 = 0x0000_0000_0010_0000;
 const SHIM_SLOT_SIZE: u64 = 16;
 
 const MAX_GUEST_TRANSFER: u64 = 64 << 20;
+const FILL_CHUNK_SIZE: usize = 65536;
+const ENTROPY_POOL_SIZE: usize = 256;
 
 type Handler = fn(&mut Shims) -> crate::Result<()>;
 
@@ -36,7 +38,7 @@ struct Allocation {
 
 pub struct Shims {
     engine: *mut Engine,
-    entries: std::collections::HashMap<u64, Entry>,
+    entries: Vec<Entry>,
     symbols: std::collections::HashMap<String, u64>,
     code_cursor: u64,
     data_cursor: u64,
@@ -49,7 +51,10 @@ pub struct Shims {
     allocations: std::collections::HashMap<u64, Allocation>,
     free_blocks: Vec<(u64, u64)>,
     iterator: u32,
-    scratch_heap: std::collections::HashMap<u64, Vec<u8>>,
+    entropy_buf: [u8; ENTROPY_POOL_SIZE],
+    entropy_pos: usize,
+    urandom_fd: c_int,
+    fill_buf: Vec<u8>,
 }
 
 const FAKE_HANDLE: u64 = u64::MAX;
@@ -84,7 +89,7 @@ impl Shims {
         }
         let mut s = Shims {
             engine,
-            entries: std::collections::HashMap::new(),
+            entries: Vec::new(),
             symbols: std::collections::HashMap::new(),
             code_cursor: SHIM_BASE,
             data_cursor: SHIM_BASE + SHIM_CODE_SIZE,
@@ -97,7 +102,10 @@ impl Shims {
             allocations: std::collections::HashMap::new(),
             free_blocks: Vec::new(),
             iterator: 0,
-            scratch_heap: std::collections::HashMap::new(),
+            entropy_buf: [0u8; ENTROPY_POOL_SIZE],
+            entropy_pos: ENTROPY_POOL_SIZE,
+            urandom_fd: -1,
+            fill_buf: Vec::new(),
         };
         s.register_memory_services()?;
         s.register_platform_services()?;
@@ -166,7 +174,7 @@ impl Shims {
         unsafe {
             (*self.engine).mem_write(address, &[0xC3])?;
         }
-        self.entries.insert(address, Entry { name: name.to_string(), handler });
+        self.entries.push(Entry { name: name.to_string(), handler });
         self.symbols.insert(name.to_string(), address);
         Ok(address)
     }
@@ -175,7 +183,7 @@ impl Shims {
         if let Some(&address) = self.symbols.get(name) {
             return Ok(address);
         }
-        self.data_cursor = align(self.data_cursor, 8);
+        self.data_cursor = crate::align(self.data_cursor, 8);
         if self.data_cursor + data.len() as u64 > SHIM_BASE + SHIM_SIZE {
             bail!("guest service data area is full");
         }
@@ -189,13 +197,18 @@ impl Shims {
     }
 
     fn dispatch(&mut self, address: u64) -> crate::Result<()> {
-        let entry = self
-            .entries
-            .get(&address)
-            .ok_or_else(|| anyhow::anyhow!("guest entered unknown service address {address:#x}"))?;
-        let name = entry.name.clone();
+        let Some(offset) = address.checked_sub(SHIM_BASE) else {
+            bail!("guest entered unknown service address {address:#x}");
+        };
+        if offset % SHIM_SLOT_SIZE != 0 {
+            bail!("guest entered unknown service address {address:#x}");
+        }
+        let index = (offset / SHIM_SLOT_SIZE) as usize;
+        let Some(entry) = self.entries.get(index) else {
+            bail!("guest entered unknown service address {address:#x}");
+        };
         let handler = entry.handler;
-        handler(self).map_err(|e| anyhow::anyhow!("{name}: {e:#}"))
+        handler(self).map_err(|e| anyhow::anyhow!("{}: {e:#}", self.entries[index].name))
     }
 
     fn register_memory_services(&mut self) -> crate::Result<()> {
@@ -284,8 +297,9 @@ impl Shims {
             return unsafe { (*self.engine).reg_read(REGS[index]) };
         }
         let stack = unsafe { (*self.engine).reg_read(unicorn::REG_RSP) }?;
-        let data = unsafe { (*self.engine).mem_read(stack + 8 + (index - REGS.len()) as u64 * 8, 8) }?;
-        Ok(u64::from_le_bytes(data.try_into().unwrap()))
+        let mut buf = [0u8; 8];
+        unsafe { (*self.engine).mem_read_into(stack + 8 + (index - REGS.len()) as u64 * 8, &mut buf) }?;
+        Ok(u64::from_le_bytes(buf))
     }
 
     pub fn set_result(&self, value: u64) -> crate::Result<()> {
@@ -293,8 +307,9 @@ impl Shims {
     }
 
     fn read_u32(&self, address: u64) -> crate::Result<u32> {
-        let data = unsafe { (*self.engine).mem_read(address, 4) }?;
-        Ok(u32::from_le_bytes(data.try_into().unwrap()))
+        let mut buf = [0u8; 4];
+        unsafe { (*self.engine).mem_read_into(address, &mut buf) }?;
+        Ok(u32::from_le_bytes(buf))
     }
 
     fn write_u32(&self, address: u64, value: u32) -> crate::Result<()> {
@@ -302,8 +317,9 @@ impl Shims {
     }
 
     fn read_u64(&self, address: u64) -> crate::Result<u64> {
-        let data = unsafe { (*self.engine).mem_read(address, 8) }?;
-        Ok(u64::from_le_bytes(data.try_into().unwrap()))
+        let mut buf = [0u8; 8];
+        unsafe { (*self.engine).mem_read_into(address, &mut buf) }?;
+        Ok(u64::from_le_bytes(buf))
     }
 
     fn write_u64(&self, address: u64, value: u64) -> crate::Result<()> {
@@ -312,15 +328,117 @@ impl Shims {
 
     fn read_cstring(&self, address: u64) -> crate::Result<String> {
         const MAXIMUM: usize = 4096;
-        let mut value = Vec::new();
-        while value.len() < MAXIMUM {
-            let bytes = unsafe { (*self.engine).mem_read(address + value.len() as u64, 1) }?;
-            if bytes[0] == 0 {
+        let mut buf = [0u8; 64];
+        let mut value: Vec<u8> = Vec::new();
+        let mut offset = 0usize;
+        while offset < MAXIMUM {
+            let cur_addr = address.wrapping_add(offset as u64);
+            let page_rem = (0x1000 - (cur_addr & 0xfff)) as usize;
+            let chunk = buf.len().min(MAXIMUM - offset).min(page_rem);
+            unsafe { (*self.engine).mem_read_into(cur_addr, &mut buf[..chunk]) }?;
+            if let Some(pos) = buf[..chunk].iter().position(|&b| b == 0) {
+                if value.is_empty() {
+                    return Ok(String::from_utf8_lossy(&buf[..pos]).into_owned());
+                }
+                value.extend_from_slice(&buf[..pos]);
                 return Ok(String::from_utf8_lossy(&value).into_owned());
             }
-            value.push(bytes[0]);
+            value.extend_from_slice(&buf[..chunk]);
+            offset += chunk;
         }
         bail!("guest string exceeds {MAXIMUM} bytes")
+    }
+
+    fn read_cstring_len(&self, address: u64) -> crate::Result<usize> {
+        const MAXIMUM: usize = 4096;
+        let mut buf = [0u8; 64];
+        let mut offset = 0usize;
+        while offset < MAXIMUM {
+            let cur_addr = address.wrapping_add(offset as u64);
+            let page_rem = (0x1000 - (cur_addr & 0xfff)) as usize;
+            let chunk = buf.len().min(MAXIMUM - offset).min(page_rem);
+            unsafe { (*self.engine).mem_read_into(cur_addr, &mut buf[..chunk]) }?;
+            if let Some(pos) = buf[..chunk].iter().position(|&b| b == 0) {
+                return Ok(offset + pos);
+            }
+            offset += chunk;
+        }
+        bail!("guest string exceeds {MAXIMUM} bytes")
+    }
+
+    fn fill_guest(&mut self, address: u64, byte: u8, size: usize) -> crate::Result<()> {
+        if size == 0 {
+            return Ok(());
+        }
+        if byte == 0 {
+            return unsafe { (*self.engine).mem_zero(address, size as u64) };
+        }
+        let chunk_size = size.min(FILL_CHUNK_SIZE);
+        if self.fill_buf.len() < chunk_size {
+            self.fill_buf.resize(chunk_size, byte);
+        }
+        self.fill_buf[..chunk_size].fill(byte);
+        let mut remaining = size;
+        let mut cursor = address;
+        while remaining > 0 {
+            let n = remaining.min(chunk_size);
+            unsafe { (*self.engine).mem_write(cursor, &self.fill_buf[..n]) }?;
+            cursor += n as u64;
+            remaining -= n;
+        }
+        Ok(())
+    }
+
+    fn next_random_u32(&mut self) -> u32 {
+        if self.entropy_pos + 4 > self.entropy_buf.len() {
+            self.refill_entropy();
+        }
+        let i = self.entropy_pos;
+        self.entropy_pos += 4;
+        u32::from_le_bytes([
+            self.entropy_buf[i],
+            self.entropy_buf[i + 1],
+            self.entropy_buf[i + 2],
+            self.entropy_buf[i + 3],
+        ])
+    }
+
+    fn refill_entropy(&mut self) {
+        let rc = unsafe {
+            libc::getentropy(
+                self.entropy_buf.as_mut_ptr() as *mut c_void,
+                self.entropy_buf.len(),
+            )
+        };
+        if rc == 0 {
+            self.entropy_pos = 0;
+            return;
+        }
+        if self.urandom_fd < 0 {
+            self.urandom_fd = unsafe {
+                libc::open(
+                    b"/dev/urandom\0".as_ptr() as *const _,
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                )
+            };
+        }
+        if self.urandom_fd >= 0 {
+            let mut filled = 0usize;
+            while filled < self.entropy_buf.len() {
+                let n = unsafe {
+                    libc::read(
+                        self.urandom_fd,
+                        self.entropy_buf[filled..].as_mut_ptr() as *mut c_void,
+                        self.entropy_buf.len() - filled,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                filled += n as usize;
+            }
+        }
+        self.entropy_pos = 0;
     }
 
     fn checked_size(value: u64) -> crate::Result<usize> {
@@ -336,7 +454,7 @@ impl Shims {
         if size > MAX_GUEST_TRANSFER {
             bail!("allocation size {size} exceeds limit");
         }
-        let reserved = align(size.max(1), 16);
+        let reserved = crate::align(size.max(1), 16);
         for i in 0..self.free_blocks.len() {
             let (address, block_size) = self.free_blocks[i];
             if block_size < reserved {
@@ -366,32 +484,51 @@ impl Shims {
             .remove(&address)
             .ok_or_else(|| anyhow::anyhow!("free unknown pointer {address:#x}"))?;
         unsafe {
-            (*self.engine).mem_write(address, &vec![0u8; allocation.reserved as usize])?;
+            (*self.engine).mem_zero(address, allocation.reserved)?;
         }
-        self.free_blocks.push((address, allocation.reserved));
-        self.coalesce_free_blocks();
+        self.coalesce_free_blocks(address, allocation.reserved);
         Ok(())
     }
 
-    fn coalesce_free_blocks(&mut self) {
-        self.free_blocks.sort_by_key(|b| b.0);
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (address, size) in self.free_blocks.drain(..) {
-            if let Some(last) = merged.last_mut() {
-                if last.0 + last.1 == address {
-                    last.1 += size;
-                    continue;
-                }
+    /// Insert a freed block into the sorted, coalesced free list in place (no sort or reallocation).
+    fn coalesce_free_blocks(&mut self, address: u64, size: u64) {
+        let pos = self.free_blocks.partition_point(|b| b.0 < address);
+        let merge_left = pos > 0 && self.free_blocks[pos - 1].0 + self.free_blocks[pos - 1].1 == address;
+        let merge_right = pos < self.free_blocks.len() && address + size == self.free_blocks[pos].0;
+        match (merge_left, merge_right) {
+            (true, true) => {
+                let right_size = self.free_blocks[pos].1;
+                self.free_blocks[pos - 1].1 += size + right_size;
+                self.free_blocks.remove(pos);
             }
-            merged.push((address, size));
+            (true, false) => {
+                self.free_blocks[pos - 1].1 += size;
+            }
+            (false, true) => {
+                self.free_blocks[pos].0 = address;
+                self.free_blocks[pos].1 += size;
+            }
+            (false, false) => {
+                self.free_blocks.insert(pos, (address, size));
+            }
         }
-        self.free_blocks = merged;
-        while let Some(last) = self.free_blocks.last() {
+        while let Some(&last) = self.free_blocks.last() {
             if last.0 + last.1 != Machine::heap_base() + self.heap_cursor {
                 break;
             }
             self.heap_cursor -= last.1;
             self.free_blocks.pop();
+        }
+    }
+}
+
+impl Drop for Shims {
+    fn drop(&mut self) {
+        if self.urandom_fd >= 0 {
+            unsafe {
+                libc::close(self.urandom_fd);
+            }
+            self.urandom_fd = -1;
         }
     }
 }
@@ -410,7 +547,7 @@ fn shim_malloc(shims: &mut Shims) -> crate::Result<()> {
 
 fn shim_malloc_good_size(shims: &mut Shims) -> crate::Result<()> {
     let size = shims.argument(0)?;
-    shims.set_result(align(size.max(1), 16))
+    shims.set_result(crate::align(size.max(1), 16))
 }
 
 fn shim_malloc_size(shims: &mut Shims) -> crate::Result<()> {
@@ -431,7 +568,7 @@ fn shim_calloc(shims: &mut Shims) -> crate::Result<()> {
     let address = shims.allocate(total)?;
     if total != 0 {
         unsafe {
-            (*shims.engine).mem_write(address, &vec![0u8; total as usize])?;
+            (*shims.engine).mem_zero(address, total)?;
         }
     }
     shims.set_result(address)
@@ -475,9 +612,19 @@ fn shim_memmove(shims: &mut Shims) -> crate::Result<()> {
     let source = shims.argument(1)?;
     let length = shims.argument(2)?;
     let size = Shims::checked_size(length)?;
-    let data = unsafe { (*shims.engine).mem_read(source, size as u64) }?;
-    unsafe {
-        (*shims.engine).mem_write(destination, &data)?;
+    if size != 0 {
+        if size <= 64 {
+            let mut buf = [0u8; 64];
+            unsafe {
+                (*shims.engine).mem_read_into(source, &mut buf[..size])?;
+                (*shims.engine).mem_write(destination, &buf[..size])?;
+            }
+        } else {
+            let data = unsafe { (*shims.engine).mem_read(source, size as u64) }?;
+            unsafe {
+                (*shims.engine).mem_write(destination, &data)?;
+            }
+        }
     }
     shims.set_result(destination)
 }
@@ -487,9 +634,7 @@ fn shim_memset(shims: &mut Shims) -> crate::Result<()> {
     let value = shims.argument(1)?;
     let length = shims.argument(2)?;
     let size = Shims::checked_size(length)?;
-    unsafe {
-        (*shims.engine).mem_write(destination, &vec![value as u8; size])?;
-    }
+    shims.fill_guest(destination, value as u8, size)?;
     shims.set_result(destination)
 }
 
@@ -498,7 +643,7 @@ fn shim_bzero(shims: &mut Shims) -> crate::Result<()> {
     let length = shims.argument(1)?;
     let size = Shims::checked_size(length)?;
     unsafe {
-        (*shims.engine).mem_write(destination, &vec![0u8; size])?;
+        (*shims.engine).mem_zero(destination, size as u64)?;
     }
     shims.set_result(destination)
 }
@@ -526,9 +671,23 @@ fn shim_memcmp(shims: &mut Shims) -> crate::Result<()> {
     let right = shims.argument(1)?;
     let length = shims.argument(2)?;
     let size = Shims::checked_size(length)?;
-    let a = unsafe { (*shims.engine).mem_read(left, size as u64) }?;
-    let b = unsafe { (*shims.engine).mem_read(right, size as u64) }?;
-    let result = a.cmp(&b) as i64;
+    let mut a = [0u8; 64];
+    let mut b = [0u8; 64];
+    let mut offset = 0usize;
+    let mut result = 0i64;
+    while offset < size {
+        let n = (size - offset).min(64);
+        unsafe {
+            (*shims.engine).mem_read_into(left + offset as u64, &mut a[..n])?;
+            (*shims.engine).mem_read_into(right + offset as u64, &mut b[..n])?;
+        }
+        let ord = a[..n].cmp(&b[..n]);
+        if ord != std::cmp::Ordering::Equal {
+            result = ord as i64;
+            break;
+        }
+        offset += n;
+    }
     shims.set_result(result as u64)
 }
 
@@ -546,25 +705,34 @@ fn shim_strncmp(shims: &mut Shims) -> crate::Result<()> {
     let right = shims.argument(1)?;
     let length = shims.argument(2)?;
     let size = Shims::checked_size(length)?;
-    let a = unsafe { (*shims.engine).mem_read(left, size as u64) }?;
-    let b = unsafe { (*shims.engine).mem_read(right, size as u64) }?;
+    let mut a = [0u8; 64];
+    let mut b = [0u8; 64];
+    let mut offset = 0usize;
     let mut result = 0u64;
-    for i in 0..a.len().min(b.len()) {
-        if a[i] != b[i] {
-            result = (a[i] as i64 - b[i] as i64) as u64;
-            break;
+    'outer: while offset < size {
+        let n = (size - offset).min(64);
+        unsafe {
+            (*shims.engine).mem_read_into(left + offset as u64, &mut a[..n])?;
+            (*shims.engine).mem_read_into(right + offset as u64, &mut b[..n])?;
         }
-        if a[i] == 0 {
-            break;
+        for i in 0..n {
+            if a[i] != b[i] {
+                result = (a[i] as i64 - b[i] as i64) as u64;
+                break 'outer;
+            }
+            if a[i] == 0 {
+                break 'outer;
+            }
         }
+        offset += n;
     }
     shims.set_result(result)
 }
 
 fn shim_strlen(shims: &mut Shims) -> crate::Result<()> {
     let address = shims.argument(0)?;
-    let value = shims.read_cstring(address)?;
-    shims.set_result(value.len() as u64)
+    let len = shims.read_cstring_len(address)?;
+    shims.set_result(len as u64)
 }
 
 // ---- the platform handlers ---------------------------------------------------
@@ -652,16 +820,9 @@ fn shim_abort(_shims: &mut Shims) -> crate::Result<()> {
 }
 
 fn arc4random(shims: &mut Shims) -> crate::Result<()> {
-    // genuine randomness from the host (the reference uses crypto/rand)
-    let mut value = [0u8; 4];
-    let fd = unsafe { libc::open(b"/dev/urandom\0".as_ptr() as *const _, libc::O_RDONLY) };
-    if fd >= 0 {
-        unsafe {
-            libc::read(fd, value.as_mut_ptr() as *mut _, 4);
-            libc::close(fd);
-        }
-    }
-    shims.set_result(u32::from_le_bytes(value) as u64)
+    // genuine randomness from the host (the reference uses crypto/rand), buffered in 256-byte chunks
+    let value = shims.next_random_u32();
+    shims.set_result(value as u64)
 }
 
 fn dlopen(shims: &mut Shims) -> crate::Result<()> {
@@ -747,9 +908,9 @@ fn read(shims: &mut Shims) -> crate::Result<()> {
     let remaining = shims.icxs.len().saturating_sub(shims.icxs_offset);
     let size = size.min(remaining);
     if size != 0 {
-        let data = shims.icxs[shims.icxs_offset..shims.icxs_offset + size].to_vec();
+        let data = &shims.icxs[shims.icxs_offset..shims.icxs_offset + size];
         unsafe {
-            (*shims.engine).mem_write(buffer, &data)?;
+            (*shims.engine).mem_write(buffer, data)?;
         }
         shims.icxs_offset += size;
     }
@@ -762,10 +923,6 @@ fn sysctlbyname(shims: &mut Shims) -> crate::Result<()> {
         shims.write_u64(length_address, 0)?;
     }
     shims.set_result(0)
-}
-
-fn align(value: u64, alignment: u64) -> u64 {
-    (value + alignment - 1) & !(alignment - 1)
 }
 
 // The shims hold a raw pointer to the engine and are only touched from one
@@ -785,8 +942,116 @@ mod tests {
 
     #[test]
     fn align_rounds_up() {
-        assert_eq!(align(1, 16), 16);
-        assert_eq!(align(16, 16), 16);
-        assert_eq!(align(17, 16), 32);
+        assert_eq!(crate::align(1, 16), 16);
+        assert_eq!(crate::align(16, 16), 16);
+        assert_eq!(crate::align(17, 16), 32);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_sapd_shims_and_tls() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut engine = Box::new(Engine::new().expect("unicorn engine"));
+        engine
+            .mem_map(Machine::heap_base(), Machine::heap_size())
+            .expect("map heap");
+        engine
+            .mem_map(crate::machine::SCRATCH_BASE, 0x1000)
+            .expect("map scratch");
+
+        let mut shims = Shims::new(
+            &mut *engine as *mut Engine,
+            std::collections::HashMap::new(),
+            Vec::new(),
+        )
+        .expect("shims");
+
+        // (a) 20,000 arc4random shim calls via Shims::dispatch
+        let arc4_addr = shims.resolve("_arc4random").expect("resolve _arc4random");
+        const ARC4_ITERS: u64 = 20_000;
+        let t0 = Instant::now();
+        let mut arc4_acc = 0u64;
+        for _ in 0..ARC4_ITERS {
+            shims.dispatch(arc4_addr).expect("arc4random dispatch");
+            arc4_acc = arc4_acc.wrapping_add(engine.reg_read(unicorn::REG_RAX).expect("read rax"));
+        }
+        let arc4_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(arc4_acc);
+        println!(
+            "BENCH sapd_arc4random_20k: {:.2} ms ({:.0} calls/s)",
+            arc4_ms,
+            (ARC4_ITERS as f64) / (arc4_ms / 1000.0)
+        );
+
+        // (b) 10,000 read_cstring calls on a 48-byte guest string
+        let str_addr = crate::machine::SCRATCH_BASE;
+        let guest_str = b"IOPlatformSerialNumber_benchmark_string_48bytes!\0";
+        assert_eq!(guest_str.len(), 49);
+        engine.mem_write(str_addr, guest_str).expect("write guest string");
+        const CSTR_ITERS: u64 = 10_000;
+        let t0 = Instant::now();
+        let mut cstr_len_acc = 0usize;
+        for _ in 0..CSTR_ITERS {
+            let s = shims.read_cstring(str_addr).expect("read_cstring");
+            cstr_len_acc = cstr_len_acc.wrapping_add(s.len());
+        }
+        let cstr_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(cstr_len_acc, (CSTR_ITERS as usize) * 48);
+        black_box(cstr_len_acc);
+        println!(
+            "BENCH sapd_read_cstring_48b_10k: {:.2} ms ({:.0} calls/s)",
+            cstr_ms,
+            (CSTR_ITERS as f64) / (cstr_ms / 1000.0)
+        );
+
+        // (c) 10,000 malloc(256) + memset(256) + free() cycles with 64 live blocks
+        //     and 64 interleaved free blocks in heap to exercise coalesce_free_blocks.
+        let mut seed_ptrs = Vec::with_capacity(128);
+        for _ in 0..128 {
+            seed_ptrs.push(shims.allocate(128).expect("seed alloc"));
+        }
+        for i in (0..128).step_by(2) {
+            shims.release(seed_ptrs[i]).expect("seed free");
+        }
+        let probe_slot = shims.allocate(256).expect("probe alloc");
+        let _barrier = shims.allocate(128).expect("barrier alloc");
+        shims.release(probe_slot).expect("probe free");
+
+        let malloc_addr = shims.resolve("_malloc").expect("resolve _malloc");
+        let memset_addr = shims.resolve("_memset").expect("resolve _memset");
+        let free_addr = shims.resolve("_free").expect("resolve _free");
+
+        const HEAP_ITERS: u64 = 10_000;
+        let t0 = Instant::now();
+        let mut ptr_acc = 0u64;
+        for i in 0..HEAP_ITERS {
+            engine.reg_write(unicorn::REG_RDI, 256).expect("rdi size");
+            shims.dispatch(malloc_addr).expect("malloc dispatch");
+            let ptr = engine.reg_read(unicorn::REG_RAX).expect("malloc rax");
+            assert_ne!(ptr, 0);
+
+            engine.reg_write(unicorn::REG_RDI, ptr).expect("rdi ptr");
+            engine
+                .reg_write(unicorn::REG_RSI, (i & 0xff) as u64)
+                .expect("rsi val");
+            engine.reg_write(unicorn::REG_RDX, 256).expect("rdx len");
+            shims.dispatch(memset_addr).expect("memset dispatch");
+
+            engine.reg_write(unicorn::REG_RDI, ptr).expect("rdi free");
+            shims.dispatch(free_addr).expect("free dispatch");
+            ptr_acc = ptr_acc.wrapping_add(ptr);
+        }
+        let heap_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(ptr_acc);
+        println!(
+            "BENCH sapd_malloc_memset_free_10k: {:.2} ms ({:.0} cycles/s)",
+            heap_ms,
+            (HEAP_ITERS as f64) / (heap_ms / 1000.0)
+        );
+
+        drop(shims);
+        drop(engine);
     }
 }

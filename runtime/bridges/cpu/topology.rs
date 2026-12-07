@@ -394,6 +394,22 @@ impl CpuPlan {
     /// core is always kept). With pin and nvcpu == host CPUs each vCPU gets one host CPU; otherwise a vCPU may run on
     /// any core of its kind and Linux places it. None on bad arguments.
     pub fn make(t: &Topology, nvcpu: usize, pin: bool) -> Option<CpuPlan> {
+        CpuPlan::make_ordered(t, nvcpu, pin, false)
+    }
+
+    /// [`CpuPlan::make`], and with `fast_first` (cpu-pin's one core a vCPU) the P vCPUs take the P cores fastest first:
+    /// the guest's first P vCPU is the host's prime core. Why (0.1.53-s25u.22, SM8750): XNU fills its P vCPUs from
+    /// the lowest, so in CPU order vCPU 2 (host CPU 0, 3.53 GHz) carried the most UI work (31-38 % of its time) and
+    /// vCPUs 6-7 on the 4.47 GHz prime cores the least (10-17 %). Off: CPU order, as before.
+    pub fn make_ordered(t: &Topology, nvcpu: usize, pin: bool, fast_first: bool) -> Option<CpuPlan> {
+        CpuPlan::make_with(t, nvcpu, pin, fast_first, true)
+    }
+
+    /// [`CpuPlan::make_ordered`], and with `lend_e` false a host of all P cores of different speeds lends none as E: every
+    /// vCPU is P. Why (0.1.54-s25u.6, SM8750): the two lent "E" cores are Oryon cores as fast as four of the six P ones, and
+    /// XNU's AMP scheduler moved and held threads between the two kinds: woken threads waited 140-630 ms (max) for their
+    /// IPI, 20,000-28,000 preemptions per 30 s were not made for spilled threads, the UI had 6 vCPUs of 8.
+    pub fn make_with(t: &Topology, nvcpu: usize, pin: bool, fast_first: bool, lend_e: bool) -> Option<CpuPlan> {
         if nvcpu == 0 || nvcpu > MAX_VCPUS || t.ncpu() == 0 || t.n_p == 0 {
             return None;
         }
@@ -406,7 +422,7 @@ impl CpuPlan {
         // AMP scheduler and the iPhone's boot CPU want E cores too, so the slowest cores are lent as E: one in four
         // vCPUs, at least one, and one P core is always kept. A host whose cores are all alike stays all P.
         let mut lent = [false; MAX_CPUS];
-        if e_list.is_empty() && nvcpu > 1 && p_list.len() > 1 {
+        if lend_e && e_list.is_empty() && nvcpu > 1 && p_list.len() > 1 {
             let first = t.cpu[p_list[0]].capacity;
             if p_list.iter().any(|&c| t.cpu[c].capacity != first) {
                 let lend = (nvcpu / 4).max(1).min(p_list.len() - 1);
@@ -452,7 +468,16 @@ impl CpuPlan {
             // table, capacity, caches), not as the fastest core of its kind: before (host-overhead, 2026-11-15) the
             // guest saw six X4s, and a frequency request of a vCPU on an A720 was sized against the X4's table.
             let (mut re, mut rp) = (0, 0);
-            for (c, cpu) in present() {
+            // The order the vCPUs of a kind take their cores: CPU order, or (fast_first) the P cores fastest first.
+            let order: Vec<usize> = if fast_first {
+                let mut o: Vec<usize> = present().map(|(c, _)| c).filter(|c| !p_list.contains(c)).collect();
+                o.extend(p_list.iter().copied());
+                o
+            } else {
+                present().map(|(c, _)| c).collect()
+            };
+            for c in order {
+                let cpu = &t.cpu[c];
                 // A lent core (above) is an E vCPU's core although the topology calls it P.
                 let at = if lent[c] || cpu.kind == CoreKind::E {
                     (re < n_e).then(|| {
@@ -524,6 +549,13 @@ impl CpuPlan {
         // Linux spreads them.
         if same.len() > mask.count_ones() as usize {
             return mask;
+        }
+        // While the mask still holds every core the vCPUs of this kind were described as (no thermal step took one), the
+        // vCPU runs on its own: in CPU order that is the rank-th CPU below as well; with make_ordered's fast_first it is
+        // the prime core for the first P vCPU.
+        let homes = same.iter().filter(|&&j| base.v[j].host_cpu < 64).fold(0u64, |m, &j| m | 1 << base.v[j].host_cpu);
+        if me.host_cpu < 64 && homes.count_ones() as usize == same.len() && mask & homes == homes {
+            return 1 << me.host_cpu;
         }
         (0..64).filter(|i| mask >> i & 1 != 0).nth(rank).map_or(mask, |i| 1 << i)
     }
@@ -647,6 +679,7 @@ pub struct Cpufreq {
     apply: Option<ApplyFn>,
     select: [AtomicU32; MAX_VCPUS],
     requested: [AtomicU32; MAX_VCPUS],
+    requested_util: [AtomicU32; MAX_VCPUS],
 }
 
 impl std::fmt::Debug for Cpufreq {
@@ -658,7 +691,14 @@ impl std::fmt::Debug for Cpufreq {
 impl Cpufreq {
     /// `tid_of(vcpu)` gives the Linux thread to clamp when the guest writes (None: the calling thread).
     pub fn new(plan: &CpuPlan, tid_of: Option<TidOf>) -> Cpufreq {
-        Cpufreq { plan: plan.clone(), tid_of, apply: None, select: Default::default(), requested: Default::default() }
+        Cpufreq {
+            plan: plan.clone(),
+            tid_of,
+            apply: None,
+            select: Default::default(),
+            requested: Default::default(),
+            requested_util: Default::default(),
+        }
     }
 
     /// A device that records each request and hands it to `apply` (the VMM keeps the clamp: [`ApplyFn`]).
@@ -702,8 +742,10 @@ impl Cpufreq {
                 if self.requested[cpu].swap(khz, Ordering::AcqRel) == khz {
                     return;
                 }
+                let util = self.plan.util_for(cpu, khz);
+                self.requested_util[cpu].store(util, Ordering::Release);
                 if let Some(apply) = self.apply.as_ref() {
-                    apply(cpu, self.plan.util_for(cpu, khz));
+                    apply(cpu, util);
                     return;
                 }
                 let tid = self.tid_of.as_ref().map_or(0, |f| f(cpu));
@@ -720,6 +762,12 @@ impl Cpufreq {
     /// The last kHz asked of vCPU `vcpu`, 0 = none.
     pub fn requested(&self, vcpu: usize) -> u32 {
         self.requested.get(vcpu).filter(|_| vcpu < self.plan.nvcpu()).map_or(0, |r| r.load(Ordering::Acquire))
+    }
+
+    /// Precomputed `plan.util_for(vcpu, requested(vcpu))` (`0..=1024`), avoiding a 64-bit division on every user-space
+    /// release hot path.
+    pub fn requested_util(&self, vcpu: usize) -> u32 {
+        self.requested_util.get(vcpu).filter(|_| vcpu < self.plan.nvcpu()).map_or(0, |r| r.load(Ordering::Acquire))
     }
 
     /// The plan the device describes (a copy of the one it was made with).

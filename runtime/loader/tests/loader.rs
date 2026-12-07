@@ -272,7 +272,7 @@ fn machine_ios16_product_and_serial() {
     assert!(product.get("product-id").is_none() && product.get("product-description").is_none());
     assert!(plain.get("serial-number").is_none());
     // An iOS 16.5 image set's (xnuhost): /product product-id as given, product-description = product-name, and the
-    // root's serial-number in IODTPlatformExpert's layout.
+    // root's serial-number as text (as ARM XNU reads it).
     let id: [u8; 20] = std::array::from_fn(|i| 0xa0 + i as u8);
     let mut m = machine_default();
     m.product_id = Some(id);
@@ -284,15 +284,14 @@ fn machine_ios16_product_and_serial() {
     assert!(str_of(product, "product-name") == Some("OneiOS guest"));
     let serial = &t.get("serial-number").unwrap().value;
     assert_eq!(serial.len(), 32);
-    // XNU's IODTPlatformExpert::createSystemSerialNumberString with no '-': bytes 13..21, then 0..3
-    assert!(!serial.contains(&b'-'));
-    let shown: Vec<u8> = serial[13..21].iter().chain(&serial[..3]).copied().collect();
-    assert_eq!(shown, b"ONEIOS16A56");
-    assert!(serial[3..13].iter().chain(&serial[21..]).all(|&b| b == 0));
+    // ARM XNU's IOPlatformExpertDevice::configureDefaults reads it as a C string (as Apple's syscfg/SrNm/0x20): the
+    // text from byte 0, NUL-padded. (The Mac layout of before showed "A56" on ARM.)
+    assert_eq!(&serial[..11], b"ONEIOS16A56");
+    assert!(serial[11..].iter().all(|&b| b == 0));
     // MobileGestalt's cache follows the new answers (hosted 0084): another identity
     assert_ne!(machine::identity_hash(&t), machine::identity_hash(&plain));
-    // A serial the layout cannot carry is refused, not shortened
-    for bad in ["ONEIOS16A5", "ONEIOS16A567", "oneios16a56", "ONEIOS-6A56", "ONEIOS 6A56"] {
+    // A serial the field cannot carry is refused, not shortened
+    for bad in ["ONEIOS1", "ONEIOS16A567890123456", "oneios16a56", "ONEIOS-6A56", "ONEIOS 6A56"] {
         assert!(machine::serial_number_property(bad).is_none(), "{bad}");
         m.serial_number = Some(bad.into());
         assert!(m.tree().is_err(), "{bad}");
@@ -307,6 +306,55 @@ fn machine_ios16_product_and_serial() {
     i.product_id = Some(id);
     let it = i.tree().unwrap();
     assert!(it.find("product").unwrap().get("product-id").is_none());
+}
+
+#[test]
+fn machine_identity_profile() {
+    // Unset (the S24 Ultra's default): no mlb-serial-number, no /baseband, no udid-version, and the same identity number.
+    let plain_m = machine_default();
+    let plain = plain_m.tree().unwrap();
+    assert!(plain.get("mlb-serial-number").is_none() && plain.find("baseband").is_none());
+    assert!(plain.get("model-number").is_none());
+    assert!(plain.find("product").unwrap().get("udid-version").is_none());
+    let mut m = machine_default();
+    m.serial_number = Some("BCDFGH2345".into());
+    m.mlb_serial_number = Some("BCDFGHJKLMNPQRSTV".into());
+    m.imei = Some("352099001761481".into());
+    m.model_number = Some("MXYZ3HN/A".into());
+    m.udid_version = Some(2);
+    let t = m.tree().unwrap();
+    let field =
+        |v: &[u8], text: &[u8]| v.len() == 32 && &v[..text.len()] == text && v[text.len()..].iter().all(|&b| b == 0);
+    assert!(field(&t.get("serial-number").unwrap().value, b"BCDFGH2345"));
+    assert!(field(&t.get("mlb-serial-number").unwrap().value, b"BCDFGHJKLMNPQRSTV"));
+    assert!(field(&t.get("model-number").unwrap().value, b"MXYZ3HN/A"));
+    let bb = t.find("baseband").unwrap();
+    assert!(field(&bb.get("device-imei").unwrap().value, b"352099001761481"));
+    // only the IMEI: nothing for a driver to match
+    assert!(bb.props.iter().all(|p| p.name == b"name" || p.name == b"device-imei") && bb.children.is_empty());
+    assert_eq!(u32_of(t.find("product").unwrap(), "udid-version"), Some(2));
+    // each part changes MobileGestalt's cache identity (hosted 0084 then drops the cache)
+    let h = machine::identity_hash(&plain);
+    for part in 0..5 {
+        let mut one = machine_default();
+        match part {
+            0 => one.serial_number = m.serial_number.clone(),
+            1 => one.mlb_serial_number = m.mlb_serial_number.clone(),
+            2 => one.imei = m.imei.clone(),
+            3 => one.model_number = m.model_number.clone(),
+            _ => one.udid_version = Some(2),
+        }
+        assert_ne!(machine::identity_hash(&one.tree().unwrap()), h, "part {part}");
+    }
+    // refused, not shortened
+    for (mlb, imei) in [(Some("SHORT"), None), (None, Some("35209900176148")), (None, Some("35209900176148X"))] {
+        let mut bad = machine_default();
+        bad.mlb_serial_number = mlb.map(Into::into);
+        bad.imei = imei.map(Into::into);
+        assert!(bad.tree().is_err(), "{mlb:?} {imei:?}");
+    }
+    // it flattens and parses back
+    assert_eq!(Node::parse(&t.flatten()).unwrap(), t);
 }
 
 #[test]

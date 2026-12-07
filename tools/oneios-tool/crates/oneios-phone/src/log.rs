@@ -9,14 +9,16 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-/// The stage's log files (oneos/interface.md section 3, plus Treble standalone logs/), by the name `--file` takes.
-pub const FILES: [(&str, &str, &str); 8] = [
+/// The stage's named log files (oneos/interface.md section 3, the boot-screen renderer, plus Treble standalone logs/).
+pub const FILES: [(&str, &str, &str); 10] = [
     ("xnuhost", "session/xnuhost.log", "this session's log, or the last one's (OneOS: session/xnuhost.log; Treble: logs/xnuhost.log)"),
+    ("ioslog", "session/ioslog.log", "live iOS os_log stream from oneios-oslog (OneOS: session/ioslog.log; Treble: logs/ioslog.log)"),
     ("treble-init", "logs/treble-init.log", "standalone Project Treble GSI init script log"),
     ("switch", "switch.log", "the switch"),
     ("return", "return.log", "the return, with the watcher and the key readers"),
     ("outcome", "return.outcome", "how the last return ended"),
     ("display", "control/display.log", "the display helper's output (OneOS: control/display.log; Treble: logs/display.log)"),
+    ("bootui", "control/bootui/renderer.log", "the OneOS SurfaceControl boot-screen renderer (diagnostic for display=drm takeover)"),
     ("watchdog", "control/watchdog_feeder.log", "the watchdog feeder"),
     ("usb", "control/usb.log", "the session's USB watcher: the gadget and adbd, its repairs"),
 ];
@@ -25,16 +27,19 @@ pub const FILES: [(&str, &str, &str); 8] = [
 fn treble_alt_rel(name: &str) -> Option<&'static str> {
     match name {
         "xnuhost" => Some("logs/xnuhost.log"),
+        "ioslog" => Some("logs/ioslog.log"),
         "display" => Some("logs/display.log"),
         _ => None,
     }
 }
 
 /// Named previous-boot / Treble logs accepted explicitly under `logs/`.
-const EXTRA_TREBLE_LOGS: [&str; 6] = [
+const EXTRA_TREBLE_LOGS: [&str; 8] = [
     "logs/xnuhost.log",
     "logs/xnuhost.prev.log",
     "logs/xnuhost-prev.log",
+    "logs/ioslog.log",
+    "logs/ioslog.prev.log",
     "logs/display.log",
     "logs/display-prev.log",
     "logs/treble-init.log",
@@ -211,10 +216,31 @@ fn stamp(line: &str) -> Option<f64> {
     line.strip_prefix('[')?.split_once(']')?.0.trim().parse().ok()
 }
 
+/// The UTC timestamp prefix (`YYYY-MM-DD HH:MM:SS[.ffffff]`) at the start of an `ioslog` line.
+fn utc_stamp(line: &str) -> Option<&str> {
+    let b = line.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    let ok = b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b' '
+        && b[13] == b':'
+        && b[16] == b':'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18].iter().all(|&i| b[i].is_ascii_digit());
+    if !ok {
+        return None;
+    }
+    let rest = &line[19..];
+    let frac_end = rest.find(|c: char| c != '.' && !c.is_ascii_digit()).unwrap_or(rest.len());
+    Some(&line[..19 + frac_end])
+}
+
 pub struct Filter {
     any: Vec<Regex>,
     markers: Option<Markers>,
     since: Option<f64>,
+    since_utc: Option<String>,
     /// whether the last stamped line was at or after `since` (lines without a stamp follow it)
     after: bool,
 }
@@ -229,12 +255,35 @@ impl Filter {
             let (_, pattern) = NAMED.iter().find(|(n, _)| n == name).expect("a named filter");
             any.push(Regex::new(pattern).expect("a fixed pattern"));
         }
-        Ok(Filter { any, markers: markers.then(Markers::default), since, after: since.is_none() })
+        Ok(Filter { any, markers: markers.then(Markers::default), since, since_utc: None, after: since.is_none() })
     }
+
+    /// Filter lines by a UTC timestamp (`"YYYY-MM-DD HH:MM:SS"` or RFC 3339 `2026-12-06T03:15:00Z`) for `ioslog`.
+    pub fn with_since_utc(mut self, since: Option<&str>) -> Result<Filter> {
+        let Some(raw) = since else { return Ok(self) };
+        let norm = raw.trim().replace('T', " ");
+        let norm = norm.strip_suffix('Z').or_else(|| norm.strip_suffix('z')).unwrap_or(&norm);
+        let b = norm.as_bytes();
+        let valid = b.len() >= 16
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b[10] == b' '
+            && b[13] == b':'
+            && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15].iter().all(|&i| b[i].is_ascii_digit());
+        if !valid {
+            bail!("--since {raw}: expected SECONDS or UTC time (\"2026-12-06 03:15:00\" or 2026-12-06T03:15:00Z)");
+        }
+        self.since_utc = Some(norm.to_string());
+        self.after = false;
+        Ok(self)
+    }
+
     /// Is this line printed: after `--since`, and matching any filter given (every line when none is).
     pub fn takes(&mut self, line: &str) -> bool {
         if let (Some(since), Some(t)) = (self.since, stamp(line)) {
             self.after = t >= since;
+        } else if let (Some(since_utc), Some(ts)) = (&self.since_utc, utc_stamp(line)) {
+            self.after = ts >= since_utc.as_str();
         }
         // the markers see every line, so that a stage counts once even when its first line is before --since
         let marked = self.markers.as_mut().is_some_and(|m| m.line(line).is_some());
@@ -281,7 +330,7 @@ pub fn list(adb: &Adb) -> Result<()> {
             );
         }
     }
-    for extra in ["logs/xnuhost.prev.log", "logs/xnuhost-prev.log", "logs/display-prev.log"] {
+    for extra in ["logs/xnuhost.prev.log", "logs/xnuhost-prev.log", "logs/ioslog.prev.log", "logs/display-prev.log"] {
         script += &format!(
             "if [ -f {STAGE}/{extra} ]; then echo \"@@EXTRA {extra} $(stat -c '%s %Y' {STAGE}/{extra} 2>/dev/null || echo 0 0)\"; fi\n"
         );
@@ -433,9 +482,10 @@ fn before_switch(now: &Seen, switch: Option<u64>) -> bool {
 /// or the stream ends, it carries on after the last whole line read when the file is the same one; a new file is
 /// read from its start; a session's log older than the last switch is waited out.
 fn follow(adb: &Adb, name: &str, path: &str, tail: Option<u64>, sink: &mut Sink) -> Result<()> {
-    // Only apply OneOS switch.log epoch gating when following OneOS's `session/xnuhost.log`
-    // (Treble standalone writes `logs/xnuhost.log` without a OneOS `switch.log`).
-    let session_log = name == "xnuhost" && path.ends_with("/session/xnuhost.log");
+    // Only apply OneOS switch.log epoch gating when following OneOS's `session/xnuhost.log` or `session/ioslog.log`
+    // (Treble standalone writes `logs/*.log` without a OneOS `switch.log`).
+    let session_log = (name == "xnuhost" && path.ends_with("/session/xnuhost.log"))
+        || (name == "ioslog" && path.ends_with("/session/ioslog.log"));
     let mut current: Option<Seen> = None;
     let mut read = 0u64;
     let mut drops = 0u64;
@@ -662,11 +712,24 @@ mod tests {
         let mut all = Filter::new(&[], &[], false, None).unwrap();
         assert!(all.takes("anything"));
         assert!(path_of("xnuhost").unwrap().ends_with("/session/xnuhost.log"));
+        assert!(path_of("ioslog").unwrap().ends_with("/session/ioslog.log"));
+        assert_eq!(treble_alt_rel("ioslog"), Some("logs/ioslog.log"));
+        assert!(path_of("logs/ioslog.log").unwrap().ends_with("/logs/ioslog.log"));
+        assert!(path_of("logs/ioslog.prev.log").unwrap().ends_with("/logs/ioslog.prev.log"));
         assert!(path_of("treble-init").unwrap().ends_with("/logs/treble-init.log"));
         assert!(path_of("logs/xnuhost.log").unwrap().ends_with("/logs/xnuhost.log"));
         assert!(path_of("logs/xnuhost.prev.log").unwrap().ends_with("/logs/xnuhost.prev.log"));
         assert!(path_of("logs/xnuhost-1794000000.log").is_ok());
         assert!(path_of("logs/../../etc/passwd").is_err() && path_of("session").is_err());
+        // UTC timestamp --since filter for live ioslog lines
+        let mut utc_f = Filter::new(&["SpringBoard".to_string()], &[], false, None)
+            .unwrap()
+            .with_since_utc(Some("2026-12-06T03:15:00Z"))
+            .unwrap();
+        assert!(!utc_f.takes("2026-12-06 03:14:59.999999Z SpringBoard[66] Default early"));
+        assert!(utc_f.takes("2026-12-06 03:15:00.000001Z SpringBoard[66] Default ready"));
+        assert!(!utc_f.takes("2026-12-06 03:15:01.000000Z backboardd[50] Default other"));
+        assert!(Filter::new(&[], &[], false, None).unwrap().with_since_utc(Some("not-a-time")).is_err());
         // Treble fallback resolution: missing session/ chooses logs/, newer logs/ chooses logs/, tie keeps session/.
         assert_eq!(pick_newer_rel("session/xnuhost.log", None, "logs/xnuhost.log", Some(100)), "logs/xnuhost.log");
         assert_eq!(pick_newer_rel("session/xnuhost.log", Some(90), "logs/xnuhost.log", Some(100)), "logs/xnuhost.log");

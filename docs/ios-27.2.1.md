@@ -99,7 +99,9 @@ Left 1 and 2 done, on `ios272/base` (kernel/prelink/README.md "Another build" ha
   checks the record against the class record. Every field offset we use is the same.
 - The kernel build picks the build: `ONEIOS_OS_PROFILE=ios-27.2.1-24B156 kernel/build-hosted.sh` (written into the
   device copy's `board.toml`; the generators read `<Class>-<build>-v54.json` from it); `BUILD=24B156
-  kernel/prelink/build.sh`.
+  kernel/prelink/build.sh`. Both are the defaults since 2026-12-04 (`ios-27.0.1-24A446` and `BUILD=24A446` build
+  iOS 27.0.1's): the S24 Ultra boots iOS 27.2.1, and a kernel or Metal plug-in built for 27.2.1 on a 27.0.1 image
+  crash-looped `backboardd` (docs/gpu.md, "The plug-in and the image must be of one iOS build").
 
 Left 3 and 4 done (2026-11-25, on `ios272/userland`, which has `ios272/base` merged and is the branch to merge):
 - **The 24B156 kernel**: `HOSTED_OUT=ios272 ONEIOS_OS_PROFILE=ios-27.2.1-24B156 ONEIOS_CRYPTO=original

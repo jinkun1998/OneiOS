@@ -1,8 +1,8 @@
 #!/bin/bash
 # Host tests of the runtime's link rule for Android shared objects (every cdylib link of the Rust workspace has
-# -z defs: runtime/display/build-android.sh's cargo rustc line) and of runtime/package/elf-check.sh (every NEEDED
+# -z defs: the display Rust builder's cargo rustc line) and of runtime/package/elf-check.sh (every NEEDED
 # library an API 30 stub or shipped, every undefined symbol in a NEEDED library). Needs the NDK, rustup's
-# aarch64-linux-android target, and what runtime/build.sh needs (a JDK and d8 for the display helper's dex).
+# aarch64-linux-android target, and what oneios-tool build runtime needs (a JDK and d8 for the display helper's dex).
 #   runtime/package/elf-check-test.sh
 # The fault they exist for (the phone, 2026-11-14): liboneios-display.so of 1f7dd1f called
 # ANativeWindow_getBuffersDataSpace and _setBuffersDataSpace (libnativewindow's) and linked against libandroid only.
@@ -10,10 +10,12 @@
 # rustc and the NDK's clang as its linker, as cargo links the runtime), in a temporary folder: with -z defs its link
 # must fail, without it elf-check.sh must fail and name libnativewindow.so, and with libnativewindow it must pass both.
 # They also check that executables fail to link on an undefined symbol with no flag at all, the NEEDED rule, the
-# display helper's library as runtime/display/build-android.sh builds it, and a whole stage of runtime/build.sh.
+# display helper's library as oneios-tool builds it, and a whole runtime stage.
 # NDK: $NDK, else $ANDROID_NDK_ROOT, else $ANDROID_NDK_HOME, else the SDK's ndk/28.2.13676358.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+. "$ROOT/scripts/lib/oneios-tool.sh"
+oneios_tool "$ROOT"
 case "$(uname -s)" in
   Darwin) NDK_HOST=darwin-x86_64; NDK_DEFAULT=$HOME/Library/Android/sdk/ndk/28.2.13676358 ;;
   *)      NDK_HOST=linux-x86_64;  NDK_DEFAULT=$HOME/Android/Sdk/ndk/28.2.13676358 ;;
@@ -63,30 +65,25 @@ missing() { # LIB SYMBOL NEEDED WHERE: elf-check.sh's line for a symbol that no 
 getter=ANativeWindow_getBuffersDataSpace
 setter=ANativeWindow_setBuffersDataSpace
 
-# 1. The rule: every cdylib link of the runtime (a `cargo rustc` command with `--crate-type cdylib` in a runtime script,
-#    the line and its continuation lines; the tests' own fixtures, linked by rustc alone, are not the runtime's) passes -Wl,-z,defs; no Cargo.toml declares a cdylib crate-type (a link of its own,
-#    outside that rule).
-cdylib=0
-while IFS= read -r file; do
-  # each command with its backslash continuations joined into one line
-  while IFS= read -r command; do
-    cdylib=$((cdylib + 1))
-    case "$command" in *-Wl,-z,defs*) ;; *) fail "$file: a cdylib link without -Wl,-z,defs: $command" ;; esac
-  done < <(sed -e ':a' -e '/\\$/N; s/\\\n//; ta' "$file" | grep -E '^[^#]*cargo rustc[^#]*--crate-type cdylib')
-done < <(cd "$ROOT/runtime" && grep -rlE --include='*.sh' -e '--crate-type cdylib' . | sed -e 's|^\./||' -e "s|^|$ROOT/runtime/|")
-[ "$cdylib" -ge 1 ] || fail "no cdylib link found in the runtime's scripts (liboneios-display.so has one)"
+# 1. The rule: the runtime's only cdylib link is the Rust display builder's, with -Wl,-z,defs; no Cargo.toml
+#    declares a cdylib crate-type (a link of its own, outside that rule).
+builder=$ROOT/tools/oneios-tool/crates/oneios-tool/src/build_runtime.rs
+grep -q '"cdylib"' "$builder" || fail "$builder: no display cdylib link"
+grep -q 'link-arg=-Wl,-z,defs' "$builder" || fail "$builder: the display cdylib link lacks -Wl,-z,defs"
+old_cdylib=$(cd "$ROOT/runtime" && grep -rlE --include='*.sh' --exclude='*test.sh' -e '--crate-type cdylib' . || true)
+[ -z "$old_cdylib" ] || fail "a runtime shell script still links a cdylib: $old_cdylib"
 declared=$(cd "$ROOT/runtime" && grep -rlE --include=Cargo.toml '^crate-type *=.*cdylib' . || true)
-[ -z "$declared" ] || fail "a Cargo.toml declares a cdylib (link it from a script with -Wl,-z,defs instead): $declared"
-ok "the $cdylib cdylib link(s) of the runtime's scripts pass -Wl,-z,defs, and no Cargo.toml declares a cdylib of its own"
+[ -z "$declared" ] || fail "a Cargo.toml declares a cdylib (link it from the Rust builder with -Wl,-z,defs instead): $declared"
+ok "the Rust display cdylib link passes -Wl,-z,defs, and no script or Cargo.toml bypasses the rule"
 
-# 2. liboneios-display.so as runtime/display/build-android.sh builds it: -z defs, libnativewindow, elf-check passes.
-CARGO_TARGET_DIR=$T/target "$ROOT/runtime/display/build-android.sh" "$T/display" > "$T/log" 2>&1 ||
-  { cat "$T/log"; fail "runtime/display/build-android.sh"; }
+# 2. liboneios-display.so as oneios-tool builds it: -z defs, libnativewindow, elf-check passes.
+ONEIOS_ROOT=$ROOT CARGO_TARGET_DIR=$T/target "$ONEIOS_TOOL" build runtime display "$T/display" > "$T/log" 2>&1 ||
+  { cat "$T/log"; fail "oneios-tool build runtime display"; }
 lib=$T/display/bin/liboneios-display.so
 check_passes "liboneios-display.so" "$lib"
 grep -q 'NEEDED .*libnativewindow.so' "$T/log" || { cat "$T/log"; fail "liboneios-display.so does not need libnativewindow.so"; }
 "$READELF" -d "$lib" | grep -q 'SONAME.*\[liboneios-display.so\]' || fail "liboneios-display.so: no soname liboneios-display.so"
-ok "liboneios-display.so as build-android.sh links it: it links with -z defs, needs libnativewindow.so, and elf-check.sh passes"
+ok "liboneios-display.so as the Rust builder links it: it links with -z defs, needs libnativewindow.so, and elf-check.sh passes"
 
 # 3. The fault in a library of its own (elf-fault.rs), which does not depend on the display helper's source.
 mkdir "$T/f"
@@ -142,20 +139,20 @@ ok "a symbol that no stub has: elf-check.sh fails and says so"
 
 # 6a. A stage without the GPU's renderer is refused before anything is built (YumikoHayamato/OneiOS b7efdea).
 rc=0
-VIRGL=$T/no-virglrenderer XNUHOST_2D_ONLY=0 "$ROOT/runtime/build.sh" "$T/stage2d" > "$T/build2d.log" 2>&1 || rc=$?
-[ "$rc" = 1 ] && grep -q "^build: no GPU renderer: $T/no-virglrenderer/src/drm/drm2kgsl is missing" "$T/build2d.log" && [ ! -e "$T/stage2d" ] ||
-  { cat "$T/build2d.log"; fail "runtime/build.sh without external/virglrenderer: not refused (rc $rc)"; }
-ok "runtime/build.sh STAGE without external/virglrenderer: refused (exit 1, nothing staged)"
+ONEIOS_ROOT=$ROOT VIRGL=$T/no-virglrenderer XNUHOST_2D_ONLY=0 "$ONEIOS_TOOL" build runtime "$T/stage2d" > "$T/build2d.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] && grep -q "^build runtime: no GPU renderer under $T/no-virglrenderer" "$T/build2d.log" && [ ! -e "$T/stage2d" ] ||
+  { cat "$T/build2d.log"; fail "oneios-tool build runtime without external/virglrenderer: not refused (rc $rc)"; }
+ok "oneios-tool build runtime STAGE without external/virglrenderer: refused (exit 1, nothing staged)"
 # A tree without the checkout (a fresh worktree) still checks the links below: the 2D-only xnuhost, on purpose.
 [ -f "$ROOT/external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c" ] || export XNUHOST_2D_ONLY=1
-# 6. A stage of runtime/build.sh: it runs elf-check.sh itself; then the same stage with the faulty library in it.
-"$ROOT/runtime/build.sh" "$T/stage" > "$T/build.log" 2>&1 || { cat "$T/build.log"; fail "runtime/build.sh"; }
+# 6. A complete Rust-built stage: it runs elf-check.sh itself; then the same stage with the faulty library in it.
+ONEIOS_ROOT=$ROOT "$ONEIOS_TOOL" build runtime "$T/stage" > "$T/build.log" 2>&1 || { cat "$T/build.log"; fail "oneios-tool build runtime"; }
 for elf in liboneios-display.so oneios-audio oneios-camera camctl oneios-encoder encctl; do
-  grep -q "^elf-check: bin/$elf: NEEDED " "$T/build.log" || { cat "$T/build.log"; fail "runtime/build.sh did not check bin/$elf"; }
+  grep -q "^elf-check: bin/$elf: NEEDED " "$T/build.log" || { cat "$T/build.log"; fail "the Rust runtime build did not check bin/$elf"; }
 done
 grep -q '^elf-check: bin/liboneios-display.so: NEEDED .*libnativewindow.so' "$T/build.log" || fail "bin/liboneios-display.so does not need libnativewindow.so"
-grep -q '^elf-check: .* 0 failures$' "$T/build.log" || { cat "$T/build.log"; fail "runtime/build.sh: no summary of elf-check.sh"; }
-ok "runtime/build.sh STAGE: $(grep '^elf-check: .* 0 failures$' "$T/build.log" | sed 's/^elf-check: //')"
+grep -q '^elf-check: .* 0 failures$' "$T/build.log" || { cat "$T/build.log"; fail "the Rust runtime build: no summary of elf-check.sh"; }
+ok "oneios-tool build runtime STAGE: $(grep '^elf-check: .* 0 failures$' "$T/build.log" | sed 's/^elf-check: //')"
 cp "$T/f/libfault.so" "$T/stage/bin/liboneios-display.so"
 check_fails "a stage with the faulty library" "$T/stage" \
   "$(missing bin/liboneios-display.so "$getter" "$fault_needed" 'it is in libnativewindow.so')" \

@@ -1,6 +1,6 @@
 [package]
 name = "oneios-package-tools"
-description = "The runtime's small standalone programs: the A56 GPU check (the placeholder xnuhost is built by runtime/package.sh with rustc alone)"
+description = "The runtime's small standalone programs: the A56 GPU check (the placeholder xnuhost is built by oneios-tool build package with rustc alone)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -9,3 +9,4 @@ description = "opt-in storefront-signing (sapd) staging for an already-built One
 anyhow.workspace = true
 oneios-common.workspace = true
 oneios-tweaks.workspace = true
+oneios-ios.workspace = true

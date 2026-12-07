@@ -41,8 +41,18 @@ pub const MOTION_TRANSPORT: &[(&str, &str)] = &[
              "        d->motion[e->code] = e->value;\n")),
 ];
 
-/// DroidVMMotionHid.inc's lines that change: the compass, the frame-driven ticks, the counts.
+/// DroidVMMotionHid.inc's lines that change: the compass, the frame-driven ticks, the counts, and dropping the
+/// trailing `{0xff0c, 3}` (Apple Wake Gesture) collection so iPhone CoreMotion (`CMWakeGestureManager` /
+/// `CLGestureService`, active once `iPhone18,2` `/product product-id` is set) never matches the orientation
+/// device and decodes its 8-byte `mach_absolute_time()` vendor-defined clear report as a wake gesture
+/// (Boot 15j, 2026-12-06: `Assertion failed: (false), function +[CMWakeGestureManager toPropertyC:], file CMWakeGesturePhone.mm, line 591` -> SpringBoard 3x SIGABRT -> launchd recovery reboot).
+/// `OneiOSHidInput.cpp` registers exact `IOHIDEventDriver` personalities for `{0xff00, 3}`, `{0xff00, 9}`,
+/// `{0x20, 0x8a}`, and `{0xff00, 0x0a}` directly instead.
 pub const MOTION_HID: &[(&str, &str)] = &[
+    ("     0x55, 0x0d, 0x75, 0x20, 0x95, 0x03, 0x81, 0x02, 0xc0, 0xc0,                                                          \\\n     0x06, 0x0c, 0xff, 0x09, 0x03, 0xa1, 0x01, 0xc0}\n",
+     "     0x55, 0x0d, 0x75, 0x20, 0x95, 0x03, 0x81, 0x02, 0xc0, 0xc0}\n"),
+    ("                                                    0x75, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0, 0xc0,\n                                                    0x06, 0x0c, 0xff, 0x09, 0x03, 0xa1, 0x01, 0xc0};\n",
+     "                                                    0x75, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0, 0xc0};\n"),
     ("extern struct droidvm_motion droidvm_motion;\n",
      concat!("extern struct droidvm_motion droidvm_motion;\n",
              "// OneiOS (staged/hid_motion.rs): the magnetometer, 16 per microtesla, written with droidvm_motion's frame (the staged\n",

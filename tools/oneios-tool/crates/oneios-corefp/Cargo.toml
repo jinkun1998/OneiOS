@@ -9,5 +9,4 @@ license.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 oneios-common.workspace = true
-sha2.workspace = true
 apk-info-zip = "1.1"

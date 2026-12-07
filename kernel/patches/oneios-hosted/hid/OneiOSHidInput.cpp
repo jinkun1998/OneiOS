@@ -84,10 +84,16 @@ bool droidvm_motion_present(void);
 int droidvm_sensor_processor_register(void);
 extern volatile uint32_t droidvm_spu_opens, droidvm_spu_commands;
 extern volatile uint64_t oneios_motion_frames, oneios_motion_reports[4];
-// The light sensor's dispatch wrapper (OneiOSALSEvents.cpp) and the device's part after it (OneiOSALSDevice.cpp).
+// The light, proximity and barometer sensors' dispatch wrappers (OneiOSALSEvents.cpp) and devices (OneiOSALSDevice.cpp).
 int oneios_als_spu_wrap(IORegistryEntry *driver);
+int oneios_prox_spu_wrap(IORegistryEntry *driver);
+int oneios_baro_spu_wrap(IORegistryEntry *driver);
 void oneios_als_spu_wrapped(IORegistryEntry *driver);
+void oneios_sensor_spu_wrapped(unsigned role, IORegistryEntry *driver);
+IOService *oneios_sensor_device(unsigned role);
 extern volatile uint32_t oneios_als_spu_install[3];
+extern volatile uint32_t oneios_prox_spu_install[3];
+extern volatile uint32_t oneios_baro_spu_install[3];
 
 // DroidVMVirtioInput.c's counters: devices found and started, events, frames, finger sets published.
 extern volatile uint32_t droidvm_input_found, droidvm_input_started;
@@ -137,6 +143,9 @@ static uint32_t oneios_pen = 0;
 static uint32_t oneios_motion = 0;
 // oneios-als-spu=1 (default 0): the light sensor's event driver is wrapped (OneiOSALSDevice.cpp reads the same switch).
 static uint32_t oneios_als_spu = 0;
+// oneios-prox=1 / oneios-baro=1 (default 0): SPU proximity (0xff00/8) and barometer (0x20/0x31) HID services.
+static uint32_t oneios_prox = 0;
+static uint32_t oneios_baro = 0;
 // The motion class registered (1), or why not: 2 the class name is taken, 3 the registration failed, 4 com.apple.driver.AppleSPU
 // is in the collection (its load would register a second AppleSPUHIDDevice); 0 not asked for.
 static uint32_t oneios_motion_registered = 0;
@@ -614,50 +623,74 @@ describeBelow(IORegistryEntry *entry, unsigned depth, char *text, size_t size, s
 	it->release();
 }
 
-// The light sensor's device has no tick of its own: for half an hour, say what is attached below it each time
-// that changes (the interface, then whichever event service takes it: AppleUSBALSService is the one hoped for).
+// The light, proximity and barometer sensors have no tick of their own: watch for their event drivers to attach,
+// wrap them within 100 ms so CoreBrightness / backboardd / CoreMotion see their properties and wrapped dispatch
+// immediately (eliminating the previous 5 s startup window), then log attachment changes every 5 s for half an hour.
 static void
 watchLightSensor(void)
 {
-	OSDictionary *match = IOService::serviceMatching("OneiOSALSDevice");
-	IOService *device = match ? IOService::waitForMatchingService(match, 5ULL * NSEC_PER_SEC) : nullptr;
-	OSSafeReleaseNULL(match);
-	if (!device) {
+	IOService *als = oneios_sensor_device(0);
+	IOService *prox = oneios_prox ? oneios_sensor_device(1) : nullptr;
+	IOService *baro = oneios_baro ? oneios_sensor_device(2) : nullptr;
+	if (!als && !prox && !baro) {
 		return;
 	}
+	struct SensorWatch {
+		unsigned role;
+		IOService *device;
+		const char *tag;
+		const char *what;
+		bool wantWrap;
+		bool wrapped;
+		IORegistryEntry *tried;
+		int (*wrapFn)(IORegistryEntry *);
+		volatile uint32_t *install;
+	} watches[3] = {
+		{0, als, "ONEIOS ALS", "ambient light events", oneios_als_spu != 0, false, nullptr, oneios_als_spu_wrap, oneios_als_spu_install},
+		{1, prox, "ONEIOS PROX", "proximity events", oneios_prox != 0, false, nullptr, oneios_prox_spu_wrap, oneios_prox_spu_install},
+		{2, baro, "ONEIOS BARO", "atmospheric pressure events", oneios_baro != 0, false, nullptr, oneios_baro_spu_wrap, oneios_baro_spu_install},
+	};
 	char last[512] = "", now[512];
-	// oneios-als-spu=1: the event driver below the device gets the dispatch wrapper (OneiOSALSEvents.cpp) once it is there,
-	// whatever oneios-hid-log says; a driver that cannot be wrapped is said once, and a later one is tried again.
-	IORegistryEntry *tried = nullptr;
-	bool wrapped = false;
-	for (unsigned waited = 0; waited < 1800 && (oneios_hid_log || (oneios_als_spu && !wrapped)); waited += 5) {
-		if (oneios_hid_log) {
+	uint32_t waitedMs = 0;
+	while (waitedMs < 1800000u) {
+		if (oneios_hid_log && als && (waitedMs == 0 || waitedMs % 5000u == 0)) {
 			size_t used = 0;
 			now[0] = 0;
-			describeBelow(device, 4, now, sizeof(now), used);
+			describeBelow(als, 4, now, sizeof(now), used);
 			if (strcmp(now, last)) {
 				strlcpy(last, now, sizeof(last));
 				IOLog("oneios-hid: light sensor: OneiOSALSDevice%s\n", now[0] ? now : " (nothing attached)");
 			}
 		}
-		IORegistryEntry *driver = oneios_als_spu && !wrapped ? eventDriver(device, 3) : nullptr;
-		if (driver && driver != tried) {
-			tried = driver;
-			const int slots = oneios_als_spu_wrap(driver);
-			if (slots > 0) {
-				wrapped = true;
-				oneios_als_spu_wrapped(driver);
-				IOLog("ONEIOS ALS: IOHIDEventDriver's dispatch wrapped (%d slots): its lux events go on as ambient light events\n", slots);
-			} else {
-				const uint32_t why = oneios_als_spu_install[0];
-				IOLog("ONEIOS ALS: the event driver's dispatch is not wrapped (%s%s): no ambient light events\n",
-				    why == 1 ? "not IOHIDEventDriver: " : why == 2 ? "a slot of its table did not check out" : why == 4 ?
-				    "NativeHidInput has no slot table" : "no memory", why == 1 ? driver->getMetaClass()->getClassName() : "");
+		bool pending = false;
+		for (SensorWatch &w : watches) {
+			if (!w.device || !w.wantWrap || w.wrapped) {
+				continue;
+			}
+			pending = true;
+			IORegistryEntry *driver = eventDriver(w.device, 3);
+			if (driver && driver != w.tried) {
+				w.tried = driver;
+				const int slots = w.wrapFn(driver);
+				if (slots > 0) {
+					w.wrapped = true;
+					oneios_sensor_spu_wrapped(w.role, driver);
+					IOLog("%s: IOHIDEventDriver's dispatch wrapped (%d slots): its events go on as %s\n", w.tag, slots, w.what);
+				} else {
+					const uint32_t why = w.install[0];
+					IOLog("%s: the event driver's dispatch is not wrapped (%s%s): no %s\n", w.tag,
+					    why == 1 ? "not IOHIDEventDriver: " : why == 2 ? "a slot of its table did not check out" : why == 4 ?
+					    "NativeHidInput has no slot table" : "no memory", why == 1 ? driver->getMetaClass()->getClassName() : "", w.what);
+				}
 			}
 		}
-		IOSleep(5000);
+		if (!oneios_hid_log && !pending) {
+			break;
+		}
+		const uint32_t stepMs = (pending && waitedMs < 10000u) ? 100u : 5000u;
+		IOSleep(stepMs);
+		waitedMs += stepMs;
 	}
-	device->release();
 }
 
 // OSMetaClass as laid out in libkern/c++/OSMetaClass.h: the vtable pointer, reserved, superClassLink.
@@ -705,23 +738,26 @@ oneios_hid_personalities(void)
 	// device's one pair is Generic Desktop / Keyboard (1, 6), never page 12. A page-12 personality did not match it; the
 	// candidates were Apple's deferred "HID Keyboard Driver", then the DriverKit driver, and the side keys reached
 	// backboardd only after the DriverKit driver's 120 s (phone, 2026-11-12: +256 s into the boot).
-	// sensors-als, 2026-11-25: the motion devices (DroidVMMotionHid.inc: every descriptor ends with an empty {0xff0c, 3}
-	// application collection, the pair of IOHIDFamily's "HID Sensor" personality) and the SPU light sensor {0xff00, 4}, both on
-	// the SPU transport. A higher score does not keep Apple's personalities of the same pairs from being tried: probeCandidates
-	// loads the kext of every candidate that passes matchPassive (IOCatalogue::isModuleLoaded) before it starts the best one.
-	// v0.1.29 (2026-11-25) panicked so: com.apple.driver.AppleSPU's AppleSPUGestureDriver ({0xff0c, 3}, Transport SPU) matched
-	// the motion devices, the kext loaded, and its AppleSPUHIDDevice was a duplicate of the one registered here. AppleSPU and the
-	// kexts that link it are left out of the collection since (prelink roots, FORCE_OUT), and oneios_motion_register refuses
-	// a collection that still has it.
+	// sensors-als, 2026-11-25 / Boot 15k, 2026-12-06: the motion devices (staged DroidVMMotionHid.inc strips the
+	// upstream iPad-only trailing {0xff0c, 3} collection because on iPhone18,2 CoreMotion's CMWakeGestureManager /
+	// CLGestureService opens {0xff0c, 3} and aborts in +[CMWakeGestureManager toPropertyC:] when it receives the
+	// orientation device's 8-byte vendor timestamp report) and the SPU light/prox/barometer devices, all on SPU.
+	// Registering each exact primary usage pair binds IOHIDEventDriver directly at score 100000 without advertising
+	// {0xff0c, 3}. AppleSPU and the kexts that link it remain out of the collection (prelink roots, FORCE_OUT).
 	static const struct { const char *transport; uint32_t page, usage; } devices[] = {
-		{"SPI", 0x0d, 0},       // the touch screen (NativeHidInput::newTransportString): Digitizer, any usage
+		{"SPI", 0x0d, 0},        // the touch screen (NativeHidInput::newTransportString): Digitizer, any usage
 		{"Virtual", 0x01, 0x06}, // the buttons: Generic Desktop / Keyboard
-		{"SPU", 0xff0c, 0x03},   // the motion devices
+		{"SPU", 0xff00, 0x03},   // the accelerometer (DroidVMMotionHid.inc)
+		{"SPU", 0xff00, 0x09},   // the gyroscope
+		{"SPU", 0x0020, 0x008a}, // the device orientation
+		{"SPU", 0xff00, 0x0a},   // the compass
 		{"SPU", 0xff00, 0x04},   // the SPU light sensor (oneios-als-spu=1)
+		{"SPU", 0xff00, 0x08},   // the SPU proximity sensor (oneios-prox=1)
+		{"SPU", 0x0020, 0x0031}, // the SPU barometer (oneios-baro=1)
 	};
 	uint32_t driverkit = 0;
 	PE_parse_boot_argn("oneios-hid-driverkit", &driverkit, sizeof(driverkit));
-	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(4);
+	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(9);
 	if (!drivers) {
 		IOLog("oneios-hid: no personalities added: the collection's own order (DriverKit first) decides the event driver\n");
 		return;
@@ -919,7 +955,8 @@ oneios_hid_register(void)
 		}
 		linked = linked && head->superClassLink == bound;
 	}
-	if (!linked || OSMetaClass::postModLoad(module)) {
+	const OSReturn postStatus = OSMetaClass::postModLoad(module); // always: ends the class-loading lock preModLoad took
+	if (!linked || postStatus != kOSReturnSuccess) {
 		oneios_hid_stage = 0x82;
 		IOLog("oneios-hid: the classes did not register below IOHIDDevice (%p)\n", bound);
 		return false;
@@ -984,6 +1021,8 @@ oneios_hid_input_start(void)
 	PE_parse_boot_argn("oneios-motion", &oneios_motion, sizeof(oneios_motion));
 	oneios_motion &= 0xf;
 	PE_parse_boot_argn("oneios-als-spu", &oneios_als_spu, sizeof(oneios_als_spu));
+	PE_parse_boot_argn("oneios-prox", &oneios_prox, sizeof(oneios_prox));
+	PE_parse_boot_argn("oneios-baro", &oneios_baro, sizeof(oneios_baro));
 	if (!enabled || oneios_hid_stage) {
 		return;
 	}

@@ -16,6 +16,27 @@
 void oneios_camera_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* /private/var/oneios/camera/off exists: the plug-in makes no device. */
 bool oneios_camera_off(void);
+/* Disable ANE-only SmartStyle / TextureStyle capability getters in CMCapture when the host has no Apple Neural Engine
+ * (safe no-op if CMCapture classes are not loaded or oneios-camera-smartstyle=1 is in kern.bootargs). */
+void oneios_camera_disable_ane_smartstyle(void);
+/* Wrap -[BWNodeConnection resolveCommonBufferFormat] and +[BWVideoFormat formatByResolvingRequirements:printErrors:]
+ * (answers unchanged) so a connection with no common format logs its nodes and requirements ("format: ..."). */
+void oneios_camera_name_format_failures(void);
+/* -[FigCaptureSourceVideoFormat isPocketDetectionSupported] -> NO when [CMSuppressionManager isAvailable] is not YES (the
+ * Cover Sheet camera's BWPocketDetectionNode needs it; graph -12780 without). After oneios_camera_name_format_failures. */
+void oneios_camera_disable_pocket_detection(void);
+/* responsiveShutterSupported -> NO on the still pipeline configurations: their BWCompressedShotBufferNode keeps a ring
+ * of CMPhoto-compressed sensor-raw frames, which the software ISP never writes. */
+void oneios_camera_disable_responsive_shutter(void);
+/* The colour attachments the source node expects on an output's buffers (learned from the source node, oneios_camera_node_colour_info): the
+ * stream reports them in VideoOutputsColorInfo and tags that output's frames with them. OneiOSCaptureDevice.c. */
+void oneios_camera_learn_output_colour(const void *output, const void *attachments); /* CFStringRef, CFDictionaryRef */
+/* Wrap -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] so its node is known while it runs;
+ * oneios_camera_node_colour_info() then gives that node's expected colour attachments of each named output whose
+ * colour-space properties are not 0 (a retained CFDictionary keyed by output name, learned too), or NULL outside it.
+ * After oneios_camera_name_format_failures. */
+void oneios_camera_learn_output_colours(void);
+const void *oneios_camera_node_colour_info(const char *const *outputs, size_t count);
 
 /* Scales a frame's NV12 picture into a two-plane 4:2:0 buffer of any size (nearest pixel; video_range: 420v's
  * 16-235/240 levels), into a two-plane 10-bit buffer ('x420'/'xf20' 4:2:0, or 'x422'/'xf22' 4:2:2 with chroma_422;

@@ -20,6 +20,26 @@ pub const SPIS: usize = 992;
 pub const IPI_SPI: u32 = 1008;
 const NIDS: usize = 32 + SPIS;
 const WORDS: usize = NIDS / 32;
+const _: () = assert!(WORDS <= 32);
+const _: () = assert!(MAX_CPUS <= 16);
+
+#[inline]
+const fn spi_word_mask(w: usize) -> u32 {
+    if w == WORDS - 1 {
+        0x0fff_ffff // 1020-1023 are not interrupts
+    } else {
+        u32::MAX
+    }
+}
+
+#[inline]
+fn wake_cpus(mut mask: u16) {
+    while mask != 0 {
+        let c = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        cpu::wake_irq(c);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct GicCpu {
@@ -46,6 +66,8 @@ struct Gic {
     pending: [u32; WORDS],
     level: [u32; WORDS],
     active: [u32; WORDS],
+    /// Bit `w` (1..WORDS) is set iff `((pending[w] | level[w]) & enabled[w] & !active[w] & spi_word_mask(w)) != 0`.
+    spi_ready_words: u32,
     priority: [u8; NIDS],
     /// CPU index, from GICD_IROUTER
     target: [u8; NIDS],
@@ -62,6 +84,7 @@ static GIC: Mutex<Gic> = Mutex::new(Gic {
     pending: [0; WORDS],
     level: [0; WORDS],
     active: [0; WORDS],
+    spi_ready_words: 0,
     priority: [0; NIDS],
     target: [0; NIDS],
     icfgr: [0; NIDS / 16],
@@ -102,6 +125,22 @@ fn bank(offset: u64) -> Option<(Bank, usize)> {
 }
 
 impl Gic {
+    #[inline]
+    fn spi_word_ready(&self, w: usize) -> u32 {
+        (self.pending[w] | self.level[w]) & self.enabled[w] & !self.active[w] & spi_word_mask(w)
+    }
+
+    #[inline]
+    fn refresh_spi_word(&mut self, w: usize) {
+        if (1..WORDS).contains(&w) {
+            if self.spi_word_ready(w) != 0 {
+                self.spi_ready_words |= 1u32 << w;
+            } else {
+                self.spi_ready_words &= !(1u32 << w);
+            }
+        }
+    }
+
     /// Highest-priority-by-number pending and enabled interrupt of a CPU, or NONE.
     fn best(&self, c: usize) -> u32 {
         let p = &self.cpu[c];
@@ -116,11 +155,11 @@ impl Gic {
         if self.ctlr & 3 == 0 {
             return XH_INTID_NONE;
         }
-        for w in 1..WORDS {
-            let mut bits = (self.pending[w] | self.level[w]) & self.enabled[w] & !self.active[w];
-            if w == WORDS - 1 {
-                bits &= 0x0fff_ffff; // 1020-1023 are not interrupts
-            }
+        let mut words = self.spi_ready_words;
+        while words != 0 {
+            let w = words.trailing_zeros() as usize;
+            words &= words - 1;
+            let mut bits = self.spi_word_ready(w);
             while bits != 0 {
                 let id = w * 32 + bits.trailing_zeros() as usize;
                 if self.target[id] as usize == c {
@@ -132,33 +171,47 @@ impl Gic {
         XH_INTID_NONE
     }
 
+    #[inline]
+    fn update_cpu_known(&self, c: usize, up: bool) -> u16 {
+        if c < self.ncpu && cpu::line_with(c, up, || self.best(c) != XH_INTID_NONE) {
+            1u16 << c
+        } else {
+            0
+        }
+    }
+
     /// Tells one CPU the state of its line: a change that can move only that CPU's line (its SGI, PPI, the ack or EOI
-    /// of one of its interrupts, an SPI routed to it). Every ack and EOI used to compute and tell all eight lines
-    /// under the one lock (host-overhead, 2026-11-15): eight best() scans per interrupt step, and a signal to each CPU
-    /// with a line up.
-    fn update_cpu(&self, c: usize) {
+    /// of one of its interrupts, an SPI routed to it). Returns a 1-bit wake mask if `cpu::wake_irq(c)` must be called
+    /// after dropping the `GIC` lock.
+    fn update_cpu(&self, c: usize) -> u16 {
         if c < self.ncpu {
             let up = self.best(c) != XH_INTID_NONE;
-            cpu::line_with(c, up, || self.best(c) != XH_INTID_NONE);
+            self.update_cpu_known(c, up)
+        } else {
+            0
         }
     }
 
-    /// Tells every CPU the state of its line.
-    fn update(&self) {
+    /// Tells every CPU the state of its line, returning the bitmask of CPUs to wake after dropping `GIC`.
+    fn update(&self) -> u16 {
+        let mut wake = 0u16;
         for c in 0..self.ncpu {
-            self.update_cpu(c);
+            wake |= self.update_cpu(c);
         }
+        wake
     }
 
-    fn ack(&mut self, c: usize) -> u32 {
-        let id = self.best(c);
+    /// Acknowledges a previously computed `id = self.best(c)`, returning the wake bitmask.
+    fn ack_known(&mut self, c: usize, id: u32) -> u16 {
         let i = id as usize;
         if id < 32 {
             self.cpu[c].pending &= !bit(i);
             self.cpu[c].active |= bit(i);
         } else if id != XH_INTID_NONE {
-            self.pending[i / 32] &= !bit(i);
-            self.active[i / 32] |= bit(i);
+            let w = i / 32;
+            self.pending[w] &= !bit(i);
+            self.active[w] |= bit(i);
+            self.refresh_spi_word(w);
         }
         if id != XH_INTID_NONE {
             let v = cpu::vcpu(c);
@@ -168,28 +221,40 @@ impl Gic {
             } else if !(XH_SGI_COUNT..IPI_SPI).contains(&id) {
                 v.stat.sgi.add(1);
             }
+            self.update_cpu(c)
+        } else {
+            self.update_cpu_known(c, false)
         }
-        self.update_cpu(c);
-        id
     }
 
-    fn eoi(&mut self, c: usize, intid: u32) {
+    fn ack(&mut self, c: usize) -> (u32, u16) {
+        let id = self.best(c);
+        let wake = self.ack_known(c, id);
+        (id, wake)
+    }
+
+    fn eoi(&mut self, c: usize, intid: u32) -> u16 {
         let i = intid as usize;
         if i < 32 {
             self.cpu[c].active &= !bit(i);
         } else if i < NIDS {
-            self.active[i / 32] &= !bit(i);
+            let w = i / 32;
+            self.active[w] &= !bit(i);
+            self.refresh_spi_word(w);
         }
-        self.update_cpu(c); // a level line still high is pending again
+        let mut wake = self.update_cpu(c); // a level line still high is pending again
         if (32..NIDS).contains(&i) && self.target[i] as usize != c {
-            self.update_cpu(self.target[i] as usize);
+            wake |= self.update_cpu(self.target[i] as usize);
         }
+        wake
     }
 
-    fn send_sgi(&mut self, c: usize, sgi: u32) {
+    fn send_sgi(&mut self, c: usize, sgi: u32) -> u16 {
         if c < self.ncpu && sgi < 16 {
             self.cpu[c].pending |= 1 << sgi;
-            self.update_cpu(c);
+            self.update_cpu(c)
+        } else {
+            0
         }
     }
 }
@@ -200,6 +265,7 @@ pub fn init(ncpu: usize, dist_base: u64, redist_base: u64) {
     g.pending = [0; WORDS];
     g.level = [0; WORDS];
     g.active = [0; WORDS];
+    g.spi_ready_words = 0;
     g.target = [0; NIDS];
     g.cpu = [CPU_RESET; MAX_CPUS];
     g.ncpu = ncpu;
@@ -219,31 +285,40 @@ pub fn set_spi(intid: u32, level: bool) {
     if !(32..NIDS).contains(&i) {
         return;
     }
-    let mut g = gic();
-    if level {
-        g.level[i / 32] |= bit(i);
-    } else {
-        g.level[i / 32] &= !bit(i);
-    }
-    let target = g.target[i] as usize;
-    g.update_cpu(target);
+    let wake = {
+        let mut g = gic();
+        let w = i / 32;
+        if level {
+            g.level[w] |= bit(i);
+        } else {
+            g.level[w] &= !bit(i);
+        }
+        g.refresh_spi_word(w);
+        let target = g.target[i] as usize;
+        g.update_cpu(target)
+    };
+    wake_cpus(wake);
 }
 
 pub fn set_ppi(c: usize, intid: u32, level: bool) {
-    let mut g = gic();
-    if c >= g.ncpu || !(16..32).contains(&intid) {
-        return;
-    }
-    if level {
-        g.cpu[c].level |= 1 << intid;
-    } else {
-        g.cpu[c].level &= !(1 << intid);
-    }
-    g.update_cpu(c);
+    let wake = {
+        let mut g = gic();
+        if c >= g.ncpu || !(16..32).contains(&intid) {
+            return;
+        }
+        if level {
+            g.cpu[c].level |= 1 << intid;
+        } else {
+            g.cpu[c].level &= !(1 << intid);
+        }
+        g.update_cpu(c)
+    };
+    wake_cpus(wake);
 }
 
 pub fn send_sgi(c: usize, sgi: u32) {
-    gic().send_sgi(c, sgi)
+    let wake = gic().send_sgi(c, sgi);
+    wake_cpus(wake);
 }
 
 /// The highest pending INTID of a CPU, now active; XH_INTID_NONE.
@@ -251,7 +326,9 @@ pub fn ack(c: usize) -> u32 {
     if c >= MAX_CPUS {
         return XH_INTID_NONE;
     }
-    gic().ack(c)
+    let (id, wake) = gic().ack(c);
+    wake_cpus(wake);
+    id
 }
 
 /// irq_take (hostcall.h): [`ack`] for the timer, an SGI or a software-IPI SPI; any other INTID stays pending and is
@@ -260,20 +337,25 @@ pub fn take(c: usize) -> u32 {
     if c >= MAX_CPUS {
         return XH_INTID_NONE;
     }
-    let mut g = gic();
-    let id = g.best(c);
-    let mine = id == XH_INTID_VTIMER
-        || id < XH_SGI_COUNT
-        || (XH_IPI_SPI_FIRST..XH_IPI_SPI_FIRST + XH_IPI_SPI_COUNT).contains(&id);
-    if id != XH_INTID_NONE && !mine {
-        return id | XH_INTID_UNTAKEN;
-    }
-    g.ack(c) // the same choice, now acknowledged
+    let (id, wake) = {
+        let mut g = gic();
+        let id = g.best(c);
+        let mine = id == XH_INTID_VTIMER
+            || id < XH_SGI_COUNT
+            || (XH_IPI_SPI_FIRST..XH_IPI_SPI_FIRST + XH_IPI_SPI_COUNT).contains(&id);
+        if id != XH_INTID_NONE && !mine {
+            return id | XH_INTID_UNTAKEN;
+        }
+        (id, g.ack_known(c, id))
+    };
+    wake_cpus(wake);
+    id
 }
 
 pub fn eoi(c: usize, intid: u32) {
     if c < MAX_CPUS {
-        gic().eoi(c, intid)
+        let wake = gic().eoi(c, intid);
+        wake_cpus(wake);
     }
 }
 
@@ -281,28 +363,33 @@ pub fn enable(c: usize, intid: u32, on: bool) {
     if c >= MAX_CPUS {
         return;
     }
-    let mut g = gic();
-    let i = intid as usize;
-    if i < 32 {
-        if on {
-            g.cpu[c].enabled |= bit(i);
-        } else {
-            g.cpu[c].enabled &= !bit(i);
+    let wake = {
+        let mut g = gic();
+        let i = intid as usize;
+        if i < 32 {
+            if on {
+                g.cpu[c].enabled |= bit(i);
+            } else {
+                g.cpu[c].enabled &= !bit(i);
+            }
+        } else if i < NIDS {
+            let w = i / 32;
+            if on {
+                g.enabled[w] |= bit(i);
+                g.target[i] = c as u8;
+            } else {
+                g.enabled[w] &= !bit(i);
+            }
+            g.refresh_spi_word(w);
         }
-    } else if i < NIDS {
         if on {
-            g.enabled[i / 32] |= bit(i);
-            g.target[i] = c as u8;
-        } else {
-            g.enabled[i / 32] &= !bit(i);
+            // the host-call path needs no register setup
+            g.ctlr |= 3;
+            g.cpu[c].group_enable = 1;
         }
-    }
-    if on {
-        // the host-call path needs no register setup
-        g.ctlr |= 3;
-        g.cpu[c].group_enable = 1;
-    }
-    g.update();
+        g.update()
+    };
+    wake_cpus(wake);
 }
 
 // ---- CPU interface -------------------------------------------------------------------------------------------------
@@ -365,39 +452,52 @@ pub fn sysreg_access(c: usize, s: &SysInsn, value: &mut u64) -> bool {
             }
         }
         ICC_IGRPEN1_EL1 => {
-            let mut g = gic();
-            if s.read {
-                *value = u64::from(g.cpu[c].group_enable);
-            } else {
-                g.cpu[c].group_enable = (*value & 1) as u32;
-                g.update();
-            }
+            let wake = {
+                let mut g = gic();
+                if s.read {
+                    *value = u64::from(g.cpu[c].group_enable);
+                    0
+                } else {
+                    g.cpu[c].group_enable = (*value & 1) as u32;
+                    g.update_cpu(c)
+                }
+            };
+            wake_cpus(wake);
         }
         ICC_PMR_EL1 => {
-            let mut g = gic();
-            if s.read {
-                *value = u64::from(g.cpu[c].pmr);
-            } else {
-                g.cpu[c].pmr = (*value & 0xff) as u32;
-                g.update();
-            }
+            let wake = {
+                let mut g = gic();
+                if s.read {
+                    *value = u64::from(g.cpu[c].pmr);
+                    0
+                } else {
+                    g.cpu[c].pmr = (*value & 0xff) as u32;
+                    g.update_cpu(c)
+                }
+            };
+            wake_cpus(wake);
         }
         ICC_SGI1R_EL1 => {
             if !s.read {
                 let sgi = ((*value >> 24) & 15) as u32;
-                let mut g = gic();
-                let n = g.ncpu;
-                if *value & (1 << 40) != 0 {
-                    // IRM: all but self
-                    for t in (0..n).filter(|&t| t != c) {
-                        g.send_sgi(t, sgi);
+                let wake = {
+                    let mut g = gic();
+                    let n = g.ncpu;
+                    let mut wake = 0u16;
+                    if *value & (1 << 40) != 0 {
+                        // IRM: all but self
+                        for t in (0..n).filter(|&t| t != c) {
+                            wake |= g.send_sgi(t, sgi);
+                        }
+                    } else if (*value >> 16) & 0xff == 0 {
+                        // Aff1 0: the board's CPUs are Aff0 0..7
+                        for t in (0..n.min(16)).filter(|&t| *value & (1 << t) != 0) {
+                            wake |= g.send_sgi(t, sgi);
+                        }
                     }
-                } else if (*value >> 16) & 0xff == 0 {
-                    // Aff1 0: the board's CPUs are Aff0 0..7
-                    for t in (0..n.min(16)).filter(|&t| *value & (1 << t) != 0) {
-                        g.send_sgi(t, sgi);
-                    }
-                }
+                    wake
+                };
+                wake_cpus(wake);
             }
         }
         k if ICC_PLAIN.contains(&k) => {
@@ -448,39 +548,43 @@ impl MmioDevice for Distributor {
     }
 
     fn mmio_write(&self, off: u64, size: u32, value: u64) {
-        let mut g = gic();
-        let n = NIDS as u64;
-        match off {
-            0x0 => g.ctlr = value as u32 & 0x37,
-            0x100..0x400 => {
-                if let Some((b, w)) = bank(off) {
-                    let words = match b {
-                        Bank::Enabled => &mut g.enabled,
-                        Bank::Pending => &mut g.pending,
-                        Bank::Active => &mut g.active,
-                    };
-                    if off & 0x80 != 0 {
-                        words[w] &= !(value as u32);
-                    } else {
-                        words[w] |= value as u32;
+        let wake = {
+            let mut g = gic();
+            let n = NIDS as u64;
+            match off {
+                0x0 => g.ctlr = value as u32 & 0x37,
+                0x100..0x400 => {
+                    if let Some((b, w)) = bank(off) {
+                        let words = match b {
+                            Bank::Enabled => &mut g.enabled,
+                            Bank::Pending => &mut g.pending,
+                            Bank::Active => &mut g.active,
+                        };
+                        if off & 0x80 != 0 {
+                            words[w] &= !(value as u32);
+                        } else {
+                            words[w] |= value as u32;
+                        }
+                        g.refresh_spi_word(w);
                     }
                 }
-            }
-            o if (0x400..0x400 + n).contains(&o) => {
-                let at = (o - 0x400) as usize;
-                for i in (0..size as usize).take_while(|i| at + i < NIDS) {
-                    g.priority[at + i] = (value >> (i * 8)) as u8;
+                o if (0x400..0x400 + n).contains(&o) => {
+                    let at = (o - 0x400) as usize;
+                    for i in (0..size as usize).take_while(|i| at + i < NIDS) {
+                        g.priority[at + i] = (value >> (i * 8)) as u8;
+                    }
                 }
+                o if (0xc00..0xc00 + n / 4).contains(&o) => g.icfgr[((o - 0xc00) / 4) as usize] = value as u32,
+                o if (0x6000..0x6000 + 8 * n).contains(&o) && o & 4 == 0 => {
+                    let c = (value & 0xff) as usize; // Aff0
+                    let ncpu = g.ncpu;
+                    g.target[((o - 0x6000) / 8) as usize] = if c < ncpu { c as u8 } else { 0 };
+                }
+                _ => {}
             }
-            o if (0xc00..0xc00 + n / 4).contains(&o) => g.icfgr[((o - 0xc00) / 4) as usize] = value as u32,
-            o if (0x6000..0x6000 + 8 * n).contains(&o) && o & 4 == 0 => {
-                let c = (value & 0xff) as usize; // Aff0
-                let ncpu = g.ncpu;
-                g.target[((o - 0x6000) / 8) as usize] = if c < ncpu { c as u8 } else { 0 };
-            }
-            _ => {}
-        }
-        g.update();
+            g.update()
+        };
+        wake_cpus(wake);
     }
 }
 
@@ -523,28 +627,31 @@ impl MmioDevice for Redistributor {
     fn mmio_write(&self, off: u64, size: u32, value: u64) {
         let c = (off / 0x20000) as usize;
         let r = off % 0x20000;
-        let mut g = gic();
-        if c >= g.ncpu {
-            return;
-        }
-        let p = &mut g.cpu[c];
-        let v = value as u32;
-        match r {
-            0x14 => p.waker = if value & 2 != 0 { 6 } else { 0 }, // ChildrenAsleep follows ProcessorSleep
-            0x10100 => p.enabled |= v,
-            0x10180 => p.enabled &= !v,
-            0x10200 => p.pending |= v,
-            0x10280 => p.pending &= !v,
-            0x10300 => p.active |= v,
-            0x10380 => p.active &= !v,
-            0x10400..0x10420 => {
-                let at = (r - 0x10400) as usize;
-                let n = (size as usize).min(8).min(32 - at);
-                p.priority[at..at + n].copy_from_slice(&value.to_le_bytes()[..n]);
+        let wake = {
+            let mut g = gic();
+            if c >= g.ncpu {
+                return;
             }
-            _ => {}
-        }
-        g.update();
+            let p = &mut g.cpu[c];
+            let v = value as u32;
+            match r {
+                0x14 => p.waker = if value & 2 != 0 { 6 } else { 0 }, // ChildrenAsleep follows ProcessorSleep
+                0x10100 => p.enabled |= v,
+                0x10180 => p.enabled &= !v,
+                0x10200 => p.pending |= v,
+                0x10280 => p.pending &= !v,
+                0x10300 => p.active |= v,
+                0x10380 => p.active &= !v,
+                0x10400..0x10420 => {
+                    let at = (r - 0x10400) as usize;
+                    let n = (size as usize).min(8).min(32 - at);
+                    p.priority[at..at + n].copy_from_slice(&value.to_le_bytes()[..n]);
+                }
+                _ => {}
+            }
+            g.update_cpu(c)
+        };
+        wake_cpus(wake);
     }
 }
 
@@ -669,5 +776,89 @@ pub(crate) mod tests {
         let _m = cpu::tests::machine();
         run_gic();
         crate::sysreg::tests::run_sysreg();
+    }
+
+    #[test]
+    fn spi_ready_words_bitmask_stays_exact() {
+        let _m = cpu::tests::machine();
+        cpu::init(4).unwrap();
+        init(4, 0x800_0000, 0x80a_0000);
+        let bus = Bus::new();
+        map_on(&bus).unwrap();
+
+        assert_eq!(gic().spi_ready_words, 0);
+        // SPI 1019 (word 31, bit 27 — highest valid SPI) and SPI 1020 (word 31, bit 28 — masked off).
+        bus.write(0x800_0000, 4, 3);
+        bus.write(0x800_0000 + 0x100 + 31 * 4, 4, (1u64 << 27) | (1u64 << 28));
+        bus.write(0x800_0000 + 0x200 + 31 * 4, 4, 1u64 << 28); // 1020 only -> must NOT mark word 31 ready
+        assert_eq!(gic().spi_ready_words, 0);
+        bus.write(0x800_0000 + 0x200 + 31 * 4, 4, 1u64 << 27); // 1019 -> marks word 31 ready
+        assert_eq!(gic().spi_ready_words, 1u32 << 31);
+        let mut v = 1u64;
+        assert!(sysreg_access(0, &sys(false, 3, 0, 12, 12, 7), &mut v));
+        assert_eq!(ack(0), 1019);
+        assert_eq!(gic().spi_ready_words, 0);
+        eoi(0, 1019);
+        assert_eq!(gic().spi_ready_words, 0);
+
+        // Multi-word level SPI + retargeting + disable clears bit.
+        enable(2, 256, true);
+        set_spi(256, true);
+        assert_eq!(gic().spi_ready_words, 1u32 << 8);
+        assert_eq!(take(2), 256 | XH_INTID_UNTAKEN);
+        assert_eq!(ack(2), 256);
+        assert_eq!(gic().spi_ready_words, 0);
+        eoi(2, 256); // level still high -> word 8 ready again
+        assert_eq!(gic().spi_ready_words, 1u32 << 8);
+        enable(2, 256, false);
+        assert_eq!(gic().spi_ready_words, 0);
+        set_spi(256, false);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_gic_spi_take_eoi() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const SPI: u32 = 256; // word 8, bit 0
+        const CPU: usize = 1;
+        const ITERS: usize = 200_000;
+
+        let _m = cpu::tests::machine();
+        cpu::init(8).unwrap();
+        for c in 0..8 {
+            cpu::timer_set(cpu::vcpu(c), u64::MAX);
+        }
+        init(8, 0x800_0000, 0x80a_0000);
+        enable(CPU, SPI, true);
+
+        // Warmup
+        for _ in 0..1_000 {
+            set_spi(black_box(SPI), true);
+            let _ = black_box(take(CPU));
+            let id = black_box(ack(CPU));
+            set_spi(black_box(SPI), false);
+            eoi(CPU, id);
+        }
+
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..ITERS {
+            set_spi(black_box(SPI), true);
+            let taken = take(CPU);
+            let id = ack(CPU);
+            set_spi(black_box(SPI), false);
+            eoi(CPU, id);
+            acc = acc.wrapping_add(u64::from(taken) + u64::from(id));
+        }
+        let elapsed = t0.elapsed();
+        black_box(acc);
+        assert_eq!(acc, ITERS as u64 * (u64::from(SPI | XH_INTID_UNTAKEN) + u64::from(SPI)));
+
+        let ms = elapsed.as_secs_f64() * 1e3;
+        let ns = elapsed.as_secs_f64() * 1e9 / ITERS as f64;
+        let ops = ITERS as f64 / elapsed.as_secs_f64();
+        println!("BENCH bench_gic_spi_take_eoi: {ITERS} cycles in {ms:.2} ms ({ns:.1} ns/cycle, {ops:.0} cycles/s)");
     }
 }

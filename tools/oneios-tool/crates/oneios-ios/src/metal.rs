@@ -6,8 +6,9 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use oneios_json::{Map, Value};
-use std::io::Write;
 use std::path::Path;
+
+use crate::addon as boot_addon;
 
 /// Replace the one `old` of `path` (under `root`) by `new`, for each pair, and say why.
 fn edit(root: &Path, path: &str, pairs: &[(&str, String, &str)]) -> Result<()> {
@@ -87,6 +88,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 a.push(Value::String("patches/mesa/turnip-a8xx-no-fs-tex-prefetch.patch".into()));
                 // userland/metal/turnip-a8xx-bindless-invalidate.patch (CHIP >= A8XX): emit SP_{GFX,CS}_BINDLESS_INVALIDATE on descriptor bind / init / r3d.
                 a.push(Value::String("patches/mesa/turnip-a8xx-bindless-invalidate.patch".into()));
+                // userland/metal/turnip-a830-double-pvtmem.patch (Mesa 791d6d0f, QCTDD10982019, a8xx gen1 only): double per-SP size of per-wave private memory layout.
+                a.push(Value::String("patches/mesa/turnip-a830-double-pvtmem.patch".into()));
                 // userland/metal/turnip-gmem-mutable-swap.patch: GMEM swap fixup, linear view->is_mutable, unpadded attachments, lazy BO GMEM preference.
                 a.push(Value::String("patches/mesa/turnip-gmem-mutable-swap.patch".into()));
                 // userland/metal/turnip-darwin-lazy-mappable-and-ro.patch: lazy BLOB_FLAG_MAPPABLE on BoAlloc, "map"/"idl"/"act" GEM_SET_NAME hints, MSM_BO_GPU_READONLY propagation.
@@ -1367,10 +1370,10 @@ pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &
 }
 
 /// The sidecar's limit in xnuhost.
-pub const ADDON_MAX: usize = 64 << 20;
+pub use crate::addon::ADDON_MAX;
 
 /// A file of a sidecar: its name below /private/var/ngpu, its mode and its bytes.
-type AddonFile = (String, u32, Vec<u8>);
+type AddonFile = crate::addon::AddonFile;
 
 fn file_mode(p: &Path) -> Result<u32> {
     use std::os::unix::fs::PermissionsExt;
@@ -1458,47 +1461,6 @@ fn camera_files(dir: &Path) -> Result<Vec<AddonFile>> {
     Ok(vec![("camera/MediaCapture/H9ISP.mediacapture".into(), file_mode(&file)?, data)])
 }
 
-/// The files as an NGPUADD2 sidecar (Droid-VM-UniXNU's make-gpu-addon.py's format): "NGPUADD2", u32 count, u32 0,
-/// u64 size; per file u32 name length (with its NUL), u32 mode, u64 size, u64 packed size, the name and the zlib
-/// stream each padded to 8. Refused over xnuhost's limit or with a name the kernel would refuse.
-fn pack(files: &[AddonFile]) -> Result<Vec<u8>> {
-    let pad = |v: &mut Vec<u8>| {
-        let n = (8 - v.len() % 8) % 8;
-        v.extend(std::iter::repeat_n(0u8, n));
-    };
-    let mut body = Vec::new();
-    for (name, mode, data) in files {
-        let mut encoded = name.as_bytes().to_vec();
-        encoded.push(0);
-        if encoded.len() > 160 {
-            bail!("{name}: a name of over 159 bytes");
-        }
-        if name.starts_with('/') || name.contains("..") {
-            bail!("{name}: the kernel takes only names below /private/var/ngpu without \"..\"");
-        }
-        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(9));
-        z.write_all(data)?;
-        let mut packed = z.finish()?;
-        body.extend((encoded.len() as u32).to_le_bytes());
-        body.extend(mode.to_le_bytes());
-        body.extend((data.len() as u64).to_le_bytes());
-        body.extend((packed.len() as u64).to_le_bytes());
-        pad(&mut encoded);
-        pad(&mut packed);
-        body.extend(encoded);
-        body.extend(packed);
-    }
-    let mut blob = b"NGPUADD2".to_vec();
-    blob.extend((files.len() as u32).to_le_bytes());
-    blob.extend(0u32.to_le_bytes());
-    blob.extend(((24 + body.len()) as u64).to_le_bytes());
-    blob.extend(body);
-    if blob.len() > ADDON_MAX {
-        bail!("{} bytes: over xnuhost's 64 MiB limit for the sidecar", blob.len());
-    }
-    Ok(blob)
-}
-
 /// `ios gpuaddon BUNDLE OUTPUT`: the Metal bundle alone as the boot addon (byte for byte what it was before
 /// `ios addon`).
 pub fn gpuaddon(bundle: &Path, output: &Path, gl: Option<&Path>) -> Result<()> {
@@ -1506,7 +1468,7 @@ pub fn gpuaddon(bundle: &Path, output: &Path, gl: Option<&Path>) -> Result<()> {
     if let Some(gl) = gl {
         files.extend(gl_files(gl)?);
     }
-    let blob = pack(&files)?;
+    let blob = boot_addon::pack(&files)?;
     std::fs::write(output, &blob).with_context(|| output.display().to_string())?;
     println!("metal: {}: {} files, {} bytes", output.display(), files.len(), blob.len());
     Ok(())
@@ -1517,38 +1479,65 @@ pub fn gpuaddon(bundle: &Path, output: &Path, gl: Option<&Path>) -> Result<()> {
 /// OUTPUT.cdhashes, one `CDHASH NAME` line for each Mach-O file in it: the CDHashes the image's owner-trust.json must
 /// list (`oneios-tool phone addon OUTPUT` adds them).
 pub fn addon(output: &Path, metal: Option<&Path>, camera: Option<&Path>, gl: Option<&Path>) -> Result<()> {
-    if metal.is_none() && camera.is_none() {
-        bail!("ios addon OUTPUT --metal BUNDLE and/or --camera DIR: nothing to put in it");
+    addon_with(output, metal, camera, gl, None, false, None)
+}
+
+/// The composable form of [`addon`]. `merge` keeps an existing sidecar's Metal/camera (or other) files;
+/// `service_tree` adds the OneiOS service namespace from a TREE/oneios layout (hosted 0121).
+pub fn addon_with(
+    output: &Path,
+    metal: Option<&Path>,
+    camera: Option<&Path>,
+    gl: Option<&Path>,
+    merge: Option<&Path>,
+    replace: bool,
+    service_tree: Option<&Path>,
+) -> Result<()> {
+    if metal.is_none() && camera.is_none() && merge.is_none() && service_tree.is_none() {
+        bail!("ios addon OUTPUT --metal BUNDLE and/or --camera DIR, --service-tree DIR or --merge ADDON: nothing to put in it");
     }
-    let mut files = Vec::new();
+    let mut files = if let Some(path) = merge {
+        let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+        boot_addon::read(&bytes).with_context(|| format!("{}: invalid existing addon", path.display()))?
+    } else {
+        Vec::new()
+    };
+    let mut added = Vec::new();
     if let Some(bundle) = metal {
-        files.extend(metal_files(bundle)?);
+        added.extend(metal_files(bundle)?);
     }
     if let Some(bundle) = gl {
-        files.extend(gl_files(bundle)?);
+        added.extend(gl_files(bundle)?);
     }
-    let metal_count = files.len();
     if let Some(dir) = camera {
-        files.extend(camera_files(dir)?);
+        added.extend(camera_files(dir)?);
     }
-    let mut cdhashes = String::new();
-    for (name, _, data) in &files {
-        if let Ok(slices) = oneios_tweaks::macho::describe(data) {
-            for s in slices {
-                cdhashes += &format!("{} {name}\n", s.cdhash);
-            }
-        }
+    if let Some(tree) = service_tree {
+        added.extend(boot_addon::service_tree_files(tree)?);
     }
-    let blob = pack(&files)?;
-    std::fs::write(output, &blob).with_context(|| output.display().to_string())?;
+    if replace {
+        let Some(path) = merge else { bail!("ios addon --replace needs --merge ADDON: there is nothing to replace") };
+        let dropped = boot_addon::replace(&mut files, &added, camera.is_some());
+        println!(
+            "addon: --replace: {} of {}'s files left out for the ones given ({})",
+            dropped.len(),
+            path.display(),
+            if dropped.is_empty() { "none matched".to_owned() } else { dropped.join(", ") }
+        );
+    }
+    files.extend(added);
+    // Refuse collisions before writing either output. A service addon must never displace a Metal/camera file.
+    files = boot_addon::merge(&[], &files)?;
+    let (blob, cdhashes) = boot_addon::write(output, &files)?;
     let list = format!("{}.cdhashes", output.display());
-    std::fs::write(&list, &cdhashes).with_context(|| list.clone())?;
+    let count = |prefix: &str| files.iter().filter(|(name, _, _)| name.starts_with(prefix)).count();
     println!(
-        "addon: {}: {} files ({} of the Metal plug-in (and the A56's OpenGL ES) under addons/, {} of the capture plug-in under camera/), {} bytes; {} CDHashes in {list}",
+        "addon: {}: {} files ({} under addons/, {} under camera/, {} OneiOS service files), {} bytes; {} CDHashes in {list}",
         output.display(),
         files.len(),
-        metal_count,
-        files.len() - metal_count,
+        count("addons/"),
+        count("camera/"),
+        count("oneios/"),
         blob.len(),
         cdhashes.lines().count()
     );
@@ -1577,7 +1566,7 @@ pub fn a56_addon(metal: &Path, gl: Option<&Path>) -> Result<(Vec<u8>, Vec<String
     }
     cdhashes.sort();
     cdhashes.dedup();
-    Ok((pack(&files)?, cdhashes))
+    Ok((boot_addon::pack(&files)?, cdhashes))
 }
 
 /// `ios bundle-record ROOT BUNDLE RECORD TARGET [SOURCE...]`: the build record of one of our guest bundles (the Galaxy
@@ -1638,37 +1627,8 @@ pub fn bundle_record(root: &Path, bundle: &Path, record: &Path, target: &str, so
     Ok(())
 }
 
-/// The files of a sidecar: (name, mode, the unpacked bytes). The reader the tests check `gpuaddon` with.
-pub fn read_gpuaddon(blob: &[u8]) -> Result<Vec<(String, u32, Vec<u8>)>> {
-    use std::io::Read;
-    let u32_at = |at: usize| blob.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default())).ok_or_else(|| anyhow!("cut at {at}"));
-    let u64_at = |at: usize| blob.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default())).ok_or_else(|| anyhow!("cut at {at}"));
-    if blob.get(..8) != Some(b"NGPUADD2".as_slice()) {
-        bail!("not NGPUADD2");
-    }
-    let count = u32_at(8)? as usize;
-    if u64_at(16)? as usize != blob.len() {
-        bail!("the size field is not the length");
-    }
-    let mut at = 24;
-    let mut out = Vec::new();
-    let up8 = |n: usize| n.div_ceil(8) * 8;
-    for _ in 0..count {
-        let (nlen, mode, size, plen) = (u32_at(at)? as usize, u32_at(at + 4)?, u64_at(at + 8)? as usize, u64_at(at + 16)? as usize);
-        at += 24;
-        let name = blob.get(at..at + nlen - 1).ok_or_else(|| anyhow!("cut"))?;
-        at += up8(nlen);
-        let packed = blob.get(at..at + plen).ok_or_else(|| anyhow!("cut"))?;
-        at += up8(plen);
-        let mut data = Vec::new();
-        flate2::read::ZlibDecoder::new(packed).read_to_end(&mut data)?;
-        if data.len() != size {
-            bail!("a file's size field is wrong");
-        }
-        out.push((String::from_utf8_lossy(name).into_owned(), mode, data));
-    }
-    Ok(out)
-}
+/// The files of a sidecar: (name, mode, the unpacked bytes). The fully validating reader the tests check `gpuaddon` with.
+pub use crate::addon::read as read_gpuaddon;
 
 #[cfg(test)]
 mod tests {

@@ -70,15 +70,15 @@ else echo "skipped status (no fork root script)"; fi
 # the host phone (crates/oneios-phone/src/host.rs, runtime/bridges/hw/host_device.rs's table): the line xnuhost's start
 # would log, from getprop and soc0 (with or without the fork's root script: the line comes before it)
 hs() { sh -c "'$TOOL' phone status 2>&1; true"; }
-check "status: host S24 Ultra (the default stand-in)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto$" hs
+check "status: host S24 Ultra (the default stand-in)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto, session-mode=takeover, display-ack=send, gpu-level=hold, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M, thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, boot-args-add=.*ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1$" hs
 printf '[ro.product.model]: [SM-S928W]\n[ro.product.vendor.model]: [SM-S928U]\n[ro.bootloader]: [S928USQU6EZIF]\n[ro.product.device]: [e3q]\n[ro.board.platform]: [pineapple]\n[ro.soc.model]: [SM8650]\n' > "$P/.fake/props"
-check "status: host S24 Ultra SM-S928W (Canada, the US vendor model)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928W; defaults: pen=auto, encoder=auto$" hs
+check "status: host S24 Ultra SM-S928W (Canada, the US vendor model)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928W; defaults: pen=auto, encoder=auto, session-mode=takeover, display-ack=send, gpu-level=hold, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M, thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, boot-args-add=.*ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1$" hs
 printf '[ro.product.model]: [SM-S948B]\n[ro.soc.model]: [SM8850]\n' > "$P/.fake/props"
-check "status: host S26 Ultra" 0 "^host: galaxy-s26-ultra .*matched by ro.product.model=SM-S948B; defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1$" hs
+check "status: host S26 Ultra" 0 "^host: galaxy-s26-ultra .*matched by ro.product.model=SM-S948B; defaults: encoder=auto, session-mode=takeover, display-ack=send, gpu-level=hold, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M, thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, boot-args-add=.*ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1$" hs
 printf '[ro.product.model]: [SM-A566E]\n[ro.product.device]: [a56x]\n[ro.soc.model]: [s5e8855]\n' > "$P/.fake/props"
 check "status: host A56" 0 "^host: galaxy-a56 .*matched by ro.product.model=SM-A566E; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1$" hs
 printf '[ro.product.model]: [SM-S938B]\n' > "$P/.fake/props"
-check "status: host S25 Ultra" 0 "^host: galaxy-s25-ultra .*defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, pen=auto, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3$" hs
+check "status: host S25 Ultra" 0 "^host: galaxy-s25-ultra .*defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard.*pen=auto, encoder=auto, session-mode=takeover, display-ack=send, gpu-level=hold, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M, thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1$" hs
 printf '[ro.product.model]: [Pixel 11 Pro]\n[ro.soc.model]: [Tensor G5]\n' > "$P/.fake/props"
 check "status: host unknown" 0 "^host: unknown phone \(ro.product.model=Pixel 11 Pro ro.product.device=\(none\) .*ro.soc.model=Tensor G5 .*\): xnuhost keeps today's defaults" hs
 : > "$P/.fake/props"; mkdir -p "$P/sys/devices/soc0"; echo SM8750 > "$P/sys/devices/soc0/machine"
@@ -167,6 +167,24 @@ check "phone conf show: shows the separate config" 0 "pen=off" phone conf show
 check "phone conf unset: removes one key" 0 "staged [0-9a-f]{64}  config/xnuhost.conf" phone conf unset pen
 check "phone conf clear: removes STAGE/config/xnuhost.conf" 0 "removed config/xnuhost.conf" phone conf clear
 check "image-check after phone conf: still agrees" 0 "image: manifest.json and the 3 files it lists agree" phone image-check
+
+# Both system app requests share one boot argument. The live upgrade had only 19 bytes free.
+PS=$W/phone-system-apps; cp -a "$P" "$PS"; SS=$PS/data/local/tmp/oneios
+psa() { FAKE_PHONE=$PS "$TOOL" phone "$@"; }
+check "system-apps: requires a staged OS image" 1 "no os.img entry" psa system-apps prepare-upgrade
+printf 'stand-in OS\n' > "$SS/image/os.img"
+(cd "$SS/image" && sha256sum os.img >> ../image.sha256)
+"$TOOL" json set "$SS/image/manifest.json" . "{\"format\":1,\"build\":\"24B156\",\"files\":[$(file_entries "$SS/image" data.seed kernel.kc kernel.kc.hashes os.img)]}"
+# Keep a pre-existing cache policy and fill the rest of the 492-byte argument line.
+printf 'pen=off\nboot-args-add=oneios-ls-keep=1 test=%0470d\n' 0 > "$W/system-apps.conf"
+check "system-apps: accept the current session config" 0 "staged" psa conf push "$W/system-apps.conf"
+check "system-apps: queue upgrade preparation" 0 "Upgrade preparation queued for OS [0-9a-f]{12}" psa system-apps prepare-upgrade
+check "system-apps: upgrade fits the available space" 0 "oneios-app-stage=1" psa conf show
+check "system-apps: queue registration rebuild" 0 "Registration rebuild queued for OS [0-9a-f]{12}" psa system-apps restore
+check "system-apps: restore replaced the upgrade request" 0 "oneios-app-stage=2" psa conf show
+check "system-apps: clear its request" 0 "staged" psa system-apps clear
+cmp -s "$W/system-apps.conf" "$SS/config/xnuhost.conf" && ok "system-apps: preserves other settings" || bad "system-apps: changed other settings"
+check "system-apps: clear is repeatable" 0 "No system app request is set" psa system-apps clear
 
 # ---- phone addon (hosted 0090): a boot addon beside the set, its CDHashes in owner-trust.json; on a copy of the phone
 # whose set lists an owner-trust.json, as a real set does
@@ -265,8 +283,8 @@ check "ioslog health without SOURCE: the stage's own data.img is the one read" 1
 check "ioslog health without SOURCE, on a stage without a store" 1 "no SOURCE, and no staged Data store at $W/none/data/data.img" "$TOOL" ioslog health --stage "$W/none"
 mkdir -p "$W/stage2/data" "$W/stage2/session"; cp "$HT" "$W/stage2/data/data.img"
 out=$("$TOOL" ioslog health --stage "$W/stage2" 2> "$W/health.err"); st=$?
-[ $st = 0 ] && [ "$(printf '%s\n' "$out" | wc -l)" = 9 ] && printf '%s\n' "$out" | head -n 1 | grep -q "^$W/stage2/data/data.img: .*, 42 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)$" \
-  && ok "ioslog health without SOURCE: the head and one line per kind (8 kinds)" || bad "ioslog health without SOURCE" "status $st: $(printf '%s' "$out" | head -n 2 | tr '\n' '|') $(head -n 2 "$W/health.err")"
+[ $st = 0 ] && [ "$(printf '%s\n' "$out" | wc -l)" = 10 ] && printf '%s\n' "$out" | head -n 1 | grep -q "^$W/stage2/data/data.img: .*, 42 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)$" \
+  && ok "ioslog health without SOURCE: the head and one line per kind (9 kinds)" || bad "ioslog health without SOURCE" "status $st: $(printf '%s' "$out" | head -n 2 | tr '\n' '|') $(head -n 2 "$W/health.err")"
 miss=""; for want in "^hangs +8  109\.7 s in all, longest 61\.27 s \(Preferences\), 5 over 1 s; Preferences 4 \(64\.9 s, longest 61\.27 s, 2 over 1 s\), SpringBoard 2 \(40\.1 s, longest 39\.34 s, 1 over 1 s\), MobileSafari 2 " \
   "^watchdog +5  chronod 3, SpringBoard 1, backboardd 1; named: com\.example\.clock\.widget 2, com\.example\.weather\.widget 2$" "^xpc-timeouts +4  SpringBoard 3, Preferences 1; services: com\.example\.photos\.service 2, com\.example\.settings\.service 1$" \
   "^jetsam +4  MobileSafari 2, Preferences 1, nfcd 1$" "^crashes +3  chronod 2, Preferences 1$" "^stuck-idle +3  profiled 2, coreauthd 1$" "^encode-fail +3  chronod 2, SpringBoard 1; errors: kCMBaseObjectError_UnsupportedOperation \[-12782\] 2, -16993 1$" \

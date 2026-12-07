@@ -1,21 +1,23 @@
 #!/bin/bash
-# Build OneiOS's kernel collection: the hosted XNU prelinked with the kexts of the iPhone18,2 iOS 27.0.1 kernelcache.
+# Build OneiOS's kernel collection: the hosted XNU prelinked with the kexts of the iPhone18,2 kernelcache of BUILD
+# (iOS 27.2.1, 24B156, since 2026-12-04; BUILD=24A446 is iOS 27.0.1's).
 #   scripts/bg.sh prelink kernel/prelink/build.sh
-# Inputs  out/kernel/current-hosted/xnu.macho (kernel/build-hosted.sh; KERNEL=FILE for another),
-#         out/kernel-inputs/24A446/kernelcache.macho (scripts/image/kernel-inputs.sh),
+# Inputs  out/kernel/current-hosted/xnu.macho (kernel/build-hosted.sh; KERNEL=FILE for another; built for BUILD),
+#         out/kernel-inputs/BUILD/kernelcache.macho (scripts/image/kernel-inputs.sh),
 #         optionally REFERENCE=FILE, the RELEASE kernel of the same source with symbols
 #         (XNU_FILESET_REFERENCE=1 kernel/build-hosted.sh leaves it in the tree's build/xnu/fileset-reference/).
-# Output  out/kernel/24A446/kernel.kc, kernel.kc.hashes (1 MiB chunk hashes), kernel.kc.build.json (the record),
+# Output  out/kernel/BUILD/kernel.kc, kernel.kc.hashes (1 MiB chunk hashes), kernel.kc.build.json (the record),
 #         kernel.kc.prelink.json (the emitter's report) and kernel.kc.binds.json (the audit: every kext import's binding).
-#         The build fails when the audit step finds an import off the known-good pairs (pairs-24A446.json) or on the stub
-#         without a reason in stubs-24A446.json. Made from Apple's kexts: never committed, never released. Steps and files: README.md here.
+#         The build fails when the audit step finds an import off the known-good pairs (pairs-BUILD.json) or on the stub
+#         without a reason in stubs-BUILD.json. Made from Apple's kexts: never committed, never released. Steps and files: README.md here.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 HERE=$ROOT/kernel/prelink
-# BUILD=24B156: the collection for iOS 27.2.1 (default 24A446): its kernelcache, profile, known-good pairs, stubs and
-# reviewed records (the *-24B156* files, `oneios-tool prelink port`: README.md "Another build"), and KERNEL= the hosted
-# kernel built for it (ONEIOS_OS_PROFILE=ios-27.2.1-24B156 kernel/build-hosted.sh). Output in out/kernel/$BUILD.
-BUILD=${BUILD:-24A446}
+# BUILD=24A446: the collection for iOS 27.0.1 (the default is 24B156, iOS 27.2.1, since 2026-12-04): each has its
+# kernelcache, profile, known-good pairs, stubs and reviewed records (the *-BUILD* files, `oneios-tool prelink port`:
+# README.md "Another build"), and KERNEL= the hosted kernel built for it (ONEIOS_OS_PROFILE=ios-<version>-BUILD
+# kernel/build-hosted.sh). Output in out/kernel/$BUILD.
+BUILD=${BUILD:-24B156}
 KERNEL=${KERNEL:-$ROOT/out/kernel/current-hosted/xnu.macho}
 CACHE=${KERNELCACHE:-$ROOT/out/kernel-inputs/$BUILD/kernelcache.macho}
 PROFILE=$(ls -d "$ROOT"/kernel/unixnu/profiles/os/ios-*-"$BUILD" 2>/dev/null | head -1)/profile.toml

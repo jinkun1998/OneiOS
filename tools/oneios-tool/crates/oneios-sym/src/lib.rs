@@ -27,6 +27,8 @@ usage: oneios-tool sym [--slide HEX] [--stdin | -] [--dsc DIR] [--index DIR] [--
        oneios-tool sym refs [--slide HEX] ADDR...
        oneios-tool sym cstr [--slide HEX] TEXT...
        oneios-tool sym ptrs [--slide HEX] ADDR...
+       oneios-tool sym imm [--slide HEX] [--image NAME] VALUE...
+       oneios-tool sym stub [--slide HEX] SELECTOR...
 
 Name user addresses of a boot log (the kernel's sheng-exc / sheng-ubt / oneios-ubt lines) in the image set's dyld
 shared cache: image + nearest symbol (local symbols from the .symbols file, else the image's own symbol table) for
@@ -56,6 +58,11 @@ ONEIOS_DSC_DIR the index built last is used.
   ptrs ADDR     every 8-byte word of the cache that points at ADDR (its low 36 bits): a selector's references
                 (__objc_selrefs), a class's, a string's; needs the cache
   cstr TEXT     every address where TEXT stands as a whole C string (a selector name, a class name); needs the cache
+  imm VALUE     every movz/movn (mov wN|xN, #VALUE) in the cache that puts VALUE in a register: an assert's line
+                number, an error code (VALUE is decimal, or hex with 0x; negative too); --image NAME scans only the
+                images whose file name is NAME (repeat it for more); needs the cache
+  stub SEL      every objc_msgSend$SEL stub (iOS 27 keeps them past the images, where callers and refs do not
+                look): give one to `callers` for every send of SEL; `dis` names a stub it reaches; needs the cache
 
 Kernel addresses (a panic's caller, pc, lr and frame lines) are `oneios-tool sym kernel`'s: its own --help.";
 
@@ -194,6 +201,7 @@ struct Options {
     mode: Mode,
     names: Vec<String>,
     addrs: Vec<i128>,
+    images: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,6 +213,8 @@ enum Mode {
     Refs,
     Cstr,
     Ptrs,
+    Imm,
+    Stub,
 }
 
 /// `oneios-tool sym`'s command line (clap). `index` as the first word builds the index; `-` reads the addresses
@@ -229,6 +239,9 @@ pub struct Cli {
     /// `index`: build it again even when it is current
     #[arg(long)]
     force: bool,
+    /// `imm`: scan only the images whose file name is NAME (repeat it for more)
+    #[arg(long, value_name = "NAME")]
+    image: Vec<String>,
     /// Addresses (hex), `-` for standard input, or `index` first to build the index
     #[arg(value_name = "ADDR", allow_hyphen_values = true)]
     words: Vec<String>,
@@ -242,7 +255,7 @@ struct Standalone {
 }
 
 fn options(cli: Cli, loc: &mut Locate) -> Result<Options> {
-    let mut o = Options { slide: None, stdin: cli.stdin, no_index: cli.no_index, force: cli.force, build: false, mode: Mode::Name, names: Vec::new(), addrs: Vec::new() };
+    let mut o = Options { slide: None, stdin: cli.stdin, no_index: cli.no_index, force: cli.force, build: false, mode: Mode::Name, names: Vec::new(), addrs: Vec::new(), images: cli.image.clone() };
     let address = |text: &str| parse_hex(text).ok_or_else(|| anyhow!("invalid hex address: {text:?}"));
     if let Some(slide) = &cli.slide {
         o.slide = Some(address(slide)?);
@@ -266,6 +279,9 @@ fn options(cli: Cli, loc: &mut Locate) -> Result<Options> {
             "refs" if i == 0 => o.mode = Mode::Refs,
             "cstr" if i == 0 => o.mode = Mode::Cstr,
             "ptrs" if i == 0 => o.mode = Mode::Ptrs,
+            "imm" if i == 0 => o.mode = Mode::Imm,
+            "stub" if i == 0 => o.mode = Mode::Stub,
+            "--image" => o.images.push(value()?.to_string()),
             "-" | "--stdin" => o.stdin = true,
             "--no-index" => o.no_index = true,
             "--force" => o.force = true,
@@ -273,7 +289,8 @@ fn options(cli: Cli, loc: &mut Locate) -> Result<Options> {
             "--dsc" => loc.dsc = Some(PathBuf::from(value()?)),
             "--index" => loc.index_parent = Some(PathBuf::from(value()?)),
             other if other.starts_with("--") => bail!("unknown option {other}"),
-            other if o.mode == Mode::Find || o.mode == Mode::Cstr => o.names.push(other.to_string()),
+            other if matches!(o.mode, Mode::Find | Mode::Cstr | Mode::Stub) => o.names.push(other.to_string()),
+            other if o.mode == Mode::Imm => o.addrs.push(imm_value(other)?),
             other => o.addrs.push(address(other)?),
         }
     }
@@ -339,6 +356,12 @@ fn run_inner(cli: Cli, mut loc: Locate, input: &mut dyn Read, out: &mut dyn Writ
     }
     if o.mode == Mode::Dis {
         return dis_command(&o, &loc, out, err);
+    }
+    if o.mode == Mode::Imm {
+        return imm_command(&o, &loc, out, err);
+    }
+    if o.mode == Mode::Stub {
+        return stub_command(&o, &loc, out, err);
     }
     if matches!(o.mode, Mode::Refs | Mode::Cstr | Mode::Ptrs) {
         return read_command(&o, &loc, out, err);
@@ -556,6 +579,101 @@ fn find_command(o: &Options, loc: &Locate, out: &mut dyn Write, err: &mut dyn Wr
     Ok(status)
 }
 
+/// `sym imm`'s VALUE: decimal (an assert's line number reads as the source has it), or hex with 0x; negative too
+/// (`-1` is movn's all ones). Kept as its 64-bit two's complement.
+fn imm_value(text: &str) -> Result<i128> {
+    let t = text.trim();
+    let (negative, digits) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t),
+    };
+    let magnitude = if digits.starts_with("0x") || digits.starts_with("0X") {
+        parse_hex(digits).filter(|v| *v >= 0)
+    } else {
+        digits.parse::<u64>().ok().map(i128::from)
+    }
+    .filter(|v| *v <= i128::from(u64::MAX))
+    .ok_or_else(|| anyhow!("imm: invalid value {text:?} (decimal, or hex with 0x)"))?;
+    let value = if negative { (magnitude as u64).wrapping_neg() } else { magnitude as u64 };
+    Ok(i128::from(value))
+}
+
+/// `sym imm VALUE...`: every movz/movn of the cache's images (or of the --image ones) that puts VALUE in a register,
+/// one line each: the site and its name, the instruction. A value nothing loads is said.
+fn imm_command(o: &Options, loc: &Locate, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
+    let Some(dsc) = &loc.dsc else {
+        bail!("imm: set ONEIOS_DSC_DIR (or --dsc DIR) to the folder that holds {}: the cache is read", cache::MAIN_NAME);
+    };
+    if o.addrs.is_empty() {
+        bail!("imm: give the value(s) looked for");
+    }
+    let index = open_index(loc, err)?;
+    let cache = Cache::open(dsc)?;
+    if cache.uuid != index.uuid {
+        bail!("{}: not the cache of the index {}", cache.dir.display(), index.dir.display());
+    }
+    let only: Option<std::collections::HashSet<u32>> = if o.images.is_empty() {
+        None
+    } else {
+        let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+        let set: std::collections::HashSet<u32> =
+            (0..cache.images.len()).filter(|&i| o.images.contains(&file(&cache.images[i].1))).map(|i| i as u32).collect();
+        for name in &o.images {
+            if !cache.images.iter().any(|(_, p)| &file(p) == name) {
+                bail!("imm: no image of the cache is named {name:?} (its file name: CMCapture, libobjc.A.dylib)");
+            }
+        }
+        Some(set)
+    };
+    let values: Vec<u64> = o.addrs.iter().map(|&v| v as u64).collect();
+    let found = cache.imms(&values, only.as_ref())?;
+    let slide = o.slide.unwrap_or(0);
+    let mut status = 0;
+    for &v in &values {
+        if !found.iter().any(|f| f.3 == v || (!f.2 && f.3 == v & 0xffff_ffff)) {
+            writeln!(out, "{}: no movz or movn loads it", hex(i128::from(v)))?;
+            status = 1;
+        }
+    }
+    for (site, reg, wide, value) in found {
+        let named = match index.name(site) {
+            Some(Name { image, symbol: Some((symbol, offset)) }) => format!("{image}  {symbol} + {offset:#x}"),
+            Some(Name { image, symbol: None }) => format!("{image}  ?"),
+            None => "(not in a cache image)".to_string(),
+        };
+        let r = if wide { 'x' } else { 'w' };
+        writeln!(out, "{}  {named}  mov {r}{reg}, #{value:#x} ({value})", hex(site as i128 + slide))?;
+    }
+    Ok(status)
+}
+
+/// `sym stub SELECTOR...`: every objc_msgSend$SELECTOR stub, one line each. A selector with none is said.
+fn stub_command(o: &Options, loc: &Locate, out: &mut dyn Write, _err: &mut dyn Write) -> Result<i32> {
+    let Some(dsc) = &loc.dsc else {
+        bail!("stub: set ONEIOS_DSC_DIR (or --dsc DIR) to the folder that holds {}: the cache is read", cache::MAIN_NAME);
+    };
+    if o.names.is_empty() {
+        bail!("stub: give the selector(s)");
+    }
+    let cache = Cache::open(dsc)?;
+    let slide = o.slide.unwrap_or(0);
+    let texts: Vec<(String, Vec<u64>)> = o.names.iter().map(|n| (n.clone(), cache.cstr(n.as_bytes()))).collect();
+    let all: Vec<u64> = texts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
+    let found = cache.objc_stubs(&all);
+    let mut status = 0;
+    for (name, addrs) in &texts {
+        let mine: Vec<u64> = found.iter().filter(|(_, s)| addrs.contains(s)).map(|(v, _)| *v).collect();
+        if mine.is_empty() {
+            writeln!(out, "{name}: no objc_msgSend$ stub sends it")?;
+            status = 1;
+        }
+        for v in mine {
+            writeln!(out, "{}  objc_msgSend${name}", hex(v as i128 + slide))?;
+        }
+    }
+    Ok(status)
+}
+
 /// `sym callers ADDR...`: every b and bl of the cache's images whose target is ADDR, one line each: the site and its
 /// name, the target, the kind. Addresses are slid by --slide (given and printed), else unslid.
 fn callers_command(o: &Options, loc: &Locate, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
@@ -617,7 +735,8 @@ fn dis_command(o: &Options, loc: &Locate, out: &mut dyn Write, err: &mut dyn Wri
     let name = |a: u64| match index.name(a) {
         Some(Name { image, symbol: Some((symbol, 0)) }) => Some(format!("{image} {symbol}")),
         Some(Name { image, symbol: Some((symbol, offset)) }) => Some(format!("{image} {symbol} + {offset:#x}")),
-        _ => None,
+        Some(Name { symbol: None, .. }) => None,
+        None => cache.objc_stub_selector(a),
     };
     // An address an adrp + add/load/store makes that is not code: the C string there, else the string or symbol the
     // pointer word there points at (a selector reference, a CFString's text, a class).

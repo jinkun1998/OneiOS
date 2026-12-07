@@ -141,6 +141,19 @@ fn archive_definitions(path: &Path) -> Result<std::collections::BTreeSet<String>
     Ok(names)
 }
 
+/// The number of source-corecrypto archive definitions still present in an original-corecrypto kernel. `None`
+/// means the archive is absent; the full record then correctly refuses to call the kernel releasable.
+pub fn original_corecrypto_symbols(work: &Path, kernel: &Path) -> Result<Option<usize>> {
+    let archive = work.join(RESTRICTED[0].2);
+    if !archive.is_file() {
+        return Ok(None);
+    }
+    let defined = archive_definitions(&archive)?;
+    let kernel = gen::read_bytes(kernel)?;
+    let names = symbol_names(&kernel, "the original-corecrypto kernel")?;
+    Ok(Some(defined.iter().filter(|name| names.contains(*name)).count()))
+}
+
 /// What the kernel takes of each restricted source its configuration builds: (the record's "linked", the texts of
 /// the ones that are restricted). `work` is UniXNU's work directory (None: no archive can be read, so every source
 /// the configuration builds is restricted).

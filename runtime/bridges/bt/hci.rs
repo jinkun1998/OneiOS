@@ -4,9 +4,12 @@
 //! HAL, free once the Bluetooth app is gone with zygote); [`super::hci_sim`] stands in for it on a PC.
 //! Packet types are the H4 indicators: 1 command, 2 ACL, 3 SCO, 4 event, 5 ISO. C: bt/hci.c.
 
+use super::le_adv::LeAdv;
 use super::le_scan::{LeScan, Verdict};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use xh_core::bytes::le;
 
 pub const H4_COMMAND: u8 = 1;
 pub const H4_ACL: u8 = 2;
@@ -44,6 +47,8 @@ struct Inner {
     state: HciState,
     open: bool,
     scan: LeScan, // extended LE scan as legacy commands, if the controller refuses them (le_scan.rs)
+    adv: LeAdv,   // replay 0x2035 random address after 0x2036 on strict BT 5.x controllers (le_adv.rs)
+    active_handles: HashSet<u16>, // live ACL/LE connection handles (used to filter unsolicited handle-0x0000 diag ACL)
 }
 
 pub struct Hci {
@@ -54,7 +59,8 @@ pub struct Hci {
     sent: AtomicU64,
     received: AtomicU64,
     dropped: AtomicU64,
-    reports: AtomicU64, // advertising and inquiry reports: devices the controller heard
+    reports: AtomicU64,          // advertising and inquiry reports: devices the controller heard
+    unsolicited_acl0: AtomicU64, // Qualcomm controller diagnostic ACL packets on inactive handle 0x0000
 }
 
 /// One HCI packet's own length field against its length.
@@ -85,6 +91,7 @@ impl Hci {
             received: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             reports: AtomicU64::new(0),
+            unsolicited_acl0: AtomicU64::new(0),
         })
     }
 
@@ -121,7 +128,20 @@ impl Hci {
         }
         self.sent.fetch_add(1, Ordering::Relaxed);
         if kind == H4_COMMAND {
-            let instead = self.lock().scan.command(packet);
+            let (instead, adv_replayed_first) = {
+                let mut i = self.lock();
+                if packet.len() >= 3 && le::u16(packet, 0) == 0x0c03 {
+                    i.active_handles.clear();
+                }
+                let prev = i.adv.replayed;
+                let cmds = i.scan.command(packet).or_else(|| i.adv.command(packet));
+                (cmds, prev == 0 && i.adv.replayed != 0)
+            };
+            if adv_replayed_first {
+                crate::br_info!(
+                    "bluetooth: replayed deferred LE Set Advertising Set Random Address (0x2035) before enable"
+                );
+            }
             if let Some(commands) = instead {
                 return commands.iter().try_for_each(|c| self.backend.send(H4_COMMAND, c));
             }
@@ -133,6 +153,8 @@ impl Hci {
         let was = {
             let mut i = self.lock();
             i.scan.reset(); // what the controller refused stays known; nothing is in flight
+            i.adv.reset();
+            i.active_handles.clear();
             std::mem::replace(&mut i.open, false)
         };
         if was {
@@ -154,25 +176,70 @@ impl Hci {
             return;
         }
         self.received.fetch_add(1, Ordering::Relaxed);
+        // Qualcomm WCN785x BT HAL emits unsolicited firmware diagnostic ACL packets on handle 0x0000
+        // (even before HCI Reset), causing bluetoothd to log thousands of "connection handle 0x0 is invalid"
+        // errors. Drop handle-0x0000 ACL packets unless 0x0000 is an active connection handle.
+        if kind == H4_ACL && packet.len() >= 4 {
+            let handle = le::u16(packet, 0) & 0x0fff;
+            if handle == 0x0000 && !self.lock().active_handles.contains(&0x0000) {
+                let n = self.unsolicited_acl0.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 {
+                    crate::br_info!(
+                        "bluetooth: dropping unsolicited controller diagnostic ACL packets on inactive handle 0x0000 ({} bytes)",
+                        packet.len()
+                    );
+                }
+                return;
+            }
+        }
         if kind == H4_EVENT {
-            let (step, first) = {
+            let (step, first_scan, adv_step, first_adv) = {
                 let mut i = self.lock();
+                track_connection_handles(&mut i.active_handles, packet);
                 let switched = i.scan.switched;
                 let step = i.scan.event(packet);
-                (step, switched == 0 && i.scan.switched != 0)
+                let first_scan = switched == 0 && i.scan.switched != 0;
+                let replayed = i.adv.replayed;
+                let adv_step = if step.verdict == Verdict::Pass {
+                    i.adv.event(packet)
+                } else {
+                    super::le_scan::EventStep {
+                        to_controller: Vec::new(),
+                        verdict: Verdict::Pass,
+                        to_guest: Vec::new(),
+                    }
+                };
+                let first_adv = replayed == 0 && i.adv.replayed != 0;
+                (step, first_scan, adv_step, first_adv)
             };
-            if first {
+            if first_scan {
                 crate::br_info!(
                     "bluetooth: the controller refused LE Set Extended Scan Parameters: LE scans go out as the legacy commands"
                 );
             }
+            if first_adv {
+                crate::br_info!(
+                    "bluetooth: replayed LE Set Advertising Set Random Address (0x2035) after 0x2036 for strict BT 5.x controller"
+                );
+            }
             for c in &step.to_controller {
+                let _ = self.backend.send(H4_COMMAND, c);
+            }
+            for c in &adv_step.to_controller {
                 let _ = self.backend.send(H4_COMMAND, c);
             }
             match step.verdict {
                 Verdict::Drop => return,
                 Verdict::Replace => {
                     step.to_guest.iter().for_each(|up| self.rx(H4_EVENT, up));
+                    return;
+                }
+                Verdict::Pass => {}
+            }
+            match adv_step.verdict {
+                Verdict::Drop => return,
+                Verdict::Replace => {
+                    adv_step.to_guest.iter().for_each(|up| self.rx(H4_EVENT, up));
                     return;
                 }
                 Verdict::Pass => {}
@@ -220,6 +287,30 @@ impl Hci {
 impl Drop for Hci {
     fn drop(&mut self) {
         self.close(); // C: br_hci_destroy
+    }
+}
+
+/// Maintain the set of active ACL/LE connection handles from standard HCI connection/disconnection events.
+fn track_connection_handles(handles: &mut HashSet<u16>, e: &[u8]) {
+    let n = e.len();
+    if n < 2 || e[1] as usize + 2 != n {
+        return;
+    }
+    match e[0] {
+        // Connection Complete (0x03): status[2], handle[3..5]
+        0x03 if n >= 5 && e[2] == 0x00 => {
+            handles.insert(le::u16(e, 3) & 0x0fff);
+        }
+        // Disconnection Complete (0x05): status[2], handle[3..5]
+        0x05 if n >= 5 && e[2] == 0x00 => {
+            handles.remove(&(le::u16(e, 3) & 0x0fff));
+        }
+        // LE Meta (0x3e): LE Connection Complete (0x01), Enhanced (0x0a), Enhanced v2 (0x29):
+        // subevent[2], status[3], handle[4..6]
+        0x3e if n >= 6 && matches!(e[2], 0x01 | 0x0a | 0x29) && e[3] == 0x00 => {
+            handles.insert(le::u16(e, 4) & 0x0fff);
+        }
+        _ => {}
     }
 }
 
@@ -449,5 +540,72 @@ pub(crate) mod tests {
         let sends = radio.r.lock().unwrap().sends;
         assert!(h.send(1, &params).is_ok());
         assert!(radio.r.lock().unwrap().sends == sends + 1 && radio.r.lock().unwrap().last[0] == 0x0b);
+    }
+
+    #[test]
+    fn le_adv_replays_2035_through_controller() {
+        let (radio, rec, h) = fake();
+        assert!(h.open().is_ok());
+        h.set_state(HciState::On);
+
+        let rpa = [0xd5u8, 0x3d, 0x61, 0x9e, 0xdf, 0x66];
+        let mut set_addr = vec![0x35u8, 0x20, 7, 0];
+        set_addr.extend_from_slice(&rpa);
+        let mut set_params = vec![0x36u8, 0x20, 25, 0, 0x13, 0x00, 0xb0, 0x01, 0x00, 0xb0, 0x01, 0x00, 0x07, 0x01];
+        set_params.resize(28, 0);
+        let enable = [0x39u8, 0x20, 6, 1, 1, 0, 0, 0, 0];
+
+        // 1. bluetoothd sends 0x2035 before 0x2036; controller replies 0x42 (Unknown Adv Identifier).
+        assert!(h.send(H4_COMMAND, &set_addr).is_ok());
+        h.deliver(H4_EVENT, &[0x0e, 4, 1, 0x35, 0x20, 0x42]);
+        assert_eq!(rec.lock().unwrap().packets, 1);
+
+        // 2. bluetoothd sends 0x2036; controller replies status 0, tx_power 20.
+        assert!(h.send(H4_COMMAND, &set_params).is_ok());
+        assert_eq!(radio.r.lock().unwrap().sends, 2);
+        h.deliver(H4_EVENT, &[0x0e, 5, 1, 0x36, 0x20, 0x00, 20]);
+        // Guest got 0x2036 CC, AND controller received replayed 0x2035 immediately!
+        assert_eq!(rec.lock().unwrap().packets, 2);
+        assert_eq!(radio.r.lock().unwrap().sends, 3);
+        assert_eq!(radio.r.lock().unwrap().last, set_addr);
+
+        // 3. Controller accepts replayed 0x2035 -> swallowed, not forwarded to guest.
+        h.deliver(H4_EVENT, &[0x0e, 4, 1, 0x35, 0x20, 0x00]);
+        assert_eq!(rec.lock().unwrap().packets, 2);
+
+        // 4. bluetoothd sends 0x2039 -> goes straight through without extra 0x2035.
+        assert!(h.send(H4_COMMAND, &enable).is_ok());
+        assert_eq!(radio.r.lock().unwrap().sends, 4);
+        assert_eq!(radio.r.lock().unwrap().last, enable);
+    }
+
+    #[test]
+    fn unsolicited_handle_zero_acl_is_filtered() {
+        let (_radio, rec, h) = fake();
+        assert!(h.open().is_ok());
+        h.set_state(HciState::On);
+
+        let diag_acl0 = [0x00u8, 0x20, 0x03, 0x00, 0xaa, 0xbb, 0xcc]; // handle 0x0000, PB=2
+        let real_acl = [0x40u8, 0x20, 0x03, 0x00, 0x01, 0x02, 0x03]; // handle 0x0040, PB=2
+
+        // Handle 0x0000 not active -> dropped; non-zero handle -> delivered.
+        h.deliver(H4_ACL, &diag_acl0);
+        assert_eq!(rec.lock().unwrap().packets, 0);
+        h.deliver(H4_ACL, &real_acl);
+        assert_eq!(rec.lock().unwrap().packets, 1);
+
+        // If a controller legitimately assigns handle 0x0000 via LE Connection Complete, it passes through.
+        let mut le_conn = vec![0x3eu8, 19, 0x01, 0x00, 0x00, 0x00];
+        le_conn.resize(21, 0);
+        h.deliver(H4_EVENT, &le_conn);
+        assert_eq!(rec.lock().unwrap().packets, 2);
+        h.deliver(H4_ACL, &diag_acl0);
+        assert_eq!(rec.lock().unwrap().packets, 3);
+
+        // After Disconnection Complete for handle 0x0000, handle 0x0000 ACL is filtered again.
+        h.deliver(H4_EVENT, &[0x05, 4, 0x00, 0x00, 0x00, 0x13]);
+        assert_eq!(rec.lock().unwrap().packets, 4);
+        h.deliver(H4_ACL, &diag_acl0);
+        assert_eq!(rec.lock().unwrap().packets, 4);
     }
 }

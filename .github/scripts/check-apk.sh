@@ -35,10 +35,12 @@ for l in "$W"/x/assets/oneos/sets/*.sha256; do
   awk -v s="$(basename "$l" .sha256)" '!/^#/ && NF == 2 { print $1, $2 " (" s ")" }' "$l" >> "$W/names"
 done
 max=$((64 * 1024 * 1024))
+# OneOS ships this exact archive of device illustrations in its own assets.
+devpics_sha256=8fc2c066c9a92862e1c1fad73ca1849144e824be44ecfecbbdecfb76d4b6b03c
 bad=0
 refuse() { echo "check-apk: refused $1: $2" >&2; bad=1; }
 hex() { od -An -tx1 -j "$2" -N "$3" "$1" | tr -d ' \n'; }
-name_rule() { # <entry> <lower-case name>
+name_rule() { # <entry> <lower-case name> <SHA-256>
   case "$2" in
     kernelcache*|*cryptex*|*.ipsw|*.dmg|*.aea|*.im4p|*.img4|*.im4m|*.kc|*.trustcache|buildmanifest.plist|restore.plist|*.shsh*|dyld_shared_cache*|*.macho)
       refuse "$1" "an Apple firmware name ($2)" ;;
@@ -48,6 +50,10 @@ name_rule() { # <entry> <lower-case name>
       refuse "$1" "a Samsung firmware name ($2)" ;;
     *.ozip|*.ofp|*.ops)
       refuse "$1" "an OPPO firmware name ($2)" ;;
+    oneos_devpics.tar)
+      if [ "$1" != "assets/oneos/files/$devpics_sha256" ] || [ "$3" != "$devpics_sha256" ]; then
+        refuse "$1" "an unrecognized device-picture archive ($2)"
+      fi ;;
     *.apex|*.capex|*.odex|*.vdex|*.oat|*.tar|*.tar.*)
       refuse "$1" "a system image's file or a package-set archive ($2)" ;;
   esac
@@ -60,9 +66,9 @@ while IFS= read -r e; do
   sum=$(sha256sum "$f" | cut -d' ' -f1)
   known=$(awk -v h="$sum" '$1 == h { $1 = ""; sub(/^ /, ""); print }' "$W/names" | paste -sd, -)
   case "$e" in assets/*) printf '  %10s  %s%s\n' "$size" "$e" "${known:+  = $known}" ;; esac
-  name_rule "$e" "$(basename "$e" | tr '[:upper:]' '[:lower:]')"
+  name_rule "$e" "$(basename "$e" | tr '[:upper:]' '[:lower:]')" "$sum"
   if [ -n "$known" ]; then
-    while IFS= read -r k; do name_rule "$e" "$(printf '%s' "${k%% (*}" | tr '[:upper:]' '[:lower:]')"; done < <(tr , '\n' <<< "$known")
+    while IFS= read -r k; do name_rule "$e" "$(printf '%s' "${k%% (*}" | tr '[:upper:]' '[:lower:]')" "$sum"; done < <(tr , '\n' <<< "$known")
   fi
   [ "$size" -le "$max" ] || refuse "$e" "$size bytes, over 64 MiB"
   case "$(hex "$f" 0 4)" in

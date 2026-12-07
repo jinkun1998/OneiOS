@@ -13,10 +13,7 @@ use apk_info_zip::ZipEntry;
 pub const CORE_FP: &str = "lib/arm64-v8a/libCoreFP.so";
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    let mut h = sha2::Sha256::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{:02x}", b)).collect::<String>()
+    oneios_common::sha256_hex(bytes)
 }
 
 fn compression_name(c: &apk_info_zip::FileCompressionType) -> String {

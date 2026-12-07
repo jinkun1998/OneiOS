@@ -83,3 +83,99 @@ fn guest_clock() {
     let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("ioslog").chain(args.iter().copied()));
     assert!(parse(&["show", "data.img", "-f", "csv", "--library-times"]).is_ok());
 }
+
+#[test]
+#[ignore]
+fn bench_ioslog_clock_and_health() {
+    use macos_unifiedlogs::timesync::RawTimesyncRecord;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    // 1. Clock::time: 256 wall entries for a boot UUID, 500,000 timestamp lookups.
+    let phone = Uuid::from_u128(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+    let start = 1_795_000_000_000_000_000i64;
+    let step_ns = 10_000_000_000i64; // 10 s between timesync records
+    let records: Vec<RawTimesyncRecord> = (0..256u64)
+        .map(|i| RawTimesyncRecord {
+            kernel_time: (i + 1) * 192_000_000,
+            walltime: start + (i as i64) * step_ns,
+            timezone: 0,
+            daylight_savings: 0,
+        })
+        .collect();
+    let mut data = HashMap::new();
+    data.insert(
+        phone,
+        RawTimesyncBoot {
+            boot_uuid: phone,
+            timebase_numerator: 625,
+            timebase_denominator: 12,
+            boot_time: start,
+            timezone_offset_mins: 0,
+            daylight_savings: 0,
+            records,
+        },
+    );
+    let clock = Clock::new(&data);
+
+    const LOOKUPS: usize = 500_000;
+    let span = 256u64 * (step_ns as u64);
+    let t0 = Instant::now();
+    let mut acc = 0.0f64;
+    for i in 0..LOOKUPS {
+        // Spread queries across the whole 256-entry table.
+        let offset = ((i as u64).wrapping_mul(10_000_019) % span) as f64;
+        acc += clock.time(&phone, start as f64 + offset);
+    }
+    black_box(acc);
+    let clock_elapsed = t0.elapsed();
+    let clock_ms = clock_elapsed.as_secs_f64() * 1000.0;
+    println!(
+        "BENCH bench_ioslog_clock_time: {:.2} ms ({:.2} Mops/s, {} lookups)",
+        clock_ms,
+        (LOOKUPS as f64) / clock_elapsed.as_secs_f64() / 1e6,
+        LOOKUPS
+    );
+
+    // 2. health::count_text: 200,000 lines repeating a realistic ioslog text block.
+    const FIXTURE: &str = include_str!("../../../tests/ioslog/health.txt");
+    let mut block = String::from(FIXTURE);
+    if !block.ends_with('\n') {
+        block.push('\n');
+    }
+    let quiet_lines = [
+        "2026-11-15 09:05:10.123456Z SpringBoard[30] Default [com.apple.SpringBoard:Common] layout pass completed in 1.4 ms\n",
+        "2026-11-15 09:05:10.223456Z backboardd[52] Default [com.apple.BackBoard:HID] delivered touch batch (3 events, frame 1042)\n",
+        "2026-11-15 09:05:10.323456Z runningboardd[29] Info [com.apple.runningboard:process] assertion acquired for com.apple.Preferences\n",
+        "2026-11-15 09:05:10.423456Z kernel[0] Default [com.apple.xnu:vm] pageout scan complete: 0 pages reclaimed\n",
+        "2026-11-15 09:05:10.523456Z mediaserverd[81] Info [com.apple.coreaudio:hal] audio route unchanged (Speaker)\n",
+    ];
+    let fixture_lines = FIXTURE.lines().count();
+    let target_block_lines = 200usize;
+    for i in fixture_lines..target_block_lines {
+        block.push_str(quiet_lines[i % quiet_lines.len()]);
+    }
+    const TARGET_LINES: usize = 200_000;
+    let repeats = TARGET_LINES / target_block_lines;
+    let mut text = String::with_capacity(block.len() * repeats);
+    for _ in 0..repeats {
+        text.push_str(&block);
+    }
+    let text_bytes = text.as_bytes();
+    let text_mb = text_bytes.len() as f64 / (1024.0 * 1024.0);
+
+    let t1 = Instant::now();
+    let mut counter = health::Counter::new(2).unwrap();
+    health::count_text(text_bytes, &mut counter).unwrap();
+    let report = black_box(counter.finish("bench.txt".into(), "bench".into()));
+    let health_elapsed = t1.elapsed();
+    let health_ms = health_elapsed.as_secs_f64() * 1000.0;
+    assert!(report.entries > 190_000, "unexpected entry count: {}", report.entries);
+    println!(
+        "BENCH bench_ioslog_health_count_text: {:.2} ms ({:.0} lines/s, {:.1} MB/s, {} entries)",
+        health_ms,
+        (TARGET_LINES as f64) / health_elapsed.as_secs_f64(),
+        text_mb / health_elapsed.as_secs_f64(),
+        report.entries
+    );
+}

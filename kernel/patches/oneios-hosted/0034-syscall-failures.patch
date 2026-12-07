@@ -1,13 +1,13 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
-@@ -44,6 +44,154 @@
+@@ -44,6 +44,195 @@
  extern void
  unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * proc);
  
 +#if XNU_HOSTED
 +/*
-+ * OneiOS hosted (0034), a debugging aid: the file system calls of named processes that fail, with the path.
++ * OneiOS hosted (0034): the file system, MAC policy and code-signing calls of named processes that fail.
 + * The guest's user-space log is not on the console, so a daemon that cannot make or open what it needs (the
 + * phone, 2026-11-11: no application on the home screen, installd and containermanagerd busy for minutes) says
 + * nothing. Boot arguments:
@@ -17,6 +17,7 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 + *   oneios-sysfail-max=N            at most N lines (default 800)
 + * One line per failed call that takes a path:
 + *   oneios-sysfail: installd[99] mkdir(/private/var/installd/Library) -> errno 13
++ * For MAC and code-signing calls, print the selector on the first failure too, under the same named filter.
 + * oneios-errno-summary=1 (off by default; ported from YMGPwcca/OneiOS 3b2406bf/43676bb5): every BSD call of every
 + * process that returns an errno, ENOSYS and the calls without a path too, counted by pid, call number and errno in a
 + * fixed table (1024 keys, 8 probes, no allocation, no user memory read, the call's result untouched). A line at a
@@ -29,6 +30,10 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 +static uint32_t hosted_sysfail_enoent, hosted_sysfail_lines, hosted_sysfail_max = 800;
 +
 +#include <kern/startup.h>
++#if CONFIG_MACF
++#include <security/mac.h>
++#endif
++
 +static TUNABLE(uint32_t, hosted_errno_summary, "oneios-errno-summary", 0);
 +#define HOSTED_ERRNO_SLOTS  1024u
 +#define HOSTED_ERRNO_PROBES 8u
@@ -128,6 +133,10 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 +	case SYS_chmod: call = "chmod"; break;
 +	case SYS_chown: call = "chown"; break;
 +	case SYS_fsctl: call = "fsctl"; break;
++#if CONFIG_MACF
++	case SYS___mac_syscall: break;
++#endif
++	case SYS_csops: case SYS_csops_audittoken: break;
 +	default: return;
 +	}
 +	const char *name = proc_best_name(p);
@@ -140,6 +149,38 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 +		list += n + (end ? 1 : 0);
 +	}
 +	if (!wanted) {
++		return;
++	}
++
++#if CONFIG_MACF
++	if (code == SYS___mac_syscall) {
++		const struct __mac_syscall_args *mac = (const void *)args;
++		char policy[MAC_MAX_POLICY_NAME];
++		if (copyinstr(mac->policy, policy, sizeof(policy), NULL) != 0) {
++			strlcpy(policy, "?", sizeof(policy));
++		}
++		hosted_sysfail_lines++;
++		printf("oneios-errno: %s[%d] __mac_syscall(\"%s\", %d) errno %d\n",
++		    name, proc_pid(p), policy, mac->call, error);
++		return;
++	}
++#endif
++	if (code == SYS_csops || code == SYS_csops_audittoken) {
++		uint32_t ops;
++		user_size_t size;
++		if (code == SYS_csops) {
++			const struct csops_args *cs = (const void *)args;
++			ops = cs->ops;
++			size = cs->usersize;
++		} else {
++			const struct csops_audittoken_args *cs = (const void *)args;
++			ops = cs->ops;
++			size = cs->usersize;
++		}
++		hosted_sysfail_lines++;
++		printf("oneios-errno: %s[%d] %s(ops %u, size %llu) errno %d\n",
++		    name, proc_pid(p), code == SYS_csops ? "csops" : "csops_audittoken",
++		    ops, (unsigned long long)size, error);
 +		return;
 +	}
 +	char path[192];
@@ -156,7 +197,7 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
  static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
  static int      arm_get_u32_syscall_args(uthread_t, arm_saved_state32_t *, const struct sysent *);
  static void     arm_prepare_u32_syscall_return(const struct sysent *, arm_saved_state_t *, uthread_t, int);
-@@ -180,6 +328,9 @@
+@@ -180,6 +369,9 @@
  	AUDIT_SYSCALL_ENTER(code, proc, uthread);
  	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
@@ -166,7 +207,7 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
  
  #if CONFIG_MACF
  skip_syscall:
-@@ -260,6 +411,9 @@
+@@ -260,6 +452,9 @@
  #endif /* DEBUG || DEVELOPMENT */
  
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);

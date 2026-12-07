@@ -8,6 +8,7 @@
 mod board;
 mod bridges;
 mod host;
+mod keystore;
 mod memory;
 
 use std::fs::OpenOptions;
@@ -594,6 +595,8 @@ fn set_switches(config: &Config) {
     crate::gpu3d_kgsl::UI_RB.store(config.gpu_kgsl_ui_rb, Ordering::Relaxed);
     crate::gpu3d_kgsl::OFF_LEVEL.store(config.gpu_off_level, Ordering::Relaxed);
     crate::gpu3d_kgsl::ANIM_HOLD_MS.store(u64::from(config.gpu_anim_hold_ms), Ordering::Relaxed);
+    crate::cpu::set_ui_hold(u64::from(config.cpu_ui_hold_ms));
+    crate::frame_path::set_probe(config.frame_gap_probe);
 }
 
 fn hostcalls_vector() -> u64 {
@@ -887,10 +890,16 @@ pub fn main() -> i32 {
     // Batch 12 (SM-S928B, 2026-12-03): hiding the VM from audiomxd makes it skip HapticServerManager /
     // com.apple.audio.hapticd startup right after reading kern.hv_vmm_present -> 0, leaving CoreHaptics clients
     // (SpringBoard, MobileSafari, Spotlight, Camera) in 1 s synchronous XPC timeouts (1,104 timeouts vs 0 in Batch 11).
-    if config::boot_args_hides_vmm_from(&config.boot_args, "audiomxd") {
-        loge!(
-            "boot arguments: owner-hide-vmm names audiomxd: audiomxd skips HapticServerManager/com.apple.audio.hapticd \
-             outside a VM, causing CoreHaptics XPC timeouts and UI hangs; take it out"
+    // Enforced (fix-haptics-hide-vmm, 2026-12-04): the phone's mutable conf carried owner-hide-vmm=...,audiomxd,...
+    // from the 2026-12-03 hotfix and haptics died again (no server up, 235 engine timeouts, 0 vibrations, an open
+    // session's iOS log), so xnuhost takes audiomxd out of every list instead of asking: it has no business there.
+    let taken = config::boot_args_hide_vmm_take(&mut config.boot_args, "audiomxd");
+    if taken > 0 {
+        logi!(
+            "boot arguments: owner-hide-vmm: audiomxd taken out of the list ({taken} entr{}): audiomxd publishes \
+             com.apple.audio.hapticd and skips its HapticServerManager outside a VM, so hiding it left Core Haptics' \
+             clients timing out and the phone silent (docs/hardware.md 5)",
+            if taken == 1 { "y" } else { "ies" }
         );
     }
     if config::boot_args_hides_vmm_from(&config.boot_args, "mediaplaybackd") {

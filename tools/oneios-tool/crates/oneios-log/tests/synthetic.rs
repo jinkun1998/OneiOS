@@ -1325,3 +1325,79 @@ fn summary_says_how_xnuhost_ended() {
     ]);
     assert!(!out.contains("host short of memory at the end"), "{out}");
 }
+
+#[test]
+#[ignore]
+fn bench_log_parse_and_summary() {
+    use std::fmt::Write as _;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const TARGET_LINES: usize = 200_000;
+    let mut data = String::with_capacity(TARGET_LINES * 110);
+    data.push_str("oneios inner: 10:00:00 pid 100\n");
+    data.push_str("[     0.001] xnuhost I xnuhost: session ABI 1, mode takeover, pid 100\n");
+    data.push_str("[     0.002] xnuhost I versions: runtime 0.1.50 (git deadbeef1234), kernel xnu-12377.121.6-ios-27.0.1-24A446, kernel.kc a28fedfdf524, image iOS 27.0.1 24A446 format 1, app versionCode 250\n");
+    data.push_str("[     2.000] xnuhost I memory: the guest's RAM is held: 6144 MiB prefaulted in 1800 ms, locked (mlock: the host cannot swap it)\n");
+    data.push_str("[     2.500] xnuhost I cpu0: entering the kernel at 0x2003dbb488\n");
+    data.push_str("[     2.600] guest     Darwin Kernel Version 25.5.0: bench; root:xnu/DEVELOPMENT\n");
+    data.push_str("[     3.000] xnuhost I virtio gpu#0: the guest's driver is up (features 0x100000000, 2 queue(s) ready)\n");
+    data.push_str("[     4.000] guest     BSD root: disk7s1, major 1, minor 10\n");
+    data.push_str("[    10.000] xnuhost I display: the guest's first frame of its own (1440x3120)\n");
+    data.push_str("[    12.000] xnuhost I guest ready: first frame with content after 2.0 s\n");
+
+    let header_lines = 10usize;
+    let templates = [
+        "xnuhost I display: frame: 60.0 fps scanout 16.6 ms (surface 1440x3120)\n",
+        "xnuhost I input: touch: 7 frames in 50 ms, 1 contact, a frame every 7.9..8.5 ms; read 32/54/85 us after the scan (min/avg/max); the guest's next frame 9.1 ms after the touch-down\n",
+        "xnuhost I gpu: metal2vulkan: submitted 18 cmdbufs in 1000 ms (avg 1.2 ms, 0 timeouts)\n",
+        "xnuhost I perf: 10 s: syscalls 12450 (mean 42 us), page faults 890 (mean 28 us)\n",
+        "xnuhost I thermal: 10 s clocks: cpu0-1 1478 MHz, cpu2-4 2265 MHz, cpu5-7 2800 MHz, soc 39.2 C\n",
+        "xnuhost I memory: host MemAvailable 2400 MiB of 11084 MiB; given back 0 MiB of free pages in 0 calls (0 failed, 0 ms)\n",
+        "xnuhost I virtio: 60 s: gpu#0 q0 +1200 q1 +30, input#0 q0 +5400\n",
+        "xnuhost I tasks: 60 s: +3 made, +2 ended by the kernel, +0 died on their own, +0 fatal traps, +0 refused; live 24 (most 28)\n",
+        "guest     oneios-cpu: 10 s: SpringBoard[30] 18%, backboardd[52] 9%, kernel_task[0] 24% (all 51%)\n",
+        "guest     oneios-gpu-report: 10 s: submits +180 completes +180 depth 1.2\n",
+        "guest     oneios-display-report: 10 s: flips +600 drops 0 vsync 60.0 Hz\n",
+        "guest     vm: host_statistics64() count ok; free 128000 active 240000\n",
+        "guest     oneios-ubt: appd[7] thread 0x10 state 0x1: 0x180005108 0x180005208 0x180005308\n",
+        "guest     memorystatus: sending suspended process WeatherPoster (pid 248) SIGKILL\n",
+        "guest     vm: cut line oneios-cpu: 10 s: app[1] 2% (all 2%)\n",
+        "xnuhost E gpu: drm2kgsl: transient fence wait timeout (50 ms) recovered\n",
+    ];
+    for i in header_lines..TARGET_LINES {
+        let t = 12.0 + (i as f64) * 0.005;
+        let _ = write!(data, "[{:9.3}] {}", t, templates[i % templates.len()]);
+    }
+    let bytes = data.as_bytes();
+    let mb = bytes.len() as f64 / (1024.0 * 1024.0);
+
+    let t0 = Instant::now();
+    let log = black_box(parse::parse("bench.log", bytes));
+    let parse_elapsed = t0.elapsed();
+    let parse_ms = parse_elapsed.as_secs_f64() * 1000.0;
+    assert_eq!(log.lines, TARGET_LINES);
+
+    let t1 = Instant::now();
+    let report = black_box(oneios_log::summary::report(
+        &log,
+        oneios_log::summary::Window::default(),
+        true,
+    ));
+    let summary_elapsed = t1.elapsed();
+    let summary_ms = summary_elapsed.as_secs_f64() * 1000.0;
+    assert!(report.contains("200000 lines, 1 boot(s)"));
+
+    let total_elapsed = parse_elapsed + summary_elapsed;
+    let total_ms = total_elapsed.as_secs_f64() * 1000.0;
+    println!(
+        "BENCH bench_log_parse_and_summary: {:.2} ms (parse={:.2} ms [{:.1} MB/s], summary={:.2} ms [{:.1} MB/s], total={:.1} MB/s, {:.1} MB)",
+        total_ms,
+        parse_ms,
+        mb / parse_elapsed.as_secs_f64(),
+        summary_ms,
+        mb / summary_elapsed.as_secs_f64(),
+        mb / total_elapsed.as_secs_f64(),
+        mb
+    );
+}

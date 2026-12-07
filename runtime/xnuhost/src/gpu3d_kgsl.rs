@@ -254,7 +254,7 @@ impl StatCtx {
         pending: [[Pending {
             fence: 0,
             at: 0,
-            frame: Frame { level: policy::Level::Governor, cold: false, budget_us: 0 },
+            frame: Frame { level: policy::Level::Governor, cold: false, render: false, budget_us: 0 },
             bg: false,
         }; STAT_PENDING]; STAT_RINGS],
         name: [0; 40],
@@ -268,7 +268,7 @@ impl StatCtx {
         shared: false,
         slow: 0,
         slow_max: 0,
-        next: Frame { level: policy::Level::Governor, cold: false, budget_us: 0 },
+        next: Frame { level: policy::Level::Governor, cold: false, render: false, budget_us: 0 },
         last_retire: [0; STAT_RINGS],
     };
 

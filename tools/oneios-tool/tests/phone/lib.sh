@@ -112,6 +112,13 @@ PKG
   "$TOOL" json set "$S/image/manifest.json" . "{\"format\":1,\"build\":\"24A446\",\"files\":[$(file_entries "$S/image" data.seed kernel.kc kernel.kc.hashes overlay/userland/xnuhost.conf)]}"
   (cd "$S/image" && for f in kernel.kc kernel.kc.hashes manifest.json data.seed overlay/userland/xnuhost.conf; do
     sha256sum "$f" >> ../image.sha256; echo "$(stat -c '%d:%i:%s:%Y' "$f") $f" >> ../image.ids; done)
+  # Image replacement requires the activation record written by oneios_root.sh finish image.
+  local image_bytes
+  image_bytes=$(stat -c '%s' "$S/image/manifest.json")
+  for f in kernel.kc kernel.kc.hashes data.seed overlay/userland/xnuhost.conf; do
+    image_bytes=$((image_bytes + $(stat -c '%s' "$S/image/$f")))
+  done
+  printf 'format=1\nversion=27.0.1\nbuild=24A446\nbytes=%s\n' "$image_bytes" > "$S/image.conf"
   echo "xnuhost stand-in" > "$S/runtime/bin/xnuhost"
   printf 'version=0.1.6\nsession_abi=1\nxnuhost=bin/xnuhost\nimage_formats=1\nplaceholder=0\n' > "$S/runtime.conf"
   (cd "$S/runtime" && sha256sum bin/xnuhost > ../runtime.sha256)

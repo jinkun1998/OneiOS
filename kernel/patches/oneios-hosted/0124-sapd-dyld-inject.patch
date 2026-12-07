@@ -1,0 +1,170 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -400,6 +400,9 @@ static int execargs_alloc(struct image_params *imgp);
+ static int execargs_free(struct image_params *imgp);
+ static int exec_check_permissions(struct image_params *imgp);
+ static int exec_extract_strings(struct image_params *imgp);
++#if XNU_HOSTED
++static int oneios_sapd_inject_target(struct image_params *imgp);
++#endif
+ static int exec_add_apple_strings(struct image_params *imgp, const load_result_t *load_result, task_t task);
+ static int exec_handle_sugid(struct image_params *imgp);
+ static int sugid_scripts = 0;
+@@ -2202,6 +2205,24 @@ grade:
+ 		}
+ 	}
+ 
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0124): the sapd Mescal hook and FairPlay fast-fail stub are loaded through
++	 * DYLD_INSERT_LIBRARIES (added to the env of the store/AMS/Weather daemons & apps and fairplayd.H2 in
++	 * exec_extract_strings below). dyld honours an inserted library only for a debuggable (get-task-allow)
++	 * main executable; Apple's daemons and system apps are platform binaries and dyld would prune the
++	 * variable for them. For exactly the gated target list, mark the image get-task-allow and clear
++	 * CS_RESTRICT so dyld loads the hook. Signature checks are untouched; this is a deliberate, named
++	 * relaxation for a personal guest (same footing as 0032/0047), scoped to those targets and inert when
++	 * sapd is absent. The gate (boot-arg + enabled marker) is evaluated inside oneios_sapd_inject_target
++	 * before any field read.
++	 */
++	if (oneios_sapd_inject_target(imgp)) {
++		imgp->ip_csflags |= CS_GET_TASK_ALLOW;
++		imgp->ip_csflags &= ~CS_RESTRICT;
++	}
++#endif /* XNU_HOSTED */
++
+ #if __has_feature(ptrauth_calls) && defined(XNU_TARGET_OS_OSX)
+ 	if ((imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E &&
+ 	    imgp->ip_origcputype == CPU_TYPE_ARM64 &&
+@@ -6876,6 +6897,99 @@ oneios_malloc_reclaim_env_add(struct image_params *imgp, int ptr_size)
+ }
+ #endif /* XNU_HOSTED */
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0124): load the storefront-signing (sapd) Mescal hook into the store/AMS/Weather/media
++ * daemons and apps, and the FairPlay fast-fail MIG responder into fairplayd.H2, on the existing-Data addon
++ * path without rewriting Apple's OS image or launchd cache (docs/sapd.md). Both dylibs are staged into the
++ * addon's addons/ directory so hosted 0031 union-mounts them at /System/Library/Extensions/, where Apple's
++ * Sandbox and System Policy permit file-read-* and file-map-executable for every sandboxed daemon and app
++ * (2026-12-05 phone boot proved /private/var/oneios/sapd/lib/ was denied by both Sandbox and System Policy).
++ * The Mescal list mirrors hakios's proven AMS/store/weather/media set plus oneios-sapd's DEFAULT_PROCS
++ * (excluding locationd, which deadlocks on libhakios-mescal.dylib's constructor).
++ */
++static const char * const oneios_sapd_inject_daemons[] = {
++	"appstored", "amsaccountsd", "accountsd", "itunesstored",
++	"itunescloudd", "jetpackassetd", "weatherd", "weatherservicesd",
++	"com.apple.weatherkit.authservice",
++	"storekitd", "storekitagent", "gamed", "musicd", "videosubscriptionsd",
++	"bookassetd", "bookdatastored", "promotedcontentd", "sportsd",
++	"watchlistd", "newsd", "networkserviceproxy",
++	"AppStore", "MobileStore", "Music", "Books", "News", "Podcasts",
++	"Weather", "WeatherWidget",
++};
++#define ONEIOS_SAPD_INJECT_ENV \
++	"DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhakios-mescal.dylib"
++#define ONEIOS_FAIRPLAY_INJECT_ENV \
++	"DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-fairplay.dylib"
++#define ONEIOS_SAPD_ENABLED_MARKER "/private/var/oneios/enabled/sapd"
++
++/* Kill-switch: oneios-sapd-inject=0 turns the whole hook off; default on, still gated by the marker below. */
++static TUNABLE(int, oneios_sapd_inject, "oneios-sapd-inject", 1);
++
++/* The exec's executable leaf name, read from the saved executable_path. NULL-safe. */
++static const char *
++oneios_exec_leaf(struct image_params *imgp)
++{
++	if (imgp->ip_strings == NULL) {
++		return NULL;
++	}
++	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++	const char *leaf = path;
++	for (const char *c = path; *c != '\0'; ++c) {
++		if (*c == '/') {
++			leaf = c + 1;
++		}
++	}
++	return leaf;
++}
++
++/*
++ * Returns 0 (not targeted or disabled), 1 (Mescal hook), or 2 (FairPlay fast-fail MIG responder for
++ * fairplayd.H2). The boot-arg kill-switch is checked first, before any image field is read. Only an exec
++ * whose leaf matches the fixed list then costs a one-time marker lookup, and the lookup result is cached
++ * only when the marker is present, so an early exec before 0121's mount is up cannot latch the hook off
++ * for the rest of the boot.
++ */
++static int
++oneios_sapd_inject_target(struct image_params *imgp)
++{
++	static int marker_present = 0; /* 0: not yet confirmed; 1: confirmed present (cached) */
++	if (oneios_sapd_inject == 0) {
++		return 0;
++	}
++	const char *leaf = oneios_exec_leaf(imgp);
++	if (leaf == NULL) {
++		return 0;
++	}
++	int kind = 0;
++	if (strcmp(leaf, "fairplayd.H2") == 0) {
++		kind = 2;
++	} else {
++		for (size_t i = 0; i < sizeof(oneios_sapd_inject_daemons) / sizeof(oneios_sapd_inject_daemons[0]); ++i) {
++			if (strcmp(leaf, oneios_sapd_inject_daemons[i]) == 0) {
++				kind = 1;
++				break;
++			}
++		}
++	}
++	if (kind == 0) {
++		return 0;
++	}
++	if (marker_present) {
++		return kind;
++	}
++	vnode_t vp = NULLVP;
++	int error = vnode_lookup(ONEIOS_SAPD_ENABLED_MARKER, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_current());
++	if (error) {
++		return 0;
++	}
++	vnode_put(vp);
++	marker_present = 1;
++	return kind;
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  * exec_extract_strings
+  *
+@@ -7086,6 +7200,31 @@ exec_extract_strings(struct image_params *imgp)
+ 	}
+ #endif
+ 
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0124): when sapd is installed and enabled, add DYLD_INSERT_LIBRARIES for the
++	 * store/AMS/Weather/media targets (Mescal hook) and fairplayd.H2 (fast-fail MIG responder) so the
++	 * storefront/weather chain runs without rewriting Apple's OS image (docs/sapd.md). It is appended as an
++	 * ordinary env string, inside the env region and before the envv[] NULL, exactly like the loop above;
++	 * the gate (boot-arg + marker) is evaluated before this edit. The printf is a lasting xnuhost.log proof.
++	 */
++	int sapd_kind = oneios_sapd_inject_target(imgp);
++	if (sapd_kind) {
++		const char *env = (sapd_kind == 2) ? ONEIOS_FAIRPLAY_INJECT_ENV : ONEIOS_SAPD_INJECT_ENV;
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(env), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++		printf("OneiOS sapd-inject: %s gets %s\n", oneios_exec_leaf(imgp), env);
++	}
++#endif /* XNU_HOSTED */
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;

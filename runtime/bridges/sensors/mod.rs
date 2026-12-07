@@ -43,18 +43,22 @@ pub enum Kind {
     Gyro,
     Mag,
     Light,
+    Pressure,
+    Proximity,
 }
 
-pub const KINDS: [Kind; 4] = [Kind::Accel, Kind::Gyro, Kind::Mag, Kind::Light];
+pub const KINDS: [Kind; 6] = [Kind::Accel, Kind::Gyro, Kind::Mag, Kind::Light, Kind::Pressure, Kind::Proximity];
 
 impl Kind {
-    /// The SEE data type (redfin sensor.c's table).
+    /// The SEE data type (redfin sensor.c's table plus barometer and proximity).
     pub fn data_type(self) -> &'static str {
         match self {
             Kind::Accel => "accel",
             Kind::Gyro => "gyro",
             Kind::Mag => "mag",
             Kind::Light => "ambient_light",
+            Kind::Pressure => "pressure",
+            Kind::Proximity => "proximity",
         }
     }
     pub fn name(self) -> &'static str {
@@ -63,6 +67,8 @@ impl Kind {
             Kind::Gyro => "gyroscope",
             Kind::Mag => "magnetometer",
             Kind::Light => "light",
+            Kind::Pressure => "barometer",
+            Kind::Proximity => "proximity",
         }
     }
     fn index(self) -> usize {
@@ -79,13 +85,23 @@ pub struct Options {
     pub light_index: Option<usize>,
     pub motion: bool,
     pub light: bool,
+    pub pressure: bool,
+    pub proximity: bool,
     /// Each request's answer is waited for at most this long
     pub timeout: Duration,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { hz: 50, light_index: None, motion: true, light: true, timeout: Duration::from_millis(1500) }
+        Options {
+            hz: 50,
+            light_index: None,
+            motion: true,
+            light: true,
+            pressure: true,
+            proximity: true,
+            timeout: Duration::from_millis(1500),
+        }
     }
 }
 
@@ -165,6 +181,37 @@ pub(crate) fn should_emit_motion(last_emit: &mut Option<Instant>, now: Instant, 
     true
 }
 
+/// Hectopascals (hPa / mbar, Qualcomm SEE `pressure` unit) to Pascals (Pa), saturating.
+/// Sea-level standard atmosphere 1013.25 hPa -> 101325 Pa.
+pub fn pascals(hpa: f32) -> u32 {
+    if !hpa.is_finite() || hpa <= 0.0 {
+        return 0;
+    }
+    let v = (f64::from(hpa) * 100.0).round();
+    if v >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        v as u32
+    }
+}
+
+/// Pascals (Pa) to Apple `IOFixed` (16.16) kilopascals (kPa) for `kIOHIDEventFieldAtmosphericPressureLevel` (`CMAltimeter`).
+/// Standard atmosphere 101325 Pa -> 101.325 kPa -> 6640435 (0x00655333).
+pub fn kpa_fixed16(pa: u32) -> i32 {
+    let fixed = (u64::from(pa) * 65536 + 500) / 1000;
+    fixed.min(i32::MAX as u64) as i32
+}
+
+/// Converts a distance-based proximity reading (cm, fallback `MSG_SENSOR_EVENT` 1025) to near/far using the sensor's
+/// advertised range when present (below half of max range is near), else `< 1.0 cm`.
+pub fn proximity_near_from_distance(cm: f32, range: Option<(f32, f32)>) -> bool {
+    if !cm.is_finite() {
+        return false;
+    }
+    let threshold = range.filter(|(_, hi)| hi.is_finite() && *hi > 0.0).map_or(1.0, |(_, hi)| hi * 0.5);
+    cm < threshold
+}
+
 /// Which light sensor to stream: `index` when it names one, else the first whose name and vendor do not say "rear",
 /// else the first.
 pub fn pick_light(found: &[(Suid, Option<Attrs>)], index: Option<usize>) -> Option<usize> {
@@ -199,6 +246,19 @@ pub fn describe(a: &Attrs) -> String {
 pub type MotionFn = Arc<dyn Fn(&Motion) -> bool + Send + Sync>;
 /// The light listener: one call per reading, millilux, on the hub's thread.
 pub type LightFn = Arc<dyn Fn(u32) + Send + Sync>;
+/// The barometer listener: one call per pressure reading, in Pascals (Pa, 1013.25 hPa = 101325 Pa), on the hub's thread.
+pub type PressureFn = Arc<dyn Fn(u32) + Send + Sync>;
+/// The proximity listener: one call per proximity change, `(near, raw_adc)`, on the hub's thread.
+pub type ProximityFn = Arc<dyn Fn(bool, u32) + Send + Sync>;
+
+/// Optional callbacks registered with [`Hub::start_with`].
+#[derive(Clone, Default)]
+pub struct Listeners {
+    pub motion: Option<MotionFn>,
+    pub light: Option<LightFn>,
+    pub pressure: Option<PressureFn>,
+    pub proximity: Option<ProximityFn>,
+}
 
 /// One sensor: its client socket and SUID.
 struct Sensor {
@@ -299,10 +359,13 @@ impl Sensor {
 /// The counters of the stats line.
 #[derive(Default)]
 struct Counts {
-    samples: [AtomicU64; 4],
+    samples: [AtomicU64; 6],
     frames: AtomicU64,
     dropped: AtomicU64,
     last_millilux: AtomicU64,
+    last_pascals: AtomicU64,
+    last_prox_near: AtomicBool,
+    last_prox_raw: AtomicU64,
     refused: AtomicU64,
 }
 
@@ -329,7 +392,8 @@ pub struct Hub {
 }
 
 /// The data types `sensorctl qrtr --sensors` asks the hub for (redfin sensor.c's, and the S24's other hub sensors).
-pub const LIST_TYPES: [&str; 8] = ["accel", "gyro", "mag", "ambient_light", "proximity", "pressure", "gravity", "rotv"];
+pub const LIST_TYPES: [&str; 9] =
+    ["accel", "gyro", "mag", "ambient_light", "proximity", "pressure", "gravity", "rotv", "rgb"];
 
 /// What the hub has of each data type: every SUID with its attributes, or why not. Read only: lookups and attribute
 /// requests, no stream (`sensorctl qrtr --sensors`). Err: the SNS service is not there.
@@ -418,8 +482,16 @@ impl Hub {
         };
         let mut found = Found { service, ..Found::default() };
         let mut sensors = Vec::new();
-        let kinds: Vec<Kind> =
-            KINDS.iter().copied().filter(|k| if *k == Kind::Light { o.light } else { o.motion }).collect();
+        let kinds: Vec<Kind> = KINDS
+            .iter()
+            .copied()
+            .filter(|k| match k {
+                Kind::Accel | Kind::Gyro | Kind::Mag => o.motion,
+                Kind::Light => o.light,
+                Kind::Pressure => o.pressure,
+                Kind::Proximity => o.proximity,
+            })
+            .collect();
         for kind in kinds {
             let socket = match Socket::open() {
                 Ok(s) => s,
@@ -490,15 +562,15 @@ impl Hub {
             }
             let (suid, attrs) = cands.swap_remove(pick);
             s.suid = suid;
-            s.on_change =
-                kind == Kind::Light || attrs.as_ref().is_some_and(|a| a.stream_type == Some(sns::STREAM_ON_CHANGE));
+            s.on_change = matches!(kind, Kind::Light | Kind::Proximity)
+                || attrs.as_ref().is_some_and(|a| a.stream_type == Some(sns::STREAM_ON_CHANGE));
             found.sensors.push((kind, suid, attrs.as_ref().map_or_else(|| "(no attributes)".to_string(), describe)));
             s.attrs = attrs;
             sensors.push(s);
         }
         if sensors.is_empty() {
             return Err(format!(
-                "service 400 at node {} port {} answered no lookup of accel, gyro, mag or ambient_light",
+                "service 400 at node {} port {} answered no lookup of accel, gyro, mag, ambient_light, pressure or proximity",
                 service.node, service.port
             ));
         }
@@ -529,8 +601,13 @@ impl Hub {
 
     /// Streams on a thread of its own: `motion` once per accelerometer sample, `light` once per reading.
     pub fn start(self: &Arc<Hub>, motion: Option<MotionFn>, light: Option<LightFn>) -> bool {
+        self.start_with(Listeners { motion, light, ..Listeners::default() })
+    }
+
+    /// Streams on a thread of its own with all optional sensor listeners (motion, light, barometer, proximity).
+    pub fn start_with(self: &Arc<Hub>, listeners: Listeners) -> bool {
         let me = Arc::clone(self);
-        let Ok(handle) = xh_core::thread::spawn("sensors", move || me.worker(motion, light)) else {
+        let Ok(handle) = xh_core::thread::spawn("sensors", move || me.worker(listeners)) else {
             br_error!("sensors: the hub's thread did not start: nothing is streamed");
             return false;
         };
@@ -566,19 +643,21 @@ impl Hub {
         *lock(&ACTIVE) = None;
     }
 
-    fn rate(&self, kind: Kind) -> f32 {
-        if kind == Kind::Mag {
-            self.hz.min(25) as f32
-        } else {
-            self.hz as f32
-        }
+    fn rate(&self, sensor: &Sensor) -> f32 {
+        let target = match sensor.kind {
+            Kind::Mag => self.hz.min(25) as f32,
+            Kind::Pressure => 1.0,
+            _ => self.hz as f32,
+        };
+        sns::pick_rate(sensor.attrs.as_ref(), target)
     }
 
     fn set_streams(&self, sensors: &mut [Sensor], on: bool) {
         let service = self.found.service;
         for s in sensors.iter_mut().filter(|s| !s.dead) {
             if on && !s.active {
-                if let Err(e) = s.start(&service, self.rate(s.kind)) {
+                let hz = self.rate(s);
+                if let Err(e) = s.start(&service, hz) {
                     br_error!(
                         "sensors: {}: the stream could not be asked for: {}",
                         s.kind.name(),
@@ -592,8 +671,13 @@ impl Hub {
         }
     }
 
-    fn worker(&self, motion: Option<MotionFn>, light: Option<LightFn>) {
+    fn worker(&self, listeners: Listeners) {
         let mut sensors = std::mem::take(&mut *lock(&self.sensors));
+        sensors.retain(|sensor| match sensor.kind {
+            Kind::Pressure => listeners.pressure.is_some(),
+            Kind::Proximity => listeners.proximity.is_some(),
+            _ => true,
+        });
         let mut on = self.active.load(Relaxed);
         self.set_streams(&mut sensors, on);
         let mut m = Motion::default();
@@ -602,7 +686,7 @@ impl Hub {
         let period = Duration::from_secs(60);
         let mut next_stats = Instant::now() + period;
         let (mut paused_since, mut paused_ms) = (if on { None } else { Some(Instant::now()) }, 0u128);
-        let mut shown = [0u64; 7];
+        let mut shown = [0u64; 9];
         while !self.stop.load(Relaxed) {
             // the eventfd, then each live sensor (live: their indices, in the same order)
             let live: Vec<usize> = (0..sensors.len()).filter(|&i| !sensors[i].dead).collect();
@@ -634,10 +718,23 @@ impl Hub {
                     if on {
                         paused_ms += paused_since.take().map_or(0, |t| t.elapsed().as_millis());
                         br_info!("sensors: resumed: iOS's display is on, every stream asked for again");
-                        // the last reading at once: auto-brightness's first sample after a wake
-                        if let (Some(f), last) = (&light, self.counts.last_millilux.load(Relaxed)) {
+                        // the last reading at once: auto-brightness's, barometer's and proximity's first sample after a wake
+                        if let (Some(f), last) = (&listeners.light, self.counts.last_millilux.load(Relaxed)) {
                             if self.counts.samples[Kind::Light.index()].load(Relaxed) != 0 {
                                 f(last as u32);
+                            }
+                        }
+                        if let (Some(f), last) = (&listeners.pressure, self.counts.last_pascals.load(Relaxed)) {
+                            if self.counts.samples[Kind::Pressure.index()].load(Relaxed) != 0 {
+                                f(last as u32);
+                            }
+                        }
+                        if let Some(f) = &listeners.proximity {
+                            if self.counts.samples[Kind::Proximity.index()].load(Relaxed) != 0 {
+                                f(
+                                    self.counts.last_prox_near.load(Relaxed),
+                                    self.counts.last_prox_raw.load(Relaxed) as u32,
+                                );
                             }
                         }
                     } else {
@@ -674,14 +771,8 @@ impl Hub {
                         continue;
                     }
                     let kind = s.kind;
-                    self.take_with_limiter(
-                        kind,
-                        &buf[..p.len],
-                        &mut m,
-                        motion.as_ref(),
-                        light.as_ref(),
-                        Some(&mut last_motion_emit),
-                    );
+                    let range = s.attrs.as_ref().and_then(|a| a.range);
+                    self.take_inner(kind, range, &buf[..p.len], &mut m, &listeners, Some(&mut last_motion_emit));
                 }
             }
             if Instant::now() >= next_stats {
@@ -704,13 +795,14 @@ impl Hub {
         *lock(&self.sensors) = sensors;
     }
 
-    /// One datagram of a sensor's socket (unthrottled test wrapper).
+    /// One datagram of a sensor's socket (unthrottled test helper).
     #[cfg(test)]
-    fn take(&self, kind: Kind, d: &[u8], m: &mut Motion, motion: Option<&MotionFn>, light: Option<&LightFn>) {
-        self.take_with_limiter(kind, d, m, motion, light, None);
+    fn take(&self, kind: Kind, range: Option<(f32, f32)>, d: &[u8], m: &mut Motion, listeners: &Listeners) {
+        self.take_inner(kind, range, d, m, listeners, None);
     }
 
-    /// One datagram of a sensor's socket, optionally rate-limiting guest motion frames to `self.hz`.
+    /// One datagram of a sensor's socket with an explicit motion rate-limiter state (for unit tests).
+    #[cfg(test)]
     fn take_with_limiter(
         &self,
         kind: Kind,
@@ -718,6 +810,20 @@ impl Hub {
         m: &mut Motion,
         motion: Option<&MotionFn>,
         light: Option<&LightFn>,
+        last_motion_emit: Option<&mut Option<Instant>>,
+    ) {
+        let listeners = Listeners { motion: motion.cloned(), light: light.cloned(), ..Listeners::default() };
+        self.take_inner(kind, None, d, m, &listeners, last_motion_emit);
+    }
+
+    /// One datagram of a sensor's socket, optionally rate-limiting guest motion frames to `self.hz`.
+    fn take_inner(
+        &self,
+        kind: Kind,
+        range: Option<(f32, f32)>,
+        d: &[u8],
+        m: &mut Motion,
+        listeners: &Listeners,
         mut last_motion_emit: Option<&mut Option<Instant>>,
     ) {
         match sns::parse(d) {
@@ -730,7 +836,24 @@ impl Hub {
                 let Some((_, events)) = sns::events(payload) else { return };
                 for e in events {
                     if e.msg_id == sns::MSG_ERROR_EVENT {
-                        br_info!("sensors: {}: the hub's error event {:?}", kind.name(), sns::error_event(e.payload));
+                        match sns::error_event(e.payload) {
+                            Some(code) => br_info!(
+                                "sensors: {}: the hub's error event {code} ({})",
+                                kind.name(),
+                                sns::error_name(code)
+                            ),
+                            None => br_info!("sensors: {}: the hub's error event None", kind.name()),
+                        }
+                        continue;
+                    }
+                    if kind == Kind::Proximity && e.msg_id == sns::MSG_PROXIMITY_EVENT {
+                        let Some(pe) = sns::proximity_event(e.payload) else { continue };
+                        self.counts.samples[kind.index()].fetch_add(1, Relaxed);
+                        self.counts.last_prox_near.store(pe.near, Relaxed);
+                        self.counts.last_prox_raw.store(u64::from(pe.raw_adc), Relaxed);
+                        if let Some(f) = &listeners.proximity {
+                            f(pe.near, pe.raw_adc);
+                        }
                         continue;
                     }
                     if e.msg_id < 1024 {
@@ -745,7 +868,7 @@ impl Hub {
                     match kind {
                         Kind::Accel => {
                             m.accel = three(&v);
-                            if let Some(f) = motion {
+                            if let Some(f) = &listeners.motion {
                                 let emit = match last_motion_emit.as_deref_mut() {
                                     Some(last) => should_emit_motion(last, Instant::now(), self.hz),
                                     None => true,
@@ -771,8 +894,24 @@ impl Hub {
                         Kind::Light => {
                             let mlx = millilux(v[0]);
                             self.counts.last_millilux.store(u64::from(mlx), Relaxed);
-                            if let Some(f) = light {
+                            if let Some(f) = &listeners.light {
                                 f(mlx);
+                            }
+                        }
+                        Kind::Pressure => {
+                            let pa = pascals(v[0]);
+                            self.counts.last_pascals.store(u64::from(pa), Relaxed);
+                            if let Some(f) = &listeners.pressure {
+                                f(pa);
+                            }
+                        }
+                        Kind::Proximity => {
+                            let near = proximity_near_from_distance(v[0], range);
+                            let raw = v.get(1).copied().filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0) as u32;
+                            self.counts.last_prox_near.store(near, Relaxed);
+                            self.counts.last_prox_raw.store(u64::from(raw), Relaxed);
+                            if let Some(f) = &listeners.proximity {
+                                f(near, raw);
                             }
                         }
                     }
@@ -783,7 +922,7 @@ impl Hub {
     }
 
     /// The 60 s line: what came in the last minute (nothing when nothing came and nothing changed).
-    fn stats_line(&self, shown: &mut [u64; 7], paused_ms: u128) {
+    fn stats_line(&self, shown: &mut [u64; 9], paused_ms: u128) {
         let c = &self.counts;
         let now = [
             c.samples[0].load(Relaxed),
@@ -793,16 +932,27 @@ impl Hub {
             c.frames.load(Relaxed),
             c.dropped.load(Relaxed),
             c.last_millilux.load(Relaxed),
+            c.samples[Kind::Pressure.index()].load(Relaxed),
+            c.samples[Kind::Proximity.index()].load(Relaxed),
         ];
         let d: Vec<u64> = now.iter().zip(shown.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
         *shown = now;
-        if d[..6].iter().all(|&x| x == 0) && paused_ms >= 59_000 {
+        if d[..6].iter().all(|&x| x == 0) && d[7] == 0 && d[8] == 0 && paused_ms >= 59_000 {
             return; // a whole minute paused: no line
         }
         let lux = now[6];
+        let mut extra = String::new();
+        if self.has(Kind::Pressure) || d[7] != 0 {
+            let pa = c.last_pascals.load(Relaxed);
+            extra.push_str(&format!("; barometer {} samples, last {}.{:02} hPa", d[7], pa / 100, pa % 100));
+        }
+        if self.has(Kind::Proximity) || d[8] != 0 {
+            let near = if c.last_prox_near.load(Relaxed) { "near" } else { "far" };
+            extra.push_str(&format!("; proximity {} events ({near})", d[8]));
+        }
         br_info!(
             "sensors: 60 s: accelerometer {}, gyroscope {}, magnetometer {} samples; {} motion frames to the guest, {} \
-             dropped (the guest had no buffers); light {} readings, last {}.{:03} lux; paused {} s",
+             dropped (the guest had no buffers); light {} readings, last {}.{:03} lux; paused {} s{extra}",
             d[0],
             d[1],
             d[2],

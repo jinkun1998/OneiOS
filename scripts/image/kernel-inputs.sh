@@ -1,12 +1,12 @@
 #!/bin/bash
-# Unpack the kernel build's inputs from inputs/<build>/ (scripts/fetch/fetch.sh): Apple's kernelcache as a
+# Unpack the kernel build's inputs from inputs/<build>/ (oneios-tool build fetch): Apple's kernelcache as a
 # Mach-O (its kexts are prelinked into OneiOS's kernel collection) and the device tree.
 #
 #   scripts/image/kernel-inputs.sh PROFILE      ->  out/kernel-inputs/<build>/kernelcache.macho, devicetree.bin,
 #                                                   SHA256SUMS (the kernel profile pins the kernelcache by it)
 # The members are read from inputs/<build>/ (the full fetch) when they are there. Otherwise only the three the kernel
 # needs (kernelcache, device tree, BuildManifest; about 24 MB) are fetched with HTTP range requests into
-# out/kernel-inputs/<build>/ipsw/ (scripts/fetch/fetch.sh --only), so the kernel needs no 10.6 GiB download.
+# out/kernel-inputs/<build>/ipsw/ (oneios-tool build fetch --only), so the kernel needs no 10.6 GiB download.
 # INPUTS=DIR reads the members from DIR instead (and fetches into it when they are missing).
 # Tools: oneios-tool (tools/oneios-tool, Rust: `image profile`, `image im4p` with LZFSE decoded in Rust, `prelink pin`;
 # built when missing or stale, ONEIOS_TOOL=PATH for another, IM4P_TOOL=PATH for the decoder alone). It replaced
@@ -37,7 +37,7 @@ have_members() {
 PROFILE=$1
 if ! have_members "$IN"; then
   [ -n "${INPUTS:-}" ] || IN=$O/ipsw
-  have_members "$IN" || INPUTS=$IN "$ROOT/scripts/fetch/fetch.sh" --only kernelcache,devicetree,buildmanifest "$PROFILE"
+  have_members "$IN" || "$ONEIOS_TOOL" build fetch --indir "$IN" --only kernelcache,devicetree,buildmanifest "$PROFILE"
 fi
 mkdir -p "$O"
 while IFS=$'\t' read -r role member name aea size out; do
@@ -46,7 +46,7 @@ while IFS=$'\t' read -r role member name aea size out; do
   devicetree) dst=devicetree.bin ;;
   *) continue ;;
   esac
-  [ -f "$IN/$name" ] || die "missing input $IN/$name (run scripts/fetch/fetch.sh --only kernelcache,devicetree,buildmanifest $1)"
+  [ -f "$IN/$name" ] || die "missing input $IN/$name (run oneios-tool build fetch --only kernelcache,devicetree,buildmanifest $1)"
   "${im4p[@]}" "$IN/$name" "$O/$dst"
 done < <(tool profile "$1" --members)
 ( cd "$O" && { sha256sum kernelcache.macho devicetree.bin 2>/dev/null || shasum -a 256 kernelcache.macho devicetree.bin; } > SHA256SUMS && cat SHA256SUMS )

@@ -51,7 +51,21 @@ fn fold(mut sum: u32) -> u16 {
 }
 
 fn add(mut sum: u32, data: &[u8]) -> u32 {
-    let mut pairs = data.chunks_exact(2);
+    let mut acc = 0u64;
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_ne_bytes(c.try_into().expect("8 bytes"));
+        let (s, carry) = acc.overflowing_add(w);
+        acc = s + u64::from(carry);
+    }
+    let mut folded = ((acc & 0xffff) + ((acc >> 16) & 0xffff) + ((acc >> 32) & 0xffff) + (acc >> 48)) as u32;
+    while folded >> 16 != 0 {
+        folded = (folded & 0xffff) + (folded >> 16);
+    }
+    #[cfg(target_endian = "little")]
+    let folded = u32::from((folded as u16).swap_bytes());
+    sum += folded;
+    let mut pairs = chunks.remainder().chunks_exact(2);
     for w in &mut pairs {
         sum += u32::from(w[0]) << 8 | u32::from(w[1]);
     }
@@ -1128,5 +1142,74 @@ pub(crate) mod tests {
         assert_eq!(segment(&v4, 1448, true, |x| s.push(x.to_vec())), 2);
         assert!(s.iter().all(|x| tcp4_ok(x) && x.len() == 54 + 1448));
         assert_eq!(segment(&make_udp(false, 3000), 1448, true, |_| {}), 0);
+    }
+
+    #[test]
+    fn checksum_64bit_matches_16bit_reference() {
+        fn add_ref(mut sum: u32, data: &[u8]) -> u32 {
+            let mut pairs = data.chunks_exact(2);
+            for w in &mut pairs {
+                sum += u32::from(w[0]) << 8 | u32::from(w[1]);
+            }
+            if let [last] = pairs.remainder() {
+                sum += u32::from(*last) << 8;
+            }
+            sum
+        }
+        let mut buf = [0u8; 129];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i as u32).wrapping_mul(173).wrapping_add(41) & 0xff) as u8;
+        }
+        for len in 0..=buf.len() {
+            for &seed in &[0u32, 1, 0xffff, 0x12345] {
+                assert_eq!(fold(add(seed, &buf[..len])), fold(add_ref(seed, &buf[..len])), "len={len} seed={seed}");
+            }
+        }
+        let all_ff = [0xffu8; 71];
+        assert_eq!(fold(add(0, &all_ff)), fold(add_ref(0, &all_ff)));
+        assert_eq!(fold(add(0xffff, &all_ff)), fold(add_ref(0xffff, &all_ff)));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_gro_checksum_and_segment() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const PAYLOAD: usize = 16 * 1024;
+        const MSS: u16 = 1448;
+        const ITERS: usize = 20_000;
+
+        let frame = make_tcp(false, PAYLOAD, 0x18);
+
+        // Warmup
+        for _ in 0..200 {
+            let n = segment(black_box(&frame), MSS, true, |seg| {
+                black_box(seg);
+            });
+            assert_eq!(n, 12);
+        }
+
+        let t0 = Instant::now();
+        let mut total_segs = 0usize;
+        let mut total_bytes = 0usize;
+        for _ in 0..ITERS {
+            total_segs += segment(black_box(&frame), MSS, true, |seg| {
+                total_bytes += seg.len();
+                black_box(seg[50]);
+            });
+        }
+        let elapsed = t0.elapsed();
+        black_box((total_segs, total_bytes));
+        assert_eq!(total_segs, ITERS * 12);
+
+        let ms = elapsed.as_secs_f64() * 1e3;
+        let mb = (ITERS * frame.len()) as f64 / 1e6;
+        let mb_s = mb / elapsed.as_secs_f64();
+        let us_per_frame = elapsed.as_secs_f64() * 1e6 / ITERS as f64;
+        println!(
+            "BENCH bench_gro_checksum_and_segment: {ITERS} x 16 KiB ({mb:.1} MB) in {ms:.2} ms \
+             ({mb_s:.1} MB/s, {us_per_frame:.2} us/frame)"
+        );
     }
 }

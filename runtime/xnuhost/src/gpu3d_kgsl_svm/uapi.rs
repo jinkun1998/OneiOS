@@ -720,6 +720,47 @@ impl RealKgsl {
         }
         None
     }
+
+    /// True when a 4 KiB KGSL object can be pinned at exactly `addr` (GPU VA == CPU VA); the object is given back.
+    fn svm_addr_pins(&self, addr: u64, flags: u32) -> bool {
+        self.probe_svm_fixed(addr, flags)
+    }
+
+    /// The low edge of the SVM range for kernels that do not clamp a low `mmap` hint up (Galaxy S23, SM8550, kernel
+    /// 5.15.197: the `0x1000` hint comes back as the top page of the range). Walks down from `hi` in doubling steps
+    /// while a fixed-address object still pins, then bisects the last gap. `None` when not even `hi - 4 KiB` pins.
+    fn find_svm_low_from_top(&self, hi: u64, flags: u32) -> Option<u64> {
+        const PAGE: u64 = 4096;
+        let mut good = hi.checked_sub(PAGE)?;
+        if !self.svm_addr_pins(good, flags) {
+            return None;
+        }
+        let mut step = PAGE;
+        let mut bad = loop {
+            step = step.saturating_mul(2);
+            if step >= hi {
+                break 0;
+            }
+            let addr = hi - step;
+            if self.svm_addr_pins(addr, flags) {
+                good = addr;
+            } else {
+                break addr;
+            }
+        };
+        while good - bad > PAGE {
+            let mid = bad + (((good - bad) / 2) & !(PAGE - 1));
+            if mid <= bad || mid >= good {
+                break;
+            }
+            if self.svm_addr_pins(mid, flags) {
+                good = mid;
+            } else {
+                bad = mid;
+            }
+        }
+        Some(good)
+    }
 }
 
 /// Canonicalizes KGSL's `devinfo.chip_id` for Mesa/Turnip's `freedreno_devices.py` lookup.
@@ -789,7 +830,13 @@ impl KgslDev for RealKgsl {
         let svm_flags = KGSL_MEMFLAGS_USE_CPU_MAP | cache_flag;
         let mut svm_hi =
             self.probe_svm_high(svm_flags).map_err(|e| format!("KGSL SVM high-bound probe failed: {e}"))?;
-
+        // A kernel that does not clamp the low hint up returns the top of the range from `probe_svm_low`, and the
+        // window collapses to one page: find the real low edge from the top first, falling back to fixed window bounds.
+        if svm_hi.saturating_sub(svm_lo) < MIN_SVM_VA_SIZE {
+            if let Some(found_lo) = self.find_svm_low_from_top(svm_hi, svm_flags) {
+                svm_lo = found_lo;
+            }
+        }
         if svm_hi <= svm_lo || svm_hi - svm_lo < MIN_SVM_VA_SIZE {
             if let Some((lo, hi)) = self.probe_svm_window_bounds(svm_flags, svm_hi) {
                 svm_lo = lo;

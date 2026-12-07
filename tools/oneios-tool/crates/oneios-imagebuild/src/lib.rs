@@ -26,13 +26,16 @@
 //! Between steps a `pause` holds the build (and a fetch holds its transfer at once); a stop (a cancel, the heat
 //! and battery limits, the end of `serve`) ends it and removes what it wrote: its own work folder `WORK/build`, the
 //! set's files and the lists' new lines. The fetched members in INDIR stay for the next run (they are the
-//! resumable part). Nothing here starts a program.
+//! resumable part). The default and `serve` paths start no program. Host-only compatibility options are explicit:
+//! `--hook` starts that Hook API 1 executable, missing custom roots use the OS mount tools, `--seed apfs` uses macOS's
+//! APFS tools, and archive packing uses `zstd` through `oneios-image` as before.
 
 pub mod a56gpu;
-mod cmd;
 pub mod data;
+mod host;
 
 use oneios_common::job;
+use rayon::prelude::*;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -334,20 +337,6 @@ fn between() -> R<()> {
     Ok(())
 }
 
-/// `oneios-tool image ARGS...` run in this process (build.sh starts it): what it printed, or the step's failure
-/// with the tool's own reason.
-fn image_cmd(args: &[&str]) -> R<String> {
-    let said = cmd::image(args).map_err(|e| failed(format!("image {}: {e}", args[0])))?;
-    if said.status == 0 {
-        return Ok(said.out);
-    }
-    if let Some(stop) = job::stop_reason() {
-        return Err(Stop::Stopped(stop));
-    }
-    let why = said.err.trim().trim_start_matches("imagetool: ").to_string();
-    Err(failed(format!("image {}: {}", args[0], if why.is_empty() { format!("exit status {}", said.status) } else { why })))
-}
-
 /// The room check of `serve` (one `space` event and the refusal), or of the command line.
 pub type Space<'a> = &'a (dyn Fn(&Path, u64) -> Result<(), String> + Sync);
 
@@ -376,11 +365,12 @@ struct Profile {
 impl Profile {
     fn load(path: &str) -> R<Profile> {
         let text = |form: &str| -> R<String> {
-            let said = cmd::image(&["profile", path, &format!("--{form}")]).map_err(|e| failed(format!("image profile: {e}")))?;
-            match said.status {
-                0 => Ok(said.out),
-                _ => Err(refused("usage", format!("{path}: not a profile this tool reads: {}", said.err.trim().trim_start_matches("imagetool: ")))),
-            }
+            oneios_image::profile_text(path, form).map_err(|e| {
+                refused(
+                    "usage",
+                    format!("{path}: not a profile this tool reads: {e}"),
+                )
+            })
         };
         let mut vars = std::collections::HashMap::new();
         for line in text("shell")?.lines() {
@@ -518,16 +508,99 @@ impl Drop for Undo {
 /// Build the set (the module's header has the steps). `space` is asked once, before the build writes anything,
 /// with the bytes it will write.
 pub fn build(args: &Args, space: Space) -> R<Built> {
+    build_with_kits(args, space, &ImageKits::default(), &host::Options::default())
+}
+
+#[derive(Default)]
+struct ImageKits {
+    corefp: Option<String>,
+    sapd: Option<String>,
+}
+
+impl ImageKits {
+    fn stage(&self, set: &Path, tree: &Path, overlay: &Path) -> R<()> {
+        let paths = [
+            "--set".to_owned(), set.to_string_lossy().into_owned(),
+            "--seed-tree".to_owned(), tree.to_string_lossy().into_owned(),
+            "--overlay".to_owned(), overlay.to_string_lossy().into_owned(),
+        ];
+        if let Some(source) = &self.corefp {
+            let mut args = paths.to_vec();
+            args.extend(["--libs".to_owned(), source.clone()]);
+            if oneios_corefp::patch::main(&args) != 0 {
+                return Err(failed("FairPlay materials could not be staged"));
+            }
+        }
+        if let Some(source) = &self.sapd {
+            let mut args = paths.to_vec();
+            args.extend(["--sapd-dir".to_owned(), source.clone(), "--no-launchd".to_owned()]);
+            if oneios_sapd::main(&args) != 0 {
+                return Err(failed("sapd service could not be staged"));
+            }
+            println!("sapd: service staged in the Data seed; stock OS launchd cache unchanged");
+        }
+        Ok(())
+    }
+}
+
+fn git_output(repo: &str, args: &[&str]) -> Option<std::process::Output> {
+    std::process::Command::new("git").arg("-C").arg(repo).args(args).output().ok().filter(|out| out.status.success())
+}
+
+/// The Hook API 1 provenance record. Git is queried only for a repository build; `serve make-image` starts nothing.
+fn hook_record(host: &host::Options, custom: Option<&Path>, info: Option<oneios_common::json::Value>) -> R<oneios_common::json::Value> {
+    let exe;
+    let (name, file, paths): (String, PathBuf, &[&str]) = match custom {
+        Some(hook) => {
+            let name = match &host.repo {
+                Some(repo) => {
+                    let hook_abs = std::fs::canonicalize(hook).unwrap_or_else(|_| hook.to_path_buf());
+                    let repo_abs = std::fs::canonicalize(repo).unwrap_or_else(|_| PathBuf::from(repo));
+                    hook_abs.strip_prefix(&repo_abs).unwrap_or(&hook_abs).to_string_lossy().into_owned()
+                }
+                None => hook.to_string_lossy().into_owned(),
+            };
+            (name, hook.to_path_buf(), &["userland"])
+        }
+        None => {
+            exe = std::env::current_exe().map_err(|e| failed(format!("this tool's own file: {e}")))?;
+            ("oneios-tool image tweaks".into(), exe, &["userland", "tools/oneios-tool/crates/oneios-tweaks"])
+        }
+    };
+    let mut record = oneios_common::json::Value::dict();
+    record.set("hook", name);
+    record.set("hook_sha256", oneios_image::sha256_of(&file.to_string_lossy()).map_err(image)?);
+    if let Some(repo) = &host.repo {
+        if let Some(commit) = git_output(repo, &["rev-parse", "HEAD"]) {
+            record.set("commit", String::from_utf8_lossy(&commit.stdout).trim().to_string());
+            let mut status_args = vec!["status", "--porcelain", "--"];
+            status_args.extend(paths.iter().copied());
+            if let Some(changed) = git_output(repo, &status_args) {
+                record.set("dirty", !changed.stdout.is_empty());
+            }
+        }
+    }
+    if let Some(info) = info {
+        record.set("info", info);
+    }
+    Ok(record)
+}
+
+fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Options) -> R<Built> {
     let started = std::time::Instant::now();
     // ---- 1. check
     job::step("check");
     let p = Profile::load(&args.profile)?;
+    host.preflight().map_err(|e| refused("usage", format!("step check: {e}")))?;
     let (build_id, version) = (p.var("P_BUILD").to_string(), p.var("P_VERSION").to_string());
     // the Metal plug-in: the one given, else the staged runtime's when it is for this image (Tweak::for_image)
     let (tweak, metal) = if args.tweaks { args.tweak.for_image(p.var("P_DEVICE"), &build_id) } else { (args.tweak.clone(), "none (no root tweaks)".to_string()) };
     println!("Metal plug-in: {metal}");
-    if args.tweaks {
+    if args.tweaks && host.hook.is_none() {
         let device = p.var("P_DEVICE");
+        if host.repo.is_some() && device == "iPhone18,2" && !tweak.allow_no_metal && tweak.metal_plugin.as_deref().is_none_or(|path| !Path::new(path).is_dir()) {
+            return Err(refused("metal", format!("step check: S24 Ultra image requires out/userland/NativeAdrenoMetal.bundle (or --metal-plugin); build it with userland/metal/build.sh, or set ONEIOS_ALLOW_NO_METAL=1")));
+        }
         oneios_tweaks::preflight_metal(
             device,
             &build_id,
@@ -560,6 +633,10 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
     let kernel_cache_member = p.member("kernelcache").cloned();
     match &args.kernel {
         Kernel::Kc(kc) if size_of(kc).is_none() => return Err(refused("not-found", format!("missing kernel collection {kc}"))),
+        Kernel::Kc(kc) => host::validate_kernel(Path::new(kc), host.vm_backend, host.allow_hosted_kernel).map_err(|e| refused("mismatch", format!("step check: {e}")))?,
+        Kernel::Prelink(_) if host.vm_backend != host::VmBackend::Xnuhost && !host.allow_hosted_kernel => {
+            return Err(refused("mismatch", "step check: --xnu prelinks the hosted kernel; native VM mode needs a native VM --kernel-kc built with kernel/build-native-vm.sh (or --allow-hosted-kernel for testing)"));
+        }
         Kernel::Prelink(pl) => {
             let mut wanted = vec![pl.xnu.clone(), pl.profile.clone(), pl.reviewed.clone(), pl.pairs.clone(), pl.stubs.clone()];
             wanted.extend(pl.more_reviewed.iter().cloned());
@@ -581,6 +658,16 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
         }
         _ => {}
     }
+    let work_root = Path::new(&args.work);
+    std::fs::create_dir_all(work_root).map_err(|e| io(work_root, e))?;
+    let lock_path = work_root.join(".oneios-image-build.lock");
+    let lock = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| io(&lock_path, e))?;
+    lock.try_lock().map_err(|e| failed(format!("{}: build workspace is locked: {e}", work_root.display())))?;
     let out = PathBuf::from(&args.out);
     let out_made = match std::fs::symlink_metadata(&out) {
         Ok(m) if m.is_dir() => {
@@ -592,7 +679,7 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
         Ok(_) => return Err(refused("exists", format!("{} is there and is not a folder", out.display()))),
         Err(_) => true,
     };
-    let work = PathBuf::from(&args.work).join("build");
+    let work = work_root.join("build");
     // (a build that was killed left its work folder: it is not resumable, it goes)
     let _ = std::fs::remove_dir_all(&work);
 
@@ -612,7 +699,10 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
         // the copied tree, the tar beside it (a 1.5 KiB header per entry), the meta file
         // and what the tweaks place in the tree (the plug-ins, the helpers: about 36 MB for the Metal bundle), twice too
         let placed: u64 = if args.tweaks { [&tweak.helpers, &tweak.metal_plugin, &tweak.camera_plugin].iter().filter_map(|p| p.as_deref()).map(|p| tree_bytes(Path::new(p))).sum() } else { 0 };
-        let seed = 2 * (data + placed) + entries * 2048;
+        let seed = 2 * (data + placed) + entries * 2048 + if host.seed == host::SeedFormat::Apfs {
+            // The packed tar remains until the raw APFS volume (its size plus a half, at least 256 MiB) is detached.
+            ((data + placed) * 3 / 2).max(256 << 20)
+        } else { 0 };
         let images: u64 = p.members.iter().filter(|m| m.out.is_some()).map(|m| size_of(&format!("{indir}/{}", m.name)).unwrap_or(m.size)).sum();
         let linked = device_of(&indir).is_some() && device_of(&indir) == device_of(&args.out) && device_of(&args.out) == device_of(&args.work);
         let copies = if linked { 0 } else { images + if to_decrypt.is_empty() { 0 } else { plains } };
@@ -644,6 +734,17 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
     std::fs::create_dir_all(&work).map_err(|e| io(&work, e))?;
     let set = work.join("set");
     std::fs::create_dir_all(&set).map_err(|e| io(&set, e))?;
+    let input_lock = if args.fetch || !to_decrypt.is_empty() {
+        let dir = Path::new(&indir);
+        std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+        let path = dir.join(".oneios-fetch.lock");
+        let lock = std::fs::File::options().write(true).create(true).truncate(false)
+            .open(&path).map_err(|e| io(&path, e))?;
+        lock.try_lock().map_err(|e| failed(format!("{}: input workspace is locked: {e}", dir.display())))?;
+        Some(lock)
+    } else {
+        None
+    };
 
     // ---- 2. fetch
     if args.fetch {
@@ -680,7 +781,7 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
                 None => failed(e.to_string()),
             })?;
             println!("{raw}: {} bytes, SHA-256 {} (the {} partition of {})", done.bytes, done.sha256, done.partition, m.path);
-            image_cmd(&["record-plain", &indir, &m.role, &raw])?;
+            oneios_image::record_plain_input(&indir, &m.role, &raw).map_err(image)?;
             let _ = std::fs::remove_file(&dmg);
             continue;
         }
@@ -693,9 +794,10 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
             None if e.contains("was expected: nothing was kept") => refused("mismatch", e),
             None => failed(e),
         })?;
-        image_cmd(&["record-plain", &indir, &m.role, &plain])?;
+        oneios_image::record_plain_input(&indir, &m.role, &plain).map_err(image)?;
         let _ = std::fs::remove_file(&enc);
     }
+    drop(input_lock);
 
     // ---- 4. place: build.sh's `put` (a hard link when the folder allows it, else a copy)
     between()?;
@@ -705,13 +807,22 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
     if !absent.is_empty() {
         return Err(refused("not-found", format!("missing inputs in {indir}: {}", absent.join(" "))));
     }
-    for m in &present {
+    // Each member has its own destination. Stage and validate distinct volumes concurrently.
+    // A profile with two inputs for the same output keeps the historical ordering.
+    let place = |m: &&Member| -> R<()> {
         let (from, rel) = (format!("{indir}/{}", m.name), m.out.as_deref().expect("filtered"));
         let to = set.join(rel);
         put(Path::new(&from), &to)?;
         if matches!(m.role.as_str(), "os" | "systemos" | "app") {
             oneios_image::apfs::apfs_info(&to.to_string_lossy()).map_err(|e| failed(format!("{} is not a raw APFS image ({e})", m.name)))?;
         }
+        Ok(())
+    };
+    let unique: std::collections::HashSet<_> = present.iter().filter_map(|m| m.out.as_deref()).collect();
+    if unique.len() == present.len() {
+        present.par_iter().try_for_each(place)?;
+    } else {
+        present.iter().try_for_each(place)?;
     }
 
     // ---- 5. data: the OS volume's /private/var
@@ -722,11 +833,29 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
     let tree = work.join("data");
     let meta = work.join("data.meta.json");
     println!("reading {source} of the OS volume");
-    let copied = data::copy(&os.to_string_lossy(), &source, &tree.to_string_lossy(), &meta.to_string_lossy()).map_err(|e| match job::stop_reason() {
-        Some(stop) => Stop::Stopped(stop),
-        None => failed(e),
-    })?;
-    println!("copied {} entries{}", copied.entries, if copied.skipped == 0 { String::new() } else { format!(", skipped {} special files", copied.skipped) });
+    let mut mounts = host::Mounts::new();
+    let mut os_root = host.os_root.clone();
+    let mut os_mounted = false;
+    if args.tweaks && host.hook.is_some() && os_root.is_none() {
+        os_root = Some(mounts.mount(&os, &work.join("mnt/os")).map_err(|e| failed(format!("step data: {e}")))?);
+        os_mounted = true;
+    }
+    if let Some(root) = &os_root {
+        let src = root.join(&source);
+        if !src.is_dir() {
+            return Err(failed(format!("the OS volume has no /{source}: {}", src.display())));
+        }
+        // hdiutil is attached with owners off: recover the owners from the raw image's APFS records.
+        let owners_from = (os_mounted && cfg!(target_os = "macos")).then(|| os.to_string_lossy().into_owned());
+        let said = oneios_image::tree_copy_line(&src.to_string_lossy(), &tree.to_string_lossy(), &meta.to_string_lossy(), owners_from.as_deref(), &source).map_err(image)?;
+        println!("{said}");
+    } else {
+        let copied = data::copy(&os.to_string_lossy(), &source, &tree.to_string_lossy(), &meta.to_string_lossy()).map_err(|e| match job::stop_reason() {
+            Some(stop) => Stop::Stopped(stop),
+            None => failed(e),
+        })?;
+        println!("copied {} entries{}", copied.entries, if copied.skipped == 0 { String::new() } else { format!(", skipped {} special files", copied.skipped) });
+    }
     let overlay = work.join("overlay");
     std::fs::create_dir_all(&overlay).map_err(|e| io(&overlay, e))?;
     let owners = work.join("owners.tsv");
@@ -738,54 +867,102 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
     between()?;
     job::step("tweaks");
     if args.tweaks {
-        // hook API 1 as a call (oneios-tweaks): the copied tree changed in place, the overlay, the owner rules, the
-        // summary; the OS volume read from its image, as nothing is mounted
-        println!("running the root tweaks (oneios-tweaks)");
-        let t = &tweak;
-        let hook = oneios_tweaks::Hook {
-            os_root: PathBuf::new(),
-            os_image: Some(os.clone()),
-            data: tree.clone(),
-            overlay: overlay.clone(),
-            build: Some(build_id.clone()),
-            device: Some(p.var("P_DEVICE").to_string()),
-            helpers: t.helpers.clone().map(PathBuf::from),
-            metal_plugin: t.metal_plugin.clone().map(PathBuf::from),
-            allow_no_metal: t.allow_no_metal,
-            camera_plugin: t.camera_plugin.clone().map(PathBuf::from),
-            scale: t.scale.clone(),
-            config: t.config.clone().map(PathBuf::from),
-            args: t.args.clone(),
-            owners: Some(owners.clone()),
-            info: Some(work.join("hook-info.json")),
-        };
-        let done = oneios_tweaks::run_hook(&hook).map_err(|e| match (job::stop_reason(), e.downcast_ref::<oneios_tweaks::Refused>()) {
-            (Some(stop), _) => Stop::Stopped(stop),
-            (None, Some(why)) => refused("input", format!("step tweaks: {why}")),
-            (None, None) => failed(format!("step tweaks: {e:#}")),
-        })?;
-        // build.sh's record of the hook: what ran, its SHA-256 (the tool's binary), its summary (no git here)
-        let exe = std::env::current_exe().map_err(|e| failed(format!("this tool's own file: {e}")))?;
-        let mut record = oneios_common::json::Value::dict();
-        record.set("hook", "oneios-tool image tweaks");
-        record.set("hook_sha256", oneios_image::sha256_of(&exe.to_string_lossy()).map_err(image)?);
-        record.set("info", done.info.clone());
-        std::fs::write(&tweaks_json, oneios_common::json::dumps(&record, None, false) + "\n").map_err(|e| io(&tweaks_json, e))?;
-        println!("root tweaks: {} launchd jobs off, {} owner cdhashes; off: {}", done.disabled_jobs, done.owner_cdhashes, done.off.len());
+        if let Some(custom) = &host.hook {
+            println!("running the userland hook {}", custom.display());
+            let mut roots = [host.systemos_root.clone(), host.app_root.clone()];
+            for (slot, role) in roots.iter_mut().zip(["systemos", "app"]) {
+                if slot.is_none() {
+                    let image = set.join(p.member(role).and_then(|m| m.out.clone()).ok_or_else(|| failed(format!("the profile has no {role} member in the set")))?);
+                    *slot = Some(mounts.mount(&image, &work.join(format!("mnt/{role}"))).map_err(|e| failed(format!("step tweaks: {e}")))?);
+                }
+            }
+            let profile = std::fs::canonicalize(&args.profile).unwrap_or_else(|_| PathBuf::from(&args.profile));
+            let text = |value: &Path| value.to_string_lossy().into_owned();
+            let envs = vec![
+                ("ONEIOS_HOOK_API".into(), "1".into()),
+                ("ONEIOS_PROFILE".into(), text(&profile)),
+                ("ONEIOS_BUILD".into(), build_id.clone()),
+                ("ONEIOS_VERSION".into(), version.clone()),
+                ("ONEIOS_DEVICE".into(), p.var("P_DEVICE").into()),
+                ("ONEIOS_BOARD".into(), p.var("P_BOARD").into()),
+                ("ONEIOS_INPUTS".into(), indir.clone()),
+                ("ONEIOS_OS_ROOT".into(), text(os_root.as_deref().expect("mounted or given"))),
+                ("ONEIOS_SYSTEMOS_ROOT".into(), text(roots[0].as_deref().expect("mounted or given"))),
+                ("ONEIOS_APP_ROOT".into(), text(roots[1].as_deref().expect("mounted or given"))),
+                ("ONEIOS_DATA".into(), text(&tree)),
+                ("ONEIOS_OVERLAY".into(), text(&overlay)),
+                ("ONEIOS_OWNERS".into(), text(&owners)),
+                ("ONEIOS_INFO".into(), text(&work.join("hook-info.json"))),
+                ("ONEIOS_EPOCH".into(), p.var("P_EPOCH").into()),
+                ("ONEIOS_DATA_UUID".into(), p.var("P_DATA_UUID").into()),
+            ];
+            let info_path = work.join("hook-info.json");
+            std::fs::write(&info_path, b"").map_err(|e| io(&info_path, e))?;
+            host::run_hook(custom, &envs).map_err(|e| failed(format!("step tweaks: {e}; nothing was written to {}", args.out)))?;
+            let info_text = std::fs::read_to_string(&info_path).map_err(|e| io(&info_path, e))?;
+            let info = (!info_text.trim().is_empty()).then(|| oneios_common::json::parse(&info_text).map_err(|e| failed(format!("{}: {e}", info_path.display())))).transpose()?;
+            let record = hook_record(host, Some(custom), info)?;
+            std::fs::write(&tweaks_json, oneios_common::json::dumps(&record, None, false) + "\n").map_err(|e| io(&tweaks_json, e))?;
+        } else {
+            // Hook API 1 as a direct Rust call: no process and no mount unless a custom OS root was requested.
+            println!("running the root tweaks (oneios-tweaks)");
+            let t = &tweak;
+            let hook = oneios_tweaks::Hook {
+                os_root: os_root.clone().unwrap_or_default(),
+                os_image: os_root.is_none().then(|| os.clone()),
+                data: tree.clone(),
+                overlay: overlay.clone(),
+                build: Some(build_id.clone()),
+                device: Some(p.var("P_DEVICE").to_string()),
+                helpers: t.helpers.clone().map(PathBuf::from),
+                metal_plugin: t.metal_plugin.clone().map(PathBuf::from),
+                allow_no_metal: t.allow_no_metal,
+                camera_plugin: t.camera_plugin.clone().map(PathBuf::from),
+                scale: t.scale.clone(),
+                config: t.config.clone().map(PathBuf::from),
+                args: t.args.clone(),
+                owners: Some(owners.clone()),
+                info: Some(work.join("hook-info.json")),
+            };
+            let done = oneios_tweaks::run_hook(&hook).map_err(|e| match (job::stop_reason(), e.downcast_ref::<oneios_tweaks::Refused>()) {
+                (Some(stop), _) => Stop::Stopped(stop),
+                (None, Some(why)) => refused("input", format!("step tweaks: {why}")),
+                (None, None) => failed(format!("step tweaks: {e:#}")),
+            })?;
+            let record = hook_record(host, None, Some(done.info.clone()))?;
+            std::fs::write(&tweaks_json, oneios_common::json::dumps(&record, None, false) + "\n").map_err(|e| io(&tweaks_json, e))?;
+            println!("root tweaks: {} launchd jobs off, {} owner cdhashes; off: {}", done.disabled_jobs, done.owner_cdhashes, done.off.len());
+        }
     } else {
         println!("no root tweaks: the seed is the OS volume's own /{source}");
     }
+    drop(mounts);
 
     // ---- 7. seed
+    kits.stage(&set, &tree, &overlay)?;
     between()?;
     job::step("seed");
     let epoch: i128 = p.var("P_EPOCH").parse().map_err(|_| failed(format!("{}: [data] epoch is not a whole number", p.path)))?;
     let seed_name = p.var("P_SEED").to_string();
-    let (tree_s, meta_s, seed_s, owners_s, epoch_s) = (tree.to_string_lossy().into_owned(), meta.to_string_lossy().into_owned(), set.join(&seed_name).to_string_lossy().into_owned(), owners.to_string_lossy().into_owned(), epoch.to_string());
-    let seed_info = image_cmd(&["seed-pack", &tree_s, &meta_s, &seed_s, "--epoch", &epoch_s, "--owners", &owners_s])?.trim_end().to_string();
+    let seed_path = match host.seed {
+        host::SeedFormat::Tar => set.join(&seed_name),
+        host::SeedFormat::Apfs => work.join("data.seed.tar"),
+    };
+    let seed_info = oneios_image::seed_pack_line(&tree.to_string_lossy(), &meta.to_string_lossy(),
+        &seed_path.to_string_lossy(), epoch, Some(&owners.to_string_lossy())).map_err(image)?;
     let seed_json = work.join("seed.json");
     std::fs::write(&seed_json, format!("{seed_info}\n")).map_err(|e| io(&seed_json, e))?;
     println!("{seed_info}");
+    if host.seed == host::SeedFormat::Apfs {
+        let out = set.join(&seed_name);
+        let name = oneios_image::profile_data_volume_name(&args.profile).map_err(image)?;
+        host::make_apfs_seed(&seed_path, &out, p.var("P_DATA_UUID"), &name).map_err(|e| failed(format!("step seed: {e}")))?;
+        let mut info = oneios_common::json::parse(&seed_info).map_err(|e| failed(format!("seed info: {e}")))?;
+        info.set("format", "apfs-raw");
+        std::fs::write(&seed_json, oneios_common::json::dumps(&info, None, false) + "\n").map_err(|e| io(&seed_json, e))?;
+        let _ = std::fs::remove_file(&seed_path);
+    }
+    host::write_backend_config(&overlay, host.vm_backend).map_err(|e| failed(format!("step seed: {e}")))?;
     if std::fs::read_dir(&overlay).map_err(|e| io(&overlay, e))?.next().is_some() {
         copy_tree(&overlay, &set.join("overlay"))?;
     }
@@ -860,11 +1037,8 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
     let inputs_json = format!("{indir}/inputs.json");
     let inputs_json = Path::new(&inputs_json).is_file().then_some(inputs_json);
     let (seed_j, tweaks_j) = (seed_json.to_string_lossy().into_owned(), tweaks_json.to_string_lossy().into_owned());
-    let mut margs: Vec<&str> = vec!["manifest", &args.profile, &set_s, "--seed-info", &seed_j, "--tweaks", &tweaks_j];
-    if let Some(inputs) = &inputs_json {
-        margs.extend(["--inputs", inputs.as_str()]);
-    }
-    let said = image_cmd(&margs)?.trim_end().to_string();
+    let said = oneios_image::manifest_line(&args.profile, &set_s, inputs_json.as_deref(), Some(&seed_j), Some(&tweaks_j))
+        .map_err(image)?;
     println!("{said}");
     // The Galaxy A56's GPU plug-ins of the staged runtime (a56gpu.rs): an iOS 16.5 set they are for gets their
     // CDHashes in owner-trust.json (and that entry of manifest.json) before the verify reads the manifest, and its
@@ -1036,17 +1210,30 @@ fn write_list(list: &str, text: &str) -> R<()> {
 const USAGE: &str = "\
 oneios-tool image build: the whole image set in one process (scripts/image/build.sh's steps; tools/oneios-tool/README.md \"image build\")
 
-    oneios-tool image build PROFILE --indir DIR --out SET [--work DIR] [options]
+    oneios-tool image build PROFILE [--repo DIR] [--indir DIR] [--out SET] [options]
 
-  --indir DIR          the IPSW's members (`image fetch`'s INDIR); fetched into it first unless --no-fetch
-  --out SET            the set folder: absent or empty
-  --work DIR           the build's own files go to DIR/build (default: SET's folder); removed at the end
+  --indir DIR          IPSW inputs (default with --repo: inputs/<build>); fetched unless --no-fetch
+  --out SET            absent or empty set (default with --repo: out/image/<build>)
+  --work DIR           work under DIR/build (default: .<set-name>.work beside SET)
+  --pack               pack and verify the profile's archive alongside SET
+  --no-pack            do not pack (compatibility spelling; packing is opt-in)
   --no-fetch           the members must be in DIR already (build.sh's way)
   --source URL|FILE    fetch from this IPSW instead of the profile's URL
   --resume             keep the fetch's parts when the build stops
-  --no-tweaks          no root tweaks: the seed is the OS volume's own /private/var (build.sh --no-hook)
-  kernel (one of):
-  --kernel-kc FILE     put this kernel.kc into the set (build.sh --kernel FILE)
+  --no-tweaks, --no-hook
+                       no root tweaks: the seed is the OS volume's own /private/var
+  --hook FILE          run this executable Hook API 1 program instead of the built-in Rust tweaks
+  --os-root DIR        already-readable OS volume root (skips the direct APFS read or a mount)
+  --systemos-root DIR  already-readable SystemOS root for --hook
+  --app-root DIR       already-readable AppOS root for --hook
+  --seed tar|apfs      Data seed format (default tar; apfs requires macOS and root)
+  --vm-backend xnuhost|auto|kvm|gunyah
+                       execution backend (default xnuhost); native VM modes write hw-backend=auto
+  --allow-hosted-kernel
+                       explicitly allow a hosted kernel record in a native VM mode (testing only)
+  kernel (one of; with --repo, default: out/kernel/<build>/kernel.kc):
+  --kernel-kc, --kernel FILE
+                       put this kernel.kc into the set
   --no-kernel          no kernel collection (build.sh --no-kernel)
   --xnu FILE           prelink this hosted kernel (the runtime's kernel/xnu.macho) with Apple's kernelcache, with
                        the pairing files of --kb DIR (laid out as the stage's kb/) or of --repo DIR (a OneiOS
@@ -1056,16 +1243,22 @@ oneios-tool image build: the whole image set in one process (scripts/image/build
   --sums-list FILE     write the set's `SHA256  PATH` list (root's image.sha256)
   --ids-list FILE      write the set's `DEV:INODE:SIZE:MTIME PATH` list (root's image.ids)
   --keep-work          leave DIR/build
+  --patch-fairplay [DIR]
+                       local CoreFP materials (ON by default: inputs/corefp, then out/corefp; COREFP_SRC too)
+  --patch-sapd [DIR]   local sapd service (ON by default: out/sapd; no launchd injection)
+  --no-fairplay, --no-sapd
+                       explicitly leave out a default kit
   the root tweaks (oneios-tweaks; image-hook's inputs, all optional; --repo DIR gives image-hook's defaults there):
   --helpers DIR, --metal-plugin BUNDLE, --camera-plugin DIR, --scale 2|3, --tweaks-config DIR (default: the
                        userland/config built into the tool), --tweak-arg ARG (repeatable: more `apply` options)
+  --no-camera          explicitly leave out the default camera plug-in
   ONEIOS_ALLOW_NO_METAL=1 deliberately skips Metal for a CPU-only S24 Ultra image
-  -j N                 connections of the fetch (default 8)
+  -j N                 connections of the fetch (default: available CPUs)
 ";
 
 /// `oneios-tool image build ARGS...`: the exit status (0 done, 1 failed, 2 refused, 3 usage).
 pub fn main(args: &[String]) -> i32 {
-    let parsed = match parse(args) {
+    let (parsed, kits, archive, host) = match parse(args) {
         Ok(Some(a)) => a,
         Ok(None) => {
             print!("{USAGE}");
@@ -1084,8 +1277,20 @@ pub fn main(args: &[String]) -> i32 {
         }
         Ok(())
     };
-    match build(&parsed, &space) {
+    match build_with_kits(&parsed, &space, &kits, &host) {
         Ok(built) => {
+            if let Some(archive) = archive {
+                job::step("pack");
+                let result = oneios_image::pack_archive(&parsed.out, &archive).and_then(|_| {
+                    job::step("verify-archive");
+                    oneios_image::check_archive(&archive)
+                });
+                if let Err(error) = result {
+                    eprintln!("image build: {error}");
+                    return 1;
+                }
+                println!("archive: {archive} (+ .sha256)");
+            }
             println!(
                 "ok: {} files, format {}, iOS {} ({}), {} bytes; manifest.json {}, kernel.kc {}, data.seed {}",
                 built.files,
@@ -1127,56 +1332,161 @@ fn free_bytes(path: &Path) -> Option<(PathBuf, u64)> {
     Some((at.to_path_buf(), st.f_bavail as u64 * st.f_frsize as u64))
 }
 
-fn parse(args: &[String]) -> Result<Option<Args>, String> {
+fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, host::Options)>, String> {
+    let mut kits = ImageKits::default();
+    let (mut patch_fairplay, mut patch_sapd) = (false, false);
+    let (mut fairplay_opt_out, mut sapd_opt_out) = (false, false);
+    let mut camera = true;
+    let mut pack = false;
     let mut profile = None;
+    let mut host = host::Options::default();
     let (mut indir, mut out, mut work, mut source, mut kc, mut xnu, mut kb, mut repo, mut cache) = (None, None, None, None, None, None, None, None, None);
     let (mut pprofile, mut reviewed, mut pairs, mut stubs, mut xnuprelink, mut sums, mut ids) = (None, None, None, None, None, None, None);
     let mut more: Vec<String> = Vec::new();
     let (mut t_helpers, mut t_metal, mut t_camera, mut t_scale, mut t_config, mut t_args): (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Vec<String>) = (None, None, None, None, None, Vec::new());
-    let (mut fetch, mut resume, mut tweaks, mut no_kernel, mut keep_work, mut connections) = (true, false, true, false, false, 8usize);
+    let (mut fetch, mut resume, mut tweaks, mut no_kernel, mut keep_work) = (true, false, true, false, false);
+    let mut connections = if job::jobs_given() { job::jobs() } else { std::thread::available_parallelism().map_or(1, usize::from) };
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
+        macro_rules! value {
+            ($name:expr) => { it.next().cloned().ok_or_else(|| format!("{} needs a value", $name)) };
+        }
         match a.as_str() {
             "-h" | "--help" => return Ok(None),
-            "--indir" => indir = Some(value(a)?),
-            "--out" => out = Some(value(a)?),
-            "--work" => work = Some(value(a)?),
-            "--source" => source = Some(value(a)?),
+            "--indir" => indir = Some(value!(a)?),
+            "--out" => out = Some(value!(a)?),
+            "--work" => work = Some(value!(a)?),
+            "--source" => source = Some(value!(a)?),
             "--no-fetch" => fetch = false,
             "--resume" => resume = true,
-            "--no-tweaks" => tweaks = false,
-            "--kernel-kc" => kc = Some(value(a)?),
+            "--no-tweaks" | "--no-hook" => tweaks = false,
+            "--hook" => host.hook = Some(PathBuf::from(value!(a)?)),
+            "--os-root" => host.os_root = Some(PathBuf::from(value!(a)?)),
+            "--systemos-root" => host.systemos_root = Some(PathBuf::from(value!(a)?)),
+            "--app-root" => host.app_root = Some(PathBuf::from(value!(a)?)),
+            "--seed" => host.seed = host::SeedFormat::parse(&value!(a)?)?,
+            "--vm-backend" => host.vm_backend = host::VmBackend::parse(&value!(a)?)?,
+            "--allow-hosted-kernel" => host.allow_hosted_kernel = true,
+            "--kernel-kc" | "--kernel" => kc = Some(value!(a)?),
             "--no-kernel" => no_kernel = true,
-            "--xnu" => xnu = Some(value(a)?),
-            "--kb" => kb = Some(value(a)?),
-            "--repo" => repo = Some(value(a)?),
-            "--kernelcache" => cache = Some(value(a)?),
-            "--prelink-profile" => pprofile = Some(value(a)?),
-            "--reviewed" => reviewed = Some(value(a)?),
-            "--more-reviewed" => more.push(value(a)?),
-            "--pairs" => pairs = Some(value(a)?),
-            "--stubs" => stubs = Some(value(a)?),
-            "--xnuprelink" => xnuprelink = Some(value(a)?),
-            "--sums-list" => sums = Some(value(a)?),
-            "--ids-list" => ids = Some(value(a)?),
+            "--xnu" => xnu = Some(value!(a)?),
+            "--kb" => kb = Some(value!(a)?),
+            "--repo" => repo = Some(value!(a)?),
+            "--kernelcache" => cache = Some(value!(a)?),
+            "--prelink-profile" => pprofile = Some(value!(a)?),
+            "--reviewed" => reviewed = Some(value!(a)?),
+            "--more-reviewed" => more.push(value!(a)?),
+            "--pairs" => pairs = Some(value!(a)?),
+            "--stubs" => stubs = Some(value!(a)?),
+            "--xnuprelink" => xnuprelink = Some(value!(a)?),
+            "--sums-list" => sums = Some(value!(a)?),
+            "--ids-list" => ids = Some(value!(a)?),
             "--keep-work" => keep_work = true,
-            "--helpers" => t_helpers = Some(value(a)?),
-            "--metal-plugin" => t_metal = Some(value(a)?),
-            "--camera-plugin" => t_camera = Some(value(a)?),
-            "--scale" => t_scale = Some(value(a)?),
-            "--tweaks-config" => t_config = Some(value(a)?),
-            "--tweak-arg" => t_args.push(value(a)?),
-            "-j" => connections = value(a)?.parse().map_err(|_| "-j needs a number".to_string())?,
+            "--pack" => pack = true,
+            "--no-pack" => pack = false,
+            "--patch-fairplay" => {
+                patch_fairplay = true;
+                fairplay_opt_out = false;
+                let mut lookahead = it.clone();
+                let take_dir = lookahead.next().is_some_and(|next| !next.starts_with('-')) && (profile.is_some() || lookahead.len() >= 1);
+                if take_dir {
+                    kits.corefp = Some(value!(a)?);
+                }
+            }
+            "--patch-sapd" => {
+                patch_sapd = true;
+                sapd_opt_out = false;
+                let mut lookahead = it.clone();
+                let take_dir = lookahead.next().is_some_and(|next| !next.starts_with('-')) && (profile.is_some() || lookahead.len() >= 1);
+                if take_dir {
+                    kits.sapd = Some(value!(a)?);
+                }
+            }
+            "--no-fairplay" => {
+                patch_fairplay = false;
+                fairplay_opt_out = true;
+                kits.corefp = None;
+            }
+            "--no-sapd" => {
+                patch_sapd = false;
+                sapd_opt_out = true;
+                kits.sapd = None;
+            }
+            "--helpers" => t_helpers = Some(value!(a)?),
+            "--metal-plugin" => t_metal = Some(value!(a)?),
+            "--camera-plugin" => {
+                camera = true;
+                t_camera = Some(value!(a)?);
+            }
+            "--no-camera" => {
+                camera = false;
+                t_camera = None;
+            }
+            "--scale" => t_scale = Some(value!(a)?),
+            "--tweaks-config" => t_config = Some(value!(a)?),
+            "--tweak-arg" => t_args.push(value!(a)?),
+            "-j" | "--jobs" => connections = value!(a)?.parse().map_err(|_| "-j needs a number".to_string())?,
+            s if s.starts_with("--vm-backend=") => host.vm_backend = host::VmBackend::parse(&s["--vm-backend=".len()..])?,
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if profile.is_none() => profile = Some(s.to_string()),
             _ => return Err("one profile at a time".into()),
         }
     }
     let profile = profile.ok_or("no PROFILE")?;
-    let (indir, out) = (indir.ok_or("--indir DIR is needed")?, out.ok_or("--out SET is needed")?);
-    let work = work.unwrap_or_else(|| Path::new(&out).parent().map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty()).unwrap_or_else(|| ".".into()));
+    let patch_fairplay = patch_fairplay || (repo.is_some() && !fairplay_opt_out);
+    let patch_sapd = patch_sapd || (repo.is_some() && !sapd_opt_out);
+    let host_profile = if repo.is_some() || pack {
+        Some(Profile::load(&profile).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let repo_default = |dir: &str| repo.as_ref().zip(host_profile.as_ref()).map(|(repo, p)| {
+        Path::new(repo).join(dir).join(p.var("P_BUILD")).to_string_lossy().into_owned()
+    });
+    let indir = indir.or_else(|| std::env::var("INPUTS").ok().filter(|p| !p.is_empty())).or_else(|| repo_default("inputs")).ok_or("--indir DIR is needed without --repo")?;
+    let out = out.or_else(|| std::env::var("OUT").ok().filter(|p| !p.is_empty()).zip(host_profile.as_ref()).map(|(out, p)| Path::new(&out).join(p.var("P_BUILD")).to_string_lossy().into_owned())).or_else(|| repo_default("out/image")).ok_or("--out SET is needed without --repo")?;
+    host.repo = repo.clone();
+    if !tweaks {
+        host.hook = None;
+    }
+    if patch_fairplay && kits.corefp.is_none() {
+        kits.corefp = std::env::var("COREFP_SRC").ok().filter(|p| !p.is_empty());
+    }
+    if patch_fairplay && kits.corefp.is_none() {
+        let repo = repo.as_deref().ok_or("--patch-fairplay without DIR needs --repo or COREFP_SRC")?;
+        let inputs = Path::new(repo).join("inputs/corefp");
+        let out = Path::new(repo).join("out/corefp");
+        kits.corefp = Some(if inputs.is_dir() { inputs } else if out.is_dir() { out } else {
+            return Err("--patch-fairplay: no local CoreFP inputs (inputs/corefp or out/corefp); extract them first with oneios-tool corefp unpack APK DIR".into());
+        }.to_string_lossy().into_owned());
+    }
+    if patch_sapd && kits.sapd.is_none() {
+        let repo = repo.as_deref().ok_or("--patch-sapd without DIR needs --repo")?;
+        let source = Path::new(repo).join("out/sapd");
+        if !source.is_dir() {
+            return Err(format!("--patch-sapd: no {}; build it first with oneios-tool build guest sapd, or use --no-sapd", source.display()));
+        }
+        kits.sapd = Some(source.to_string_lossy().into_owned());
+    }
+    let out_path = Path::new(&out);
+    let out_parent = out_path.parent().unwrap_or_else(|| Path::new("."));
+    let name = out_path.file_name().and_then(|n| n.to_str()).ok_or("--out needs a named set folder")?;
+    let work = work.unwrap_or_else(|| out_parent.join(format!(".{name}.work")).to_string_lossy().into_owned());
+    let archive = if pack {
+        let filename = host_profile.as_ref().expect("loaded for --pack").var("P_ARCHIVE");
+        if filename.is_empty() || Path::new(filename).file_name().and_then(|n| n.to_str()) != Some(filename) {
+            return Err("profile has no valid archive filename".into());
+        }
+        Some(out_parent.join(filename).to_string_lossy().into_owned())
+    } else {
+        None
+    };
     let repo_for_tweaks = repo.clone();
+    if kc.is_none() && !no_kernel && xnu.is_none() {
+        if let Some((repo, p)) = repo.as_deref().zip(host_profile.as_ref()) {
+            kc = Some(Path::new(repo).join("out/kernel").join(p.var("P_BUILD")).join("kernel.kc").to_string_lossy().into_owned());
+        }
+    }
     let kernel = match (kc, no_kernel, xnu) {
         (Some(kc), false, None) => Kernel::Kc(kc),
         (None, true, None) => Kernel::None,
@@ -1211,19 +1521,74 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
     };
     // the root tweaks: image-hook's defaults from --repo, each option over them
     let mut tweak = repo_for_tweaks.as_deref().map(Tweak::from_repo).unwrap_or_default();
+    if let Some((repo, p)) = repo_for_tweaks.as_deref().zip(host_profile.as_ref()) {
+        let build = p.var("P_BUILD");
+        if p.var("P_DEVICE") == "iPhone18,2" {
+            // This is the default output of `oneios-tool build guest all`. Keep the older
+            // checkout layout as a fallback for callers with a previously built bundle.
+            let guest = Path::new(repo).join("out").join(format!("guest-{build}"));
+            let metal = guest.join("NativeAdrenoMetal.bundle");
+            let camera = guest.join("camera/H9ISP.mediacapture");
+            if metal.is_dir() {
+                tweak.metal_plugin = Some(metal.to_string_lossy().into_owned());
+            }
+            if camera.is_dir() {
+                tweak.camera_plugin = Some(camera.to_string_lossy().into_owned());
+            }
+        }
+    }
     tweak.allow_no_metal = std::env::var("ONEIOS_ALLOW_NO_METAL").map_or(false, |value| value == "1");
+    t_metal = t_metal.or_else(|| std::env::var("ONEIOS_METAL_PLUGIN").ok().filter(|p| !p.is_empty()));
+    t_camera = t_camera.or_else(|| std::env::var("ONEIOS_CAMERA_PLUGIN").ok().filter(|p| !p.is_empty()));
     for (slot, given) in [(&mut tweak.helpers, t_helpers), (&mut tweak.metal_plugin, t_metal), (&mut tweak.camera_plugin, t_camera), (&mut tweak.scale, t_scale), (&mut tweak.config, t_config)] {
         if given.is_some() {
             *slot = given;
         }
     }
+    if !camera {
+        tweak.camera_plugin = None;
+    } else if tweaks && tweak.camera_plugin.is_none() && host_profile.as_ref().is_some_and(|p| p.var("P_DEVICE") == "iPhone18,2") {
+        return Err("camera is on by default: build it with oneios-tool build guest camera, give --camera-plugin DIR, or use --no-camera".into());
+    }
     tweak.args.extend(t_args);
-    Ok(Some(Args { profile, indir, out, work, fetch, source, connections, resume, tweaks, tweak, kernel, sums_list: sums, ids_list: ids, keep_work }))
+    Ok(Some((Args { profile, indir, out, work, fetch, source, connections, resume, tweaks, tweak, kernel, sums_list: sums, ids_list: ids, keep_work }, kits, archive, host)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_compatibility_options_parse() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let profile = root.join("profiles/ios-27.0.1-iPhone18,2.toml").to_string_lossy().into_owned();
+        let repo = std::env::temp_dir().join(format!("oneios-imagebuild-parse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(repo.join("inputs/corefp")).unwrap();
+        std::fs::create_dir_all(repo.join("out/sapd")).unwrap();
+        std::fs::create_dir_all(repo.join("out/guest-24A446/camera/H9ISP.mediacapture")).unwrap();
+        let repo_text = repo.to_string_lossy().into_owned();
+        let args = |extra: &[&str]| extra.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let parsed = parse(&args(&["--repo", &repo_text, "--no-kernel", &profile])).unwrap().unwrap();
+        assert_eq!(parsed.1.corefp, Some(repo.join("inputs/corefp").to_string_lossy().into_owned()));
+        assert_eq!(parsed.1.sapd, Some(repo.join("out/sapd").to_string_lossy().into_owned()));
+        assert_eq!(parsed.0.tweak.camera_plugin, Some(repo.join("out/guest-24A446/camera/H9ISP.mediacapture").to_string_lossy().into_owned()));
+        assert!(matches!(parsed.0.kernel, Kernel::None));
+
+        let custom = repo.join("custom-corefp");
+        let parsed = parse(&args(&[&profile, "--repo", &repo_text, "--no-fetch", "--no-hook", "--patch-fairplay", custom.to_str().unwrap(), "--vm-backend=kvm", "--allow-hosted-kernel", "--seed", "tar", "--os-root", "/os", "--systemos-root", "/sys", "--app-root", "/app"])).unwrap().unwrap();
+        assert_eq!(parsed.1.corefp, Some(custom.to_string_lossy().into_owned()));
+        assert!(!parsed.0.fetch && !parsed.0.tweaks);
+        assert_eq!(parsed.3.vm_backend, host::VmBackend::Kvm);
+        assert!(parsed.3.allow_hosted_kernel);
+        assert_eq!(parsed.3.os_root.as_deref(), Some(Path::new("/os")));
+        assert_eq!(parsed.3.systemos_root.as_deref(), Some(Path::new("/sys")));
+        assert_eq!(parsed.3.app_root.as_deref(), Some(Path::new("/app")));
+        let parsed = parse(&args(&[&profile, "--repo", &repo_text, "--no-kernel", "--no-fairplay", "--no-sapd", "--no-camera"])).unwrap().unwrap();
+        assert_eq!((parsed.1.corefp, parsed.1.sapd), (None, None));
+        assert_eq!(parsed.0.tweak.camera_plugin, None);
+        let _ = std::fs::remove_dir_all(repo);
+    }
 
     #[test]
     fn prelink_steps_are_prelink_builds() {

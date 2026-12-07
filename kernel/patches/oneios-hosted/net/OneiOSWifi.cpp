@@ -302,10 +302,20 @@ static void rate_line(thread_call_param_t, thread_call_param_t) {
     const uint32_t *k = r.kinds;
     char signal[64] = "";   // the RSSI_CHANGED records posted (signal_changed) and the last one's values
     if (r.signals) snprintf(signal, sizeof signal, "; signal records %u (last %d dBm, %d Mb/s)", r.signals, r.signal_dbm, r.signal_mbps);
+    // The data frames since the last line (outputPacket, input): whether iOS sends anything once joined, and what the
+    // driver drops (not joined, not enabled, a transport refusal). Added 2026-11-30: on the S25 Ultra with wifi=cell iOS
+    // joined and the bridge saw no data frame at all, and nothing said whether en0 ever transmitted.
+    static uint64_t last_tx, last_rx, last_dropped;
+    const uint64_t tx = oneios_wifi_tx, rx = oneios_wifi_rx, dropped = oneios_wifi_dropped;
+    char frames[112];
+    snprintf(frames, sizeof frames, "; frames tx %llu rx %llu dropped %llu (state %d, en0 %s)",
+        (unsigned long long)(tx - last_tx), (unsigned long long)(rx - last_rx), (unsigned long long)(dropped - last_dropped),
+        static_cast<int>(gState), gIf ? "attached" : "none");
+    last_tx = tx; last_rx = rx; last_dropped = dropped;
     log("%u s: events %s; scans asked %u (started %u, reused %u, joined %u, refused %u), done %u (%u networks), timed out %u; records %u; "
-        "power sets %u (changed %u); by%s%s", kRateSeconds, events[0] ? events : "none", k[kRateScanAsked], k[kRateScanStarted],
+        "power sets %u (changed %u); by%s%s%s", kRateSeconds, events[0] ? events : "none", k[kRateScanAsked], k[kRateScanStarted],
         k[kRateScanReused], k[kRateScanJoined], k[kRateScanRefused], k[kRateScanDone], r.networks, k[kRateScanTimeout], k[kRateRead], k[kRatePowerSet],
-        k[kRatePowerChanged], who[0] ? who : " nobody", signal);
+        k[kRatePowerChanged], who[0] ? who : " nobody", signal, frames);
 }
 static void rate_arm_locked() {
     if (gRateArmed || !gRateCall) return;
@@ -786,12 +796,24 @@ static bool refused_set(int type) { return type >= 0 && static_cast<size_t>(type
 static int answer(bool set, apple80211req &rq) {
     const int type = rq.req_type;
     union Out { uint8_t raw[kChannelsInfoSize]; channels_list chans; scan_result res; assoc_request assoc; assoc_request27 assoc27; };   // not on the stack
-    Out *outp = static_cast<Out *>(IOMallocData(sizeof(Out)));
-    if (!outp) return ENOMEM;
-    memset(outp, 0, sizeof(Out));
-    struct Free { Out *p; ~Free() { memset(p, 0, sizeof(Out)); IOFreeData(p, sizeof(Out)); } } freeOut{outp};
-    Out &out = *outp;
-    uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
+    struct LazyOut {
+        Out *p = nullptr;
+        bool scrub = false;
+        Out *alloc(bool doScrub = false) {
+            if (!p) {
+                p = static_cast<Out *>(IOMallocData(sizeof(Out)));
+                if (p) memset(p, 0, sizeof(Out));
+            }
+            if (doScrub) scrub = true;
+            return p;
+        }
+        ~LazyOut() {
+            if (p) {
+                if (scrub) memset(p, 0, sizeof(Out));
+                IOFreeData(p, sizeof(Out));
+            }
+        }
+    } lazyOut;
     if (set) {
         switch (type) {
         case kPower: {
@@ -823,6 +845,9 @@ static int answer(bool set, apple80211req &rq) {
                 log("join: an association request of %u bytes: not a layout this driver knows (592 or 656)", rq.req_len);
                 return EINVAL;
             }
+            Out *outp = lazyOut.alloc(true);
+            if (!outp) return ENOMEM;
+            Out &out = *outp;
             const bool modern = rq.req_len == sizeof(assoc_request27);
             if (copy_in(rq, out.raw, rq.req_len)) return EFAULT;
             if ((modern ? out.assoc27.version : out.assoc.version) != 1) return EINVAL;
@@ -855,9 +880,16 @@ static int answer(bool set, apple80211req &rq) {
         default: return refused_set(type) ? EOPNOTSUPP : 0;
         }
     }
+    const bool needsCurrent = type == kSsid || type == kBssid || type == kChannel || type == kPhyMode || type == kCurrentNetwork;
+    Out *scanOut = nullptr;
+    if (type == kScanResult) {
+        scanOut = lazyOut.alloc();
+        if (!scanOut) return ENOMEM;
+    }
+    Net current;
     IOLockLock(gLock);
     const uint32_t state = gPower ? gState : kStaOff;
-    const Net current = gCurrent;   // a copy: the answers below copy out without the lock
+    if (needsCurrent) current = gCurrent;   // a copy: only for the 5 types that inspect it, without holding the lock
     const int32_t rssi = gRssi, noise = gNoise;
     const uint32_t rate = gRate;
     const int assoc = gAssocResult;
@@ -869,46 +901,57 @@ static int answer(bool set, apple80211req &rq) {
         Reader &r = reader_locked(static_cast<const void *>(current_thread()));
         if (r.cursor < gScanCount) {
             const Net &n = gScan[r.cursor++];
-            fill_result(out.res, n); memcpy(out.raw + kScanRecordTimestamp, &n.seen_ns, sizeof n.seen_ns);
+            fill_result(scanOut->res, n); memcpy(scanOut->raw + kScanRecordTimestamp, &n.seen_ns, sizeof n.seen_ns);
             const uint64_t now = continuous_ns();   // AGE as of this answer, the same as CoreWiFi's now minus TIMESTAMP
-            out.res.age_ms = now > n.seen_ns ? static_cast<uint32_t>((now - n.seen_ns) / 1000000) : 0;
-            const uint32_t phy = phy_mode_of(n); memcpy(out.raw + kScanRecordPhyMode, &phy, sizeof phy);
+            scanOut->res.age_ms = now > n.seen_ns ? static_cast<uint32_t>((now - n.seen_ns) / 1000000) : 0;
+            const uint32_t phy = phy_mode_of(n); memcpy(scanOut->raw + kScanRecordPhyMode, &phy, sizeof phy);
             have = true;
         } else memset(&r, 0, sizeof r);   // after the last: the slot is free, and this thread's next read starts again
     }
     IOLockUnlock(gLock);
     if (have) tally(kRateRead, true);
     switch (type) {
-    case kPower: w[0] = 1; w[1] = 1; w[2] = power ? 1 : 0; return copy_out(rq, w, 24);
+    case kPower: { uint32_t w[6] = { 1, 1, power ? 1u : 0u, 0, 0, 0 }; return copy_out(rq, w, sizeof w); }
     case kState: return answer_value(rq, static_cast<uint32_t>(map_state(state)));
     case kOpMode: return answer_value(rq, 1);   // station
-    case kAuthType: w[0] = 1; w[1] = 1; w[2] = keyed && state >= kStaAuth ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal or none, extension}
+    case kAuthType: { uint32_t w[4] = { 1, 1, keyed && state >= kStaAuth ? 0x10u : 0u, 0 }; return copy_out(rq, w, sizeof w); }   // {version, lower: open system, upper: WPA2 personal or none, extension}
     case kPowerSave: return answer_value(rq, 0);
     case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval
         static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
-        for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
-        if (oneios_awdl_capable()) out.raw[4] |= 1u;   // bit 32: AWDL (what wifip2pd gates awdl0 creation on)
-        return answer_bytes(rq, out.raw, 12); }
+        uint8_t caps[12] = {};
+        for (uint8_t b : has) caps[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
+        if (oneios_awdl_capable()) caps[4] |= 1u;   // bit 32: AWDL (what wifip2pd gates awdl0 creation on)
+        return answer_bytes(rq, caps, sizeof caps); }
     case kPhyMode: {
         uint32_t active = 0;
         if (state == kStaUp) active = current.bss.freq_mhz >= 4900 ? 0x2 : 0x8;   // 11a, 11g as the active PHY of the band
-        w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = active; return copy_out(rq, w, 12); }
+        uint32_t w[3] = { 1, 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40, active }; return copy_out(rq, w, sizeof w); }
     case kSsid: if (state < kStaAssoc) return ENOENT; return answer_bytes(rq, current.bss.ssid, current.bss.ssid_length);
     case kBssid: if (state < kStaAssoc) return ENOENT; return answer_bytes(rq, current.bss.bssid, 6);
-    case kChannel: if (state < kStaAuth || !current.bss.freq_mhz) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), current.bss.freq_mhz); return copy_out(rq, w, 16);
+    case kChannel: {
+        if (state < kStaAuth || !current.bss.freq_mhz) return ENOENT;
+        struct { uint32_t version; channel ch; } resp = {};
+        resp.version = 1;
+        fill_channel(resp.ch, current.bss.freq_mhz);
+        return copy_out(rq, &resp, sizeof resp); }
     case kRssi: case kNoise: {   // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
         if (type == kRssi && state != kStaUp) return ENOENT;
         const uint32_t v = static_cast<uint32_t>(type == kRssi ? rssi : noise);
-        w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4); }
-    case kRssiBounds: w[0] = 1; w[1] = static_cast<uint32_t>(-90); w[2] = static_cast<uint32_t>(-40); w[3] = static_cast<uint32_t>(-80); return copy_out(rq, w, 16);
+        uint32_t w[13];
+        w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, sizeof w); }
+    case kRssiBounds: { uint32_t w[4] = { 1, static_cast<uint32_t>(-90), static_cast<uint32_t>(-40), static_cast<uint32_t>(-80) }; return copy_out(rq, w, sizeof w); }
     case kRate: return answer_value(rq, state == kStaUp ? (rate ? rate : 54) : 0);
     case kTxPower: return answer_value(rq, 15);
     case kDriverVersion: case kHardwareVersion: {
-        strlcpy(reinterpret_cast<char *>(out.raw), type == kDriverVersion ? "oneios-wifi 1" : "WCN785x (the phone's, through its vendor stack)", 256);
-        return copy_out(rq, out.raw, 256); }
+        char ver[256] = {};
+        strlcpy(ver, type == kDriverVersion ? "oneios-wifi 1" : "WCN785x (the phone's, through its vendor stack)", sizeof ver);
+        return copy_out(rq, ver, sizeof ver); }
     case kCountryCode: return answer_bytes(rq, country, 3);   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
     case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(assoc));
     case kSupportedChannels: case kHwSupportedChannels: {   // the host's channels: active unless passive-only, DFS where radar
+        Out *outp = lazyOut.alloc();
+        if (!outp) return ENOMEM;
+        Out &out = *outp;
         ow_channel list[OW_MAX_CHANNELS]; const unsigned count = channel_list(list);
         out.chans.version = 1; unsigned n = 0;
         for (unsigned i = 0; i < count && n < 401; i++) {
@@ -925,7 +968,11 @@ static int answer(bool set, apple80211req &rq) {
         // read it) and a 6 GHz flag at 0x1aa0+i (CHANNELINFO_BAND_NUM: 1 with it, else 0 below channel 15 and 3
         // above). wifid reads CH_NUM, DFS, BAND_NUM, 40MHZ and 80MHZ; it logged "Could not read
         // APPLE80211_IOC_CHANNELS_INFO err=-3903" while this was refused (the phone, 2026-11-13).
+        Out *outp = lazyOut.alloc();
+        if (!outp) return ENOMEM;
+        Out &out = *outp;
         ow_channel list[OW_MAX_CHANNELS]; const unsigned count = channel_list(list);
+        uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
         w[0] = 1;
         unsigned n = 0;
         for (unsigned i = 0; i < count && n < 400; i++) {
@@ -947,6 +994,7 @@ static int answer(bool set, apple80211req &rq) {
         return copy_out(rq, out.raw, kChannelsInfoSize); }
     case kScanResult: {
         if (!have) return EIO;   // after the last record
+        Out &out = *scanOut;
         static bool dumped;      // the first record of the boot, field by field, as the framework will read it
         if (!dumped) {
             dumped = true;
@@ -962,6 +1010,9 @@ static int answer(bool set, apple80211req &rq) {
         return copy_out(rq, out.raw, rq.req_len >= kScanRecord27 ? kScanRecord27 : sizeof out.res); }
     case kCurrentNetwork: {
         if (state < kStaAssoc) return ENOENT;
+        Out *outp = lazyOut.alloc();
+        if (!outp) return ENOMEM;
+        Out &out = *outp;
         fill_result(out.res, current); out.res.rssi = static_cast<int16_t>(rssi);
         const uint64_t now = continuous_ns(); memcpy(out.raw + kScanRecordTimestamp, &now, sizeof now);   // joined: seen now
         out.res.age_ms = 0;
@@ -1253,7 +1304,8 @@ static bool register_classes() {
         if (reinterpret_cast<uint64_t>(head->superClassLink) == f.link) head->superClassLink = f.bound;
         linked = linked && head->superClassLink == f.bound;
     }
-    if (!linked || OSMetaClass::postModLoad(module)) {
+    const OSReturn postStatus = OSMetaClass::postModLoad(module); // always: releases the class-loading lock preModLoad took
+    if (!linked || postStatus != kOSReturnSuccess) {
         IOLog("ONEIOS WIFI: off: the classes did not register below IOEthernetController and IOEthernetInterface\n");
         return false;
     }
@@ -1282,9 +1334,10 @@ int droidvm_net_if_attach(const uint8_t mac[6]) {
     nub->setProperty("network-interface-unit-en", const_cast<uint32_t *>(&kUnitEn0), sizeof kUnitEn0);
     if (!nub->attach(resources)) { nub->release(); return -1; }
     OneiOSWifiController *controller = OSTypeAlloc(OneiOSWifiController);
-    if (!controller || !controller->initWithAddress(mac)) { OSSafeReleaseNULL(controller); return -1; }
-    if (!controller->attach(nub)) { controller->release(); return -1; }
-    if (!controller->start(nub)) { controller->detach(nub); controller->release(); IOLog("ONEIOS WIFI: off: the controller did not start\n"); return -1; }
+    if (!controller || !controller->initWithAddress(mac)) { OSSafeReleaseNULL(controller); nub->detach(resources); nub->release(); return -1; }
+    if (!controller->attach(nub)) { controller->release(); nub->detach(resources); nub->release(); return -1; }
+    if (!controller->start(nub)) { controller->detach(nub); controller->release(); nub->detach(resources); nub->release(); IOLog("ONEIOS WIFI: off: the controller did not start\n"); return -1; }
+    nub->release();   // resources and controller retain the nub
     gController = controller;
     oneios_wifi_stage = 4;
     IOLog("ONEIOS WIFI: on: the phone's Wi-Fi, address %02x:%02x:%02x:%02x:%02x:%02x; asking the host for its radio\n",

@@ -29,13 +29,11 @@ use std::thread::JoinHandle;
 use xh_core::bytes::le;
 use xh_core::thread::lock;
 
-use crate::gpu3d::{self, Entry, Errno, Gpu3d, LogFn, Retire};
+use crate::gpu3d::{self, Entry, Errno, Gpu3d, LogFn, POOL_GUARD, Pool, Retire};
 use crate::gpu3d_kgsl::policy::{self, Action, Class, Frame, Mode, Policy};
 use fences::{WaitJob, Waiter};
 use uapi::*;
 
-/// First 2 MiB of `drm-host-pool` left unused (matches `drm2kgsl` and `gpu3d_amdgpu`).
-pub(crate) const POOL_GUARD: u64 = 2 << 20;
 pub(crate) const PAGE_SIZE: u64 = 4096;
 pub(crate) const HDR: usize = 16; // sizeof(struct vdrm_ccmd_req)
 pub(crate) const PENDING_MAX: usize = 1 << 16;
@@ -655,44 +653,6 @@ macro_rules! err {
     }};
 }
 
-// ---- drm-host-pool allocator -----------------------------------------------------------------------------------------
-/// First-fit page-granular allocator over `drm-host-pool` past `POOL_GUARD`.
-pub(crate) struct Pool {
-    free: Vec<(u64, u64)>,
-}
-
-impl Pool {
-    pub(crate) fn new(size: u64) -> Pool {
-        Pool { free: if size > POOL_GUARD { vec![(POOL_GUARD, size - POOL_GUARD)] } else { Vec::new() } }
-    }
-
-    pub(crate) fn alloc(&mut self, size: u64) -> Option<u64> {
-        let size = align_up_page(size)?;
-        let i = self.free.iter().position(|&(_, s)| s >= size)?;
-        let (off, s) = self.free[i];
-        if s == size {
-            self.free.remove(i);
-        } else {
-            self.free[i] = (off + size, s - size);
-        }
-        Some(off)
-    }
-
-    pub(crate) fn release(&mut self, off: u64, size: u64) {
-        let Some(size) = align_up_page(size) else { return };
-        let i = self.free.partition_point(|&(o, _)| o < off);
-        self.free.insert(i, (off, size));
-        if i + 1 < self.free.len() && self.free[i].0 + self.free[i].1 == self.free[i + 1].0 {
-            self.free[i].1 += self.free[i + 1].1;
-            self.free.remove(i + 1);
-        }
-        if i > 0 && self.free[i - 1].0 + self.free[i - 1].1 == self.free[i].0 {
-            self.free[i - 1].1 += self.free[i].1;
-            self.free.remove(i);
-        }
-    }
-}
-
 // ---- SVM mapping & guest RAM sync ------------------------------------------------------------------------------------
 /// Owned KGSL SVM allocation + fixed-address CPU/GPU mapping.
 ///
@@ -1057,7 +1017,7 @@ unsafe fn page_hash_crc32(p: *const u8, len: usize) -> u64 {
     x | 1
 }
 
-/// A 64-bit fingerprint of `p[..len]` (never 0: 0 marks a page whose content is not known). Uses 4-lane hardware
+/// 64-bit fingerprint of `p[..len]` (never 0: 0 marks a page whose content is not known). Uses 4-lane hardware
 /// `CRC32C` on ARMv8.1+ (falling back to NEON [`page_hash_neon`] when `HWCAP_CRC32` is absent) and
 /// [`page_hash_scalar`] elsewhere.
 ///
@@ -1082,6 +1042,302 @@ unsafe fn page_hash(p: *const u8, len: usize) -> u64 {
     }
 }
 
+/// Copies `len` bytes from `src` to `dst` while computing the exact same 64-bit fingerprint as [`page_hash_scalar`].
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for writes of `len` bytes, and the two ranges
+/// must not overlap.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+unsafe fn copy_and_hash_scalar(src: *const u8, dst: *mut u8, len: usize) -> u64 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h = [K, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0x27d4_eb2f_1656_67c5];
+    let words = len / 8;
+    let mut i = 0usize;
+    while i + 4 <= words {
+        for (l, lane) in h.iter_mut().enumerate() {
+            let off = (i + l) * 8;
+            // SAFETY: `off + 8 <= words * 8 <= len`; `src` and `dst` are valid and non-overlapping.
+            let w = unsafe { std::ptr::read_unaligned(src.add(off).cast::<u64>()) };
+            // SAFETY: as for the read: `off + 8 <= len` bytes of `dst`.
+            unsafe { std::ptr::write_unaligned(dst.add(off).cast::<u64>(), w) };
+            *lane = (*lane ^ w).wrapping_mul(K).rotate_left(29);
+        }
+        i += 4;
+    }
+    while i < words {
+        let off = i * 8;
+        // SAFETY: `off + 8 <= words * 8 <= len`; `src` and `dst` are valid and non-overlapping.
+        let w = unsafe { std::ptr::read_unaligned(src.add(off).cast::<u64>()) };
+        // SAFETY: as for the read: `off + 8 <= len` bytes of `dst`.
+        unsafe { std::ptr::write_unaligned(dst.add(off).cast::<u64>(), w) };
+        h[0] = (h[0] ^ w).wrapping_mul(K).rotate_left(29);
+        i += 1;
+    }
+    for j in words * 8..len {
+        // SAFETY: `j < len`; `src` and `dst` are valid and non-overlapping.
+        let b = unsafe { *src.add(j) };
+        // SAFETY: `j < len` bytes of `dst`.
+        unsafe { *dst.add(j) = b };
+        h[1] = (h[1] ^ u64::from(b)).wrapping_mul(K).rotate_left(29);
+    }
+    let mut x = h[0] ^ h[1].rotate_left(17) ^ h[2].rotate_left(31) ^ h[3].rotate_left(47) ^ len as u64;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x | 1
+}
+
+/// Copies `len` bytes from `src` to `dst` in one pass while computing the exact same fingerprint as [`page_hash_neon`].
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for writes of `len` bytes, and the two ranges
+/// must not overlap.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn copy_and_hash_neon(src: *const u8, dst: *mut u8, len: usize) -> u64 {
+    use core::arch::aarch64::{
+        vaddq_u64, veorq_u64, vextq_u64, vgetq_lane_u64, vld1q_u64, vld1q_u8, vmlal_u32, vmovn_u64,
+        vreinterpretq_u64_u8, vshrn_n_u64, vst1q_u8,
+    };
+
+    const S0: [u64; 2] = [0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f];
+    const I0: [u64; 2] = [0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344];
+    const I1: [u64; 2] = [0xa409_3822_299f_31d0, 0x082e_fa98_ec4e_6c89];
+    const I2: [u64; 2] = [0x4528_21e6_38d0_1377, 0xbe54_66cf_34e9_0c6c];
+    const I3: [u64; 2] = [0xc0ac_29b7_c97c_50dd, 0x3f84_d5b5_b547_0917];
+    const K1_INIT: [u64; 2] = [0x1656_67b1_9e37_79f9, 0x27d4_eb2f_1656_67c5];
+    const K2_INIT: [u64; 2] = [0xd6e8_feb8_6659_fd93, 0xa5a3_564e_27f8_865d];
+    const K3_INIT: [u64; 2] = [0x517c_c1b7_2722_0a95, 0x94d0_49bb_1331_11eb];
+
+    // SAFETY: stack constants are initialized 16-byte arrays.
+    let step_k = unsafe { vld1q_u64(S0.as_ptr()) };
+    // SAFETY: stack constants are initialized 16-byte arrays.
+    let (mut acc0, mut acc1, mut acc2, mut acc3) =
+        unsafe { (vld1q_u64(I0.as_ptr()), vld1q_u64(I1.as_ptr()), vld1q_u64(I2.as_ptr()), vld1q_u64(I3.as_ptr())) };
+    // SAFETY: stack constants are initialized 16-byte arrays.
+    let (mut k0, mut k1, mut k2, mut k3) = unsafe {
+        (vld1q_u64(S0.as_ptr()), vld1q_u64(K1_INIT.as_ptr()), vld1q_u64(K2_INIT.as_ptr()), vld1q_u64(K3_INIT.as_ptr()))
+    };
+
+    macro_rules! mix_copy16 {
+        ($acc:expr, $pos:expr, $key:expr) => {{
+            let v = vld1q_u8(src.add($pos));
+            vst1q_u8(dst.add($pos), v);
+            let d = vreinterpretq_u64_u8(v);
+            let x = veorq_u64(d, $key);
+            let d_swap = vextq_u64::<1>(d, d);
+            $acc = vaddq_u64($acc, d_swap);
+            $acc = vmlal_u32($acc, vmovn_u64(x), vshrn_n_u64::<32>(x));
+        }};
+    }
+
+    let aligned_end = len & !63;
+    let fast_pre_end = aligned_end.saturating_sub(256);
+    let mut off = 0usize;
+
+    while off < fast_pre_end {
+        // SAFETY: `off + 256 < len` and `off + 64 <= len`, `src` and `dst` are non-overlapping.
+        unsafe {
+            prefetch_stream(src.add(off + 256));
+            mix_copy16!(acc0, off, k0);
+            mix_copy16!(acc1, off + 16, k1);
+            mix_copy16!(acc2, off + 32, k2);
+            mix_copy16!(acc3, off + 48, k3);
+            k0 = vaddq_u64(k0, step_k);
+            k1 = vaddq_u64(k1, step_k);
+            k2 = vaddq_u64(k2, step_k);
+            k3 = vaddq_u64(k3, step_k);
+        }
+        off += 64;
+    }
+
+    while off < aligned_end {
+        // SAFETY: `off + 64 <= aligned_end <= len`, `src` and `dst` are non-overlapping.
+        unsafe {
+            mix_copy16!(acc0, off, k0);
+            mix_copy16!(acc1, off + 16, k1);
+            mix_copy16!(acc2, off + 32, k2);
+            mix_copy16!(acc3, off + 48, k3);
+            k0 = vaddq_u64(k0, step_k);
+            k1 = vaddq_u64(k1, step_k);
+            k2 = vaddq_u64(k2, step_k);
+            k3 = vaddq_u64(k3, step_k);
+        }
+        off += 64;
+    }
+
+    while off + 16 <= len {
+        // SAFETY: `off + 16 <= len`, `src` and `dst` are non-overlapping.
+        unsafe {
+            mix_copy16!(acc0, off, k0);
+            k0 = vaddq_u64(k0, step_k);
+        }
+        off += 16;
+    }
+
+    let mut h_tail = 0x9e37_79b9_7f4a_7c15u64;
+    while off + 8 <= len {
+        // SAFETY: `off + 8 <= len`, `src` and `dst` are non-overlapping.
+        let w = unsafe {
+            let w = std::ptr::read_unaligned(src.add(off).cast::<u64>());
+            std::ptr::write_unaligned(dst.add(off).cast::<u64>(), w);
+            w
+        };
+        h_tail = (h_tail ^ w).wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(29);
+        off += 8;
+    }
+    while off < len {
+        // SAFETY: `off < len`, `src` and `dst` are non-overlapping.
+        let b = unsafe {
+            let b = *src.add(off);
+            *dst.add(off) = b;
+            b
+        };
+        h_tail = (h_tail ^ u64::from(b)).wrapping_mul(0x1656_67b1_9e37_79f9).rotate_left(13);
+        off += 1;
+    }
+
+    // SAFETY: lane indices 0 and 1 are in bounds for `uint64x2_t`.
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = unsafe {
+        (
+            vgetq_lane_u64::<0>(acc0),
+            vgetq_lane_u64::<1>(acc0),
+            vgetq_lane_u64::<0>(acc1),
+            vgetq_lane_u64::<1>(acc1),
+            vgetq_lane_u64::<0>(acc2),
+            vgetq_lane_u64::<1>(acc2),
+            vgetq_lane_u64::<0>(acc3),
+            vgetq_lane_u64::<1>(acc3),
+        )
+    };
+    let mut x = a0
+        ^ a1.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(7)
+        ^ a2.wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(13)
+        ^ a3.wrapping_mul(0x1656_67b1_9e37_79f9).rotate_left(19)
+        ^ a4.wrapping_mul(0x27d4_eb2f_1656_67c5).rotate_left(29)
+        ^ a5.wrapping_mul(0xd6e8_feb8_6659_fd93).rotate_left(37)
+        ^ a6.wrapping_mul(0xa5a3_564e_27f8_865d).rotate_left(43)
+        ^ a7.wrapping_mul(0x517c_c1b7_2722_0a95).rotate_left(53)
+        ^ h_tail
+        ^ (len as u64);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x | 1
+}
+
+/// Copies `len` bytes from `src` to `dst` in one pass while computing the exact same fingerprint as [`page_hash_crc32`].
+///
+/// # Safety
+/// `src` and `dst` must be valid for `len` bytes, non-overlapping, and caller must have verified `has_crc32()`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn copy_and_hash_crc32(src: *const u8, dst: *mut u8, len: usize) -> u64 {
+    use core::arch::aarch64::{__crc32cb, __crc32cd};
+
+    let mut c0: u32 = 0x9e37_79b9;
+    let mut c1: u32 = 0xc2b2_ae3d;
+    let mut c2: u32 = 0x1656_67b1;
+    let mut c3: u32 = 0x27d4_eb2f;
+
+    macro_rules! copy_u64_crc {
+        ($acc:expr, $pos:expr) => {{
+            let w = src.add($pos).cast::<u64>().read_unaligned();
+            dst.add($pos).cast::<u64>().write_unaligned(w);
+            $acc = __crc32cd($acc, w);
+        }};
+    }
+
+    let aligned_end = len & !63;
+    let fast_pre_end = aligned_end.saturating_sub(256);
+    let mut off = 0usize;
+
+    while off < fast_pre_end {
+        // SAFETY: `off + 256 < len` and `off + 64 <= len`, `src` and `dst` are non-overlapping.
+        unsafe {
+            prefetch_stream(src.add(off + 256));
+            copy_u64_crc!(c0, off);
+            copy_u64_crc!(c1, off + 8);
+            copy_u64_crc!(c2, off + 16);
+            copy_u64_crc!(c3, off + 24);
+            copy_u64_crc!(c0, off + 32);
+            copy_u64_crc!(c1, off + 40);
+            copy_u64_crc!(c2, off + 48);
+            copy_u64_crc!(c3, off + 56);
+        }
+        off += 64;
+    }
+
+    while off < aligned_end {
+        // SAFETY: `off + 64 <= aligned_end <= len`, `src` and `dst` are non-overlapping.
+        unsafe {
+            copy_u64_crc!(c0, off);
+            copy_u64_crc!(c1, off + 8);
+            copy_u64_crc!(c2, off + 16);
+            copy_u64_crc!(c3, off + 24);
+            copy_u64_crc!(c0, off + 32);
+            copy_u64_crc!(c1, off + 40);
+            copy_u64_crc!(c2, off + 48);
+            copy_u64_crc!(c3, off + 56);
+        }
+        off += 64;
+    }
+
+    while off + 8 <= len {
+        // SAFETY: `off + 8 <= len`, `src` and `dst` are non-overlapping.
+        unsafe {
+            copy_u64_crc!(c0, off);
+        }
+        off += 8;
+    }
+    while off < len {
+        // SAFETY: `off < len`, `src` and `dst` are non-overlapping.
+        unsafe {
+            let b = *src.add(off);
+            *dst.add(off) = b;
+            c1 = __crc32cb(c1, b);
+        }
+        off += 1;
+    }
+
+    let lo = u64::from(c0) | (u64::from(c1) << 32);
+    let hi = u64::from(c2) | (u64::from(c3) << 32);
+    let mut x = lo ^ hi.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) ^ (len as u64);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x | 1
+}
+
+/// Copies `len` bytes from `src` to `dst` while computing the exact same 64-bit fingerprint as [`page_hash`].
+/// Reading each word from `src` once avoids a slow WC/uncached readback from SVM memory after the copy.
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for writes of `len` bytes, and the two ranges
+/// must not overlap.
+#[inline]
+unsafe fn copy_and_hash(src: *const u8, dst: *mut u8, len: usize) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if has_crc32() {
+            // SAFETY: `src` and `dst` are valid non-overlapping `len`-byte slices and `has_crc32()` verified HWCAP_CRC32.
+            unsafe { copy_and_hash_crc32(src, dst, len) }
+        } else {
+            // SAFETY: `src` and `dst` are valid non-overlapping `len`-byte slices.
+            unsafe { copy_and_hash_neon(src, dst, len) }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    // SAFETY: `src` and `dst` are valid non-overlapping `len`-byte slices.
+    unsafe {
+        copy_and_hash_scalar(src, dst, len)
+    }
+}
 /// The index of the fingerprint slot ([`SvmMapping::hashes`]) of the step at SVM offset `abs` of `step` bytes, when
 /// that step is one whole page (or the mapping's last, shorter one); `None` for a piece of a page (entries not cut on
 /// page boundaries), which takes the byte-compare path every time.
@@ -1255,10 +1511,25 @@ fn sync_guest_to_svm_range(
             };
 
             if let Some(off) = copy_off {
-                // SAFETY: `off <= step`; guest RAM and KGSL SVM occupy disjoint virtual address ranges.
-                unsafe { std::ptr::copy_nonoverlapping(g_ptr.add(off), s_ptr.add(off), step - off) };
-            }
-            if let Some(i) = slot.filter(|_| copy_off.is_some() || known == 0) {
+                if off == 0 {
+                    if let Some(i) = slot {
+                        // Single-pass copy + fingerprint from cached guest RAM (avoids WC/uncached SVM readback).
+                        // SAFETY: guest RAM and KGSL SVM occupy disjoint virtual address ranges.
+                        let h = unsafe { copy_and_hash(g_ptr, s_ptr, step) };
+                        svm.hashes[i].store(h, Ordering::Relaxed);
+                    } else {
+                        // SAFETY: guest RAM and KGSL SVM occupy disjoint virtual address ranges.
+                        unsafe { std::ptr::copy_nonoverlapping(g_ptr, s_ptr, step) };
+                    }
+                } else {
+                    // SAFETY: `off <= step`; guest RAM and KGSL SVM occupy disjoint virtual address ranges.
+                    unsafe { std::ptr::copy_nonoverlapping(g_ptr.add(off), s_ptr.add(off), step - off) };
+                    if let Some(i) = slot {
+                        // SAFETY: `s_ptr..s_ptr+step` lies within `svm.size`.
+                        svm.hashes[i].store(unsafe { page_hash(s_ptr, step) }, Ordering::Relaxed);
+                    }
+                }
+            } else if let Some(i) = slot.filter(|_| known == 0) {
                 // The fingerprint of what the GPU will see (the copy, not the guest page, which may change).
                 // SAFETY: `s_ptr..s_ptr+step` lies within `svm.size`.
                 svm.hashes[i].store(unsafe { page_hash(s_ptr, step) }, Ordering::Relaxed);
@@ -3509,8 +3780,45 @@ fn merge_desc_spans(spans: &mut Vec<(usize, u64, u64, bool, bool)>) {
     spans.truncate(write_idx + 1);
 }
 
+/// Small-vector + HashSet hybrid for command-buffer resource IDs in a submit (avoids heap allocation for <= 8 cmd BOs).
+struct CmdBoSet {
+    inline: [u32; 8],
+    len: usize,
+    overflow: Option<HashSet<u32>>,
+}
+
+impl CmdBoSet {
+    fn new() -> Self {
+        Self { inline: [0u32; 8], len: 0, overflow: None }
+    }
+
+    fn insert(&mut self, id: u32, hint_cap: usize) {
+        if let Some(set) = self.overflow.as_mut() {
+            set.insert(id);
+        } else if !self.inline[..self.len].contains(&id) {
+            if self.len < self.inline.len() {
+                self.inline[self.len] = id;
+                self.len += 1;
+            } else {
+                let mut set = HashSet::with_capacity(hint_cap);
+                set.extend(self.inline.iter().copied());
+                set.insert(id);
+                self.overflow = Some(set);
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: &u32) -> bool {
+        match &self.overflow {
+            Some(set) => set.contains(id),
+            None => self.inline[..self.len].contains(id),
+        }
+    }
+}
+
 /// Snapshots mapped BO address ranges and immutable backing handles under `self.st` for lock-free PM4 walking.
-fn snapshot_bo_spans(c: &Context, res: &HashMap<u32, Resource>, cmd_bo_res_ids: &HashSet<u32>) -> Vec<BoSpan> {
+fn snapshot_bo_spans(c: &Context, res: &HashMap<u32, Resource>, cmd_bo_res_ids: &CmdBoSet) -> Vec<BoSpan> {
     let mut bos = Vec::with_capacity(c.objects.len());
     for (&res_id, bo) in &c.objects {
         let Some(svm) = bo.svm.as_ref() else { continue };
@@ -3730,7 +4038,7 @@ fn gather_submit_bos(
     ctx: &mut HashMap<u32, Context>,
     ctx_id: u32,
     res: &HashMap<u32, Resource>,
-    cmd_bo_res_ids: &HashSet<u32>,
+    cmd_bo_res_ids: &CmdBoSet,
     pm4_refs: Option<&Pm4Refs>,
 ) -> Result<GatheredSubmitBos, Errno> {
     let mut scanout_groups = Vec::new();
@@ -4854,7 +5162,7 @@ impl KgslSvm {
             }
 
             let mut kcmds = Vec::with_capacity(nr_cmds);
-            let mut cmd_bo_res_ids = HashSet::new();
+            let mut cmd_bo_res_ids = CmdBoSet::new();
             for i in 0..nr_cmds {
                 let off = cmds_off + i * 32;
                 let cmd_type = le::u32(req, off);
@@ -4887,7 +5195,7 @@ impl KgslSvm {
                     );
                     return Err(Errno(libc::EINVAL));
                 }
-                cmd_bo_res_ids.insert(res_id);
+                cmd_bo_res_ids.insert(res_id, nr_cmds);
                 kcmds.push(CmdIb {
                     id: svm.id,
                     gpuaddr: bo.iova + u64::from(submit_offset),
@@ -7627,6 +7935,23 @@ mod tests {
         assert_ne!(unsafe { page_hash_scalar(page.as_ptr(), page.len()) }, a_scalar);
     }
 
+    #[test]
+    fn copy_and_hash_matches_copy_plus_page_hash() {
+        for &len in &[0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 100, PAGE_SIZE as usize] {
+            let src: Vec<u8> = (0..len).map(|i| ((i as u32).wrapping_mul(131).wrapping_add(17) & 0xff) as u8).collect();
+            let mut dst1 = vec![0xaau8; len];
+            let mut dst2 = vec![0x55u8; len];
+            // SAFETY: non-overlapping slices of length `len`.
+            let h1 = unsafe { copy_and_hash(src.as_ptr(), dst1.as_mut_ptr(), len) };
+            dst2.copy_from_slice(&src);
+            // SAFETY: `dst2` is readable for `len` bytes.
+            let h2 = unsafe { page_hash(dst2.as_ptr(), len) };
+            assert_eq!(dst1, dst2, "copied bytes mismatch at len={len}");
+            assert_eq!(h1, h2, "hash mismatch at len={len}");
+            assert_ne!(h1, 0);
+        }
+    }
+
     /// Context 1 with a cmd BO (res 11) and a mappable 2-page BO (res 12) at guest RAM 0x20000.
     fn ctx_with_target(h: &mut Harness) -> (u64, u32, u32) {
         let (_sh, va, q) = ctx_with_cmd_bo(h);
@@ -9949,5 +10274,69 @@ mod tests {
         assert_eq!(le::u32(guest_ro, off_4k as usize + 128), 0xaaaa_0001);
         assert_eq!(le::u32(guest_ro, off_1m as usize + 512), 0xdddd_4444);
         drop(ram_buf);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_sync_guest_to_svm() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const SIZE: u64 = 4 << 20; // 4 MiB = 1,024 pages
+        const ITERS: usize = 100;
+
+        let mut guest = vec![0u8; SIZE as usize];
+        for (i, b) in guest.iter_mut().enumerate() {
+            *b = ((i as u32).wrapping_mul(2654435761) >> 24) as u8;
+        }
+
+        let dev = MockKgsl::new();
+        let alloc = dev.alloc_svm(SIZE, 0).expect("alloc_svm");
+        let svm_ptr = dev.mmap_svm(alloc.id, TEST_VA_START, alloc.mmapsize).expect("mmap_svm");
+        let live = Arc::new(AtomicU64::new(alloc.mmapsize));
+        let svm = SvmMapping {
+            id: alloc.id,
+            iova: TEST_VA_START,
+            ptr: svm_ptr as usize,
+            mmapsize: alloc.mmapsize,
+            size: SIZE,
+            use_writeback: false,
+            use_iocoherent: false,
+            dev: dev.clone(),
+            live,
+            hashes: (0..(SIZE / PAGE_SIZE)).map(|_| AtomicU64::new(0)).collect(),
+        };
+        let ram = GuestRam { host: guest.as_ptr() as usize, phys: TEST_RAM_PHYS, size: SIZE };
+        let entries = [Entry::new(TEST_RAM_PHYS, SIZE as u32)];
+        let slice = SyncSlice { svm_off: 0, len: SIZE, entry_idx: 0, entry_pos: 0 };
+
+        // Warmup
+        for _ in 0..5 {
+            let res = sync_guest_to_svm_range(black_box(&entries), ram, black_box(&svm), true, slice);
+            black_box(res);
+        }
+
+        let t0 = Instant::now();
+        let mut copied_total = 0u64;
+        let mut scanned_total = 0u64;
+        for _ in 0..ITERS {
+            let (c, s) = sync_guest_to_svm_range(black_box(&entries), ram, black_box(&svm), true, slice);
+            copied_total += c;
+            scanned_total += s;
+        }
+        let elapsed = t0.elapsed();
+        black_box((copied_total, scanned_total));
+        assert_eq!(copied_total, ITERS as u64 * SIZE);
+        assert_eq!(scanned_total, ITERS as u64 * SIZE);
+
+        let ms = elapsed.as_secs_f64() * 1e3;
+        let total_gb = (ITERS as f64 * SIZE as f64) / 1e9;
+        let gb_s = total_gb / elapsed.as_secs_f64();
+        let ms_per_iter = ms / ITERS as f64;
+        println!(
+            "BENCH bench_sync_guest_to_svm: {ITERS} x 4 MiB ({:.1} MiB) in {ms:.2} ms \
+             ({gb_s:.2} GB/s, {ms_per_iter:.2} ms/iter)",
+            (ITERS as u64 * SIZE) as f64 / (1024.0 * 1024.0)
+        );
     }
 }

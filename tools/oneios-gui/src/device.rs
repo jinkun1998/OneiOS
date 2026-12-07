@@ -68,13 +68,7 @@ pub struct PhoneLogFile {
 
 impl PhoneLogFile {
     pub fn human_size(&self) -> String {
-        if self.size_bytes >= 1024 * 1024 {
-            format!("{:.1} MiB", self.size_bytes as f64 / (1024.0 * 1024.0))
-        } else if self.size_bytes >= 1024 {
-            format!("{:.1} KiB", self.size_bytes as f64 / 1024.0)
-        } else {
-            format!("{} B", self.size_bytes)
-        }
+        crate::runner::byte_size(self.size_bytes as f64)
     }
 }
 
@@ -386,10 +380,18 @@ pub fn parse_adb_probe(output: &str) -> AdbProbeInfo {
         }
     }
 
-    // Sort on-phone logs: xnuhost.log / treble-init.log newest first.
+    // Sort on-phone logs: xnuhost.log first, ioslog.log right after it, then everything else newest first.
+    fn phone_log_rank(name: &str) -> u8 {
+        match name {
+            "xnuhost.log" => 0,
+            "ioslog.log" => 1,
+            _ => 2,
+        }
+    }
     info.phone_logs.sort_by(|a, b| {
-        b.modified_secs
-            .cmp(&a.modified_secs)
+        phone_log_rank(&a.name)
+            .cmp(&phone_log_rank(&b.name))
+            .then_with(|| b.modified_secs.cmp(&a.modified_secs))
             .then_with(|| a.name.cmp(&b.name))
     });
 
@@ -743,5 +745,28 @@ phone_log=logs|1714|1796067180|/data/local/tmp/oneios/logs/treble-init.log
         assert_eq!(info.phone_logs[0].name, "xnuhost.log");
         assert_eq!(info.phone_logs[0].size_bytes, 1732835);
         assert_eq!(info.phone_logs[1].name, "treble-init.log");
+    }
+
+    #[test]
+    fn sorts_ioslog_right_after_xnuhost() {
+        let sample = "\
+phone_log=logs|4096|1796069999|/data/local/tmp/oneios/logs/treble-init.log
+phone_log=session|8192|1796069500|/data/local/tmp/oneios/session/ioslog.log
+phone_log=logs|2048|1796069100|/data/local/tmp/oneios/logs/ioslog.log
+phone_log=session|65536|1796069200|/data/local/tmp/oneios/session/xnuhost.log
+phone_log=logs|1024|1796069800|/data/local/tmp/oneios/logs/display.log
+";
+        let info = parse_adb_probe(sample);
+        let paths: Vec<&str> = info.phone_logs.iter().map(|f| f.remote_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/data/local/tmp/oneios/session/xnuhost.log",
+                "/data/local/tmp/oneios/session/ioslog.log",
+                "/data/local/tmp/oneios/logs/ioslog.log",
+                "/data/local/tmp/oneios/logs/treble-init.log",
+                "/data/local/tmp/oneios/logs/display.log",
+            ]
+        );
     }
 }

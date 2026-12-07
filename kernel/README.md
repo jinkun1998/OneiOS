@@ -63,20 +63,22 @@ patched tree with one commit per patch, for writing patches), `kernel/tests/host
 
 1. `external/Droid-VM-UniXNU` (`62d0b11`): UniXNU's build driver, its arm64e series (68 patches) and the Darwin 26
    patches (4). Why this fork and not upstream: `profiles/iphone18-2-ios27.md` section 1.
-2. `kernel/unixnu/profiles/os/ios-27.0.1-24A446/`: the OS profile, copied into that checkout at each build.
-   `ios-27.2.1-24B156/` is iOS 27.2.1's (the same XNU, series and roots; its IPSW and kernelcache pins):
-   `ONEIOS_OS_PROFILE=ios-27.2.1-24B156 kernel/build-hosted.sh` builds the kernel for it. That is a second kernel,
-   not the same one: the board archives bind each build's original classes at their addresses
+2. `kernel/unixnu/profiles/os/ios-27.2.1-24B156/`: the OS profile of the default hosted kernel (iOS 27.2.1; since
+   2026-12-04, the build the S24 Ultra boots), copied into that checkout at each build.
+   `ONEIOS_OS_PROFILE=ios-27.0.1-24A446 kernel/build-hosted.sh` builds the kernel for iOS 27.0.1 instead. That is a
+   second kernel, not the same one: the board archives bind each build's original classes at their addresses
    (`<Class>-<build>-v54.json`, picked by the device copy's `board.toml` `os_profile`; kernel/prelink/README.md
-   "Another build").
+   "Another build"). The committed `kernel/device/board.toml` (the native VM kernel's board, `kernel/lib/stage.sh`)
+   stays at `ios-27.0.1-24A446` with its kernelgen goldens.
    `ios-27.2.1-24B91034/` is the scaffold for iOS 27.2.1 (`24B91034`, `iPhone19,4` / `v68ap`); its `kernelcache_sha256`
    pin and prelink records are still pending `scripts/image/kernel-inputs.sh` and `oneios-tool prelink port` (not yet built).
 3. `kernel/device/`: OneiOS as a UniXNU device repository: `board.toml`, `configs/oneios_defconfig`,
    `socs/linuxhost`, and the board series `patches/xnu-12377/series`: 18 of Droid-VM's iPadOS 27 patches, one of
    xnu-linux-toolchain, three of ours.
-4. `kernel/patches/unixnu/`: our changes to the driver itself (two: keep the submodules we checked out;
-   `0002`, stub the owner chain's `native_owner_boot_manifest_status` in the RELEASE reference, which Xcode's ld
-   does not leave undefined).
+4. `kernel/patches/unixnu/`: our changes to the driver itself: keep the submodules we checked out (`0001`); stub the
+   owner chain's `native_owner_boot_manifest_status` in the RELEASE reference, which Xcode's ld does not leave
+   undefined (`0002`); skip the source seal in original-corecrypto mode (`0003`); and call the Rust source preparer
+   and sealer instead of their Python versions (`0004`).
 5. Driver archives linked in: ArmDTPlatform, ArmCpu, libpthread's kernel part, libfirehose, and UniXNU's source
    corecrypto (see "Releases").
 6. The board's own archives, built between the two kernel passes by `oneios-tool kernel gen board` (`tools/oneios-tool`, Rust:
@@ -129,6 +131,45 @@ What differs from a build with Apple's clang (recorded in the build record's `ho
 | stock clang 23 code generation | the same instruction set (ARMv8.3 + PAC by default); not compared against an Xcode build |
 
 The Mac build is the reference for all five. Nobody has compared the two kernels yet.
+
+### Hosted build through oneios-tool
+
+`oneios-tool build kernel --profile 24B156` drives the hosted compiler and the Rust prelinker.
+It defaults to all CPUs available to the process. The global `--jobs N` flag and the legacy `JOBS`
+environment override set the worker limit for the toolchain bootstrap, compiler, header downloads and prelink.
+The tool decodes the kernelcache and device tree concurrently, checks the kernelcache's SHA-256 against the selected
+OS profile and publishes the decoded inputs with `SHA256SUMS`.
+
+`oneios-kernel::hosted_build`, not `kernel/build-hosted.sh`, owns the build orchestration in this path: source and
+submodule staging, the private device repository, original/source corecrypto selection, UniXNU invocation, hosted
+fixup, the post-link source seal, the original-corecrypto symbol audit and the final build record.
+`kernel/build-hosted.sh` remains a compatibility entry point into `oneios-tool kernel hosted-build` for existing
+`HOSTED_OUT` workflows. Original mode uses `hosted-series --append-patch`; source mode runs the same Rust sealer
+both in UniXNU's link step and after hosted fixup.
+
+`oneios-tool kernel prepare-xnu-source` replaces `prepare-xnu-source.py` at both UniXNU call sites. It restores
+DriverKit, DriverKit/crypto and TrustCache headers, uses `UNIXNU_DRIVERKIT_TAG` / `UNIXNU_TRUSTCACHE_TAG`, caches
+the GitHub contents responses, retries each transfer four times with a 60-second timeout, verifies Git blob SHA-1,
+and records SHA-256. `GITHUB_TOKEN` or `GH_TOKEN` is sent only to `api.github.com` and
+`raw.githubusercontent.com`. Downloads use at most 16 workers and report files/s and ETA through the job progress
+API as well as the preparer's text stream. Existing headers are left alone. New records retain source-list order,
+not transfer-completion order; merging an existing record keeps its first position and replaces its value.
+
+No repo-owned Python remains in this hosted path. The remaining invocations are all in the pinned upstream compiler
+build systems, which are not reimplemented here:
+
+- `python3 ./unixnu`, UniXNU's build driver. Its `scripts/unixnu/kernel.py` runs `build-corecrypto-14.py` (plain and
+  `--namespace`), `build-libpthread-kernel.py`, `build-arm-driver.py` for ArmCpu and ArmDTPlatform, and
+  `prepare-storage-headers.py` when the selected sources contain `refer/IOStorageFamily`.
+- UniXNU's `scripts/build-xnu-4k-baseline.sh` runs `scripts/linux/prepare-xnu.py source` and `libs` on Linux,
+  `build-boot-progress.py` when boot progress is enabled, and its inline generators: the two `PY` blocks (boot
+  progress and build identity), `PY_DATA_UUID`, `PY_MOBILE_DISPLAY`, `PY_LEGACY_DISPLAY`, `PY_GPU_BROKER`,
+  `PY_BINDINGS`, and the native-AES binding generator. Their feature conditions are unchanged.
+- xnu-linux-toolchain's bootstrap has a `need python3` host-tool check, and XNU's make invokes its installed
+  Python `iig`.
+
+The removed `prepare-xnu-source.py` and `seal-source-crypto-kernel.py` invocations are not in the list above: both
+now enter `oneios-kernel` through patch `0004`.
 
 ### macOS (`build-macos.sh` and `build-hosted.sh`)
 

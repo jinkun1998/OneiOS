@@ -17,8 +17,10 @@
 //!                           the edits of staged/codec.rs (the encoder: the hvcC's profile, tier and level, the
 //!                           tile session, 10-bit pictures) and staged/codec_decode.rs (the decoder: VP9 and AV1,
 //!                           dcap, dcan, the surfaces' kernel mappings kept, its counters)
-//!   DroidVMVTParavirt.cpp   UniXNU-droidvm's AppleVideoToolboxParavirtualizationDriver and its user client,
-//!                           unchanged; its static initializer is taken out of __mod_init_func and made global:
+//!   DroidVMVTParavirt.cpp   UniXNU-droidvm's AppleVideoToolboxParavirtualizationDriver and its user client, staged
+//!                           with the edit of staged/codec_paravirt.rs (8: the service's NativeSandboxGrantProcess,
+//!                           the WebKit GPU process's and videocodecd's grant in place of the sandbox's verdict);
+//!                           its static initializer is taken out of __mod_init_func and made global:
 //!                           droidvm_vt_paravirt_attach runs it inside its own module load, after the kernel's
 //!   OneiOSCodec.c           oneios_codec_start (oneios_drivers_start calls it, drivers/bridge/OneiOSBridge.c, where
 //!                           a weak default stands for a kernel without this archive): starts the transport,
@@ -38,6 +40,7 @@
 use crate::gen::{self, fail, Compile, Ctx};
 use crate::staged::codec::CODEC_HOST;
 use crate::staged::codec_decode::CODEC_DECODER;
+use crate::staged::codec_paravirt::CODEC_PARAVIRT;
 use crate::staged::codec_transport::CODEC_TRANSPORT;
 use anyhow::Result;
 use oneios_common::json::Value;
@@ -65,10 +68,25 @@ pub fn staged_transport(text: String) -> Result<String> {
     })
 }
 
+/// DroidVMVTParavirt.cpp with the service's grant (staged/codec_paravirt.rs: 8).
+pub fn staged_paravirt(text: String) -> Result<String> {
+    gen::replace_once(text, CODEC_PARAVIRT, |anchor: &str| {
+        format!("build-oneios-codec: DroidVMVTParavirt.cpp no longer has exactly one `{}`", gen::first(anchor.trim(), 90))
+    })
+}
+
 /// The same file name, in the archive's folder (its own includes come from the package folder: -I).
 fn stage_host(host: &Path, out: &Path) -> Result<PathBuf> {
     let staged = out.join("DroidVMVTHost.cpp");
     gen::write_text(&staged, &staged_text(gen::read_text(host)?)?)?;
+    Ok(staged)
+}
+
+/// DroidVMVTParavirt.cpp staged the same way (its name, and so the `__GLOBAL__sub_I_DroidVMVTParavirt.cpp` symbol
+/// REQUIRED asks for, stays).
+fn stage_paravirt(paravirt: &Path, out: &Path) -> Result<PathBuf> {
+    let staged = out.join("DroidVMVTParavirt.cpp");
+    gen::write_text(&staged, &staged_paravirt(gen::read_text(paravirt)?)?)?;
     Ok(staged)
 }
 
@@ -107,8 +125,9 @@ pub fn main() -> Result<()> {
                                           &include(&["-DDROIDVM_DEVICE_DYNAMIC=1", "-I", here_include.as_str()]))?;
     let start_object = compile.object(&mach, &start, &out.join("OneiOSCodec.o"), &include(&["-I", here_include.as_str()]))?;
     let staged = stage_host(&host, &out)?;
+    let staged_pv = stage_paravirt(&paravirt, &out)?;
     let host_object = compile.object(&iokit, &staged, &out.join("DroidVMVTHost.o"), &include(&["-I", here_include.as_str()]))?;
-    let paravirt_object = compile.object(&iokit, &paravirt, &out.join("DroidVMVTParavirt.o"), &include(&[]))?;
+    let paravirt_object = compile.object(&iokit, &staged_pv, &out.join("DroidVMVTParavirt.o"), &include(&[]))?;
     let late = paravirt_object.with_extension("late.o");
     gen::late_object(&gen::which("llvm-objcopy", "objcopy"), &paravirt_object, &late, &["__DATA,__mod_init_func"],
                      "__GLOBAL__sub_I_DroidVMVTParavirt.cpp")?;

@@ -14,6 +14,19 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 use xh_core::sys::{errno, strerror};
 
+/// How long a START or STOP waits for room in a full helper socket (send_control) before it is logged as lost.
+const CONTROL_WAIT_MS: u64 = 50;
+
+fn control_name(h: &AuHeader) -> String {
+    let what = match h.kind {
+        AU_START => "START",
+        AU_STOP => "STOP",
+        AU_PROBE => "PROBE",
+        _ => "control packet",
+    };
+    format!("{what} of the {}", if h.output != 0 { "speaker" } else { "microphone" })
+}
+
 /// PCM sink and source for the guest's virtio-snd card: 48 kHz S16LE, stereo out, mono in. Errors are positive errnos.
 pub trait AudioBackend: Send + Sync {
     fn start(&self, output: bool, rate: u32, channels: u32) -> Result<(), i32>;
@@ -64,11 +77,8 @@ pub struct AudioHelper {
     pid: libc::pid_t,
 }
 
-/// What the helper sends back.
-struct Packet {
-    header: AuHeader,
-    body: Vec<u8>,
-}
+/// Maximum packet size received from the helper (header + mono capture period).
+const RECV_BUF: usize = AU_HEADER + AU_MAX_FRAMES as usize * 2;
 
 impl AudioHelper {
     /// Starts the helper at `path` (`path 3`, its end of the pair as descriptor 3). None: the reason is logged.
@@ -92,35 +102,94 @@ impl AudioHelper {
         None
     }
 
+    /// A helper whose other end is `fd` (tests: a fake helper on the other end of a socket pair).
+    #[cfg(test)]
+    pub(crate) fn from_fd(fd: OwnedFd) -> AudioHelper {
+        AudioHelper { fd, pid: 0 }
+    }
+
     /// The helper's process id.
     pub fn pid(&self) -> libc::pid_t {
         self.pid
     }
 
     fn send(&self, header: AuHeader, pcm: &[i16]) -> Result<(), i32> {
-        let mut buf = [0u8; AU_HEADER + AU_MAX_FRAMES as usize * 4];
         let hdr = header.to_bytes();
-        let body_len = (pcm.len() * 2).min(buf.len() - AU_HEADER);
-        buf[..AU_HEADER].copy_from_slice(&hdr);
-        for (dst, s) in buf[AU_HEADER..AU_HEADER + body_len].chunks_exact_mut(2).zip(pcm.iter()) {
-            dst.copy_from_slice(&s.to_le_bytes());
+        let max_samples = AU_MAX_FRAMES as usize * 2;
+        let samples_len = pcm.len().min(max_samples);
+        let body_len = samples_len * 2;
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `pcm[..samples_len]` is a live slice of little-endian `i16` samples.
+            let body = unsafe { std::slice::from_raw_parts(pcm.as_ptr().cast::<u8>(), body_len) };
+            let iov = [std::io::IoSlice::new(&hdr), std::io::IoSlice::new(body)];
+            let iov_len = if body.is_empty() { 1 } else { 2 };
+            // SAFETY: `msghdr` is plain data; `iov` and its referenced buffers live across `sendmsg`.
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = iov.as_ptr() as *mut libc::iovec;
+            msg.msg_iovlen = iov_len as _;
+            // Never block a vCPU on a helper that is behind: a full socket drops the period.
+            // SAFETY: `self.fd` is an open socket and `msg` points at valid buffers.
+            let n = unsafe { libc::sendmsg(self.fd.as_raw_fd(), &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+            if n < 0 {
+                Err(errno())
+            } else {
+                Ok(())
+            }
         }
-        let len = AU_HEADER + body_len;
-        // Never block a vCPU on a helper that is behind: a full socket drops the period.
-        // SAFETY: a valid buffer of its length.
-        let n = unsafe {
-            libc::send(self.fd.as_raw_fd(), buf.as_ptr().cast(), len, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
-        };
-        if n < 0 {
-            Err(errno())
-        } else {
-            Ok(())
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut buf = [0u8; AU_HEADER + AU_MAX_FRAMES as usize * 4];
+            buf[..AU_HEADER].copy_from_slice(&hdr);
+            for (dst, s) in buf[AU_HEADER..AU_HEADER + body_len].chunks_exact_mut(2).zip(pcm.iter()) {
+                dst.copy_from_slice(&s.to_le_bytes());
+            }
+            let len = AU_HEADER + body_len;
+            // Never block a vCPU on a helper that is behind: a full socket drops the period.
+            // SAFETY: a valid buffer of its length.
+            let n = unsafe {
+                libc::send(self.fd.as_raw_fd(), buf.as_ptr().cast(), len, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+            };
+            if n < 0 {
+                Err(errno())
+            } else {
+                Ok(())
+            }
         }
     }
 
-    /// One packet without waiting: Ok(None) when there is none, Err(EPIPE) when the helper closed its end.
-    fn recv(&self) -> Result<Option<Packet>, i32> {
-        let mut buf = vec![0u8; AU_HEADER + AU_MAX_FRAMES as usize * 2];
+    /// A control packet (START, STOP): never dropped silently (fix-mic-open-thread, 2026-12-06). S24 Ultra Boot 15b:
+    /// the helper's main loop sat 5 s in AAudio's microphone open, the speaker's periods filled the socket, and the
+    /// microphone's STOP went out with MSG_DONTWAIT into the full socket and was lost: the helper kept the microphone
+    /// running for 4500 s. A full socket now gets up to 50 ms for the helper to read, then a logged error.
+    fn send_control(&self, header: AuHeader) -> Result<(), i32> {
+        let deadline = Instant::now() + Duration::from_millis(CONTROL_WAIT_MS);
+        loop {
+            match self.send(header, &[]) {
+                Err(libc::EAGAIN) => {}
+                Err(e) => {
+                    crate::br_error!("audio: helper: {} lost: {}", control_name(&header), strerror(e));
+                    return Err(e);
+                }
+                ok => return ok,
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                crate::br_error!(
+                    "audio: helper: {} lost: its socket stayed full {CONTROL_WAIT_MS} ms (the helper is not reading)",
+                    control_name(&header)
+                );
+                return Err(libc::EAGAIN);
+            }
+            let mut p = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+            // SAFETY: one valid pollfd.
+            unsafe { libc::poll(&mut p, 1, left.as_micros().div_ceil(1000) as i32) };
+        }
+    }
+
+    /// One packet without waiting into `buf`: `Ok(Some((header, body_len)))` (body in
+    /// `buf[AU_HEADER..AU_HEADER + body_len]`), `Ok(None)` when there is none, `Err(EPIPE)` when the helper closed.
+    fn recv(&self, buf: &mut [u8; RECV_BUF]) -> Result<Option<(AuHeader, usize)>, i32> {
         // SAFETY: a valid buffer of its length.
         let got = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
         if got == 0 {
@@ -129,9 +198,8 @@ impl AudioHelper {
         if got < AU_HEADER as isize {
             return Ok(None);
         }
-        buf.truncate(got as usize);
-        let header = AuHeader::read_from(&buf);
-        Ok(Some(Packet { header, body: buf.split_off(AU_HEADER) }))
+        let header = AuHeader::read_from(buf);
+        Ok(Some((header, got as usize - AU_HEADER)))
     }
 
     fn wait(&self, timeout_ms: i32) -> bool {
@@ -194,8 +262,13 @@ fn spawn_with_fd3(path: &str, fd: &OwnedFd) -> Result<libc::pid_t, i32> {
 impl AudioBackend for AudioHelper {
     fn start(&self, output: bool, rate: u32, channels: u32) -> Result<(), i32> {
         if !output {
-            // What the last recording left in the socket (and the helper's reports) is old: drop it.
-            while let Ok(Some(_)) = self.recv() {}
+            // What the last recording left in the socket is old: drop it (still surface any error state).
+            let mut buf = [0u8; RECV_BUF];
+            while let Ok(Some((hdr, _))) = self.recv(&mut buf) {
+                if hdr.kind == AU_STATE && hdr.value != 0 {
+                    AudioHelper::state_line(&hdr);
+                }
+            }
         }
         let header = AuHeader {
             kind: AU_START,
@@ -204,11 +277,11 @@ impl AudioBackend for AudioHelper {
             value: rate,
             ..Default::default()
         };
-        self.send(header, &[])
+        self.send_control(header)
     }
 
     fn stop(&self, output: bool) -> Result<(), i32> {
-        self.send(AuHeader { kind: AU_STOP, output: output.into(), ..Default::default() }, &[])
+        self.send_control(AuHeader { kind: AU_STOP, output: output.into(), ..Default::default() })
     }
 
     fn write(&self, pcm: &[i16]) -> usize {
@@ -222,26 +295,28 @@ impl AudioBackend for AudioHelper {
     }
 
     fn read(&self, pcm: &mut [i16]) -> i32 {
+        let mut buf = [0u8; RECV_BUF];
         loop {
             if !self.wait(100) {
                 return 0;
             }
-            let p = match self.recv() {
+            let (header, body_len) = match self.recv(&mut buf) {
                 Ok(Some(p)) => p,
                 Ok(None) => return 0,
                 Err(e) => return -e,
             };
-            if p.header.kind == AU_STATE {
-                if p.header.value != 0 {
-                    AudioHelper::state_line(&p.header);
+            if header.kind == AU_STATE {
+                if header.value != 0 {
+                    AudioHelper::state_line(&header);
                 }
                 continue;
             }
-            if p.header.kind != AU_PCM || p.header.output != 0 {
+            if header.kind != AU_PCM || header.output != 0 {
                 continue;
             }
-            let have = (p.body.len() / 2).min(p.header.value as usize).min(pcm.len());
-            for (out, s) in pcm.iter_mut().zip(samples(&p.body)).take(have) {
+            let body = &buf[AU_HEADER..AU_HEADER + body_len];
+            let have = (body.len() / 2).min(header.value as usize).min(pcm.len());
+            for (out, s) in pcm.iter_mut().zip(samples(body)).take(have) {
                 *out = s;
             }
             return have as i32;
@@ -249,8 +324,9 @@ impl AudioBackend for AudioHelper {
     }
 
     fn probe_latency(&self, timeout_ms: u32) -> Result<u32, i32> {
-        self.send(AuHeader { kind: AU_PROBE, output: 1, ..Default::default() }, &[])?;
+        self.send_control(AuHeader { kind: AU_PROBE, output: 1, ..Default::default() })?;
         let t0 = Instant::now();
+        let mut buf = [0u8; RECV_BUF];
         loop {
             let spent = t0.elapsed().as_millis() as u64;
             if spent >= u64::from(timeout_ms) {
@@ -259,12 +335,12 @@ impl AudioBackend for AudioHelper {
             if !self.wait((u64::from(timeout_ms) - spent) as i32) {
                 continue;
             }
-            let Some(p) = self.recv()? else { continue };
-            if p.header.kind == AU_STATE && p.header.value != 0 {
-                AudioHelper::state_line(&p.header);
+            let Some((header, _)) = self.recv(&mut buf)? else { continue };
+            if header.kind == AU_STATE && header.value != 0 {
+                AudioHelper::state_line(&header);
             }
-            if p.header.kind == AU_LATENCY {
-                return if p.header.value != 0 { Ok(p.header.value) } else { Err(libc::EIO) };
+            if header.kind == AU_LATENCY {
+                return if header.value != 0 { Ok(header.value) } else { Err(libc::EIO) };
             }
         }
     }
@@ -274,3 +350,62 @@ impl AudioBackend for AudioHelper {
     }
 }
 // Dropping the helper closes its socket: the helper exits when its socket closes.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_send_and_recv_roundtrip() {
+        let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let tx = AudioHelper { fd: a, pid: 0 };
+        let rx = AudioHelper { fd: b, pid: 0 };
+        let pcm: [i16; 8] = [-32768, -1, 0, 1, 256, 12345, -12345, 32767];
+        let hdr = AuHeader { kind: AU_PCM, output: 0, channels: 1, value: pcm.len() as u32, ..Default::default() };
+        tx.send(hdr, &pcm).unwrap();
+        let mut out = [0i16; 8];
+        assert_eq!(rx.read(&mut out), 8);
+        assert_eq!(out, pcm);
+        // Header-only control packet (empty PCM slice).
+        let stop = AuHeader { kind: AU_STOP, output: 1, ..Default::default() };
+        tx.send(stop, &[]).unwrap();
+        let mut buf = [0u8; RECV_BUF];
+        let (got, body_len) = rx.recv(&mut buf).unwrap().unwrap();
+        assert_eq!((got.kind, got.output, body_len), (AU_STOP, 1, 0));
+    }
+
+    /// fix-mic-open-thread (2026-12-06): a STOP into a full socket waits for the helper to read (Boot 15b lost it to
+    /// MSG_DONTWAIT, and the microphone ran on for 4500 s); with nobody reading it fails after CONTROL_WAIT_MS, logged.
+    #[test]
+    fn control_packets_wait_for_room_in_a_full_socket() {
+        let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let tx = AudioHelper { fd: a, pid: 0 };
+        let rx = AudioHelper { fd: b, pid: 0 };
+        let pcm = [0i16; AU_MAX_FRAMES as usize * 2];
+        let mut periods = 0;
+        while tx.write(&pcm) != 0 {
+            periods += 1;
+        }
+        assert!(periods > 0);
+        let t0 = Instant::now();
+        assert_eq!(tx.stop(false), Err(libc::EAGAIN), "nobody reads: lost after the wait, not at once");
+        assert!(t0.elapsed() >= Duration::from_millis(CONTROL_WAIT_MS));
+        // The helper reads again 10 ms after the STOP goes out: the STOP gets through.
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut buf = [0u8; RECV_BUF];
+            let mut kinds = Vec::new();
+            while rx.wait(200) {
+                match rx.recv(&mut buf) {
+                    Ok(Some((h, _))) => kinds.push((h.kind, h.output)),
+                    _ => break,
+                }
+            }
+            kinds
+        });
+        assert_eq!(tx.stop(false), Ok(()));
+        drop(tx);
+        let kinds = reader.join().unwrap();
+        assert_eq!(kinds.last(), Some(&(AU_STOP, 0)));
+    }
+}

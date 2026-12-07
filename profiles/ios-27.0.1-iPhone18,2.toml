@@ -1,9 +1,9 @@
 # OneiOS build profile: iOS 27.0.1 (24A446) for iPhone18,2 (iPhone 17 Pro Max, V54AP, T8150).
 #
-# What scripts/fetch/fetch.sh takes from Apple's restore file and what scripts/image/build.sh makes of it.
+# What oneios-tool build fetch takes from Apple's restore file and what oneios-tool build image makes of it.
 # Every pin below was read on 2026-11-10 from Apple's own data, without downloading the restore file:
 #   - the IPSW's URL, size and SHA-256: https://api.ipsw.me/v4/device/iPhone18,2?type=ipsw
-#   - member names, sizes and CRC-32: the IPSW's ZIP directory (scripts/fetch/fetch.sh --list PROFILE)
+#   - member names, sizes and CRC-32: the IPSW's ZIP directory (oneios-tool build fetch --list PROFILE)
 #   - component -> member, and sha384: BuildManifest.plist, identity "Customer Erase Install (IPSW)" of v54ap.
 #     For a member that is not AEA, the BuildManifest digest is the SHA-384 of the file as shipped.
 # Format of this file: docs/image-format.md, "Profile".

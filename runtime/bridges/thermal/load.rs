@@ -60,9 +60,16 @@ pub fn stat_ticks(text: &str) -> Option<u64> {
 
 impl HostLoad {
     pub fn read(root: &str) -> HostLoad {
+        Self::read_with_stat(root).0
+    }
+
+    /// Reads [`HostLoad`] and also returns the raw `/proc/stat` text (when read) so [`super::Clocks`] can parse
+    /// per-CPU ticks without opening `/proc/stat` a second time.
+    pub(crate) fn read_with_stat(root: &str) -> (HostLoad, Option<String>) {
         let mut out = HostLoad { ms: monotonic_ms(), ..HostLoad::default() };
         const MAX: usize = 16383;
-        if let Some(text) = read_text(root, "/proc/stat", MAX) {
+        let stat_text = read_text(root, "/proc/stat", MAX);
+        if let Some(text) = stat_text.as_deref() {
             if let Some(rest) = text.strip_prefix("cpu") {
                 let v: Vec<u64> = rest.split_whitespace().take(8).map_while(|t| t.parse().ok()).collect();
                 if v.len() >= 4 {
@@ -103,7 +110,7 @@ impl HostLoad {
         if let Some(text) = read_text(root, "/sys/class/power_supply/battery/status", 63) {
             out.status = crate::log::truncate(text.split('\n').next().unwrap_or(""), 15).to_owned();
         }
-        out
+        (out, stat_text)
     }
 
     fn total(&self) -> u64 {

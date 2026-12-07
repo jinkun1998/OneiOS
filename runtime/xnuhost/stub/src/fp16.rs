@@ -4,7 +4,7 @@
 //! Ported from `laurel_a64emu.c` (MIT) and the ARMv8 Architecture Reference Manual pseudocode (`FPUnpack`, `FPRound`,
 //! `FPProcessNaNs`, `FPMulAdd`, `FPCompare`, `FPRoundInt`, `FPToFixed`, `FixedToFP`, `FPToFixedJS`).
 //!
-//! Constraints for the flat stub blob (`runtime/xnuhost/stub/build.sh`):
+//! Constraints for the flat stub blob (validated by xnuhost's Cargo build script):
 //! - Pure integer (`u64`/`u32`/`u16`/`i32`) arithmetic: never touches hardware FP/SIMD registers.
 //! - Zero `.got`, `.data`, `.bss`, and zero panic paths (no unchecked indexing, division, or shifts).
 //! - Designed to be included directly by host unit tests via `#[path]` for differential testing.

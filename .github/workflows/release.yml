@@ -1,7 +1,7 @@
 # OneiOS's one workflow (docs/releases.md, "CI and releases"): the runtime package and the OneOS app (the fork,
 # submodule app/) built at the same time on two runners, and a release that carries both.
 #
-#   plan ──┬── runtime    (ubuntu-24.04) script checks, host tests, runtime/package.sh, the Apple-file refusal,
+#   plan ──┬── runtime    (ubuntu-24.04) script checks, host tests, oneios-tool build package, the Apple-file refusal,
 #          │                             elf-check, drm2kgsl, the package's members, bin/oneios-tool for the
 #          │                             phone and oneios-tool-VERSION-android-arm64 beside the package
 #          ├── apk        (ubuntu-24.04) app/ at the head of the fork's branch, JDK 21, tribalfs' packages,
@@ -14,7 +14,7 @@
 # both and releases both. A dispatch (Actions, "build and release", Run workflow) on main takes a version and
 # "both", "runtime only" or "apk only".
 # The runtime job never checks out app/: the fork's tree cannot reach the package. Nothing of Apple's, Samsung's,
-# Google's or OPPO's is downloaded or uploaded here: runtime/package.sh refuses Apple files (`oneios-tool package`),
+# Google's or OPPO's is downloaded or uploaded here: oneios-tool build package refuses Apple files (`oneios-tool package`),
 # and .github/scripts/check-apk.sh refuses an APK that carries a package set, an image or firmware.
 name: build and release
 on:
@@ -198,7 +198,7 @@ jobs:
           echo "$ksha  $(ls out/kernel/dl/xnu-*.tar.zst)" | sha256sum -c -
           zstd -dc out/kernel/dl/xnu-*.tar.zst | tar -x -C out/kernel/current
       - name: Package (refuses Apple files and what Android cannot load)
-        run: runtime/package.sh "$VERSION"
+        run: tools/oneios-tool/target/release/oneios-tool build package "$VERSION"
       - name: The package's xnuhost and gpuctl have drm2kgsl
         run: |
           set -euo pipefail
@@ -207,7 +207,7 @@ jobs:
             if strings "$d/$b" | grep -q 'this build has no drm2kgsl'; then echo "$b was built without drm2kgsl"; exit 1; fi
           done
       - name: Android can load the package's libraries and dynamic helpers
-        # runtime/package.sh refused a stage with such a file already; this reads the archive that is uploaded.
+        # oneios-tool build package refused a stage with such a file already; this reads the archive that is uploaded.
         # liboneios-display.so of 1f7dd1f linked with a symbol none of its NEEDED libraries has, and the phone could
         # not load it (2026-11-14; docs/releases.md).
         run: |
@@ -225,7 +225,7 @@ jobs:
           [ "$(head -n 1 members.txt)" = runtime.json ] || { echo "::error::runtime.json is not the first member"; exit 1; }
           echo "$(wc -l < members.txt) members, runtime.json first"
       - name: The phone's oneios-tool is the package's bin/oneios-tool, stripped, with its .sha256
-        # runtime/package.sh builds tools/oneios-tool for aarch64-linux-android into bin/oneios-tool and writes the
+        # oneios-tool build package builds tools/oneios-tool for aarch64-linux-android into bin/oneios-tool and writes the
         # same bytes beside the package (docs/releases.md, "oneios-tool for the phone"). The OneOS app runs it as root.
         run: .github/scripts/check-phone-tool.sh "$VERSION"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -190,19 +190,17 @@ impl Shared {
                 // The HAL does not always report every type: Samsung's may leave SKIN out, and non-Samsung Treble
                 // HALs may omit SKIN or BATTERY. Supplement missing values from Samsung files first (unchanged
                 // priority for S24/S25), then generic Treble thermal zones / power_supply if present.
-                let files = self.sensors.read();
-                let treble_extra = if raw.skin == UNKNOWN || raw.battery == UNKNOWN {
-                    self.treble_supplement.as_ref().map(TrebleZones::read)
-                } else {
-                    None
-                };
+                let need_supplement = raw.skin == UNKNOWN || raw.battery == UNKNOWN;
+                let files = need_supplement.then(|| self.sensors.read());
+                let treble_extra =
+                    if need_supplement { self.treble_supplement.as_ref().map(TrebleZones::read) } else { None };
                 if raw.skin != UNKNOWN {
                     run.case_from = "SKIN";
-                } else if files.lrp != UNKNOWN {
-                    raw.skin = files.lrp;
+                } else if files.as_ref().is_some_and(|f| f.lrp != UNKNOWN) {
+                    raw.skin = files.as_ref().unwrap().lrp;
                     run.case_from = "lrp";
-                } else if files.ap != UNKNOWN {
-                    raw.skin = files.ap;
+                } else if files.as_ref().is_some_and(|f| f.ap != UNKNOWN) {
+                    raw.skin = files.as_ref().unwrap().ap;
                     run.case_from = "ap thermistor";
                 } else if let Some((extra, src)) = &treble_extra {
                     if extra.skin != UNKNOWN {
@@ -215,8 +213,8 @@ impl Shared {
                     run.case_from = "unknown";
                 }
                 if raw.battery == UNKNOWN {
-                    raw.battery = if files.battery != UNKNOWN {
-                        files.battery
+                    raw.battery = if let Some(b) = files.as_ref().map(|f| f.battery).filter(|&b| b != UNKNOWN) {
+                        b
                     } else {
                         treble_extra.as_ref().map_or(UNKNOWN, |(extra, _)| extra.battery)
                     };
@@ -251,16 +249,18 @@ impl Shared {
         run.now = next;
     }
 
-    /// With the lock held: every load_ms, the "thermal: N s: host CPU ..." line.
+    /// With the lock held: every load_ms, the "thermal: N s: host CPU ..." line. Checks the elapsed time before
+    /// reading `/proc` and sysfs so intermediate 5 s polls do zero wasted file I/O, and shares the `/proc/stat` read
+    /// with [`Clocks`].
     fn load_tick(&self, run: &mut Run) {
-        let now = HostLoad::read(&self.sensors.root);
-        if now.ms.saturating_sub(run.load.ms) < u64::from(self.load_ms) {
+        if monotonic_ms().saturating_sub(run.load.ms) < u64::from(self.load_ms) {
             return;
         }
+        let (now, stat_text) = HostLoad::read_with_stat(&self.sensors.root);
         let page = xh_core::sys::page_size();
         br_info!("thermal: {}", HostLoad::line(&run.load, &now, Some(&run.now.raw), page));
         run.load = now;
-        let clocks = Clocks::read(&self.sensors.root);
+        let clocks = Clocks::read_with_stat(&self.sensors.root, stat_text.as_deref(), Some(&run.clocks));
         if let Some(line) = Clocks::line(&run.clocks, &clocks) {
             br_info!("thermal: {line}");
         }
@@ -409,8 +409,8 @@ impl Thermal {
         };
         let poll_ms = if o.poll_ms != 0 { o.poll_ms } else { POLL_MS };
         let load_ms = if o.load_ms != 0 { o.load_ms } else { LOAD_MS };
-        let load = HostLoad::read(&sensors.root);
-        let clocks = Clocks::read(&sensors.root);
+        let (load, stat_text) = HostLoad::read_with_stat(&sensors.root);
+        let clocks = Clocks::read_with_stat(&sensors.root, stat_text.as_deref(), None);
         let shared = Shared {
             sensors,
             treble_supplement,

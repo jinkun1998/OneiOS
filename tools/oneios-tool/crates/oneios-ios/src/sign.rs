@@ -148,7 +148,7 @@ pub fn signature(data: &[u8], identifier: &str, entitlements: Option<&[u8]>) -> 
     d.extend_from_slice(&slots);
     d.extend_from_slice(&pages);
     assert_eq!(d.len(), length);
-    let cdhash: String = Sha256::digest(&d)[..20].iter().map(|b| format!("{b:02x}")).collect();
+    let cdhash = oneios_common::hex(&Sha256::digest(&d)[..20]);
     let mut parts: Vec<(u32, Vec<u8>)> = vec![(0, d)];
     parts.extend(special);
     parts.push((0x10000, blob(0xFADE_0B01, b"")));

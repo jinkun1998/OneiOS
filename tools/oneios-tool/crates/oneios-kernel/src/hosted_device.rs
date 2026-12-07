@@ -71,9 +71,42 @@ pub fn defconfig(config: &str) -> Result<String> {
     Ok(format!("{}\nCONFIG_XNU_NATIVE_LEGACY_DISPLAY=y\n", text.trim_end_matches('\n')))
 }
 
-pub fn series_main(board: &Path, series: &str) -> Result<()> {
-    let text = add_series(&read(board)?, series)?;
-    write(board, &text)
+pub fn series_main(board: &Path, series: &str, append_patch: Option<&Path>) -> Result<()> {
+    let board_text = read(board)?;
+    let Some(patch) = append_patch else {
+        return write(board, &add_series(&board_text, series)?);
+    };
+
+    let series_path = Path::new(series);
+    let series_dir = series_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()
+        .with_context(|| series.to_owned())?;
+    let patch = patch.canonicalize().with_context(|| patch.display().to_string())?;
+    let mut generated = String::new();
+    for line in read(series_path)?.lines() {
+        let entry = line.trim();
+        if entry.is_empty() || entry.starts_with('#') {
+            generated.push_str(line);
+        } else {
+            let path = series_dir.join(entry);
+            generated.push_str(path.to_str().with_context(|| path.display().to_string())?);
+        }
+        generated.push('\n');
+    }
+    generated.push_str(patch.to_str().with_context(|| patch.display().to_string())?);
+    generated.push('\n');
+
+    let private_series = board
+        .canonicalize()
+        .with_context(|| board.display().to_string())?
+        .with_file_name("hosted-series-original-crypto");
+    let private_path = private_series.to_str().with_context(|| private_series.display().to_string())?;
+    let updated = add_series(&board_text, private_path)?;
+    write(&private_series, &generated)?;
+    write(board, &updated)
 }
 
 pub fn archives_main(board: &Path, config: &Path, entries: &[String]) -> Result<()> {
@@ -132,6 +165,27 @@ mod tests {
     }
 
     #[test]
+    fn original_crypto_gets_a_private_absolute_series() {
+        let dir = std::env::temp_dir().join(format!("oneios-hosted-original-series-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = dir.join("board.toml");
+        let series = dir.join("series");
+        let patch = dir.join("original-corecrypto-only.patch");
+        std::fs::write(&board, BOARD).unwrap();
+        std::fs::write(&series, "# hosted\nfirst.patch\n").unwrap();
+        std::fs::write(&patch, "patch\n").unwrap();
+        series_main(&board, series.to_str().unwrap(), Some(&patch)).unwrap();
+        let private = dir.join("hosted-series-original-crypto");
+        let generated = std::fs::read_to_string(&private).unwrap();
+        assert!(generated.starts_with("# hosted\n"));
+        assert!(generated.contains(&dir.join("first.patch").to_string_lossy().into_owned()));
+        assert!(generated.ends_with(&format!("{}\n", patch.to_string_lossy())));
+        assert!(std::fs::read_to_string(&board).unwrap().contains(private.to_str().unwrap()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_refused_defconfig_writes_nothing() {
         let dir = std::env::temp_dir().join(format!("oneios-hosted-device-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -144,7 +198,7 @@ mod tests {
         archives_main(&board, &config, &["e".into()]).unwrap();
         // read as Python's text mode reads: the CRLF file is written back with LF
         assert!(std::fs::read_to_string(&board).unwrap().ends_with("  \"build-corecrypto-14.py\",\n  \"e\",\n]\n"));
-        series_main(&board, "s").unwrap();
+        series_main(&board, "s", None).unwrap();
         assert!(std::fs::read_to_string(&board).unwrap().contains("\"patches/xnu-12377/series\", \"s\"]"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -6,6 +6,7 @@
 //! the rows to a window; the stages are always the whole boot's.
 
 use crate::parse::{boots, Log, Rec, Src};
+use rayon::prelude::*;
 use std::fmt::Write;
 
 /// The window of `--since` / `--last`.
@@ -56,8 +57,11 @@ impl Window {
 /// A part of the session and the records that are its lines.
 pub struct Part {
     pub name: &'static str,
+    #[allow(dead_code)]
     host: &'static [&'static str],
+    #[allow(dead_code)]
     guest: &'static [&'static str],
+    #[allow(dead_code)]
     raw: &'static [&'static str],
 }
 
@@ -255,16 +259,164 @@ pub const PARTS: &[Part] = &[
 ];
 
 /// The part a record belongs to (an index into PARTS), None for the guest's other lines (Apple's own).
+#[inline]
 pub fn part_of(r: &Rec) -> Option<usize> {
     let t = r.text.as_str();
-    PARTS.iter().position(|p| {
-        let prefixes = match r.src {
-            Src::Host(_) => p.host,
-            Src::Guest => p.guest,
-            Src::Raw => p.raw,
-        };
-        prefixes.iter().any(|x| t.starts_with(x))
-    })
+    let first = *t.as_bytes().first()?;
+    match r.src {
+        Src::Host(_) => match first {
+            b'x' if t.starts_with("xnuhost:") => Some(0),
+            b'h' => {
+                if t.starts_with("host:") || t.starts_with("hw:") {
+                    Some(0)
+                } else if t.starts_with("haptics:") {
+                    Some(12)
+                } else {
+                    None
+                }
+            }
+            b'p' => {
+                if t.starts_with("placed:") {
+                    Some(0)
+                } else if t.starts_with("perf:") {
+                    Some(6)
+                } else {
+                    None
+                }
+            }
+            b'k' if t.starts_with("kernel:") => Some(0),
+            b't' => {
+                if t.starts_with("trust caches:") || t.starts_with("text fixups:") {
+                    Some(0)
+                } else if t.starts_with("tasks:") || t.starts_with("thread ") {
+                    Some(4)
+                } else if t.starts_with("thermal:") {
+                    Some(7)
+                } else if t.starts_with("the guest asked for a restart")
+                    || t.starts_with("the guest restarted")
+                {
+                    Some(20)
+                } else {
+                    None
+                }
+            }
+            b'm' => {
+                if t.starts_with("memory:") {
+                    Some(1)
+                } else if t.starts_with("media:") {
+                    Some(18)
+                } else {
+                    None
+                }
+            }
+            b'd' => {
+                if t.starts_with("disk ") {
+                    Some(2)
+                } else if t.starts_with("display:") {
+                    Some(8)
+                } else if t.starts_with("drm2kgsl:") {
+                    Some(9)
+                } else if t.starts_with("decoder:") {
+                    Some(18)
+                } else {
+                    None
+                }
+            }
+            b'v' if t.starts_with("virtio") => Some(3),
+            b'c' => {
+                if t.starts_with("cpu") {
+                    Some(5)
+                } else if t.starts_with("camera:") {
+                    Some(17)
+                } else {
+                    None
+                }
+            }
+            b'e' => {
+                if t.starts_with("emulated:") {
+                    Some(6)
+                } else if t.starts_with("encoder:") {
+                    Some(18)
+                } else if t.starts_with("exit ") {
+                    Some(20)
+                } else {
+                    None
+                }
+            }
+            b'g' => {
+                if t.starts_with("guest ready") {
+                    Some(8)
+                } else if t.starts_with("gpu:") {
+                    Some(9)
+                } else {
+                    None
+                }
+            }
+            b'i' if t.starts_with("input:") => Some(10),
+            b'b' => {
+                if t.starts_with("brightness:") {
+                    Some(11)
+                } else if t.starts_with("battery:") {
+                    Some(13)
+                } else if t.starts_with("bluetooth:") {
+                    Some(14)
+                } else {
+                    None
+                }
+            }
+            b'w' if t.starts_with("wifi:") => Some(15),
+            b'a' if t.starts_with("audio:") => Some(16),
+            b'u' if t.starts_with("usb:") => Some(19),
+            b's' if t.starts_with("stopping:") => Some(20),
+            b'r' if t.starts_with("return:") => Some(20),
+            _ => None,
+        },
+        Src::Guest => match first {
+            b'o' => {
+                let tail = t.strip_prefix("oneios-")?;
+                match *tail.as_bytes().first()? {
+                    b'm' if tail.starts_with("mem:") => Some(22),
+                    b'c' if tail.starts_with("cpu") => Some(23),
+                    b't' if tail.starts_with("top:") => Some(23),
+                    b'p' if tail.starts_with("perf:") => Some(23),
+                    b'g' if tail.starts_with("gpu") => Some(24),
+                    b'd' if tail.starts_with("display") => Some(25),
+                    b'h' if tail.starts_with("hid:") => Some(26),
+                    b'i' if tail.starts_with("iobusy:") || tail.starts_with("iokit:") => Some(28),
+                    b'k' if tail.starts_with("keystore:") => Some(28),
+                    _ => None,
+                }
+            }
+            b'O' => {
+                if t.starts_with("ONEIOS CODEC:") {
+                    Some(18)
+                } else if t.starts_with("ONEIOS WIFI:") {
+                    Some(27)
+                } else {
+                    None
+                }
+            }
+            b'c' if t.starts_with("com.apple.xpc.launchd|") => Some(21),
+            b'm' if t.starts_with("memorystatus:") => Some(22),
+            _ => None,
+        },
+        Src::Raw => {
+            if first != b'o' {
+                return None;
+            }
+            if t.starts_with("oneios inner:") {
+                Some(0)
+            } else if t.starts_with("oneios-audio:") {
+                Some(16)
+            } else if t.starts_with("oneios-camera:") {
+                Some(17)
+            } else if t.starts_with("oneios-encoder:") {
+                Some(18)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 const PROBLEM_WORDS: &[&str] = &[
@@ -288,35 +440,98 @@ const PROBLEM_WORDS: &[&str] = &[
     "no room",
 ];
 
+const fn build_problem_masks() -> ([u32; 256], [u32; 256], [u32; 256], [u32; 256]) {
+    let mut m0 = [0u32; 256];
+    let mut m1 = [0u32; 256];
+    let mut m2 = [0u32; 256];
+    let mut m3 = [0u32; 256];
+    let mut k = 0;
+    while k < PROBLEM_WORDS.len() {
+        let b = PROBLEM_WORDS[k].as_bytes();
+        let bit = 1u32 << k;
+        m0[b[0] as usize] |= bit;
+        m1[b[1] as usize] |= bit;
+        m2[b[2] as usize] |= bit;
+        m3[b[3] as usize] |= bit;
+        k += 1;
+    }
+    (m0, m1, m2, m3)
+}
+
+const PROBLEM_MASKS: ([u32; 256], [u32; 256], [u32; 256], [u32; 256]) = build_problem_masks();
+
+/// Single-pass 4-byte bitmask prefilter returning the bitmask of `PROBLEM_WORDS` that occur in `text`.
+#[inline]
+fn problem_word_mask(text: &str) -> u32 {
+    let bytes = text.as_bytes();
+    if bytes.len() < 4 {
+        return 0;
+    }
+    let (m0, m1, m2, m3) = &PROBLEM_MASKS;
+    let mut found = 0u32;
+    let end = bytes.len() - 3;
+    let mut i = 0;
+    while i < end {
+        let mut cand = m0[bytes[i] as usize]
+            & m1[bytes[i + 1] as usize]
+            & m2[bytes[i + 2] as usize]
+            & m3[bytes[i + 3] as usize];
+        while cand != 0 {
+            let k = cand.trailing_zeros() as usize;
+            cand &= cand - 1;
+            if bytes[i..].starts_with(PROBLEM_WORDS[k].as_bytes()) {
+                found |= 1u32 << k;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+#[inline]
+fn is_zero_word(w: Option<&str>) -> bool {
+    matches!(
+        w.map(|w| w.trim_end_matches([':', '.'])),
+        Some("0") | Some("+0") | Some("0.0")
+    )
+}
+
 /// Whether a line names a problem: one of PROBLEM_WORDS in a clause (split at `,;()`) that is not a zero count
 /// (`0 failed`, `+0 dropped`, `0 of the guest's refused`, `failed 0`).
 pub fn problem(text: &str) -> bool {
+    let mask = problem_word_mask(text);
+    if mask == 0 {
+        return false;
+    }
     text.split([',', ';', '(', ')']).any(|clause| {
         let c = clause.trim();
-        let words: Vec<&str> = c.split_whitespace().collect();
-        let zero = |w: Option<&&str>| {
-            matches!(
-                w.map(|w| w.trim_end_matches([':', '.'])),
-                Some("0") | Some("+0") | Some("0.0")
-            )
-        };
-        if zero(words.first()) || zero(words.last()) {
+        let mut words = c.split_whitespace();
+        let first = words.next();
+        let last = words.next_back().or(first);
+        if is_zero_word(first) || is_zero_word(last) {
             return false;
         }
-        PROBLEM_WORDS.iter().any(|w| match c.find(w) {
-            // Only as words ("-no_slto_panic" is a boot argument), and not next to a zero ("refused 0 calls").
-            Some(at) => {
+        let mut bits = mask;
+        while bits != 0 {
+            let k = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let w = PROBLEM_WORDS[k];
+            if let Some(at) = c.find(w) {
+                // Only as words ("-no_slto_panic" is a boot argument), and not next to a zero ("refused 0 calls").
                 let before = c[..at].chars().next_back();
                 let after = c[at + w.len()..].chars().next();
                 let next = c[at + w.len()..].split_whitespace().next();
                 let prev = c[..at].split_whitespace().next_back();
-                !before.is_some_and(word_char)
+                if !before.is_some_and(word_char)
                     && !after.is_some_and(word_char)
-                    && !zero(next.as_ref())
-                    && !zero(prev.as_ref())
+                    && !is_zero_word(next)
+                    && !is_zero_word(prev)
+                {
+                    return true;
+                }
             }
-            None => false,
-        })
+        }
+        false
     })
 }
 
@@ -391,11 +606,29 @@ pub fn stages(recs: &[Rec]) -> Vec<Stage<'_>> {
         .iter()
         .map(|(name, _)| Stage { name, rec: None })
         .collect();
+    let mut remaining = out.len();
     for r in recs {
-        for (i, (_, test)) in list.iter().enumerate() {
-            if out[i].rec.is_none() && test(r) {
-                out[i].rec = Some(r);
+        match r.src {
+            Src::Host(_) => {
+                for &i in &[0usize, 1, 2, 6, 11, 12, 13] {
+                    if out[i].rec.is_none() && (list[i].1)(r) {
+                        out[i].rec = Some(r);
+                        remaining -= 1;
+                    }
+                }
             }
+            Src::Guest => {
+                for &i in &[2usize, 3, 4, 5, 7, 8, 9, 10] {
+                    if out[i].rec.is_none() && (list[i].1)(r) {
+                        out[i].rec = Some(r);
+                        remaining -= 1;
+                    }
+                }
+            }
+            Src::Raw => continue,
+        }
+        if remaining == 0 {
+            break;
         }
     }
     out
@@ -453,13 +686,131 @@ fn ending(recs: &[Rec]) -> Option<(&Rec, String)> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct PartStats<'a> {
     lines: usize,
     errors: usize,
     problems: usize,
     first_problem: Option<&'a Rec>,
     last: Option<&'a Rec>,
+}
+
+struct BootTally<'a> {
+    stats: [PartStats<'a>; PARTS.len()],
+    errors: usize,
+    first_error: Option<&'a Rec>,
+    panics: usize,
+    exceptions: usize,
+    traps: usize,
+    died: usize,
+    jetsam: usize,
+    held: usize,
+    gestures: usize,
+    no_frame: usize,
+}
+
+impl<'a> Default for BootTally<'a> {
+    fn default() -> Self {
+        Self {
+            stats: [PartStats::default(); PARTS.len()],
+            errors: 0,
+            first_error: None,
+            panics: 0,
+            exceptions: 0,
+            traps: 0,
+            died: 0,
+            jetsam: 0,
+            held: 0,
+            gestures: 0,
+            no_frame: 0,
+        }
+    }
+}
+
+impl<'a> BootTally<'a> {
+    fn fold_slice(recs: &'a [Rec], from: f64, to: f64, window_set: bool) -> Self {
+        let mut acc = Self::default();
+        for r in recs {
+            if r.time.is_some_and(|t| t < from || t > to) || (r.time.is_none() && window_set) {
+                continue;
+            }
+            let t = r.text.as_str();
+            let is_error = matches!(r.src, Src::Host('E'));
+            if is_error {
+                acc.errors += 1;
+                acc.first_error.get_or_insert(r);
+            }
+            match r.src {
+                Src::Guest if t.starts_with("panic(") || oneios_common::panic_head(t).is_some() => {
+                    acc.panics += 1
+                }
+                Src::Guest if t.starts_with("sheng-exc: ") && t.contains("] exception ") => {
+                    acc.exceptions += 1
+                }
+                Src::Guest
+                    if t.starts_with("memorystatus: ")
+                        && (t.contains("SIGKILL") || t.contains("killing")) =>
+                {
+                    acc.jetsam += 1
+                }
+                Src::Host(_) if t.starts_with("tasks: pid ") && t.contains(" trap kind ") => {
+                    acc.traps += 1
+                }
+                Src::Host(_) if t.starts_with("tasks: pid ") && t.contains(" died on its own") => {
+                    acc.died += 1
+                }
+                Src::Host(_) if t.starts_with("virtio ") && t.contains(" none returned in ") => {
+                    acc.held += 1
+                }
+                Src::Host(_) if t.starts_with("input: touch: ") => {
+                    acc.gestures += 1;
+                    if t.contains("no guest frame after the touch-down") {
+                        acc.no_frame += 1;
+                    }
+                }
+                _ => {}
+            }
+            let Some(p) = part_of(r) else { continue };
+            let s = &mut acc.stats[p];
+            s.lines += 1;
+            s.last = Some(r);
+            if is_error || problem(t) {
+                s.problems += 1;
+                if is_error {
+                    s.errors += 1;
+                }
+                s.first_problem.get_or_insert(r);
+            }
+        }
+        acc
+    }
+
+    fn merge(mut self, other: Self) -> Self {
+        for (a, b) in self.stats.iter_mut().zip(other.stats) {
+            a.lines += b.lines;
+            a.errors += b.errors;
+            a.problems += b.problems;
+            if a.first_problem.is_none() {
+                a.first_problem = b.first_problem;
+            }
+            if b.last.is_some() {
+                a.last = b.last;
+            }
+        }
+        self.errors += other.errors;
+        if self.first_error.is_none() {
+            self.first_error = other.first_error;
+        }
+        self.panics += other.panics;
+        self.exceptions += other.exceptions;
+        self.traps += other.traps;
+        self.died += other.died;
+        self.jetsam += other.jetsam;
+        self.held += other.held;
+        self.gestures += other.gestures;
+        self.no_frame += other.no_frame;
+        self
+    }
 }
 
 /// The whole report.
@@ -602,64 +953,26 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
         }
 
         // ---- parts
-        let mut stats: Vec<PartStats> = (0..PARTS.len()).map(|_| PartStats::default()).collect();
-        let mut errors = 0usize;
-        let mut first_error: Option<&Rec> = None;
-        let (mut panics, mut exceptions, mut traps, mut died, mut jetsam, mut held) =
-            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        let (mut gestures, mut no_frame) = (0usize, 0usize);
-        for r in recs {
-            if r.time.is_some_and(|t| t < from || t > to) || (r.time.is_none() && window.is_set()) {
-                continue;
-            }
-            let t = r.text.as_str();
-            let is_error = matches!(r.src, Src::Host('E'));
-            if is_error {
-                errors += 1;
-                first_error.get_or_insert(r);
-            }
-            match r.src {
-                Src::Guest if t.starts_with("panic(") || oneios_common::panic_head(t).is_some() => {
-                    panics += 1
-                }
-                Src::Guest if t.starts_with("sheng-exc: ") && t.contains("] exception ") => {
-                    exceptions += 1
-                }
-                Src::Guest
-                    if t.starts_with("memorystatus: ")
-                        && (t.contains("SIGKILL") || t.contains("killing")) =>
-                {
-                    jetsam += 1
-                }
-                Src::Host(_) if t.starts_with("tasks: pid ") && t.contains(" trap kind ") => {
-                    traps += 1
-                }
-                Src::Host(_) if t.starts_with("tasks: pid ") && t.contains(" died on its own") => {
-                    died += 1
-                }
-                Src::Host(_) if t.starts_with("virtio ") && t.contains(" none returned in ") => {
-                    held += 1
-                }
-                Src::Host(_) if t.starts_with("input: touch: ") => {
-                    gestures += 1;
-                    if t.contains("no guest frame after the touch-down") {
-                        no_frame += 1;
-                    }
-                }
-                _ => {}
-            }
-            let Some(p) = part_of(r) else { continue };
-            let s = &mut stats[p];
-            s.lines += 1;
-            s.last = Some(r);
-            if is_error || problem(t) {
-                s.problems += 1;
-                if is_error {
-                    s.errors += 1;
-                }
-                s.first_problem.get_or_insert(r);
-            }
-        }
+        let window_set = window.is_set();
+        let tally = if recs.len() >= 8192 {
+            recs.par_chunks(4096)
+                .map(|chunk| BootTally::fold_slice(chunk, from, to, window_set))
+                .reduce(BootTally::default, BootTally::merge)
+        } else {
+            BootTally::fold_slice(recs, from, to, window_set)
+        };
+        let stats = &tally.stats;
+        let errors = tally.errors;
+        let first_error = tally.first_error;
+        let (panics, exceptions, traps, died, jetsam, held) = (
+            tally.panics,
+            tally.exceptions,
+            tally.traps,
+            tally.died,
+            tally.jetsam,
+            tally.held,
+        );
+        let (gestures, no_frame) = (tally.gestures, tally.no_frame);
         let _ = writeln!(
             out,
             "parts (lines, problems, the last line, the first problem):"
@@ -736,6 +1049,24 @@ mod tests {
         ] {
             let r = Rec { line: 1, time: None, src: Src::Host('I'), text: text.into(), appended: false, head_cut: false, tail_cut: false };
             assert_eq!(part_of(&r).map(|p| PARTS[p].name), Some("encoder"), "{text}");
+        }
+    }
+
+    #[test]
+    fn fast_part_of_matches_parts_table() {
+        for (idx, part) in PARTS.iter().enumerate() {
+            for &prefix in part.host {
+                let r = Rec { line: 1, time: None, src: Src::Host('I'), text: format!("{prefix} test"), appended: false, head_cut: false, tail_cut: false };
+                assert_eq!(part_of(&r), Some(idx), "host prefix {prefix:?}");
+            }
+            for &prefix in part.guest {
+                let r = Rec { line: 1, time: None, src: Src::Guest, text: format!("{prefix} test"), appended: false, head_cut: false, tail_cut: false };
+                assert_eq!(part_of(&r), Some(idx), "guest prefix {prefix:?}");
+            }
+            for &prefix in part.raw {
+                let r = Rec { line: 1, time: None, src: Src::Raw, text: format!("{prefix} test"), appended: false, head_cut: false, tail_cut: false };
+                assert_eq!(part_of(&r), Some(idx), "raw prefix {prefix:?}");
+            }
         }
     }
 

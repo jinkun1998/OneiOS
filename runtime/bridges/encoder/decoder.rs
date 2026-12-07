@@ -216,31 +216,61 @@ impl OutLayout {
     }
 }
 
-/// The NAL units of an Annex-B access unit, without their start codes.
-fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            starts.push(i + 3);
+/// Finds the index of the next `00 00 01` Annex-B start code at or after `i` using a 3-byte skip whenever `data[i + 2]`
+/// cannot participate in a start code starting at `i`, `i + 1`, or `i + 2`.
+#[inline]
+fn find_start_code(data: &[u8], mut i: usize) -> Option<usize> {
+    let len = data.len();
+    while i + 3 <= len {
+        let b2 = data[i + 2];
+        if b2 > 1 {
+            i += 3;
+        } else if b2 == 1 {
+            if data[i] == 0 && data[i + 1] == 0 {
+                return Some(i);
+            }
             i += 3;
         } else {
             i += 1;
         }
     }
-    let ends: Vec<usize> = starts
-        .iter()
-        .skip(1)
-        .map(|&s| {
-            let mut e = s - 3;
-            while e > 0 && data[e - 1] == 0 {
-                e -= 1; // a four-byte start code's zero, or trailing zeros
+    None
+}
+
+struct NalUnits<'a> {
+    data: &'a [u8],
+    next_start: Option<usize>,
+}
+
+impl<'a> Iterator for NalUnits<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        loop {
+            let start = self.next_start?;
+            if let Some(sc) = find_start_code(self.data, start) {
+                self.next_start = Some(sc + 3);
+                let mut end = sc;
+                while end > start && self.data[end - 1] == 0 {
+                    end -= 1; // a four-byte start code's zero, or trailing zeros
+                }
+                if start < end {
+                    return Some(&self.data[start..end]);
+                }
+            } else {
+                self.next_start = None;
+                if start < self.data.len() {
+                    return Some(&self.data[start..]);
+                }
+                return None;
             }
-            e
-        })
-        .chain(std::iter::once(data.len()))
-        .collect();
-    starts.into_iter().zip(ends).filter(|(s, e)| s < e).map(move |(s, e)| &data[s..e])
+        }
+    }
+}
+
+/// The NAL units of an Annex-B access unit, without their start codes (zero-allocation iterator).
+fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    NalUnits { data, next_start: find_start_code(data, 0).map(|p| p + 3) }
 }
 
 /// AV1's leb128 at `data[at..]`: the value and its length.
@@ -365,20 +395,49 @@ impl Core {
         }
     }
 
-    /// A frame fed: it waits for an input buffer. Its headers are kept; after a drain the kept ones go before it.
+    /// A frame fed: copied straight into a free codec input buffer when none are queued, else held until one frees.
+    /// Its headers are kept; after a drain the kept ones go before it.
     pub fn feed(&mut self, c: &mut dyn DecCodec, data: &[u8], pts: i64) {
-        let mut frame = Vec::with_capacity(data.len() + self.headers.len());
-        match stream_headers(self.codec, data) {
-            Some(h) => self.headers = h,
-            None if self.resend => frame.extend_from_slice(&self.headers),
-            None => {}
-        }
+        let prepend_headers = match stream_headers(self.codec, data) {
+            Some(h) => {
+                self.headers = h;
+                false
+            }
+            None => self.resend && !self.headers.is_empty(),
+        };
         self.resend = false;
-        frame.extend_from_slice(data);
         if self.fed.len() >= TIMED {
             self.fed.pop_front();
         }
         self.fed.push_back((pts, Instant::now()));
+        if self.pending.is_empty() {
+            if let Some(index) = self.free_inputs.pop_front() {
+                let hdr_len = if prepend_headers { self.headers.len() } else { 0 };
+                let total = hdr_len + data.len();
+                let size = match c.input_buffer(index) {
+                    Some(buf) if buf.len() >= total => {
+                        if hdr_len > 0 {
+                            buf[..hdr_len].copy_from_slice(&self.headers);
+                        }
+                        buf[hdr_len..total].copy_from_slice(data);
+                        total
+                    }
+                    _ => {
+                        self.lost += 1; // larger than the codec's input buffer (max-input-size): never decoded
+                        0
+                    }
+                };
+                if !c.queue_input(index, size, pts, 0) {
+                    self.lost += 1;
+                }
+                return;
+            }
+        }
+        let mut frame = Vec::with_capacity(data.len() + if prepend_headers { self.headers.len() } else { 0 });
+        if prepend_headers {
+            frame.extend_from_slice(&self.headers);
+        }
+        frame.extend_from_slice(data);
         self.pending.push_back((frame, pts, 0));
         self.pump_inputs(c);
     }
@@ -942,5 +1001,154 @@ mod tests {
         assert_eq!(g.len(), 4, "expected Format + 2 Frames + Eos, got {g:?}");
         assert!(matches!(g[2], DecEvent::Frame { pts: 20, error: false, .. }));
         assert_eq!(g[3], DecEvent::Eos);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_decoder_feed_and_nal() {
+        use std::hint::black_box;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const FRAME_BYTES: usize = 64 * 1024;
+        const ITERS: usize = 5_000;
+        const WARMUP: usize = 100;
+
+        // Build synthetic 64 KiB Annex-B H.264 frames:
+        // 1) IDR keyframe with SPS + PPS + IDR slice
+        // 2) Non-IDR P-frame slice
+        // Both include occasional 0x00 0x00 0x03 emulation-prevention bytes as in real bitstreams.
+        let fill_slice = |buf: &mut [u8], seed: u8| {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(17).wrapping_add(seed as usize)) % 251 + 1) as u8;
+            }
+            for off in (256..buf.len().saturating_sub(4)).step_by(512) {
+                buf[off] = 0;
+                buf[off + 1] = 0;
+                buf[off + 2] = 3;
+            }
+        };
+
+        let mut idr = vec![0u8; FRAME_BYTES];
+        let hdr = [
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0xc0, 0x44, 0x00, 0x00, 0x03,
+            0x00, 0x04, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00,
+        ];
+        idr[..hdr.len()].copy_from_slice(&hdr);
+        fill_slice(&mut idr[hdr.len()..], 0x11);
+
+        let mut non_idr = vec![0u8; FRAME_BYTES];
+        let p_hdr = [0, 0, 0, 1, 0x41, 0x9a, 0x24, 0x6c];
+        non_idr[..p_hdr.len()].copy_from_slice(&p_hdr);
+        fill_slice(&mut non_idr[p_hdr.len()..], 0x37);
+
+        let mut mem = vec![0u8; 64 << 10];
+        let frames_out = Arc::new(AtomicU64::new(0));
+        let sink: DecodeSink = {
+            let f = Arc::clone(&frames_out);
+            Arc::new(move |e| {
+                if matches!(e, DecEvent::Frame { error: false, .. }) {
+                    f.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+
+        let mut codec = StubCodec::new(64, 32);
+        let mut core = Core::new(MEDIA_PIXFMT_H264, pool(&mut mem), sink);
+        let cap = codec.layout().capture();
+        core.format_changed(Some(codec.layout()));
+        for i in codec.first_inputs() {
+            core.input_available(&mut codec, i);
+        }
+        core.capture(&mut codec, 0, 0, cap.bytes());
+
+        let step = |core: &mut Core, codec: &mut StubCodec, frame: &[u8], pts: i64| {
+            core.feed(codec, black_box(frame), pts);
+            for freed in codec.run() {
+                core.input_available(codec, freed);
+            }
+            while let Some((index, info)) = codec.out.pop_front() {
+                core.output_available(codec, index, info);
+                core.capture(codec, 0, 0, cap.bytes());
+            }
+        };
+
+        // Warmup
+        for i in 0..WARMUP {
+            let f = if i % 60 == 0 { &idr } else { &non_idr };
+            step(&mut core, &mut codec, f, i as i64);
+        }
+
+        let before = frames_out.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        for i in 0..ITERS {
+            let f = if i % 60 == 0 { &idr } else { &non_idr };
+            step(&mut core, &mut codec, f, (WARMUP + i) as i64);
+        }
+        core.drain(&mut codec);
+        for freed in codec.run() {
+            core.input_available(&mut codec, freed);
+        }
+        while let Some((index, info)) = codec.out.pop_front() {
+            if index != usize::MAX {
+                core.output_available(&mut codec, index, info);
+                core.capture(&mut codec, 0, 0, cap.bytes());
+            }
+        }
+        let elapsed = t0.elapsed();
+
+        let produced = frames_out.load(Ordering::Relaxed) - before;
+        assert_eq!(core.lost, 0);
+        assert!(produced >= ITERS as u64, "expected at least {ITERS} frames, got {produced}");
+        black_box(produced);
+
+        let ms = elapsed.as_secs_f64() * 1e3;
+        let mb = (ITERS * FRAME_BYTES) as f64 / 1e6;
+        let mb_s = mb / elapsed.as_secs_f64();
+        let us_per_frame = elapsed.as_secs_f64() * 1e6 / ITERS as f64;
+        println!(
+            "BENCH bench_decoder_feed_and_nal: {ITERS} x 64 KiB ({mb:.1} MB) in {ms:.2} ms \
+             ({mb_s:.1} MB/s, {us_per_frame:.2} us/frame)"
+        );
+    }
+
+    #[test]
+    fn nal_units_skip_matches_reference_edge_cases() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\x00\x00",
+            b"\x00\x00\x01",
+            b"\x00\x00\x01\x00\x00\x01\x65\x88",
+            b"\x99\x00\x01\x00\x00\x01\x67\x42\x00\x00\x00\x01\x68\xce\x00\x00\x01\x65\xaa\x00",
+            b"\x01\x00\x00\x01\x41\x00\x00\x00\x00\x01\x42\x00\x00\x01",
+            b"\x00\x00\x00\x01\x67\x64\x00\x00\x03\x00\x01\x00\x00\x01\x68\xeb",
+        ];
+        for &data in cases {
+            let mut starts = Vec::new();
+            let mut i = 0;
+            while i + 3 <= data.len() {
+                if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                    starts.push(i + 3);
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            let ends: Vec<usize> = starts
+                .iter()
+                .skip(1)
+                .map(|&s| {
+                    let mut e = s - 3;
+                    while e > 0 && data[e - 1] == 0 {
+                        e -= 1;
+                    }
+                    e
+                })
+                .chain(std::iter::once(data.len()))
+                .collect();
+            let expected: Vec<&[u8]> =
+                starts.into_iter().zip(ends).filter(|(s, e)| s < e).map(|(s, e)| &data[s..e]).collect();
+            let got: Vec<&[u8]> = nal_units(data).collect();
+            assert_eq!(got, expected, "mismatch for {data:02x?}");
+        }
     }
 }

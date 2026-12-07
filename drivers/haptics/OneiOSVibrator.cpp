@@ -111,8 +111,16 @@ OneiOSVibrator::start(IOService *provider)
 	fLoop = IOWorkLoop::workLoop();
 	fGate = fLoop ? IOCommandGate::commandGate(this, gatedSet) : NULL;
 	fTimer = fLoop ? IOTimerEventSource::timerEventSource(this, timerFired) : NULL;
-	if (!fGate || !fTimer || fLoop->addEventSource(fGate) != kIOReturnSuccess ||
+	bool gateAdded = false;
+	if (!fGate || !fTimer ||
+	    !(gateAdded = (fLoop->addEventSource(fGate) == kIOReturnSuccess)) ||
 	    fLoop->addEventSource(fTimer) != kIOReturnSuccess) {
+		if (gateAdded) {
+			fLoop->removeEventSource(fGate);
+		}
+		OSSafeReleaseNULL(fTimer);
+		OSSafeReleaseNULL(fGate);
+		OSSafeReleaseNULL(fLoop);
 		IOLog("ONEIOS VIBRATOR: off: no work loop (the motor works, iOS cannot reach it)\n");
 		return false;
 	}
@@ -226,6 +234,9 @@ lv_describe(LVText &t, OSObject *o, unsigned depth)
 void
 OneiOSVibrator::logKind(OSObject *properties)
 {
+	if (fKinds >= LV_KINDS) {
+		return;
+	}
 	char line[200];
 	LVText t = { line, sizeof(line), 0, 2166136261u };
 	line[0] = 0;
@@ -234,9 +245,6 @@ OneiOSVibrator::logKind(OSObject *properties)
 		if (fKind[i] == t.hash) {
 			return;
 		}
-	}
-	if (fKinds >= LV_KINDS) {
-		return;
 	}
 	fKind[fKinds++] = t.hash;
 	char who[32];

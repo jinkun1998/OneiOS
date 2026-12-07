@@ -11,6 +11,8 @@
 //!
 //! A new switch is a row here (and its key in xnuhost's parser, and its row in docs/switches.md), in one commit.
 
+pub mod identity;
+
 /// Where a switch is written: its own `key=value` line of xnuhost.conf, or a word of its `boot-args-add=` line (a
 /// kernel or plug-in switch, read by the guest from the boot arguments).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +136,7 @@ const fn text(s: Switch, group: &'static str, title: &'static str, help: &'stati
 
 const BOOL: Kind = Kind::Bool;
 const TIB: u64 = 1 << 40;
+const MIB: u64 = 1 << 20;
 
 /// xnuhost's TAKEOVER_STOPPABLE (config.rs; a test checks they agree).
 pub const TAKEOVER_STOPPABLE: [&str; 8] =
@@ -270,6 +273,18 @@ pub const SWITCHES: &[Switch] = &[
          render server at the governor's choice (as before).",
     ),
     text(
+        conf("cpu-ui-hold-ms", Kind::Int { min: 0, max: 10000 }, "0", None),
+        "CPU",
+        "Interactive CPU hold",
+        "Milliseconds an idle vCPU keeps the clamp of its last interactive turn. 0 drops the clamp at idle entry.",
+    ),
+    text(
+        conf("frame-gap-probe", BOOL, "0", None),
+        "CPU",
+        "Frame gap accounting",
+        "Report vCPU activity and host runqueue wait between consecutive display flushes.",
+    ),
+    text(
         conf("gpu-blob-entries", Kind::Int { min: 16384, max: 65532 }, "65532", Some("16384")),
         "GPU",
         "GPU blob size limit",
@@ -396,6 +411,14 @@ pub const SWITCHES: &[Switch] = &[
             "Which of the hub's light sensors: auto takes the first that is not a rear one; N takes that one.",
         )
     },
+    text(
+        conf("product-id", Kind::Choice(&["auto", "off"]), "auto", Some("off")),
+        "Sensors",
+        "iPhone product id",
+        "auto: an iOS 27 image set without an identity tree gets the iPhone18,2's /product product-id, so MobileGestalt \
+         knows the product and CoreMotion finds its accelerometer, gyroscope and orientation (rotation). off: none, as \
+         before (CoreMotion: no accelerometer).",
+    ),
     text(
         conf(
             "memory-class",
@@ -737,6 +760,15 @@ pub const SWITCHES: &[Switch] = &[
         "Silence speaker volume steps 0..N to gain 0 (e.g. 12 silences slider 0 on routes that stop at -58 dB). 0: \
          only step 0 is silent.",
     ),
+    Switch {
+        line: false,
+        ..text(
+            arg("oneios-app-stage", Kind::Int { min: 0, max: 2 }, "0", None),
+            "Apps",
+            "System app maintenance",
+            "1: prepare stock apps for an upgrade. 2: rebuild stock app registrations. 0: regular boot.",
+        )
+    },
     text(
         arg("oneios-gpu-role", BOOL, "0", None),
         "GPU",
@@ -841,6 +873,12 @@ const fn int(name: &'static str, min: i64, max: i64) -> Key {
 const fn sized(name: &'static str) -> Key {
     key(name, Kind::Size { min: 0, max: TIB - 1 })
 }
+/// A RAM headroom (ram-host-floor, ram-session-reserve, ram-gpu-reserve, ram-unlock-below): 0, or at least 1 MiB. A
+/// bare number is bytes, so `ram-session-reserve=2048` meant 2048 MiB but was 2 KiB, which the lock's minimum turned
+/// into 512 MiB: the 2026-12-06 Boot 15 locked 6656 MiB, the host swapped at 35 MB/s and xnuhost was killed.
+const fn headroom(name: &'static str) -> Key {
+    Key { also: &["0"], ..key(name, Kind::Size { min: MIB, max: TIB - 1 }) }
+}
 /// atoi's keys: any text is a number to xnuhost (0 without digits)
 const fn atoi(name: &'static str) -> Key {
     key(name, Kind::Text { max_len: 0 })
@@ -873,22 +911,22 @@ pub const KEYS: &[Key] = &[
     Key { also: &["auto"], ..key("ram", Kind::Size { min: 1, max: i64::MAX as u64 }) },
     Key { also: &["off", "auto"], ..sized("ram-view") },
     int("ram-percent", 10, 100),
-    sized("ram-host-floor"),
+    headroom("ram-host-floor"),
     key("ram-meminfo", Kind::Text { max_len: 256 }),
     int("host-mem-log", 0, 86400),
     int("usb-log", 0, 3600),
     flag("ram-giveback"),
     flag("ram-prefault"),
     flag("ram-lock"),
-    sized("ram-session-reserve"),
+    headroom("ram-session-reserve"),
     flag("ram-fit"),
     flag("ram-huge"),
-    sized("ram-gpu-reserve"),
+    headroom("ram-gpu-reserve"),
     int("ram-pagetable-percent", 0, 50),
     int("ram-hold-percent", 0, 50),
     int("ram-tasks", 0, 4096),
     sized("ram-task-cost"),
-    sized("ram-unlock-below"),
+    headroom("ram-unlock-below"),
     int("return-graceful-ms", 0, 120000),
     int("ready-content-wait", 0, 480),
     atoi("width"),
@@ -916,6 +954,15 @@ pub const KEYS: &[Key] = &[
     key("camera-vm", Kind::Choice(&["hide", "show"])),
     key("camera-model", Kind::Text { max_len: 16 }),
     flag("bridges"),
+    key("keystore-tee-alias", Kind::Text { max_len: 48 }),
+    // The device-identity profile (identity.rs, docs/userland.md "The device identity"): unset = no property, as before.
+    // max_len is exclusive: one more than the longest value identity.rs accepts (serial/MLB 20, IMEI 15, ECID 0x+16).
+    key("identity-serial", Kind::Text { max_len: 21 }),
+    key("identity-mlb", Kind::Text { max_len: 21 }),
+    key("identity-imei", Kind::Text { max_len: 16 }),
+    key("identity-ecid", Kind::Text { max_len: 19 }),
+    key("identity-model", Kind::Text { max_len: 16 }),
+    key("identity-udid-version", Kind::Choice(&["off", "2"])),
     key("clusters", Kind::Text { max_len: 9 }),
     key("wifi", Kind::Choice(&["auto", "off", "tap", "cell", "sim"])),
     key("bluetooth", Kind::Choice(&["auto", "virtual", "hidl", "sim"])),
@@ -930,10 +977,15 @@ pub const KEYS: &[Key] = &[
     Key { also: &["2"], ..flag("cpu-pin") },
     flag("cpu-core-ctl-unisolate"),
     flag("cpu-walt-tune"),
+    flag("cpu-fast-first"),
+    flag("cpu-pin-core-ctl"),
+    flag("wifi-cell-if-no-wifi"),
+    flag("cell-iradio"),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),
     int("thermal-cap-dwell-ms", 0, 600000),
+    int("thermal-cap-uclamp-max", 0, 1023),
     int("gpu-anim-hold-ms", 0, 10000),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
@@ -1172,6 +1224,36 @@ pub fn size(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The catalog takes the longest value identity.rs accepts (a 15-digit IMEI was refused as "text shorter than
+    /// 15 bytes" on 2026-12-05) and refuses one byte more.
+    #[test]
+    fn identity_keys_take_their_longest_values() {
+        for (name, longest) in [
+            ("identity-serial", "A".repeat(20)),
+            ("identity-mlb", "B".repeat(20)),
+            ("identity-imei", "352099001761481".to_owned()),
+            ("identity-ecid", format!("0x{}", "f".repeat(16))),
+        ] {
+            let rule = key_named(name).unwrap().rule();
+            assert_eq!(check(&rule, &longest), Ok(()), "{name}");
+            assert!(check(&rule, &format!("{longest}0")).is_err(), "{name}: one byte more");
+        }
+    }
+
+    #[test]
+    fn a_ram_headroom_is_zero_or_at_least_a_mib() {
+        // Boot 15 (2026-12-06): `ram-session-reserve=2048` (bytes) became a 512 MiB headroom and the host swapped.
+        for name in ["ram-host-floor", "ram-session-reserve", "ram-gpu-reserve", "ram-unlock-below"] {
+            let rule = key_named(name).unwrap().rule();
+            for bad in ["2048", "1023K", "lots"] {
+                assert!(check(&rule, bad).is_err(), "{name}={bad}");
+            }
+            for good in ["0", "1M", "2048M", "2G", "1048576"] {
+                assert_eq!(check(&rule, good), Ok(()), "{name}={good}");
+            }
+        }
+    }
 
     #[test]
     fn every_switch_is_whole() {

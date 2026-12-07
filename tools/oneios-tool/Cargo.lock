@@ -1224,6 +1224,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "onecell-parse"
+version = "0.1.0"
+
+[[package]]
 name = "oneios-a64"
 version = "0.1.0"
 dependencies = [
@@ -1241,7 +1245,6 @@ dependencies = [
  "anyhow",
  "libc",
  "memmap2",
- "rayon",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1265,7 +1268,6 @@ dependencies = [
  "apk-info-zip",
  "clap",
  "oneios-common",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1306,9 +1308,11 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "oneios-common",
+ "oneios-corefp",
  "oneios-image",
  "oneios-ios",
  "oneios-prelink",
+ "oneios-sapd",
  "oneios-testkit",
  "oneios-tweaks",
  "rayon",
@@ -1371,6 +1375,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "hmac",
  "indexmap",
  "libc",
  "lzma-rs",
@@ -1378,8 +1383,10 @@ dependencies = [
  "object",
  "oneios-common",
  "oneios-prelink",
+ "rayon",
  "regex",
  "roxmltree",
+ "sha1",
  "sha2 0.10.9",
  "siphasher",
  "toml",
@@ -1398,7 +1405,6 @@ dependencies = [
  "memmap2",
  "object",
  "oneios-common",
- "rayon",
  "serde",
  "serde_json",
 ]
@@ -1438,10 +1444,12 @@ dependencies = [
  "clap",
  "flate2",
  "libc",
+ "onecell-parse",
  "oneios-common",
  "oneios-conf",
  "oneios-ioslog",
  "oneios-log",
+ "oneios-switches",
  "regex",
  "serde_json",
  "sha2 0.10.9",
@@ -1473,6 +1481,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "oneios-common",
+ "oneios-ios",
  "oneios-tweaks",
 ]
 

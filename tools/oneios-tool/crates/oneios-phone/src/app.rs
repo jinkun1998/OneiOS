@@ -8,7 +8,6 @@
 use crate::adb::{last_lines, plain, Adb, STAGE};
 use crate::phone::{installed_app, APP_ID};
 use anyhow::{anyhow, bail, Context, Result};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -269,8 +268,7 @@ pub fn installed_certs(adb: &Adb, id: &str) -> Result<Vec<String>> {
 }
 
 fn file_facts(path: &Path) -> Result<(u64, String)> {
-    let bytes = fs::read(path).with_context(|| path.display().to_string())?;
-    Ok((bytes.len() as u64, oneios_common::hex(&Sha256::digest(&bytes))))
+    oneios_common::sha256_file(path)
 }
 
 // ---------------------------------------------------------------- version

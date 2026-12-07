@@ -15,7 +15,7 @@
 # the runtime's cargo rustc cdylib lines), and Android's linker then refuses the file at load time.
 # liboneios-display.so of 1f7dd1f called ANativeWindow_getBuffersDataSpace (libnativewindow's) and linked -landroid
 # only: the build passed and the phone said `dlopen failed: cannot locate symbol "ANativeWindow_getBuffersDataSpace"`
-# (2026-11-14). The link flag stops that at the link; this check stops it in a stage, however the file was made (runtime/package.sh runs it and
+# (2026-11-14). The link flag stops that at the link; this check stops it in a stage, however the file was made (oneios-tool build package runs it and
 # refuses the package; runtime/package/elf-check-test.sh tests it; docs/building.md section 4).
 # Reads with the NDK's llvm-readelf and llvm-nm. NDK: $NDK, else $ANDROID_NDK_ROOT, else $ANDROID_NDK_HOME, else the
 # SDK's ndk/28.2.13676358 (as runtime/ndk-cc finds it). N: 30 (the API level the runtime links for: runtime/ndk-cc).

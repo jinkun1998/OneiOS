@@ -7,7 +7,7 @@
 # The honest what-this-is (docs/sapd.md): sapd is the Rust port of ipatool's SAP engine that
 # makes the App Store / Weather chain's X-Apple-ActionSignature by running Apple's x86-64 CoreFP
 # in the Unicorn emulator — storefront/catalog/Today/Weather browse WITHOUT an Apple ID, on the
-# phone's own Wi-Fi. It is opt-in (scripts/image/build.sh --patch-sapd); the default image is
+# phone's own Wi-Fi. It is opt-in (oneios-tool build image --patch-sapd); the default image is
 # byte-for-byte unchanged. It signs, but it does NOT decrypt content or bypass purchase: Apple's
 # servers still decide what the signature may buy.
 #

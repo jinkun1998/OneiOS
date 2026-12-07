@@ -6,12 +6,12 @@ index d60ecda0f10d3623660eecf01c816bb42740bcce..ec32993c0418d8ce240bdffea7dbe8c1
  /*
 + * FairPlayIOKit (0118-fairplayiokit.patch): the real kext (com.apple.driver.FairPlayIOKit) is obfuscated and
 + * left out of the kernel collection (FORCE_OUT), so fairplayd finds no service and droidvm saw its services hang
-+ * lockdownd and the apps behind it (2026-11-23 handoff). This is the Opt-in software bridge of
++ * lockdownd and the apps behind it (2026-11-23 handoff). This is the software bridge of
 + * kernel/patches/oneios-hosted/fairplay: the class registers, IOServiceOpen succeeds and every
 + * IOConnectCallStructMethod selector is answered and logged (oneios-fairplay: selector N from NAME) — under the
 + * recovered wire shapes 21/22/23/26 (ABI-fairplayd.md), never returning 0xE00002BD (the lockdownd reopen
-+ * trigger). Default off (oneios-fairplay=1): no booted A/B comparison exists yet. Not a security boundary; not
-+ * the real FairPlay. Weak, as the others.
++ * trigger). On by default in this branch (oneios-fairplay=0 disables); no release before its S24 A/B boot.
++ * Not a security boundary; not the real FairPlay. Weak, as the others.
 + */
 +__attribute__((weak)) void
 +oneios_fairplay_start(void)

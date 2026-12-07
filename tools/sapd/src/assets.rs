@@ -129,7 +129,7 @@ fn read_cache(dir: &Path) -> crate::Result<Bundle> {
         let data = read_cache_file(&dir.join(spec.name), spec.size)?;
         files.insert(spec.name, data);
     }
-    let bundle = bundle_from(&files);
+    let bundle = bundle_from(files);
     validate(&bundle)?;
     Ok(bundle)
 }
@@ -221,7 +221,7 @@ pub fn download() -> crate::Result<Bundle> {    let remote = httpc::RangedFile::
         found.insert(spec.name, data);
     }
 
-    let bundle = bundle_from(&found);
+    let bundle = bundle_from(found);
     validate(&bundle)?;
     Ok(bundle)
 }
@@ -257,12 +257,12 @@ impl<'a, R: Read> Read for PayloadSeek<'a, R> {
     }
 }
 
-fn bundle_from(files: &std::collections::BTreeMap<&'static str, Vec<u8>>) -> Bundle {
+fn bundle_from(mut files: std::collections::BTreeMap<&'static str, Vec<u8>>) -> Bundle {
     Bundle {
-        commerce_kit: files.get("CommerceKit").cloned().unwrap_or_default(),
-        commerce_core: files.get("CommerceCore").cloned().unwrap_or_default(),
-        core_fp: files.get("CoreFP").cloned().unwrap_or_default(),
-        core_fp_icxs: files.get("CoreFP.icxs").cloned().unwrap_or_default(),
+        commerce_kit: files.remove("CommerceKit").unwrap_or_default(),
+        commerce_core: files.remove("CommerceCore").unwrap_or_default(),
+        core_fp: files.remove("CoreFP").unwrap_or_default(),
+        core_fp_icxs: files.remove("CoreFP.icxs").unwrap_or_default(),
     }
 }
 

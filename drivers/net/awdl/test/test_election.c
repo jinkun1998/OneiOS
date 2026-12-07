@@ -440,7 +440,9 @@ static void test_channel_map(void)
         if (t < 2000000)
             tcp(c, (t / 50000) % 2, t);
         awdl_core_timer(c, t);
-        ECHECK(advertised(c, t >= 1150000 && t < 3950000 ? on6_active : on6, t));
+        // BURST 2: the second tick (1.05 s) engages at once; the last tick at 1.95 s holds the 4-slot
+        // sequence for SWITCH_AWDL_DATA_HOLD_US = 4 s, to 5.95 s.
+        ECHECK(advertised(c, t >= 1050000 && t < 5950000 ? on6_active : on6, t));
     }
     ECHECK(e_installs == installed + 2);
     hear_master(c, A3, 530, mostly149, 6000000);

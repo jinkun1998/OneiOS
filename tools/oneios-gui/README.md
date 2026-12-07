@@ -34,17 +34,18 @@ frame with 10 pt corners, inset 8 pt from the window's edges.
      start|stop|status), and the slot `_b` GSI (`scripts/treble/build-gsi.sh`), whose writes stay disabled until
      **Arm slot _b writes** is on (`--reboot` is a second switch, off by default; `export-img` is read-only and always
      available).
-  4. **Build:** `oneios-tool` (release), runtime (`runtime/build.sh STAGE`), hosted kernel
-     (`HOSTED_OUT=<name> kernel/build-hosted.sh`, a name other than the default is required), prelink, image set,
-     OneOS APK, and the fast host tests (`runtime/host-tests.sh` without `QEMU=1`, `kernel/tests/host.sh`,
-     `cargo test` for oneios-tool); each row shows its last status.
+  4. **Build:** one-click `oneios-tool build all` (fetch, kernel, Metal RT/camera/sapd/FairPlay, runtime package,
+     and image), or individual `oneios-tool build runtime`, kernel/prelink, image and OneOS APK actions, plus the fast host tests
+     (`runtime/host-tests.sh` without `QEMU=1`, `kernel/tests/host.sh`, `cargo test` for oneios-tool); each row shows
+     its last status and the running build's phase, completed work, measured speed, ETA or elapsed time. The same
+     live progress appears in the console drawer.
   5. **Logs:** a 280 pt file panel (the phone's logs from `/data/local/tmp/oneios/logs/` and `session/`, each with
-     follow on click and a Pull button; quick streams for `xnuhost`, `dmesg`, `display`, `treble-init`; the saved logs
+     follow on click and a Pull button; quick streams for `xnuhost`, `ioslog`, `dmesg`, `display`, `treble-init`; the saved logs
      under `out/session-logs/` and `out/logs/`; open any path) beside the log viewer: state (LIVE, FILE, ...), source
      and line counts, Save snapshot, **Copy selected / Copy shown / Copy all** and **Bug report** (Markdown, copied);
      search and the filter chips (All, Errors, GPU, Display, CPU/Perf, Non-PAC, Input) with live counts; Follow; the
      analyzers (`oneios-tool log summary|timeline|gpu|cpu|display|perf|stacks|panic`, and `phone pull-log` plus
-     `ioslog health|keyboard|haptics`); a click selects a line, Shift+click a range.
+     `Live iOS log` via `phone pull-log --live` and `ioslog health|keyboard|haptics`); a click selects a line, Shift+click a range.
 - **Console drawer** (`Ctrl+J`): the phone/hub command's or the build's output, with Stop, Copy and Clear.
 - **Notifications** stack at the bottom right and go by themselves (errors stay longer).
 

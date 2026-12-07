@@ -76,11 +76,12 @@ const NONE: &[&str] = &[];
 // The one place that says what differs per host phone. Rules (docs/hardware.md, "The host device"):
 //   - an entry holds only settings that already exist as options: an xnuhost setting that the config merges as a device
 //     default (gpu, panel-fallback, hz, width/height/scale (one frame), return-graceful-ms, astc, pen, encoder,
-//     ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, hw-backend*), or an
-//     environment variable a bridge reads;
-//   - the home device (the S24 Ultra) has only pen=auto and encoder=auto (its S Pen and its hardware codecs, 2026-11-28);
-//   - takeover: true allows session-mode=takeover there (the opt-in Android takeover, docs/booter.md 2.9d): only on a
-//     phone where that mode ran (the S26 Ultra, YMGPwcca's experiment) or that is the owner's (the S24 Ultra);
+//     session-mode, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, hw-backend*), or
+//     an environment variable a bridge reads;
+//   - the home device (the S24 Ultra) defaults pen=auto, encoder=auto, session-mode=takeover, ONEIOS_CPU_FAST_FIRST=1,
+//     and ONEIOS_CPU_PIN_CORE_CTL=1 (Boot11 A/B-proved 2026-12-06);
+//   - takeover: true allows session-mode=takeover on S23/S24/S25/S26 Snapdragon Galaxy flagships (docs/booter.md 2.9d);
+//     explicit session-mode=hosted still opts out cleanly, and non-matching/unknown/Treble/Exynos rows keep hosted;
 //   - a value the docs mark unverified on that phone is not set (today's default is the conservative one) and is said
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
@@ -96,12 +97,18 @@ static TABLE: [HostDevice; 11] = [
     // matched by its own ro.product.model. e3q and SM8650 on the U, U1, W, N and 0 [I] (one hardware family; only the B
     // has booted iOS). The Japanese ones (SC-52E, SCG26) are not SM-S928 and their codename is [U]: they
     // get this entry by their SoC (SM8650, the SoC's entry), which has no defaults either.
-    // takeover: session-mode=takeover is allowed (the owner's phone, 2026-11-23: the opt-in Android takeover, ported from
-    // YMGPwcca/OneOS's S26 experiment; docs/booter.md 2.9d). Not run on the phone yet.
-    // config (2026-11-28): pen=auto and encoder=auto, the phone's S Pen (sec_e-pen, read only, never grabbed) and its
-    // MediaCodec encoder and decoder (the virtio-media device: VideoToolbox's hardware H.264/HEVC/VP9/AV1). Both had
-    // been only in the image set's xnuhost.conf, which a rebuilt image (27.2.1 24B156) lost: no pen and software video.
-    // The command line and the image set still win (pen=off, encoder=off).
+    // takeover: session-mode=takeover is allowed and default on S24 Ultra (docs/booter.md 2.9d; explicit
+    // session-mode=hosted still overrides cleanly, and bench / --no-input runs stay hosted).
+    // config (2026-11-28, updated 2026-12-07): matches the owner's stable Boot 15k/15l S24 Ultra config (settled at
+    // 114-168% host CPU, case 30.2 C, SoC 37-57 C, 0 thermal bounces; vs issue #133 defaults at 740% CPU / 50.5 C case /
+    // 26 bounces): pen=auto, encoder=auto, session-mode=takeover, display-ack=send, gpu-level=hold,
+    // gpu-anim-hold-ms=1200, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M,
+    // thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, and the hosted 0115/0117/0122/0125/prox/baro boot-args.
+    // display=drm is intentionally not defaulted here because OneOS's oneios_switch.sh only stops SurfaceFlinger when
+    // xnuhost.conf names display=drm. Every key can still be overridden by xnuhost.conf or CLI.
+    // env (2026-12-06, Boot11 S24 Ultra A/B proof): ONEIOS_CPU_FAST_FIRST=1 + ONEIOS_CPU_PIN_CORE_CTL=1 dropped first
+    // frame 79 s -> 44 s (-44%), host IRQ CPU 47-64% -> 12-25%, active scroll hit 45-49 fps (p50 10.5 ms), touch read
+    // avg 48-86 us, Wi-Fi ring-full drops 4 -> 0. Explicit cpu-fast-first=0 / cpu-pin-core-ctl=0 or =0 env wins.
     HostDevice {
         name: "galaxy-s24-ultra",
         label: "Galaxy S24 Ultra (SM-S928, SM8650)",
@@ -109,8 +116,21 @@ static TABLE: [HostDevice; 11] = [
         devices: &["e3q"],
         socs: &["SM8650"],
         platforms: &["pineapple"],
-        config: &["pen=auto", "encoder=auto"],
-        env: NONE,
+        config: &[
+            "pen=auto",
+            "encoder=auto",
+            "session-mode=takeover",
+            "display-ack=send",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=120000",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: true,
     },
     // docs/s25.md "Galaxy S25 Ultra", profiles/host-galaxy-s25-ultra-sm8750.toml. [F] SM-S938, pa3q, SM8750, platform sun
@@ -129,6 +149,17 @@ static TABLE: [HostDevice; 11] = [
     // step (only the case and the cell do): this changes what iOS is told, not what xnuhost runs.
     // Not set: the backlight (panel0-backlight max 12750 [F], One UI's manual top not measured on this phone: the S26's
     // 2300 is not assumed).
+    // DriftCore647/OneiOS-S25-Ultra (2c07baaf, SM-S938B sessions 1-19 on 2026-11-29..12-01, backported on metal2vulkan-rt):
+    // - ONEIOS_CPU_FAST_FIRST=1 [F]: XNU fills P vCPUs from the lowest index, so placing P vCPUs fastest-first puts the
+    //   busiest UI vCPUs on the 4.47 GHz Oryon prime cores instead of 3.53 GHz cores.
+    // - ONEIOS_CPU_PIN_CORE_CTL=1 [F]: keeps 1:1 per-vCPU core pins even when Qualcomm core_ctl is present; widening to
+    //   cluster masks pushed host IRQ time to 98% and slowed syscalls 3-8x on SM8750, whereas single-core pins held cleanly.
+    // - ONEIOS_CPU_ALL_P=1 [F] (session 19): eight P vCPUs with no Oryon cores lent as fake E vCPUs, eliminating
+    //   20,000-28,000/30 s E/P spill preemptions and 13,000-20,000/30 s pull-back IPIs across homogeneous Oryon cores.
+    // - oneios-malloc-reclaim=backboardd,SpringBoard [F] (hosted 0117) and oneios-disable-jobs-add=... [F] (hosted 0125):
+    //   deferred libmalloc reclamation for UI servers plus disabling non-applicable background jobs (mediaanalysisd,
+    //   intelligenceflowd, PerfPowerServices). Camera stays enabled (metal2vulkan-rt, not legacy 624bab3), native 120 Hz
+    //   panel-fallback, S Pen, and hardware encoder stay enabled.
     HostDevice {
         name: "galaxy-s25-ultra",
         label: "Galaxy S25 Ultra (SM-S938, SM8750)",
@@ -138,12 +169,27 @@ static TABLE: [HostDevice; 11] = [
         platforms: &["sun"],
         config: &[
             "panel-fallback=1440x3120@120",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
             "pen=auto",
             "encoder=auto",
+            "session-mode=takeover",
+            "display-ack=send",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=120000",
         ],
-        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
-        takeover: false,
+        env: &[
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+            "ONEIOS_CPU_ALL_P=1",
+        ],
+        takeover: true,
     },
     // docs/s25.md: [F] SM-S931B, pa1q, SM8750. panel-fallback=1080x2340@120 [F] (xaxaapple/s25ver's device profile and
     // xnuhost.h: a 1080x2340 panel): only the mode assumed where the panel cannot be read (the display helper's report
@@ -162,14 +208,29 @@ static TABLE: [HostDevice; 11] = [
             "panel-fallback=1080x2340@120",
             // The panel's rounded corners: 34 dp in the stock ROM's own framework overlay (102 px at @3x; NoNameBuilder/OneiOS 120df342).
             "corner-radius=34",
-            // Side keys and power key as built-in Consumer Control buttons (NoNameBuilder/OneiOS 23b9b85f).
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            // Side keys and power key as built-in Consumer Control buttons (NoNameBuilder/OneiOS 23b9b85f) + flagship thermal/efficiency defaults.
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
             // Case temperature from the stock android.hardware.thermal HAL (SKIN), with files as fallback (NoNameBuilder/OneiOS 9bed1282).
             "hw-backend-thermal=treble",
             "hw-backend-fallback=1",
+            "encoder=auto",
+            "session-mode=takeover",
+            "display-ack=send",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=120000",
         ],
-        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
-        takeover: false,
+        env: &[
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
+        takeover: true,
     },
     // docs/s25.md "Galaxy S25+", profiles/host-galaxy-s25-plus-sm8750.toml. [F] SM-S936B, pa2q, SM8750; platform sun [I]
     // (Clysmic590/OneIOS-s25plus: the fork's S25+ and the OneOS app's S_PLUS_8750 profile, SM-S936* + pa2q + SM8750;
@@ -196,11 +257,25 @@ static TABLE: [HostDevice; 11] = [
         platforms: &["sun"],
         config: &[
             "panel-fallback=1440x3120@120",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
             "encoder=auto",
+            "session-mode=takeover",
+            "display-ack=send",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=120000",
         ],
-        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
-        takeover: false,
+        env: &[
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
+        takeover: true,
     },
     // docs/s26.md, profiles/host-galaxy-s26-ultra-sm8850.toml, the port-sm8850 commits. [F] SM-S948B, m3q, SM8850, platform
     // canoe (YMGPwcca/OneiOS: the fork's SM-S948B, S948BXXS4BZIG, measured 2026-11-16; port-sm8850-s26, 2026-11-23).
@@ -223,8 +298,25 @@ static TABLE: [HostDevice; 11] = [
         devices: &["m3q"],
         socs: &["SM8850"],
         platforms: &["canoe"],
-        config: NONE,
-        env: &["ONEIOS_BRIGHT_MAX=2300", "ONEIOS_AUDIO_PROBE_PREFILL=1"],
+        config: &[
+            "encoder=auto",
+            "session-mode=takeover",
+            "display-ack=send",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=120000",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+        ],
+        env: &[
+            "ONEIOS_BRIGHT_MAX=2300",
+            "ONEIOS_AUDIO_PROBE_PREFILL=1",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
         takeover: true,
     },
     // Galaxy S26 (base model, Snapdragon 8 Elite Gen 2 / SM8850; burugou05-wq/OneiOS e85405f1).
@@ -239,12 +331,32 @@ static TABLE: [HostDevice; 11] = [
         devices: &["m1q"],
         socs: &["SM8850"],
         platforms: &["canoe"],
-        config: &["panel-fallback=1080x2340@120"],
-        env: &["ONEIOS_BRIGHT_MAX=2300", "ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
-        takeover: false,
+        config: &[
+            "panel-fallback=1080x2340@120",
+            "encoder=auto",
+            "session-mode=takeover",
+            "display-ack=send",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=120000",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+        ],
+        env: &[
+            "ONEIOS_BRIGHT_MAX=2300",
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
+        takeover: true,
     },
     // Galaxy S26 (base model, Exynos 2600 / s5e9965, m1s; burugou05-wq/OneiOS e85405f1). No KGSL on Exynos
     // (Xclipse 960 on amdgpu), so gpu=2d and FHD+ 1080x2340@120 panel fallback until an m1s unit is captured and verified.
+    // Asymmetric prime/big Exynos cluster gets ONEIOS_CPU_FAST_FIRST=1 (no Qualcomm core_ctl on Exynos); takeover stays false.
     HostDevice {
         name: "galaxy-s26-exynos",
         label: "Galaxy S26 (SM-S942 / SM-S941, s5e9965)",
@@ -253,7 +365,7 @@ static TABLE: [HostDevice; 11] = [
         socs: &["s5e9965"],
         platforms: &["s5e9965", "erd9965"],
         config: &["gpu=2d", "panel-fallback=1080x2340@120"],
-        env: NONE,
+        env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,
     },
     // docs/a56.md, profiles/ios-*-a56.toml, docs/a56-oneos-fork.md. [F] SM-A566E, a56x, s5e8855 (the fork's gate:
@@ -353,7 +465,8 @@ static TABLE: [HostDevice; 11] = [
     // off. No per-device cpufreq class mask needed (a normal big.LITTLE).
     // Not set (all [U] until an S23 runs): the SoC thermal rule's trips (the SM8750s' 105/125 C are not assumed),
     // pen (the S23 has no S Pen), a backlight cap, the corner radius, encoder=auto's codec path, the Bluetooth
-    // HAL and the touch/thermal node names. takeover: false.
+    // HAL and the touch/thermal node names. Flagship Snapdragon Galaxy S-series defaults: session-mode=takeover
+    // (takeover: true), ONEIOS_CPU_FAST_FIRST=1 (X3 prime first), and ONEIOS_CPU_PIN_CORE_CTL=1 (Qualcomm core_ctl).
     HostDevice {
         name: "galaxy-s23",
         label: "Galaxy S23 (SM-S911, SM8550)",
@@ -361,9 +474,20 @@ static TABLE: [HostDevice; 11] = [
         devices: &["dm1q"],
         socs: &["SM8550"],
         platforms: &["kalama"],
-        config: &["panel-fallback=1080x2340@120"],
-        env: NONE,
-        takeover: false,
+        config: &[
+            "panel-fallback=1080x2340@120",
+            "session-mode=takeover",
+            "display-ack=send",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=120000",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: true,
     },
     // Galaxy Z Fold4 (SM-F936*, q4q, SM8475 / taro; profiles/host-galaxy-zfold4-sm8475.toml). [F] live Fold4
     // (SM-F936B, Android 16 / kernel 5.10.252) hardware checks and takeover session logs (2026-12-01..2026-12-06):

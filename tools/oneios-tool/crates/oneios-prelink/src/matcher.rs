@@ -1340,7 +1340,6 @@ pub fn repr_counts(value: &Value) -> String {
 }
 
 pub struct Inputs<'a> {
-    pub raw: &'a [u8],
     pub raw_sha256: &'a str,
     pub entry_name: &'a str,
     pub max_rounds: usize,
@@ -1476,7 +1475,7 @@ pub fn run(args: Args) -> Result<()> {
     let mapped = entry.mapped();
     let original = Side::new(entry, fixups, mapped)?;
     let (raw_sha256, signature) = (sha256_hex(&raw), matcher_signature(xnuprelink)?);
-    let inputs = Inputs { raw: &raw, raw_sha256: &raw_sha256, entry_name: &args.entry, max_rounds: args.max_rounds, xnuprelink, signature: &signature };
+    let inputs = Inputs { raw_sha256: &raw_sha256, entry_name: &args.entry, max_rounds: args.max_rounds, xnuprelink, signature: &signature };
     let pairing = match_images(&inputs, &original, &native, reference.as_deref(), true)?;
     if let Some(out) = &args.out {
         std::fs::write(out, json::dumps(&pairing.json, Some(1), false)).with_context(|| out.clone())?;

@@ -12,6 +12,10 @@ oneios-common.workspace = true
 # The kernelcache reader (XnuPrelink's kc_image.py) for the layout tools.
 oneios-prelink.workspace = true
 sha2.workspace = true
+# prepare-xnu-source: Git's blob SHA-1 and the source corecrypto POST's keyed SHA-256.
+sha1 = "0.11"
+hmac = "0.12"
+rayon.workspace = true
 # Python's dict order where a generator iterates one (the bindings, the owned slots).
 indexmap = "2"
 # Mach-O: the compiled objects' symbols, sections and relocations (the vtable checks), the kernel's load commands

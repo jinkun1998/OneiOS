@@ -160,12 +160,24 @@ labels = ["com.apple.appleidsetupd", "com.apple.followupd"]
 default = true
 source = "hardware this host has no stand-in for. aned: iOSPlus10 ios26-root-spec.py DROP_N104 ('no Neural Engine on this SoC'; read on 26.5.2, label [U] on 27.0.1). The NFC, Secure Element and UWB jobs are in base already"
 labels = ["com.apple.aned"]
-# fairplayd.H2 runs since 2026-11-23 (the owner asked: App Store apps need it); it was here until then. Watch its first
-# boot for what follows. fairplayd.H2 (the iPhone's; the iPad's is fairplayd.A2): UniXNU-droidvm package/DroidVMBootArgs27.c disables it on
-# iPadOS 27.0.1: without the FairPlayIOKit kext, which the kernel collection does not carry, it exits but its Mach
-# services stay registered, and lockdownd, accountsd and the apps behind them hang; on iOS 16 iOSPlus10 saw locationd
-# deadlock the same way. Costs: App Store apps do not start. The other three of UniXNU's iPad list are covered:
-# watchdogd (replace), identityservicesd and accessoryupdaterd (base). Its fourth, CommCenter, is kept here: see [idle].
+# fairplayd.H2 (the iPhone's; the iPad's is fairplayd.A2) was in this group's labels until 95889eee (2026-11-23) took it
+# out; it is in no group today and has no [job] entry: it RUNS because its LaunchDaemon job in the compiled cache
+# (System/Library/xpc/launchd.plist, read out of out/image/24A446/os.img, the same in 24B156) carries no `Disabled` key
+# and launchd's disabled.plist override defaults to the job's own state when the key is absent. The kernel's enable pass
+# (hosted 0092) is therefore not what keeps it on, and its "not disabled there" outcome is fine: on the live Data store
+# of 2026-12-04 launchd itself had dropped every one of the 120 enable-list keys (it rewrites the file keeping the
+# entries that differ from the job's own state; oneios-jobs: "0 of 120 labels enabled in disabled.plist, 120 not
+# disabled there (0092)") and every job of the list whose cache entry has no Disabled key ran anyway - including
+# fairplayd.H2, which the pulled iOS log shows spawning 132 times. What it does not do is stay up: it exit(0)s 0.2-1 s
+# after its container lookup (containermanagerd class 12, create = 1, "container_system_path_for_identifier: success")
+# without once opening the FairPlayIOKit bridge (zero `oneios-fairplay: selector` lines in the staged boot of
+# 2026-12-04, whose kernel does start the bridge) - KeepAlive then respawns it, the droidvm no-kext shape (see the
+# original reason it was kept below) with the bridge already running. Chasing the exit guard is the next fairplay
+# step. The other three of UniXNU's iPad list are covered: watchdogd (replace), identityservicesd and
+# accessoryupdaterd (base). Its fourth, CommCenter, is kept here: see [idle].
+# Why it must not be disabled: without the FairPlayIOKit kext, which the kernel collection does not carry, UniXNU-
+# droidvm saw it exit on iPadOS 27.0.1 with its Mach services registered and lockdownd, accountsd and the apps behind
+# them hang; on iOS 16 iOSPlus10 saw locationd deadlock the same way. Costs: App Store apps do not start.
 
 [group.loops]
 default = true

@@ -44,6 +44,16 @@ pub fn page(s: &Studio, p: &Pal) -> El {
 #[allow(clippy::too_many_arguments)]
 fn target_row(s: &Studio, p: &Pal, key: &str, title: &str, sub: &str, input: Option<El>, target: BuildTarget, run: fn(&mut Studio)) -> El {
     let status = s.build_status.get(&target).copied().unwrap_or(RunStatus::Idle);
+    let progress = (s.active_build == Some(target) && status == RunStatus::Running)
+        .then(|| {
+            if target == BuildTarget::CompleteBuild {
+                let lanes: Vec<String> = s.build.progress_lanes.values().map(|p| p.label()).filter(|label| !label.is_empty()).collect();
+                (!lanes.is_empty()).then(|| lanes.join("\n"))
+            } else {
+                s.build.progress.as_ref().map(|p| p.label()).filter(|label| !label.is_empty())
+            }
+        })
+        .flatten();
     row()
         .key(key.to_owned())
         .w_full()
@@ -58,7 +68,8 @@ fn target_row(s: &Studio, p: &Pal, key: &str, title: &str, sub: &str, input: Opt
                 .shrink()
                 .min_w(0.0)
                 .child(text(title.to_owned()).font(UI_MED).color(p.text).truncate())
-                .child(text(sub.to_owned()).font(UI_SMALL.mono()).color(p.faint).truncate()),
+                .child(text(sub.to_owned()).font(UI_SMALL.mono()).color(p.faint).truncate())
+                .children(progress.map(|label| text(label).font(UI_SMALL).color(p.info.fg).wrap())),
         )
         .child(match input {
             Some(i) => i.grow(1.0).min_w(200.0),
@@ -71,6 +82,10 @@ fn target_row(s: &Studio, p: &Pal, key: &str, title: &str, sub: &str, input: Opt
 fn targets(s: &Studio, p: &Pal) -> El {
     let rows = col()
         .w_full()
+        .child(target_row(s, p, "bt-all", "Complete iOS 27.2.1 build", "oneios-tool build all — kernel, guest components, runtime package and image", None, BuildTarget::CompleteBuild, |s| {
+            let spec = commands::build_everything(&s.paths);
+            s.run_build(BuildTarget::CompleteBuild, Ok(spec))
+        }))
         .child(target_row(s, p, "bt-tool", "oneios-tool", "cargo build --release", None, BuildTarget::OneiosTool, |s| {
             let spec = commands::build_oneios_tool(&s.paths);
             s.run_build(BuildTarget::OneiosTool, Ok(spec))
@@ -80,7 +95,7 @@ fn targets(s: &Studio, p: &Pal) -> El {
             p,
             "bt-runtime",
             "Runtime",
-            "runtime/build.sh STAGE",
+            "oneios-tool build runtime",
             Some(field(p, "in-stage", &s.inputs.build_stage, "out/stage/runtime", |s: &mut Studio| &mut s.inputs.build_stage)),
             BuildTarget::Runtime,
             |s| {
@@ -93,8 +108,8 @@ fn targets(s: &Studio, p: &Pal) -> El {
             p,
             "bt-kernel",
             "Hosted XNU kernel",
-            "HOSTED_OUT=<name> kernel/build-hosted.sh",
-            Some(field(p, "in-hosted", &s.inputs.hosted_out, "your own HOSTED_OUT name", |s: &mut Studio| &mut s.inputs.hosted_out)),
+            "oneios-tool build kernel --no-prelink",
+            Some(field(p, "in-hosted", &s.inputs.hosted_out, "build directory name", |s: &mut Studio| &mut s.inputs.hosted_out)),
             BuildTarget::HostedKernel,
             |s| {
                 let spec = commands::build_hosted_kernel(&s.paths, &s.inputs.hosted_out.text);
@@ -106,7 +121,7 @@ fn targets(s: &Studio, p: &Pal) -> El {
             p,
             "bt-prelink",
             "Prelink",
-            "kernel/prelink/build.sh",
+            "oneios-tool build kernel --kernel",
             Some(field(p, "in-prelink", &s.inputs.prelink_kernel, "hosted xnu.macho", |s: &mut Studio| &mut s.inputs.prelink_kernel)),
             BuildTarget::Prelink,
             |s| {
@@ -119,7 +134,7 @@ fn targets(s: &Studio, p: &Pal) -> El {
             p,
             "bt-image",
             "iOS image set",
-            "scripts/image/build.sh",
+            "oneios-tool build image",
             Some(
                 row()
                     .gap(8.0)

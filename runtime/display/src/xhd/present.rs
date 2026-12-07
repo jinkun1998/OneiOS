@@ -362,9 +362,9 @@ impl<W: Layer, B: Backend> Present<W, B> {
         drop(f);
         // The compositor is done with this buffer once its release fence signals.
         if let Some(fence) = fence {
-            if !matches!(sys::poll(&[(fence.as_fd(), libc::POLLIN)], 0, false), Ok((1, _))) {
+            if !matches!(sys::poll_one(fence.as_fd(), libc::POLLIN, 0, false), Ok(r) if r != 0) {
                 i.fence_waits += 1;
-                let _ = sys::poll(&[(fence.as_fd(), libc::POLLIN)], RELEASE_WAIT_MS, true);
+                let _ = sys::poll_one(fence.as_fd(), libc::POLLIN, RELEASE_WAIT_MS, true);
             }
         }
         let bits = i.backend.lock(slot)?;

@@ -1,6 +1,6 @@
 # OneiOS build profile: iOS 27.2.1 (24B156) for iPhone18,2 (iPhone 17 Pro Max, V54AP, T8150).
 #
-# What scripts/fetch/fetch.sh takes from Apple's restore file and what scripts/image/build.sh makes of it.
+# What oneios-tool build fetch takes from Apple's restore file and what oneios-tool build image makes of it.
 # Every pin below was read on 2026-11-20 from Apple's own data, without downloading the restore file (the SystemOS
 # image's sha256 and plain_sha256 on 2026-11-25 from a fetch; the OS image's are not pinned yet):
 #   - the IPSW's URL, size and SHA-256: https://api.ipsw.me/v4/device/iPhone18,2?type=ipsw

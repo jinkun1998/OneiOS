@@ -8,7 +8,6 @@ license.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 memmap2.workspace = true
-rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 oneios-common.workspace = true

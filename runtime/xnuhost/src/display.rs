@@ -821,7 +821,7 @@ pub fn post(
     }
     let mut over = Taken::new();
     let mut dropped_helper = false;
-    let posted = post_locked(
+    let (posted, acked_now) = post_locked(
         d,
         &mut client(d),
         entries,
@@ -836,6 +836,9 @@ pub fn post(
         &mut dropped_helper,
     );
     over.answer();
+    if acked_now {
+        done(seq);
+    }
     if dropped_helper {
         crate::gpu3d_kgsl::quiesce();
         crate::gpu3d_kgsl_svm::quiesce();
@@ -863,12 +866,12 @@ fn post_locked(
     done: &Done,
     over: &mut Taken,
     dropped_helper: &mut bool,
-) -> bool {
+) -> (bool, bool) {
     if d.backend != DisplayBackend::Shm || c.fd.is_none() || !c.direct || !c.memory {
-        return false;
+        return (false, false);
     }
     let (ram_phys, ram_size) = (c.ram_phys, c.ram_size);
-    let Some(table) = c.table.as_mut() else { return false };
+    let Some(table) = c.table.as_mut() else { return (false, false) };
     let at = (seq % DIRECT_SLOTS as u64) as usize * DIRECT_SLOT_BYTES;
     let slot_bytes = &mut table.map.bytes_mut()[at..at + DIRECT_SLOT_BYTES];
     let (head, segs) = slot_bytes.split_at_mut(Slot::BYTES);
@@ -877,7 +880,7 @@ fn post_locked(
     for e in entries {
         let (pa, len) = (e.addr, e.length as u64);
         if pa < ram_phys || len > ram_size || pa - ram_phys > ram_size - len {
-            return false; // not RAM: the copy here instead
+            return (false, false); // not RAM: the copy here instead
         }
         let at = pa - ram_phys;
         if let Some(l) = last.as_mut().filter(|l| l.offset + l.length == at) {
@@ -886,7 +889,7 @@ fn post_locked(
             continue;
         }
         if count == DIRECT_SEGS {
-            return false;
+            return (false, false);
         }
         let s = Seg { offset: at, length: len };
         segs[count * Seg::BYTES..(count + 1) * Seg::BYTES].copy_from_slice(&s.encode());
@@ -916,7 +919,7 @@ fn post_locked(
             d.headless.store(true, Ordering::Release);
             *dropped_helper = true;
         }
-        return false;
+        return (false, false);
     }
     // display-ack=send: while the helper is at most `DIRECT_SLOTS - 1` frames behind (the slot table's recycle
     // distance: this frame's slot is rewritten by the one `DIRECT_SLOTS` seqs later), the guest's flush is answered
@@ -926,11 +929,10 @@ fn post_locked(
     if d.ack_send && c.out.len() < DIRECT_SLOTS as usize - 1 {
         crate::frame_path::answered((now_us() - sent) as u64);
         c.stats.acks += 1;
-        done(seq);
         acked = true;
     }
     c.out.push(Outstanding { seq, posted_us: sent, acked, done: done.clone() });
-    true
+    (true, acked)
 }
 
 /// One per helper: reads its messages (the late panel report that says it is direct, the frames it has shown),
@@ -946,8 +948,8 @@ fn reader_main(fd: OwnedFd, gen: u64) {
         if !current {
             break;
         }
-        let ready = match dsys::poll(&[(fd.as_fd(), libc::POLLIN)], if waiting { 10 } else { 200 }, false) {
-            Ok((n, _)) => n,
+        let ready = match dsys::poll_one(fd.as_fd(), libc::POLLIN, if waiting { 10 } else { 200 }, false) {
+            Ok(r) => usize::from(r != 0),
             Err(Errno(libc::EINTR)) => 0,
             Err(_) => break,
         };
@@ -1108,7 +1110,7 @@ fn accept_main() {
 }
 
 fn wait_readable(fd: BorrowedFd<'_>, timeout_ms: i32) -> usize {
-    dsys::poll(&[(fd, libc::POLLIN)], timeout_ms, true).map_or(0, |(n, _)| n)
+    dsys::poll_one(fd, libc::POLLIN, timeout_ms, true).map_or(0, |r| usize::from(r != 0))
 }
 
 // The mode surfaceflinger runs the panel in, from the helper the fork's switch starts beside xnuhost. Bounded: a
@@ -4015,6 +4017,15 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
     let mut first_flags = 0;
     let (panel, reported, known) = if let Some(d) = drm.as_ref() {
         (Some(PanelMode { width: d.w, height: d.h, hz: kms::mode_hz(&d.mode) }), false, true)
+    } else if session && pinned && backend == DisplayBackend::Shm {
+        // The configured mode needs no panel, but the session still waits for the helper (bounded, as below): that wait
+        // is the time Android takes to free what the switch stopped, and session.rs refreshes ram=auto right after
+        // this. Without it the refresh came 0.5 s too early on the S25 Ultra's 832x1802 row (0.1.53-s25u.19: the
+        // guest kept 3584 MiB, where every session that waited got 5376-5632 MiB) and iOS ran out of memory.
+        if let Some((_, flags)) = helper_report(listen.as_ref(), &mut first_client) {
+            first_flags = flags;
+        }
+        (None, false, false)
     } else if session && !pinned {
         let report =
             if backend == DisplayBackend::Shm { helper_report(listen.as_ref(), &mut first_client) } else { None };

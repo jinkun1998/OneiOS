@@ -37,7 +37,7 @@ pub struct Hook {
     pub metal_plugin: Option<PathBuf>,
     /// explicit escape hatch for an intentionally CPU-only S24 Ultra image (ONEIOS_ALLOW_NO_METAL=1)
     pub allow_no_metal: bool,
-    /// the capture plug-in's folder: used when it holds H9ISP.mediacapture
+    /// the capture plug-in's folder, or its H9ISP.mediacapture bundle
     pub camera_plugin: Option<PathBuf>,
     /// ONEIOS_SCALE: the UI scale, "2" or "3" (as the environment gives it)
     pub scale: Option<String>,
@@ -156,7 +156,7 @@ fn check_metal_target(h: &Hook) -> Result<()> {
     // No bundle given: nothing to check. The phone's Make iOS image (`serve make-image`, the app's only image path)
     // never passes one: the Metal add-on reaches the phone on its own (`oneios-tool phone addon`, hosted 0090's boot
     // add-on). Refusing here stopped every S24 Ultra image made on the phone. A PC build that must have Metal is
-    // refused earlier, by scripts/image/build.sh's own check (ONEIOS_ALLOW_NO_METAL=1 skips it).
+    // refused earlier, by the image builder's own check (ONEIOS_ALLOW_NO_METAL=1 skips it).
     let Some(plugin) = metal_plugin_to_place(h) else {
         return Ok(());
     };
@@ -215,7 +215,10 @@ pub fn run_hook(h: &Hook) -> Result<HookDone> {
     if let Some(plugin) = metal_plugin_to_place(h) {
         argv.extend(["--metal-plugin".into(), path_text(plugin)]);
     }
-    if let Some(camera) = h.camera_plugin.as_ref().filter(|p| is_file(&p.join("H9ISP.mediacapture"))) {
+    if let Some(camera) = h.camera_plugin.as_ref().filter(|p| {
+        is_file(&p.join("H9ISP.mediacapture"))
+            || (p.file_name().and_then(|n| n.to_str()) == Some("H9ISP.mediacapture") && is_file(p))
+    }) {
         argv.extend(["--camera-plugin".into(), path_text(camera)]);
     }
     if let Some(s) = &h.scale {

@@ -59,7 +59,7 @@ fn config(dir: &Path, mode: Mode, (w, h, hz): (u32, u32, u32), fallback: Option<
 fn helper(path: PathBuf, report: (u32, u32, u32)) -> Option<(u32, u32, u32, u32, i64)> {
     let fd = xhd::connect(&path, 3000, &xhd::no_stop).ok()?;
     xhd::send_panel(fd.as_fd(), report.0, report.1, report.2, 0).ok()?;
-    dsys::poll(&[(fd.as_fd(), libc::POLLIN)], 15000, true).ok()?;
+    dsys::poll_one(fd.as_fd(), libc::POLLIN, 15000, true).ok()?;
     let mut packet = [0u8; Message::BYTES];
     let got = dsys::recv_packet(fd.as_fd(), &mut packet, 0).ok()?;
     let m = Message::parse(&packet[..got.length]).filter(|m| m.is(Kind::Hello))?;
@@ -336,8 +336,8 @@ fn the_serial_post_option() {
                 xhd::send_panel(fd.as_fd(), 1440, 3120, 120, 0).ok()?;
                 let mut kinds = Vec::new();
                 while kinds.len() < 3 && !kinds.contains(&Kind::Flush) {
-                    let (n, _) = dsys::poll(&[(fd.as_fd(), libc::POLLIN)], 15000, true).ok()?;
-                    if n == 0 {
+                    let revents = dsys::poll_one(fd.as_fd(), libc::POLLIN, 15000, true).ok()?;
+                    if revents == 0 {
                         break;
                     }
                     let mut packet = [0u8; Message::BYTES];
@@ -1032,8 +1032,8 @@ fn helper_disconnect_and_close_quiesce_headless() {
         // Drain any already-queued packets (options/memory/flush/frame) and verify peer gets EOF immediately.
         let mut saw_eof = false;
         for _ in 0..16 {
-            let (ready, _) = dsys::poll(&[(fd2.as_fd(), libc::POLLIN)], 500, false).unwrap();
-            assert!(ready > 0, "helper socket must wake immediately on display::close()");
+            let revents = dsys::poll_one(fd2.as_fd(), libc::POLLIN, 500, false).unwrap();
+            assert_ne!(revents, 0, "helper socket must wake immediately on display::close()");
             match dsys::recv_packet(fd2.as_fd(), &mut buf, libc::MSG_DONTWAIT) {
                 Ok(r) if r.length == 0 => {
                     saw_eof = true;

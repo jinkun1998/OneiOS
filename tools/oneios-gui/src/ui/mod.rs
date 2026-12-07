@@ -16,9 +16,9 @@ pub mod shell;
 pub mod treble;
 pub mod widgets;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 
 use rune::{Chord, KeyEvent, TextEdit, Tx, Waker};
 
@@ -30,7 +30,7 @@ use crate::logs::{
     pull_remote_log_to_session, save_entries_snapshot,
 };
 use crate::paths::RepoPaths;
-use crate::runner::{CancelHandle, CommandSpec, StreamEvent, run_capture, spawn_streaming};
+use crate::runner::{BuildProgress, CancelHandle, CommandSpec, StreamEvent, run_capture, spawn_streaming};
 
 /// The live log buffer's cap, and how many of its oldest lines go at once when it is full.
 pub const MAX_LIVE_LINES: usize = 30_000;
@@ -97,6 +97,7 @@ impl RunStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuildTarget {
+    CompleteBuild,
     OneiosTool,
     Runtime,
     HostedKernel,
@@ -122,9 +123,11 @@ pub struct Console {
     pub preview: String,
     /// Lines with their stream (true: stderr) and a running number, so rows keep stable keys
     /// while the oldest lines are dropped.
-    pub lines: Vec<(u64, bool, String)>,
+    pub lines: VecDeque<(u64, bool, String)>,
     pub next_no: u64,
     pub status: RunStatus,
+    pub progress: Option<BuildProgress>,
+    pub progress_lanes: std::collections::BTreeMap<String, BuildProgress>,
     pub cancel: Option<CancelHandle>,
     /// Which run the lines belong to: a stale run's late lines are dropped.
     pub run: u64,
@@ -137,9 +140,11 @@ impl Default for Console {
         Console {
             title: "Console".into(),
             preview: String::new(),
-            lines: Vec::new(),
+            lines: VecDeque::new(),
             next_no: 1,
             status: RunStatus::Idle,
+            progress: None,
+            progress_lanes: std::collections::BTreeMap::new(),
             cancel: None,
             run: 0,
             version: 0,
@@ -158,6 +163,8 @@ impl Console {
         self.next_no = 1;
         self.version += 1;
         self.status = RunStatus::Running;
+        self.progress = None;
+        self.progress_lanes.clear();
         self.cancel = Some(handle);
         self.run += 1;
         self.run
@@ -168,7 +175,7 @@ impl Console {
             self.lines.drain(..500);
             self.version += 1;
         }
-        self.lines.push((self.next_no, is_err, text));
+        self.lines.push_back((self.next_no, is_err, text));
         self.next_no += 1;
     }
 
@@ -274,7 +281,7 @@ impl Default for Inputs {
         Inputs {
             version_code: edit(""),
             stage_runtime: edit("out/stage/runtime"),
-            stage_manifest: edit("out/kernel/24A446"),
+            stage_manifest: edit("out/kernel/24B156"),
             app_apk: edit(""),
             conf_key: edit(""),
             conf_val: edit(""),
@@ -287,9 +294,9 @@ impl Default for Inputs {
             export_img: edit("out/treble/oneios-gsi.img"),
             build_stage: edit("out/stage/runtime"),
             hosted_out: edit("gui-hosted"),
-            prelink_kernel: edit("out/kernel/current-hosted-gui-hosted/xnu.macho"),
-            image_profile: edit("profiles/ios-27.0.1-iPhone18,2.toml"),
-            image_kc: edit("out/kernel/24A446/kernel.kc"),
+            prelink_kernel: edit("out/kernel/current-hosted-gui-hosted-24B156/xnu.macho"),
+            image_profile: edit("profiles/ios-27.2.1-iPhone18,2.toml"),
+            image_kc: edit("out/kernel/24B156-gui-prelink/kernel.kc"),
             log_search: edit(""),
             log_path: edit(""),
             ioslog_target: edit("out/pulled-ioslog"),
@@ -300,7 +307,7 @@ impl Default for Inputs {
 
 /// The log workbench: the buffer, its cached filtered view, the source and the selection.
 pub struct LogState {
-    pub entries: Vec<LogEntry>,
+    pub entries: VecDeque<LogEntry>,
     pub view: LogView,
     pub filter: LogFilter,
     /// Bumped whenever the shown rows are replaced or reordered (not on appends), so the
@@ -326,7 +333,7 @@ pub struct LogState {
 impl Default for LogState {
     fn default() -> Self {
         LogState {
-            entries: Vec::new(),
+            entries: VecDeque::new(),
             view: LogView::default(),
             filter: LogFilter::All,
             version: 0,
@@ -479,6 +486,16 @@ pub enum Shortcut {
     Escape,
 }
 
+fn parsed_shortcuts() -> &'static [(Chord, Shortcut)] {
+    static PARSED: OnceLock<Vec<(Chord, Shortcut)>> = OnceLock::new();
+    PARSED.get_or_init(|| {
+        SHORTCUTS
+            .iter()
+            .filter_map(|(chord, action)| Chord::parse(chord).ok().map(|c| (c, *action)))
+            .collect()
+    })
+}
+
 /// `AppSpec::on_key`: the shortcuts, then the palette's arrows and Enter.
 pub fn on_key(s: &mut Studio, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.palette_open {
@@ -498,8 +515,7 @@ pub fn on_key(s: &mut Studio, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    for (chord, action) in SHORTCUTS {
-        let Ok(c) = Chord::parse(chord) else { continue };
+    for (c, action) in parsed_shortcuts() {
         if c.matches_tx(ev, tx) {
             s.shortcut(*action, tx);
             return true;
@@ -718,7 +734,21 @@ impl Studio {
 
     fn console_event(&mut self, id: ConsoleId, ev: StreamEvent) {
         match ev {
-            StreamEvent::Line { is_stderr, text } => self.console_mut(id).push(is_stderr, text),
+            StreamEvent::Line { is_stderr, text } => {
+                let c = self.console_mut(id);
+                if id == ConsoleId::Build && let Some(progress) = BuildProgress::parse(&text) {
+                    let lane = progress
+                        .phase()
+                        .and_then(|phase| phase.split_once(": ").map(|(lane, _)| lane))
+                        .filter(|lane| !lane.is_empty())
+                        .unwrap_or("build")
+                        .to_owned();
+                    c.progress_lanes.insert(lane, progress.clone());
+                    c.progress = Some(progress);
+                } else {
+                    c.push(is_stderr, text);
+                }
+            }
             StreamEvent::Exited { code, cancelled } => {
                 let c = self.console_mut(id);
                 c.finish(code, cancelled);
@@ -886,7 +916,7 @@ impl Studio {
             return false;
         }
         let q = q.clone();
-        self.logs.view.rebuild(&self.logs.entries, self.logs.filter, &q);
+        self.logs.view.rebuild_deque(&self.logs.entries, self.logs.filter, &q);
         self.logs.version += 1;
         true
     }
@@ -897,9 +927,9 @@ impl Studio {
     }
 
     fn replace_log_entries(&mut self, entries: Vec<LogEntry>) {
-        self.logs.entries = entries;
+        self.logs.entries = VecDeque::from(entries);
         let q = self.logs.view.query_lower().to_string();
-        self.logs.view.rebuild(&self.logs.entries, self.logs.filter, &q);
+        self.logs.view.rebuild_deque(&self.logs.entries, self.logs.filter, &q);
         self.logs.version += 1;
         self.logs.selected.clear();
         self.logs.anchor = None;
@@ -921,20 +951,20 @@ impl Studio {
         if l.entries.len() + incoming > MAX_LIVE_LINES {
             let excess = l.entries.len() + incoming - MAX_LIVE_LINES;
             let drop_n = excess.div_ceil(DROP_BLOCK).saturating_mul(DROP_BLOCK).min(l.entries.len());
-            l.view.drop_front(&l.entries[..drop_n]);
             if let Some(last) = l.entries.get(drop_n.saturating_sub(1)) {
                 l.selected = l.selected.split_off(&(last.line_no + 1));
             }
+            l.view.drop_front_iter(l.entries.range(..drop_n));
             l.entries.drain(..drop_n);
             l.version += 1;
         }
-        let first = l.entries.last().map(|e| e.line_no + 1).unwrap_or(1);
+        let first = l.entries.back().map(|e| e.line_no + 1).unwrap_or(1);
         for (no, e) in (first..).zip(lines.iter_mut()) {
             e.line_no = no;
         }
         let start = l.entries.len();
-        l.entries.append(&mut lines);
-        l.view.append(&l.entries, start);
+        l.entries.extend(lines);
+        l.view.append_deque(&l.entries, start);
     }
 
     pub fn stop_live(&mut self) {
@@ -1036,7 +1066,7 @@ impl Studio {
             .unwrap_or_else(|| self.logs.live_kind.clone());
         let stem = format!("live-{stem}");
         let root = self.paths.root.clone();
-        let entries = self.logs.entries.clone();
+        let entries: Vec<LogEntry> = self.logs.entries.iter().cloned().collect();
         self.out.spawn(move || Msg::Snapshot(save_entries_snapshot(&root, &stem, &entries)));
     }
 
@@ -1055,7 +1085,7 @@ impl Studio {
         let l = &mut self.logs;
         if shift && let Some(anchor) = l.anchor {
             let (lo, hi) = if anchor <= line_no { (anchor, line_no) } else { (line_no, anchor) };
-            for &i in &l.view.indices {
+            for i in l.view.entry_indices() {
                 if let Some(e) = l.entries.get(i)
                     && (lo..=hi).contains(&e.line_no)
                 {
@@ -1073,7 +1103,7 @@ impl Studio {
     }
 
     pub fn shown_text(&self) -> String {
-        join(self.logs.view.indices.iter().filter_map(|&i| self.logs.entries.get(i)).map(|e| &*e.text))
+        join(self.logs.view.entry_indices().filter_map(|i| self.logs.entries.get(i)).map(|e| &*e.text))
     }
 
     pub fn full_text(&self) -> String {
@@ -1113,11 +1143,11 @@ mod tests {
         }
         assert!(s.logs.entries.len() <= MAX_LIVE_LINES);
         let mut full = LogView::default();
-        full.rebuild(&s.logs.entries, s.logs.filter, "");
-        assert_eq!(full.indices, s.logs.view.indices);
+        full.rebuild_deque(&s.logs.entries, s.logs.filter, "");
+        assert_eq!(full.entry_indices().collect::<Vec<_>>(), s.logs.view.entry_indices().collect::<Vec<_>>());
         assert_eq!(full.counts, s.logs.view.counts);
         // Line numbers keep counting across drops.
-        assert_eq!(s.logs.entries.last().unwrap().line_no, 40_000);
+        assert_eq!(s.logs.entries.back().unwrap().line_no, 40_000);
     }
 
     #[test]
@@ -1127,7 +1157,27 @@ mod tests {
         s.inputs.log_search = TextEdit::new("touch");
         assert!(s.sync_log_view());
         assert!(!s.sync_log_view(), "no change, no rebuild");
-        assert_eq!(s.logs.view.indices, vec![0]);
+        assert_eq!(s.logs.view.entry_indices().collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[test]
+    fn build_progress_keeps_each_lane() {
+        let mut s = init();
+        for (_lane, phase) in [("kernel", "kernel: compile"), ("guest", "guest: Metal plugin")] {
+            s.console_event(
+                ConsoleId::Build,
+                StreamEvent::Line {
+                    is_stderr: true,
+                    text: format!(
+                        "@@BUILD_PROGRESS {{\"phase\":\"{phase}\",\"done\":1,\"total\":2,\"unit\":\"objects\",\"rate\":1.0,\"eta_secs\":1,\"elapsed_secs\":1}}"
+                    ),
+                },
+            );
+        }
+        assert_eq!(s.build.progress_lanes.len(), 2);
+        assert!(s.build.progress_lanes.contains_key("kernel"));
+        assert!(s.build.progress_lanes.contains_key("guest"));
+        assert_eq!(s.build.progress.as_ref().unwrap().phase(), Some("guest: Metal plugin"));
     }
 
     #[test]

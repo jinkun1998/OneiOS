@@ -13,6 +13,7 @@ use crate::sys::{Errno, Result};
 use std::path::Path;
 
 pub mod buffers;
+pub mod child;
 pub mod direct;
 pub mod present;
 pub mod protocol;

@@ -250,6 +250,9 @@ pub const AUDIO: &[(&str, &str)] = &[
              "    if (g >= 65536) return;\n",
              "    for (uint32_t i = 0; i < n; i++) s[i] = int16_t((int32_t(s[i]) * g) >> 16);\n",
              "}\n")),
+    ("            const uint32_t captured = droidvm_snd_capture(at, PeriodFrames);\n",
+     concat!("            const uint32_t captured = droidvm_snd_capture(at, PeriodFrames);\n",
+             "            oneiosMicGain(at, captured * ch);   // OneiOS (fix-mic-volume): iOS's input volume\n")),
     ("    if (OSArray *a = OSArray::withCapacity(1)) { e->setProperty(\"controls\", a); a->release(); }\n",
      "    if (OSArray *a = oneiosControls(speakerEngine())) { e->setProperty(\"controls\", a); a->release(); }   // OneiOS: the speaker's volume\n"),
     ("    void oneiosSpeakerPeriod(uint64_t deadline, uint64_t done);\n",
@@ -506,6 +509,39 @@ pub const AUDIO: &[(&str, &str)] = &[
              "const uint32_t oneios_mic_source_ids[OneiosMicSources] = { 0x6d633031, 0x6d633032, 0x6d633033, 0x6d633034 };   // 'mc01'..'mc04'\n",
              "const char *const oneios_mic_source_names[OneiosMicSources] = { \"Bottom\", \"Front\", \"Back\", \"Bottom 2\" };\n",
              "volatile uint32_t oneios_mic_selected[OneiosMicSources] = { 0x6d633031 }, oneios_mic_selected_count = 1, oneios_mic_source_sets;\n",
+             "// OneiOS (fix-mic-volume, 2026-12-04): the Mic's input volume, the Speaker's 'levl'/'vlme' control on the input\n",
+             "// scope. 24A446's PhysicalDevice drops a device whose VolumeControl finds no \"hardware volume range\"\n",
+             "// ([inpt/0], VolumeControl.cpp:74/79): the open session of 2026-12-03 (kernel with the 'dsrc' control above)\n",
+             "// logged \"Device Mic does not support hardware volume range property [inpt/0]\" and put both of its controls on\n",
+             "// the delete list, \"VirtualAudio_Devices (2)\" held the Speaker and the Actuator only, and no client ever ran the\n",
+             "// Mic's StartIO (\"ONEIOS AUDIO: ... mic idle ... 0 captured\" for the whole boot). The Speaker needed the same\n",
+             "// control on the output scope (fix-audio-volume, 2026-11-22). The step iOS sets lands here (SetControlValue,\n",
+             "// sel 2, control ID 1) and is applied to the captured periods at the engine; the host records at full scale.\n",
+             "volatile uint32_t oneios_mic_volume = 128, oneios_mic_gain = 65536, oneios_mic_volume_sets;\n",
+             "OSArray *oneiosMicVolumeControl() {\n",
+             "    OSDictionary *c = OSDictionary::withCapacity(12), *range = OSDictionary::withCapacity(4);\n",
+             "    OSArray *list = OSArray::withCapacity(1), *map = OSArray::withCapacity(1);\n",
+             "    if (c && range && list && map) {\n",
+             "        setNumber(c, \"control ID\", OneiosVolumeID);\n",
+             "        setNumber(c, \"base class\", 0x6c65766c);   // 'levl'\n",
+             "        setNumber(c, \"class\", 0x766c6d65);        // 'vlme'\n",
+             "        setNumber(c, \"scope\", 0x696e7074);        // 'inpt'\n",
+             "        setNumber(c, \"element\", 0);\n",
+             "        c->setObject(\"read only\", kOSBooleanFalse);\n",
+             "        setNumber(c, \"value\", oneios_mic_volume);\n",
+             "        setNumber(c, \"minimum value\", 0);\n",
+             "        setNumber(c, \"maximum value\", OneiosVolumeSteps);\n",
+             "        setNumber(range, \"start int value\", 0);\n",
+             "        setNumber(range, \"start db value\", uint64_t(int64_t(-64) * (int64_t(1) << 32)), 64);\n",
+             "        setNumber(range, \"integer steps\", OneiosVolumeSteps);\n",
+             "        setNumber(range, \"db per step\", uint64_t(1) << 31, 64);   // 0.5 dB\n",
+             "        map->setObject(range);\n",
+             "        c->setObject(\"range map\", map);\n",
+             "        list->setObject(c);\n",
+             "    }\n",
+             "    OSSafeReleaseNULL(c); OSSafeReleaseNULL(range); OSSafeReleaseNULL(map);\n",
+             "    return list;\n",
+             "}\n",
              "OSArray *oneiosMicControls() {\n",
              "    OSArray *list = OSArray::withCapacity(1), *items = OSArray::withCapacity(OneiosMicSources), *value = OSArray::withCapacity(OneiosMicSources);\n",
              "    OSDictionary *c = OSDictionary::withCapacity(12);\n",
@@ -532,13 +568,32 @@ pub const AUDIO: &[(&str, &str)] = &[
              "    }\n",
              "    OSSafeReleaseNULL(items); OSSafeReleaseNULL(value); OSSafeReleaseNULL(c);\n",
              "    return list;\n",
+             "}\n",
+             "// OneiOS (fix-mic-volume): the Mic's whole control list, defined after oneiosMicControls above (namespace\n",
+             "// scope, like every other free function here; the members' definitions precede all of their callers):\n",
+             "// the data sources ('dsrc') the HAL's recording route asks for and the input volume whose range decides\n",
+             "// whether PhysicalDevice keeps the device at all.\n",
+             "OSArray *oneiosMicAllControls() {\n",
+             "    OSArray *list = oneiosMicControls();\n",
+             "    if (OSArray *v = oneiosMicVolumeControl()) {\n",
+             "        if (list) list->setObject(v);\n",
+             "        v->release();\n",
+             "    }\n",
+             "    return list;\n",
+             "}\n",
+             "// One period of the mic's capture at the input volume's gain, in place (480 multiplies a 5 ms period; unity above).\n",
+             "void oneiosMicGain(int16_t *s, uint32_t n) {\n",
+             "    const int32_t g = int32_t(oneios_mic_gain);\n",
+             "    if (g >= 65536) return;\n",
+             "    for (uint32_t i = 0; i < n; i++) s[i] = int16_t((int32_t(s[i]) * g) >> 16);\n",
              "}\n")),
     ("    if (OSArray *a = oneiosControls(speakerEngine())) { e->setProperty(\"controls\", a); a->release(); }   // OneiOS: the speaker's volume\n",
-     concat!("    // OneiOS: the speaker's volume; the Mic's input data sources ('dsrc'/'ssrc')\n",
-             "    if (OSArray *a = isInput ? oneiosMicControls() : oneiosControls(speakerEngine())) { e->setProperty(\"controls\", a); a->release(); }\n")),
+     concat!("    // OneiOS: the speaker's volume; the Mic's input data sources ('dsrc'/'ssrc') and its input volume\n",
+             "    if (OSArray *a = isInput ? oneiosMicAllControls() : oneiosControls(speakerEngine())) { e->setProperty(\"controls\", a); a->release(); }\n")),
     ("    uint32_t oneiosSetVolume(uint64_t value, IORegistryEntry *client);   // OneiOS: the speaker's volume control\n",
      concat!("    uint32_t oneiosSetVolume(uint64_t value, IORegistryEntry *client);   // OneiOS: the speaker's volume control\n",
-             "    uint32_t oneiosSetMicSources(const uint32_t *ids, uint32_t count, IORegistryEntry *client);   // OneiOS: the Mic's input data sources\n")),
+             "    uint32_t oneiosSetMicSources(const uint32_t *ids, uint32_t count, IORegistryEntry *client);   // OneiOS: the Mic's input data sources\n",
+             "    uint32_t oneiosSetMicVolume(uint64_t value, IORegistryEntry *client);   // OneiOS (fix-mic-volume): the Mic's input volume\n")),
     ("    }\n    return v;\n}\n",
      concat!("    }\n",
              "    return v;\n",
@@ -555,7 +610,7 @@ pub const AUDIO: &[(&str, &str)] = &[
              "        oneios_mic_selected[i] = ids[i];\n",
              "    }\n",
              "    oneios_mic_selected_count = n;\n",
-             "    if (OSArray *a = oneiosMicControls()) {\n",
+             "    if (OSArray *a = oneiosMicAllControls()) {\n",
              "        setProperty(\"controls\", a);\n",
              "        if (client) client->setProperty(\"controls\", a);\n",
              "        a->release();\n",
@@ -578,6 +633,36 @@ pub const AUDIO: &[(&str, &str)] = &[
              "              n ? list : \"none\", n, who, proc_selfpid(), sets);\n",
              "    }\n",
              "    return n;\n",
+             "}\n",
+             "\n",
+             "// OneiOS (fix-mic-volume): the Mic's input volume through the HAL's SetControlValue, like the speaker's\n",
+             "// oneiosSetVolume: the step clamped to 0..128, its gain for the engine, and the whole control list again (on the\n",
+             "// device and the client: the HAL reads it through both). Applied to the captured periods at oneiosMicGain; the\n",
+             "// first 16 changes are logged with the caller, then every 64th.\n",
+             "uint32_t DroidVMAudioDevice::oneiosSetMicVolume(uint64_t value, IORegistryEntry *client) {\n",
+             "    const int32_t asked = int32_t(uint32_t(value));\n",
+             "    const uint32_t v = asked < 0 ? 0 : asked > int32_t(OneiosVolumeSteps) ? OneiosVolumeSteps : uint32_t(asked);\n",
+             "    const bool changed = v != oneios_mic_volume;\n",
+             "    oneios_mic_gain = oneios_volume_gain[v];\n",
+             "    oneios_mic_volume = v;\n",
+             "    if (OSArray *a = oneiosMicAllControls()) {\n",
+             "        setProperty(\"controls\", a);\n",
+             "        if (client) client->setProperty(\"controls\", a);\n",
+             "        a->release();\n",
+             "    }\n",
+             "    if (changed) {\n",
+             "        const uint32_t n = oneios_mic_volume_sets + 1;   // no read of a volatile assignment (C++20)\n",
+             "        oneios_mic_volume_sets = n;\n",
+             "        const uint32_t down = OneiosVolumeSteps - v;   // half dB below 0 dB\n",
+             "        if (n <= 16 || n % 64 == 0) {\n",
+             "            char who[24] = \"?\";\n",
+             "            proc_selfname(who, sizeof who);\n",
+             "            IOLog(\"DroidVMAudio: mic volume %u of %u (%s%u.%u dB, gain %u of 65536), change %u: iOS's input volume, \"\n",
+             "                  \"applied here (the host records at full scale)\\n\", v, (unsigned)OneiosVolumeSteps, v == 0 ? \"silent, -\" : down ? \"-\" : \"\",\n",
+             "                  down / 2, down % 2 * 5, oneios_mic_gain, n);\n",
+             "        }\n",
+             "    }\n",
+             "    return v;\n",
              "}\n")),
     ("    case 2: {                                              // SetControlValue: the speaker's volume (OneiOS)\n",
      concat!("    case 2: {                                              // SetControlValue: the speaker's volume or Mic's data source (OneiOS)\n",
@@ -585,6 +670,11 @@ pub const AUDIO: &[(&str, &str)] = &[
              "            const uint32_t id = uint32_t(a->scalarInput[1]);\n",
              "            device->oneiosSetMicSources(&id, 1, this);\n",
              "            if (a->scalarOutputCount >= 1) { a->scalarOutput[0] = id; a->scalarOutputCount = 1; }\n",
+             "            return kIOReturnSuccess;\n",
+             "        }\n",
+             "        if (device->isInput && a->scalarInputCount >= 2 && a->scalarInput[0] == OneiosVolumeID) {\n",
+             "            const uint32_t v = device->oneiosSetMicVolume(a->scalarInput[1], this);   // OneiOS (fix-mic-volume)\n",
+             "            if (a->scalarOutputCount >= 1) { a->scalarOutput[0] = v; a->scalarOutputCount = 1; }\n",
              "            return kIOReturnSuccess;\n",
              "        }\n")),
     ("    case 6: case 12:                                       // SetStreamActive, SetClientDescription\n",
@@ -601,6 +691,119 @@ pub const AUDIO: &[(&str, &str)] = &[
              "        return kIOReturnSuccess;\n",
              "    }\n",
              "    case 6: case 12:                                       // SetStreamActive, SetClientDescription\n")),
+    // fix-audio-crackle (2026-12-06): Safari YouTube Music crackling (S24 Ultra boot13: 110 HALS_OverloadMessage
+    // safety violations, 99 Deadline-prior-to-Start errors, 54 partial HAL writes, 3 HALS_IORawClock re-anchors).
+    //  1. Safari/WebKit requests a 4096-frame (85.33 ms) I/O buffer (`VirtualAudio_Device.cpp:3585`), which
+    //     VirtualAudio_Device.cpp:4453 rejected (`IsValidIOBufferFrameSize` threw kAudioHardwareIllegalOperationError)
+    //     because `oneios_speaker_ring = 1920` capped CoreAudio's max I/O buffer at `1920 * 0.375 = 720` frames (and
+    //     even the boot-arg clamp capped at `RingFrames = 8192`, max 3072 < 4096). VirtualAudio left Speaker stuck at
+    //     its 256-frame (5.33 ms) default, overflowing on every 6-16 ms hosted wakeup jitter. Raising the speaker ring
+    //     default to 12000 frames (50 x 240 periods = 250 ms; `12000 * 0.375 = 4500`, capped by CoreAudio at 4096;
+    //     boot-arg `oneios-audio-ring=` configurable 960..16384) lets media players use up to 4096 frames while
+    //     low-latency callers (SpringBoard clicks at 256, Music at 1024, games) keep the smaller buffers they request.
+    //  2. Raising Speaker's `output safety offset` from 240 (5 ms) to 480 frames (10 ms, stock `SafetyOffset`;
+    //     boot-arg `oneios-audio-safety=`, clamped 240..4096) gives audiomxd 10 ms write-ahead margin so 5-9 ms wakeup
+    //     jitter no longer leaves half-written zeroed periods (`54 written by the HAL only in part`).
+    //  3. Publishing `{sampleTime, hostTime}` in `EngineStatus` with one 16-byte ARM64 `stp` (`oneiosPublishZeroStamp`)
+    //     eliminates torn `(old sampleTime, new hostTime)` reads across vCPU preemptions that triggered
+    //     `HALS_IORawClock::Update: Re-anchoring IO timeline. Sample time is not consecutive, host time is consecutive.`
+    ("uint32_t oneios_speaker_ring = 1920;\n",
+     concat!("uint32_t oneios_speaker_ring = 12000;\n",
+             "uint32_t oneios_speaker_safety = 480;   // OneiOS (fix-audio-crackle): 10 ms safety offset (oneios-audio-safety=)\n")),
+    ("    setNumber(e, \"output safety offset\", speakerEngine() ? PeriodFrames : SafetyOffset);   // OneiOS: written by the period's start\n",
+     "    setNumber(e, \"output safety offset\", speakerEngine() ? oneios_speaker_safety : SafetyOffset);   // OneiOS (fix-audio-crackle): oneios-audio-safety= (default 480 = 10 ms)\n"),
+    ("void DroidVMAudioDevice::oneiosSpeakerPeriod(uint64_t deadline, uint64_t done) {\n",
+     concat!("// OneiOS (fix-audio-crackle): update {sampleTime, hostTime} in one 16-byte store pair (ARM64 LSE2 single-copy\n",
+             "// atomic at 16-byte alignment; cannot be split by a vCPU preemption into old sampleTime + new hostTime).\n",
+             "static inline void oneiosPublishZeroStamp(EngineStatus *s, uint64_t sampleTime, uint64_t hostTime) {\n",
+             "    static_assert(__builtin_offsetof(EngineStatus, sampleTime) == 0 && __builtin_offsetof(EngineStatus, hostTime) == 8,\n",
+             "                  \"EngineStatus zero-timestamp pair must be contiguous at offset 0\");\n",
+             "    if (!s) return;\n",
+             "#if defined(__aarch64__)\n",
+             "    __asm__ volatile(\"dmb ish\\n\\tstp %0, %1, [%2]\\n\\tdmb ish\"\n",
+             "                     :: \"r\"(sampleTime), \"r\"(hostTime), \"r\"(s)\n",
+             "                     : \"memory\");\n",
+             "#else\n",
+             "    s->hostTime = hostTime;\n",
+             "    __asm__ volatile(\"\" ::: \"memory\");\n",
+             "    s->sampleTime = sampleTime;\n",
+             "#endif\n",
+             "}\n",
+             "\n",
+             "void DroidVMAudioDevice::oneiosSpeakerPeriod(uint64_t deadline, uint64_t done) {\n")),
+    (concat!("        s->hostTime = startTime + absolute(wrap);\n",
+             "        __asm__ volatile(\"dmb ish\" ::: \"memory\");\n",
+             "        s->sampleTime = wrap;\n",
+             "        __asm__ volatile(\"dmb ish\" ::: \"memory\");\n"),
+     "        oneiosPublishZeroStamp(s, wrap, startTime + absolute(wrap));\n"),
+    ("            s->hostTime = startTime + absolute(wrap);\n",
+     "            oneiosPublishZeroStamp(s, wrap, startTime + absolute(wrap));\n"),
+    ("            s->sampleTime = wrap;\n",
+     "            (void)0;   // OneiOS (fix-audio-crackle): published atomically with hostTime above\n"),
+    ("    if (oneios_speaker_ring > RingFrames) oneios_speaker_ring = RingFrames;\n",
+     concat!("    if (oneios_speaker_ring > 16384) oneios_speaker_ring = 16384;\n",
+             "    // OneiOS (fix-audio-crackle): oneios-audio-safety=FRAMES (240..4096; default 480 = 10 ms).\n",
+             "    PE_parse_boot_argn(\"oneios-audio-safety\", &oneios_speaker_safety, sizeof(oneios_speaker_safety));\n",
+             "    if (oneios_speaker_safety < PeriodFrames) oneios_speaker_safety = PeriodFrames;\n",
+             "    if (oneios_speaker_safety > 4096) oneios_speaker_safety = 4096;\n")),
+    (concat!("    IOLog(\"DroidVMAudio: speaker: ring %u frames (iOS's I/O buffer at most %u), safety offset %u, each period handed on as it \"\n",
+             "          \"starts; output latency %u frames\\n\", oneios_speaker_ring, oneios_speaker_ring * 3 / 8, (unsigned)PeriodFrames, oneios_output_latency);\n"),
+     concat!("    IOLog(\"DroidVMAudio: speaker: ring %u frames (iOS's I/O buffer at most %u), safety offset %u, each period handed on as it \"\n",
+             "          \"starts; output latency %u frames\\n\", oneios_speaker_ring,\n",
+             "          oneios_speaker_ring * 3 / 8 > 4096 ? 4096U : oneios_speaker_ring * 3 / 8, oneios_speaker_safety, oneios_output_latency);\n")),
+    // fix-mic-capture (2026-12-06): end-to-end microphone capture fixes traced from Boot 13 iOS log:
+    //  1. oneiosMicAllControls() previously called `list->setObject(v)` where `v` was an `OSArray*` from
+    //     oneiosMicVolumeControl(), nesting `[dsrc_dict, [vlme_dict]]` instead of a flat `[dsrc_dict, vlme_dict]`
+    //     array. CoreAudio's HALS_IOA2Device ignored the nested OSArray, causing Boot 13 to still log
+    //     `VolumeControl.cpp:79 Device Mic does not support hardware volume range property [inpt/0]` and drop Mic
+    //     from VirtualAudio (`VirtualAudio_Devices (2)` = Speaker + Actuator only). Flattening `v` into `list`
+    //     exposes both 'dsrc' and 'vlme' dictionaries to CoreAudio.
+    //  2. Raising Mic's ring buffer from RingFrames (8192, not a multiple of 240 and max I/O buffer 3072 < 4096)
+    //     to `oneios_mic_ring = 12000` (50 x 240 periods = 250 ms; boot-arg `oneios-audio-mic-ring=` 960..16384)
+    //     matches Speaker in duplex aggregate contexts (Voice Memos, Camera video, Safari WebRTC) and eliminates
+    //     wrap-split bounce copies on Mic. `oneios-audio-mic-safety=` (default 480 = 10 ms, 240..4096) configures
+    //     Mic's `input safety offset`.
+    ("uint32_t oneios_speaker_safety = 480;   // OneiOS (fix-audio-crackle): 10 ms safety offset (oneios-audio-safety=)\n",
+     concat!("uint32_t oneios_speaker_safety = 480;   // OneiOS (fix-audio-crackle): 10 ms safety offset (oneios-audio-safety=)\n",
+             "uint32_t oneios_mic_ring = 12000;       // OneiOS (fix-mic-capture): 50 x 240 periods, matches Speaker in duplex contexts\n",
+             "uint32_t oneios_mic_safety = 480;       // OneiOS (fix-mic-capture): 10 ms input safety offset (oneios-audio-mic-safety=)\n")),
+    ("    ringFrames = speakerEngine() ? oneios_speaker_ring : RingFrames;   // OneiOS\n",
+     "    ringFrames = speakerEngine() ? oneios_speaker_ring : isInput ? oneios_mic_ring : RingFrames;   // OneiOS (fix-mic-capture)\n"),
+    ("    setNumber(e, \"io buffer frame size\", ringFrames);   // OneiOS: iOS's I/O buffer is at most 0.375 of it\n",
+     concat!("    setNumber(e, \"io buffer frame size\", ringFrames);   // OneiOS: iOS's I/O buffer is at most 0.375 of it\n",
+             "    if (isInput) setNumber(e, \"input safety offset\", oneios_mic_safety);   // OneiOS (fix-mic-capture)\n")),
+    (concat!("OSArray *oneiosMicAllControls() {\n",
+             "    OSArray *list = oneiosMicControls();\n",
+             "    if (OSArray *v = oneiosMicVolumeControl()) {\n",
+             "        if (list) list->setObject(v);\n",
+             "        v->release();\n",
+             "    }\n",
+             "    return list;\n",
+             "}\n"),
+     concat!("OSArray *oneiosMicAllControls() {\n",
+             "    OSArray *list = oneiosMicControls();\n",
+             "    if (OSArray *v = oneiosMicVolumeControl()) {\n",
+             "        if (list) {\n",
+             "            for (unsigned i = 0; i < v->getCount(); i++)\n",
+             "                if (OSObject *item = v->getObject(i)) list->setObject(item);\n",
+             "        }\n",
+             "        v->release();\n",
+             "    }\n",
+             "    return list;\n",
+             "}\n")),
+    ("    if (oneios_speaker_safety > 4096) oneios_speaker_safety = 4096;\n",
+     concat!("    if (oneios_speaker_safety > 4096) oneios_speaker_safety = 4096;\n",
+             "    // OneiOS (fix-mic-capture): oneios-audio-mic-ring=FRAMES (960..16384; default 12000), oneios-audio-mic-safety=FRAMES (240..4096; default 480).\n",
+             "    PE_parse_boot_argn(\"oneios-audio-mic-ring\", &oneios_mic_ring, sizeof(oneios_mic_ring));\n",
+             "    if (oneios_mic_ring < 4 * PeriodFrames) oneios_mic_ring = 4 * PeriodFrames;\n",
+             "    if (oneios_mic_ring > 16384) oneios_mic_ring = 16384;\n",
+             "    PE_parse_boot_argn(\"oneios-audio-mic-safety\", &oneios_mic_safety, sizeof(oneios_mic_safety));\n",
+             "    if (oneios_mic_safety < PeriodFrames) oneios_mic_safety = PeriodFrames;\n",
+             "    if (oneios_mic_safety > 4096) oneios_mic_safety = 4096;\n")),
+    ("          oneios_speaker_ring * 3 / 8 > 4096 ? 4096U : oneios_speaker_ring * 3 / 8, oneios_speaker_safety, oneios_output_latency);\n",
+     concat!("          oneios_speaker_ring * 3 / 8 > 4096 ? 4096U : oneios_speaker_ring * 3 / 8, oneios_speaker_safety, oneios_output_latency);\n",
+             "    IOLog(\"DroidVMAudio: mic: ring %u frames (iOS's I/O buffer at most %u), input safety offset %u, flat controls ('dsrc' + 'vlme')\\n\",\n",
+             "          oneios_mic_ring, oneios_mic_ring * 3 / 8 > 4096 ? 4096U : oneios_mic_ring * 3 / 8, oneios_mic_safety);\n")),
 ];
 
 #[cfg(test)]
@@ -661,15 +864,79 @@ mod tests {
             "setNumber(c, \"class\", 0x64737263);",
             "setNumber(c, \"scope\", 0x696e7074);",
             "c->setObject(\"multi-selector\", kOSBooleanTrue);",
-            "isInput ? oneiosMicControls() : oneiosControls(speakerEngine())",
+            "isInput ? oneiosMicAllControls() : oneiosControls(speakerEngine())",
+            // fix-mic-volume: the input volume control and its set/gain paths
+            "OSArray *oneiosMicVolumeControl() {",
+            "setNumber(c, \"class\", 0x766c6d65);        // 'vlme'",
+            "volatile uint32_t oneios_mic_volume = 128, oneios_mic_gain = 65536, oneios_mic_volume_sets;",
+            "uint32_t DroidVMAudioDevice::oneiosSetMicVolume(uint64_t value, IORegistryEntry *client) {",
+            "oneiosMicGain(at, captured * ch);",
+            "a->scalarInput[0] == OneiosVolumeID) {",
+            "if (OSArray *a = oneiosMicAllControls()) {",
+            "a->scalarInput[0] == OneiosMicSourceID",
             "a->scalarInput[0] == OneiosMicSourceID",
             "case 8: {",
             "in[0] != OneiosMicSourceID",
         ] {
             assert!(staged.contains(needle), "missing staged mic fragment: {needle}");
         }
+        assert!(staged.contains("if (OSObject *item = v->getObject(i)) list->setObject(item);"),
+                "oneiosMicAllControls must flatten volume control dictionary into the controls OSArray");
+        assert!(!staged.contains("if (list) list->setObject(v);"),
+                "oneiosMicAllControls must not nest OSArray inside OSArray");
+        for needle in [
+            "uint32_t oneios_mic_ring = 12000;",
+            "uint32_t oneios_mic_safety = 480;",
+            "ringFrames = speakerEngine() ? oneios_speaker_ring : isInput ? oneios_mic_ring : RingFrames;",
+            "if (isInput) setNumber(e, \"input safety offset\", oneios_mic_safety);",
+            "PE_parse_boot_argn(\"oneios-audio-mic-ring\", &oneios_mic_ring, sizeof(oneios_mic_ring));",
+            "PE_parse_boot_argn(\"oneios-audio-mic-safety\", &oneios_mic_safety, sizeof(oneios_mic_safety));",
+        ] {
+            assert!(staged.contains(needle), "missing staged mic capture fix fragment: {needle}");
+        }
         let decl = staged.find("void proc_selfname(char *, int); int proc_selfpid(void);").unwrap();
         let call = staged.find("proc_selfname(who, sizeof who);").unwrap();
         assert!(decl < call, "proc_selfname/proc_selfpid must be declared before oneiosSetMicSources");
+    }
+
+    #[test]
+    fn speaker_ring_safety_and_atomic_zero_stamp_are_staged() {
+        let synthetic = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernelgen/golden/synthetic/audio.in"),
+        ).unwrap();
+        let staged = crate::build_oneios_audio::staged_text(synthetic).unwrap();
+        for needle in [
+            "uint32_t oneios_speaker_ring = 12000;",
+            "uint32_t oneios_speaker_safety = 480;",
+            "setNumber(e, \"output safety offset\", speakerEngine() ? oneios_speaker_safety : SafetyOffset);",
+            "if (oneios_speaker_ring > 16384) oneios_speaker_ring = 16384;",
+            "PE_parse_boot_argn(\"oneios-audio-safety\", &oneios_speaker_safety, sizeof(oneios_speaker_safety));",
+            "if (oneios_speaker_safety < PeriodFrames) oneios_speaker_safety = PeriodFrames;",
+            "if (oneios_speaker_safety > 4096) oneios_speaker_safety = 4096;",
+            "static inline void oneiosPublishZeroStamp(EngineStatus *s, uint64_t sampleTime, uint64_t hostTime)",
+            "stp %0, %1, [%2]",
+            "oneiosPublishZeroStamp(s, wrap, startTime + absolute(wrap));",
+            "oneios_speaker_ring * 3 / 8 > 4096 ? 4096U : oneios_speaker_ring * 3 / 8, oneios_speaker_safety",
+        ] {
+            assert!(staged.contains(needle), "missing staged audio crackle fix fragment: {needle}");
+        }
+        // Both Speaker (oneiosSpeakerPeriod) and Mic/Actuator (run) must publish zero-stamps atomically.
+        assert_eq!(staged.matches("oneiosPublishZeroStamp(s, wrap, startTime + absolute(wrap));").count(), 2);
+        // Also verify against the real pinned DroidVMAudio.cpp if present, and confirm staged.sha256 agrees.
+        let real_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../external/UniXNU-droidvm/package/DroidVMAudio.cpp");
+        if real_path.exists() {
+            use sha2::{Digest, Sha256};
+            let real = std::fs::read_to_string(&real_path).unwrap();
+            let staged_real = crate::build_oneios_audio::staged_text(real).unwrap();
+            assert_eq!(staged_real.matches("oneiosPublishZeroStamp(s, wrap, startTime + absolute(wrap));").count(), 2);
+            assert!(staged_real.contains("uint32_t oneios_speaker_ring = 12000;"));
+            let sum: String = Sha256::digest(staged_real.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+            let entry = format!("{sum}  {}  oneios-audio/DroidVMAudio.cpp", staged_real.len());
+            let sha_file = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernelgen/golden/staged.sha256"),
+            ).unwrap();
+            assert!(sha_file.lines().any(|l| l == entry), "update staged.sha256 line to: {entry}");
+        }
     }
 }

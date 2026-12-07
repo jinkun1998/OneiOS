@@ -120,6 +120,17 @@ fn build_cache(dir: &Path) {
     put32(&mut main, 0x1204, BL);
     put32(&mut main, 0x1404, BL);
     put32(&mut main, 0x1504, BLR);
+    // sym imm: mov w7, #1395 (an assert's line) and mov x2, #-2 (movn); sym dis's stub names: an objc_msgSend$ stub
+    // whose selector text is the image table's first path (adrp x1 a page back, add x1, x1, #0x500, b).
+    put32(&mut main, 0x1300, 0x5280_ae67);
+    put32(&mut main, 0x1304, 0x9280_0022);
+    // and a FourCC built in two halves: movz w3, #0x6338; nop; movk w3, #0x6278, lsl #16 ('bxc8')
+    put32(&mut main, 0x1308, 0x528c_6703);
+    put32(&mut main, 0x130c, 0xd503_201f);
+    put32(&mut main, 0x1310, 0x72ac_4f03);
+    put32(&mut main, 0x1380, 0xf0ff_ffe1);
+    put32(&mut main, 0x1384, 0x9114_0021);
+    put32(&mut main, 0x1388, 0x1400_0010);
     // An unaligned call: the bytes at A + 0x701 .. A + 0x705 read as a bl.
     put32(&mut main, 0x1700, 0);
     put32(&mut main, 0x1704, 0x0000_0094);
@@ -475,4 +486,195 @@ fn strings_pointers_and_page_pairs() {
     use oneios_sym::cache::pointer_offset_target;
     assert_eq!(pointer_offset_target(0x8005_0000_75fd_cb7c, 0x1_8000_0000, 0x1_0000_0000), Some(0x1_f5fd_cb7c));
     assert_eq!(pointer_offset_target(0x0000_0001_0000_0000, 0x1_8000_0000, 0x1_0000_0000), None);
+}
+
+#[test]
+#[ignore]
+fn bench_sym_raw_symbols_and_index() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const N_IMAGES: usize = 1500;
+    const EXPORTS_PER_IMG: usize = 4;
+    const LOCALS_PER_IMG: usize = 2;
+
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sym-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dsc = root.join("dsc");
+    let index_parent = root.join("index");
+    std::fs::create_dir_all(&dsc).unwrap();
+    std::fs::create_dir_all(&index_parent).unwrap();
+
+    // Layout of the main cache file:
+    //   0x00000..0x00400: dyld header + 1 mapping
+    //   0x00400..0x10000: image table (1500 x 32 = 48,000 bytes)
+    //   0x10000..0x20000: image install name C strings
+    //   0x20000..0x20000 + N_IMAGES * 0x1000: image Mach-O headers & __TEXT
+    //   linkedit_off..linkedit_off + linkedit_size: __LINKEDIT (nlist + strings)
+    let text_base_off = 0x20000usize;
+    let linkedit_off = text_base_off + N_IMAGES * 0x1000;
+    let nlist_bytes = N_IMAGES * EXPORTS_PER_IMG * 16;
+    let strtab_off = linkedit_off + nlist_bytes;
+    let linkedit_size = nlist_bytes + N_IMAGES * EXPORTS_PER_IMG * 32 + 0x1000;
+    let total_main = (linkedit_off + linkedit_size + 0x3fff) & !0x3fff;
+
+    let mut main = vec![0u8; total_main];
+    header(&mut main, 0xd4, BASE, total_main as u64, 0);
+    put64(&mut main, 0xE0, BASE); // sharedRegionStart
+    put64(&mut main, 0xE8, total_main as u64); // sharedRegionSize
+    put64(&mut main, 0xF0, 0x10000); // maxSlide
+    put32(&mut main, 0x1C0, 0x400); // images offset
+    put32(&mut main, 0x1C4, N_IMAGES as u32);
+
+    let mut path_cursor = 0x10000usize;
+    let mut str_cursor = 1usize;
+    let linkedit_va = BASE + linkedit_off as u64;
+
+    for i in 0..N_IMAGES {
+        let img_off = text_base_off + i * 0x1000;
+        let img_va = BASE + img_off as u64;
+        let path_s = format!("/usr/lib/libbench_{i:04}.dylib\0");
+        put64(&mut main, 0x400 + 32 * i, img_va);
+        put32(&mut main, 0x400 + 32 * i + 24, path_cursor as u32);
+        put(&mut main, path_cursor, path_s.as_bytes());
+        path_cursor += path_s.len();
+
+        let symoff = linkedit_off + i * EXPORTS_PER_IMG * 16;
+        macho(
+            &mut main,
+            img_off,
+            &[
+                segment("__TEXT", img_va, 0x1000, img_off as u64),
+                segment("__LINKEDIT", linkedit_va, linkedit_size as u64, linkedit_off as u64),
+                symtab(symoff as u32, EXPORTS_PER_IMG as u32, strtab_off as u32),
+            ],
+        );
+        // Populate a handful of instructions including a BL call.
+        for at in (img_off + 0x100..img_off + 0x200).step_by(4) {
+            put32(&mut main, at, NOP);
+        }
+        put32(&mut main, img_off + 0x104, BL);
+        put32(&mut main, img_off + 0x184, BL);
+
+        for s in 0..EXPORTS_PER_IMG {
+            let entry = symoff + 16 * s;
+            let name = format!("_bench_exp_{i:04}_{s}\0");
+            put32(&mut main, entry, str_cursor as u32);
+            main[entry + 4] = 0x0f;
+            put64(&mut main, entry + 8, img_va + 0x100 + (s as u64) * 0x40);
+            put(&mut main, strtab_off + str_cursor, name.as_bytes());
+            str_cursor += name.len();
+        }
+    }
+    std::fs::write(dsc.join("dyld_shared_cache_arm64e"), &main).unwrap();
+
+    // .symbols file with N_IMAGES local-symbol entries (in reverse order so linear scans traverse widely).
+    let local_off = 0x1000usize;
+    let ent_off = 0x40usize;
+    let nlist_off = ent_off + N_IMAGES * 16;
+    let sym_str_off = nlist_off + N_IMAGES * LOCALS_PER_IMG * 16;
+    let sym_str_cap = N_IMAGES * LOCALS_PER_IMG * 32 + 0x1000;
+    let mut sym = vec![0u8; local_off + sym_str_off + sym_str_cap];
+    header(&mut sym, 0xe5, BASE + total_main as u64, 0x1000, 0);
+    put64(&mut sym, 0x48, local_off as u64);
+    put32(&mut sym, local_off, nlist_off as u32);
+    put32(&mut sym, local_off + 4, (N_IMAGES * LOCALS_PER_IMG) as u32);
+    put32(&mut sym, local_off + 8, sym_str_off as u32);
+    put32(&mut sym, local_off + 12, sym_str_cap as u32);
+    put32(&mut sym, local_off + 16, ent_off as u32);
+    put32(&mut sym, local_off + 20, N_IMAGES as u32);
+
+    let mut lstr = 1usize;
+    for idx in 0..N_IMAGES {
+        // Reverse order in entry table.
+        let i = N_IMAGES - 1 - idx;
+        let img_off = text_base_off + i * 0x1000;
+        let img_va = BASE + img_off as u64;
+        let e_at = local_off + ent_off + 16 * idx;
+        let start = idx * LOCALS_PER_IMG;
+        put64(&mut sym, e_at, img_off as u64);
+        put32(&mut sym, e_at + 8, start as u32);
+        put32(&mut sym, e_at + 12, LOCALS_PER_IMG as u32);
+        for k in 0..LOCALS_PER_IMG {
+            let n_at = local_off + nlist_off + 16 * (start + k);
+            let name = format!("_bench_loc_{i:04}_{k}\0");
+            put32(&mut sym, n_at, lstr as u32);
+            sym[n_at + 4] = 0x0e;
+            put64(&mut sym, n_at + 8, img_va + 0x200 + (k as u64) * 0x40);
+            put(&mut sym, local_off + sym_str_off + lstr, name.as_bytes());
+            lstr += name.len();
+        }
+    }
+    std::fs::write(dsc.join("dyld_shared_cache_arm64e.symbols"), &sym).unwrap();
+
+    let cache = Cache::open(&dsc).unwrap();
+    assert_eq!(cache.images.len(), N_IMAGES);
+
+    let t0 = Instant::now();
+    let mut total_syms = 0usize;
+    for i in 0..N_IMAGES {
+        let syms = black_box(cache.raw_symbols(i).unwrap());
+        total_syms += syms.len();
+    }
+    let raw_elapsed = t0.elapsed();
+    let raw_ms = raw_elapsed.as_secs_f64() * 1000.0;
+    assert_eq!(total_syms, N_IMAGES * (EXPORTS_PER_IMG + LOCALS_PER_IMG));
+
+    let t1 = Instant::now();
+    let report = black_box(oneios_sym::index::build(&cache, &index_parent).unwrap());
+    let idx_elapsed = t1.elapsed();
+    let idx_ms = idx_elapsed.as_secs_f64() * 1000.0;
+    assert_eq!(report.images, N_IMAGES);
+    assert_eq!(report.symbols_kept, N_IMAGES * (EXPORTS_PER_IMG + LOCALS_PER_IMG));
+
+    let total_ms = raw_ms + idx_ms;
+    println!(
+        "BENCH bench_sym_raw_symbols_and_index: {:.2} ms (raw_symbols={:.2} ms [{:.0} imgs/s], index_build={:.2} ms)",
+        total_ms,
+        raw_ms,
+        (N_IMAGES as f64) / raw_elapsed.as_secs_f64(),
+        idx_ms
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn immediates_and_objc_stubs() {
+    let f = fixture("imm");
+    // imm: decimal (as a source line number reads) or hex, negative through movn; a value nothing loads is said
+    let (status, out, _) = f.run(&["imm", "1395", "0x573", "-2", "77"]);
+    assert_eq!(status, 1);
+    assert_eq!(
+        out,
+        "0x4d: no movz or movn loads it\n\
+         0x180001300  libalpha.dylib  _z_local_same + 0x100  mov w7, #0x573 (1395)\n\
+         0x180001304  libalpha.dylib  _z_local_same + 0x104  mov x2, #0xfffffffffffffffe (18446744073709551614)\n"
+    );
+    // --image keeps one image's text; a name no image has is refused
+    // movz then a movk to the same register a word later: reported at the movz with the whole value
+    let (status, out, _) = f.run(&["imm", "0x62786338"]);
+    assert_eq!((status, out.as_str()), (0, "0x180001308  libalpha.dylib  _z_local_same + 0x108  mov w3, #0x62786338 (1652056888)\n"));
+    use oneios_sym::cache::movk;
+    assert_eq!(movk(0x72ac_4f03), Some((3, false, 16, 0x6278)));
+    assert_eq!(movk(0x528c_6703), None);
+    let (status, out, _) = f.run(&["imm", "--image", "Beta", "1395"]);
+    assert_eq!((status, out.as_str()), (1, "0x573: no movz or movn loads it\n"));
+    let (status, _, err) = f.run(&["imm", "--image", "Gamma", "1395"]);
+    assert!(status == 1 && err.contains("no image of the cache is named"), "{err}");
+    let (status, _, err) = f.run(&["imm", "12x"]);
+    assert!(status == 1 && err.contains("invalid value"), "{err}");
+    // the decoder: movz w/x with a shift, movn w/x, and not movk or an add
+    use oneios_sym::cache::mov_imm;
+    assert_eq!(mov_imm(0x5280_ae67), Some((7, false, 1395)));
+    assert_eq!(mov_imm(0xd2a0_0020), Some((0, true, 0x1_0000))); // mov x0, #0x10000
+    assert_eq!(mov_imm(0x1280_0000), Some((0, false, 0xffff_ffff))); // mov w0, #-1
+    assert_eq!(mov_imm(0x9280_0022), Some((2, true, (-2i64) as u64)));
+    assert_eq!(mov_imm(0x72a0_0020), None); // movk
+    assert_eq!(mov_imm(0x9100_4021), None);
+    // a stub's selector: adrp x1 + add x1 + b, read from the cache
+    let cache = Cache::open(&f.dsc).unwrap();
+    assert_eq!(cache.objc_stub_selector(A + 0x380).as_deref(), Some("objc_msgSend$/usr/lib/libalpha.dylib"));
+    assert_eq!(cache.objc_stub_selector(A + 0x384), None);
+    assert_eq!(cache.objc_stub_selector(A + 0x300), None);
 }

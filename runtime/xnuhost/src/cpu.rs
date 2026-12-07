@@ -208,6 +208,16 @@ pub struct Vcpu {
     pub own_uclamp: AtomicU32,
     /// Counter tick when `own_uclamp` was last raised or refreshed during active execution (2 ms downward hysteresis).
     pub own_uclamp_at: AtomicU64,
+    /// cpu-ui-hold-ms (fix/120fps-latency): the last interactive (realtime/UI) turn's clamp, held by [`idle_clamp`]
+    /// until this counter tick (0: expired) so the next beat's work does not start on a cold host core.
+    pub ui_until: AtomicU64,
+    /// The clamp held over that window ([`stamp_ui_turn`]).
+    pub ui_clamp: AtomicU32,
+    /// The previous flush's probe sample. Written only while the probe is on.
+    gap_wall: AtomicU64,
+    gap_busy: AtomicU64,
+    gap_idle: AtomicU64,
+    gap_wait_ns: AtomicU64,
     /// b'E' or b'P' as the CPU plan made it (0: no plan), for the perf lines.
     pub kind: AtomicU8,
     pub perf: Perf,
@@ -241,6 +251,12 @@ impl Vcpu {
             run_kicked_at: AtomicU64::new(0),
             own_uclamp: AtomicU32::new(0),
             own_uclamp_at: AtomicU64::new(0),
+            ui_until: AtomicU64::new(0),
+            ui_clamp: AtomicU32::new(0),
+            gap_wall: AtomicU64::new(0),
+            gap_busy: AtomicU64::new(0),
+            gap_idle: AtomicU64::new(0),
+            gap_wait_ns: AtomicU64::new(0),
             kind: AtomicU8::new(0),
             perf: Perf::new(),
         }
@@ -354,6 +370,48 @@ static UCLAMP: AtomicUsize = AtomicUsize::new(0);
 /// drm2kgsl's vCPU clamp while a constrained queue animates (its patch 0008 calls drm2kgsl_vcpu_uclamp): 0 = none.
 /// Only [`release_floor`] reads it: the frame's threads get it at their release, nothing else (2026-11-23).
 pub static GPU_VCPU_BOOST: AtomicU32 = AtomicU32::new(0);
+
+/// The uclamp.max every iOS thread gets at its release (1024: no ceiling, the default). Only the thermal step of
+/// `thermal-cap-uclamp-max` (session/bridges.rs `thermal_step`, opt-in) lowers it, while the case or the cell is at its
+/// critical temperature, in place of narrowing the vCPUs to fewer host cores: in the 2026-12-05 session (S24 Ultra) the
+/// cores step put eight vCPUs and the iOS threads they run on four cores (0x63) and the guest all but stopped for each
+/// 30 s step, six times in 13 minutes (`perf:` task traps 47000/s -> 5500/s; `perf: cpuN: ... 86-95% kernel, 3-8% an
+/// iOS thread's turn, waited for a host CPU 51-59%`; iOS's 10 s `oneios-cpu-sys` lines 17-25 s apart; Safari's video
+/// `dfrm to Demt ... max 1478575 us`): vCPUs spinning in XNU on locks held by vCPUs the host had preempted.
+pub static THERMAL_UCLAMP_MAX: AtomicU32 = AtomicU32::new(1024);
+
+/// `thermal-cap-uclamp-max=N` (`ONEIOS_THERMAL_CAP_UCLAMP_MAX`): the step's ceiling, 1..=1023; anything else (0, unset,
+/// 1024 or more, not a number) is 0: the step narrows the cores as before.
+pub fn parse_thermal_ceiling(text: &str) -> u32 {
+    match text.trim().parse::<u32>() {
+        Ok(n) if (1..1024).contains(&n) => n,
+        _ => 0,
+    }
+}
+
+/// The uclamp.max for thermal step `cap` under `thermal-cap-uclamp-max=ceiling`: None with no ceiling (0: the cores
+/// step, as before), else the ceiling while a step stands and 1024 (none) at step 0.
+#[inline]
+pub const fn thermal_ceiling(cap: u32, ceiling: u32) -> Option<u32> {
+    if ceiling == 0 || ceiling >= 1024 {
+        None
+    } else if cap != 0 {
+        Some(ceiling)
+    } else {
+        Some(1024)
+    }
+}
+
+/// An iOS thread's (uclamp.min, uclamp.max) at its release: `lo` never above `hi` (sched_setattr refuses a pair with
+/// its min above its max, EINVAL, and the thread would keep its old clamp).
+#[inline]
+pub const fn thread_clamp(lo: u32, hi: u32) -> (u32, u32) {
+    if lo > hi {
+        (hi, hi)
+    } else {
+        (lo, hi)
+    }
+}
 
 /// The uclamp.min an iOS thread gets at its release, and its vCPU's thread with it (the kernel's work after the
 /// thread's trap is done for it): `hint` the kernel's perf_hint (0075), `request` its vCPU's request ([`UclampFn`]),
@@ -485,7 +543,9 @@ pub fn own_uclamp(v: &Vcpu, lo: u32) {
     if UCLAMP_ALL.load(Relaxed) {
         return; // uclamp-rule=all: the cpufreq device and drm2kgsl set the vCPU thread's clamp, as before 03d85ac
     }
-    let lo = quantize_uclamp(lo);
+    let hi = THERMAL_UCLAMP_MAX.load(Relaxed);
+    let (clamped, _) = thread_clamp(lo, hi);
+    let lo = quantize_uclamp(clamped).min(hi);
     if v.own_uclamp.load(Relaxed) == lo {
         return;
     }
@@ -504,7 +564,9 @@ pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
     if UCLAMP_ALL.load(Relaxed) {
         return;
     }
-    let want = quantize_uclamp(lo);
+    let hi = THERMAL_UCLAMP_MAX.load(Relaxed);
+    let (clamped, _) = thread_clamp(lo, hi);
+    let want = quantize_uclamp(clamped).min(hi);
     let cur = v.own_uclamp.load(Relaxed);
     if want == cur {
         if want != 0 {
@@ -519,6 +581,107 @@ pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
     }
     own_uclamp(v, want);
     v.own_uclamp_at.store(now_ticks, Relaxed);
+}
+
+/// cpu-ui-hold-ms in counter ticks. The session sets this before starting vCPUs.
+pub static UI_HOLD_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// What cpu-ui-hold-ms gives an idle vCPU's thread at `now` (`config.rs`'s switch): the clamp of its last interactive
+/// turn ([`stamp_ui_turn`]) while the hold lasts, else 0 as before. Pure apart from the loads.
+#[inline]
+pub fn idle_clamp(v: &Vcpu, now: u64) -> u32 {
+    if now < v.ui_until.load(Relaxed) {
+        v.ui_clamp.load(Relaxed)
+    } else {
+        0
+    }
+}
+
+/// session.rs: cpu-ui-hold-ms (ms) as counter ticks.
+pub fn set_ui_hold(ms: u64) {
+    UI_HOLD_TICKS.store(ms * counter_hz() / 1000, Relaxed);
+}
+
+// ---- frame-gap-probe (fix/120fps-latency) --------------------------------------------------------------------------
+
+/// frame-gap-probe's accounting unit (doc comment on the type, 2026-12-04): one vCPU's counter ticks since the last
+/// probe sample spent in an iOS thread's turn (`busy`, all four hint classes summed), asleep in the guest's idle
+/// ([`idle`]), in the host's kernel on its behalf (its traps: hostcalls, faults, signal and timer service; wall -
+/// busy - idle, saturated), and runnable-but-not-running on the host (`wait`, from the thread's schedstat, converted
+/// to counter ticks). All zero for a vCPU that has not started. Wait is reported separately because it can
+/// overlap any guest state. Turn and idle counters are credited when those spans end, so individual
+/// samples are approximate.
+#[derive(Default, Clone, Copy)]
+pub struct GapPart {
+    pub busy: u64,
+    pub idle: u64,
+    pub kernel: u64,
+    pub wait: u64,
+}
+
+/// The whole probe sample: the per-vCPU parts (indexed by vCPU; not-started ones zero) of the wall to `now`.
+#[derive(Clone, Copy)]
+pub struct GapSample {
+    pub part: [GapPart; MAX_GAP_PARTS],
+}
+
+pub const MAX_GAP_PARTS: usize = 16;
+
+/// The four hint classes' tick counts, for [`gap_sample`].
+const CLASS_OF: [crate::perf::Count; 4] = [
+    crate::perf::Count::TicksRt,
+    crate::perf::Count::TicksUi,
+    crate::perf::Count::TicksDefault,
+    crate::perf::Count::TicksBg,
+];
+
+/// Each started vCPU's deltas from the previous flush. The first sample establishes a baseline.
+pub fn gap_sample() -> GapSample {
+    let now = counter();
+    let hz = counter_hz().max(1);
+    let mut out = GapSample { part: [GapPart::default(); MAX_GAP_PARTS] };
+    for (i, v) in vcpus().iter().enumerate().take(MAX_GAP_PARTS) {
+        if !v.started.load(Acquire) {
+            continue;
+        }
+        let p = &v.perf;
+        let busy = CLASS_OF.into_iter().map(|class| p.get(class)).sum();
+        let idle = p.get(crate::perf::Count::TicksIdle);
+        let wait_ns = crate::perf::thread_wait_ns(v.tid.load(Relaxed));
+        out.part[i] = v.gap_delta(now, busy, idle, wait_ns, hz);
+    }
+    out
+}
+
+impl Vcpu {
+    fn gap_delta(&self, now: u64, busy: u64, idle: u64, wait_ns: u64, hz: u64) -> GapPart {
+        let prev_wall = self.gap_wall.swap(now, Relaxed);
+        let prev_busy = self.gap_busy.swap(busy, Relaxed);
+        let prev_idle = self.gap_idle.swap(idle, Relaxed);
+        let prev_wait = self.gap_wait_ns.swap(wait_ns, Relaxed);
+        if prev_wall == 0 {
+            return GapPart::default();
+        }
+        let wall = now.saturating_sub(prev_wall);
+        let busy = busy.saturating_sub(prev_busy).min(wall);
+        let idle = idle.saturating_sub(prev_idle).min(wall - busy);
+        let wait = wait_ns.saturating_sub(prev_wait).saturating_mul(hz) / 1_000_000_000;
+        GapPart { busy, idle, kernel: wall - busy - idle, wait: wait.min(wall) }
+    }
+}
+
+/// The end of an interactive (realtime/UI) turn at `entered` (task.rs' release, where the hint's class is known):
+/// latch the turn's clamp as this idle thread's held clamp and extend the hold. Default-class turns refresh neither
+/// (the held value only ever relaxes back at the expiry), and a background turn leaves both as they are.
+pub fn stamp_ui_turn(v: &Vcpu, class: usize, now: u64, clamp_lo: u32) {
+    if class > 1 {
+        return; // default or background
+    }
+    if clamp_lo != 0 {
+        v.ui_clamp.store(clamp_lo, Relaxed);
+    }
+    // Held until `now + hold` always, so the switch off (0 ticks) also expires what came before.
+    v.ui_until.store(now + UI_HOLD_TICKS.load(Relaxed), Relaxed);
 }
 
 pub fn set_place(f: Option<PlaceFn>) {
@@ -743,11 +906,13 @@ mod machine {
     }
 
     // ---- the interrupt line ----------------------------------------------------------------------------------------
-    /// The interrupt line of a CPU (the GIC's notify). Lowering is done only by the CPU itself, by recomputing:
-    /// `pending` is the GIC's answer (the GIC passes its own, under its lock).
-    pub fn line_with(index: usize, line: bool, pending: impl FnOnce() -> bool) {
+    /// Updates the interrupt line of CPU `index` under the caller's GIC lock (preserving the `SeqCst` publication
+    /// invariant before any wake). Lowering is done only by the CPU itself, by recomputing: `pending` is the GIC's
+    /// answer (the GIC passes its own, under its lock). Returns `true` when the caller must call [`wake_irq(index)`]
+    /// AFTER dropping the GIC lock.
+    pub fn line_with(index: usize, line: bool, pending: impl FnOnce() -> bool) -> bool {
         if index >= ncpu() {
-            return;
+            return false;
         }
         let v = &VCPUS[index];
         let me = current();
@@ -761,7 +926,7 @@ mod machine {
                     v.cpu.irq_pending.store(1, Release);
                 }
             }
-            return;
+            return false;
         }
         // A line that is up already was signalled when it rose (host-overhead, 2026-11-15). The GIC tells every CPU
         // its line at each change (an ack, an EOI, an SGI on any vCPU), so a vCPU with an interrupt pending while it
@@ -774,12 +939,20 @@ mod machine {
             if let Some(m) = me {
                 m.perf.count(crate::perf::Count::KicksSkipped, 1);
             }
-            return;
+            return false;
         }
         v.cpu.irq_pending.store(1, SeqCst);
-        if is_me || !v.started.load(Acquire) {
+        !(is_me || !v.started.load(Acquire))
+    }
+
+    /// Wakes CPU `index` after [`line_with`] raised its interrupt line. Must be called AFTER dropping the GIC lock so
+    /// `futex`/`tgkill`/`task::kick` never execute under `GIC`.
+    pub fn wake_irq(index: usize) {
+        if index >= ncpu() {
             return;
         }
+        let v = &VCPUS[index];
+        let me = current();
         if let Some(m) = me {
             m.perf.count(crate::perf::Count::Kicks, 1);
         }
@@ -797,7 +970,9 @@ mod machine {
 
     /// `xh_cpu_line`: from outside the GIC (host calls, the timer): a lowering asks the GIC.
     pub fn line(index: usize, line: bool) {
-        line_with(index, line, || gic::pending(index))
+        if line_with(index, line, || gic::pending(index)) {
+            wake_irq(index);
+        }
     }
 
     fn settime(v: &Vcpu, spec: &libc::itimerspec) -> bool {
@@ -935,7 +1110,9 @@ mod machine {
         // An idle vCPU's thread carries no floor: what wakes it (a timer, an IPI) is the kernel's own short work, and a
         // clamp left from the last thread it ran made each of those wakes ask the host for that thread's clock (the
         // guest's request "keeps its request" while idle, DroidVMCpufreq.c). Its next release or request sets it again.
-        own_uclamp(v, 0);
+        // cpu-ui-hold-ms (fix/120fps-latency): except within the hold after the last interactive turn, whose clamp
+        // stays so the next beat's work begins on a warm core.
+        own_uclamp(v, idle_clamp(v, began));
         if session::stopping() {
             park_stopping(v);
         }
@@ -1740,13 +1917,17 @@ mod machine {
         None
     }
     pub fn line(index: usize, line: bool) {
-        line_with(index, line, || false)
+        if line_with(index, line, || false) {
+            wake_irq(index);
+        }
     }
-    pub fn line_with(index: usize, line: bool, _pending: impl FnOnce() -> bool) {
+    pub fn line_with(index: usize, line: bool, _pending: impl FnOnce() -> bool) -> bool {
         if index < ncpu() {
             VCPUS[index].cpu.irq_pending.store(line as u32, Relaxed);
         }
+        false
     }
+    pub fn wake_irq(_index: usize) {}
     pub fn timer_set(v: &Vcpu, deadline: u64) {
         v.timer_armed.store(deadline != u64::MAX, Relaxed);
         v.timer_deadline.store(deadline, Relaxed);
@@ -1794,6 +1975,79 @@ pub(crate) mod tests {
 
     pub(crate) fn machine() -> std::sync::MutexGuard<'static, ()> {
         MACHINE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) use super::*;
+
+    /// thermal-cap-uclamp-max: the switch's values, the step's ceiling, and the release pair never min above max.
+    #[test]
+    fn thermal_ceiling_and_thread_clamp() {
+        assert_eq!(parse_thermal_ceiling("448"), 448);
+        assert_eq!(parse_thermal_ceiling(" 1 "), 1);
+        for off in ["0", "1024", "4096", "", "-1", "high"] {
+            assert_eq!(parse_thermal_ceiling(off), 0, "{off:?} is off");
+        }
+        assert_eq!(thermal_ceiling(2, 0), None); // off: the cores step, as before
+        assert_eq!(thermal_ceiling(0, 0), None);
+        assert_eq!(thermal_ceiling(2, 1024), None);
+        assert_eq!(thermal_ceiling(2, 448), Some(448)); // a step stands: the ceiling
+        assert_eq!(thermal_ceiling(1, 448), Some(448));
+        assert_eq!(thermal_ceiling(0, 448), Some(1024)); // step 0: no ceiling again
+        assert_eq!(thread_clamp(0, 1024), (0, 1024));
+        assert_eq!(thread_clamp(1024, 1024), (1024, 1024));
+        assert_eq!(thread_clamp(768, 448), (448, 448)); // a UI floor above the ceiling: the pair stays valid
+        assert_eq!(thread_clamp(384, 448), (384, 448));
+        assert_eq!(THERMAL_UCLAMP_MAX.load(Relaxed), 1024); // the default: no ceiling
+    }
+
+    #[test]
+    fn gap_delta_uses_consecutive_samples() {
+        let v = Vcpu::new();
+        let hz = 20_000_000;
+        let first = v.gap_delta(1000, 600, 100, 10_000, hz);
+        assert_eq!((first.busy, first.idle, first.kernel, first.wait), (0, 0, 0, 0));
+        let delta = v.gap_delta(1100, 630, 125, 11_000, hz);
+        assert_eq!((delta.busy, delta.idle, delta.kernel, delta.wait), (30, 25, 45, 20));
+        // An idle span crossing the sample boundary can be credited all at once.
+        let delta = v.gap_delta(1200, 640, 300, 11_000, hz);
+        assert_eq!((delta.busy, delta.idle, delta.kernel, delta.wait), (10, 90, 0, 0));
+    }
+
+    /// cpu-ui-hold-ms (fix/120fps-latency): a UI turn latches its clamp and extends the hold; idle keeps it while it
+    /// lasts and 0 after; default turns extend nothing and cannot hold a 0; the switch off (0 ticks) holds nothing.
+    #[test]
+    fn ui_hold() {
+        let _m = machine();
+        init(2).unwrap();
+        use super::{counter_hz, idle_clamp, set_ui_hold, stamp_ui_turn, vcpu};
+        use std::sync::atomic::Ordering::Relaxed;
+        let hz = counter_hz();
+        let v = vcpu(0);
+        set_ui_hold(10);
+        let hold = 10 * hz / 1000;
+        let (now, lo) = (100 * hz, 1024u32);
+        stamp_ui_turn(v, 1, now, lo); // a UI turn
+        assert_eq!(v.ui_clamp.load(Relaxed), 1024);
+        assert_eq!(v.ui_until.load(Relaxed), now + hold);
+        assert_eq!(idle_clamp(v, now + hold - 1), 1024); // held to the last tick
+        assert_eq!(idle_clamp(v, now + hold), 0); // expired
+        assert_eq!(idle_clamp(v, now), 1024);
+        // a default-class turn neither holds nor refreshes
+        stamp_ui_turn(v, 2, now + 5 * hz, 512);
+        assert_eq!(v.ui_until.load(Relaxed), now + hold);
+        // a background turn neither
+        stamp_ui_turn(v, 3, now + 5 * hz, 0);
+        assert_eq!(v.ui_until.load(Relaxed), now + hold);
+        // a realtime turn refreshes the window, keeping the older clamp when its own is 0
+        stamp_ui_turn(v, 0, now + 8 * hz, 0);
+        assert_eq!(v.ui_until.load(Relaxed), now + 8 * hz + hold);
+        assert_eq!(v.ui_clamp.load(Relaxed), 1024);
+        // off: the window expires at once (and clears what came before)
+        set_ui_hold(0);
+        stamp_ui_turn(v, 1, now + 20 * hz, 768);
+        assert_eq!(v.ui_until.load(Relaxed), now + 20 * hz);
+        assert_eq!(idle_clamp(v, now + 20 * hz), 0);
+        set_ui_hold(10);
     }
 
     /// The floor a release gives (2026-11-23): drm2kgsl's animation clamp only reaches the frame's threads.

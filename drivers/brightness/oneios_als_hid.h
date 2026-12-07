@@ -122,4 +122,132 @@ static inline int64_t oneios_als_spu_interval(const uint8_t *report, uint32_t le
 // once, before CoreBrightness's 250 ms FirstALSSampleTimeout.
 static inline int oneios_als_spu_is_wake(uint32_t before_us, uint32_t now_us) { return before_us == 0 && now_us != 0; }
 
+// Millilux to Apple IOFixed (16.16) lux for kIOHIDEventFieldAmbientLightSensorIlluminance (0xC000B), saturating at INT32_MAX.
+static inline int32_t oneios_als_spu_illuminance_fixed16(uint32_t lux, uint32_t millilux_rem)
+{
+  if (millilux_rem > 999u) millilux_rem = 999u;
+  if (lux >= 0x7fffu) return 0x7fffffff;
+  return (int32_t)((lux << 16) + ((millilux_rem * 65536u + 500u) / 1000u));
+}
+
+// ---- Optional bridge sensor messages on OB_CH_BRIGHT (prox + barometer) -------------------------------------------
+// Kept locally with #ifndef guards so drivers/brightness compiles standalone and stays wire-compatible with
+// drivers/bridge/oneios_bridge_proto.h once wired in xnuhost.
+#ifndef OB_BRIGHT_PROXIMITY
+#define OB_BRIGHT_PROXIMITY 6u
+#endif
+#ifndef OB_BRIGHT_PRESSURE
+#define OB_BRIGHT_PRESSURE  7u
+#endif
+struct oneios_ob_bright_proximity {
+  uint32_t near;      // 0 = far, 1 = near
+  uint32_t raw;       // raw ADC count from SSC
+  uint32_t flags;
+  uint32_t reserved;
+};
+struct oneios_ob_bright_pressure {
+  uint32_t pascals;   // atmospheric pressure in Pascals (e.g. 101325 Pa = 1013.25 hPa = 101.325 kPa)
+  int32_t temp_centi_c;
+  uint32_t flags;
+  uint32_t reserved;
+};
+
+// ---- oneios-baro=1: SPU barometer {0x0020, 0x0031} (Sensor / Atmospheric Pressure) --------------------------------
+// Carries Pascals in X (low 15 bits), Y (upper bits), and sequence in Z (15 bits) via the same Accelerometer 3D carrier
+// that OneiOSALSEvents.cpp converts into kIOHIDEventTypeAtmosphericPressure (31) with level in kPa (16.16 IOFixed).
+#define ONEIOS_BARO_SPU_PAGE         0x0020u
+#define ONEIOS_BARO_SPU_USAGE        0x0031u
+#define ONEIOS_BARO_SPU_INPUT_ID     1u
+#define ONEIOS_BARO_SPU_FEATURE_ID   2u
+#define ONEIOS_BARO_SPU_REPORT_SIZE  7u
+#define ONEIOS_BARO_SPU_FEATURE_SIZE 5u
+
+static const uint8_t oneios_baro_spu_descriptor[] = {
+  0x05, 0x20,                          // Usage Page (Sensor)
+  0x09, 0x31,                          // Usage (Environmental: Atmospheric Pressure)
+  0xa1, 0x01,                          // Collection (Application)
+  0x85, ONEIOS_BARO_SPU_INPUT_ID,      //   Report ID 1
+  0x05, 0x20,                          //   Usage Page (Sensor)
+  0x09, 0x73,                          //   Usage (Accelerometer 3D)
+  0xa1, 0x00,                          //   Collection (Physical)
+  0x0a, 0x53, 0x04,                    //     Usage (Acceleration Axis X): pascals & 0x7fff
+  0x0a, 0x54, 0x04,                    //     Usage (Acceleration Axis Y): pascals >> 15
+  0x0a, 0x55, 0x04,                    //     Usage (Acceleration Axis Z): sequence & 0x7fff
+  0x15, 0x00,                          //     Logical Minimum (0)
+  0x26, 0xff, 0x7f,                    //     Logical Maximum (32767)
+  0x35, 0x00,                          //     Physical Minimum (0)
+  0x46, 0xff, 0x7f,                    //     Physical Maximum (32767)
+  0x55, 0x00,                          //     Unit Exponent (0)
+  0x75, 0x10,                          //     Report Size (16)
+  0x95, 0x03,                          //     Report Count (3)
+  0x81, 0x02,                          //     Input (Data, Variable, Absolute)
+  0xc0,                                //   End Collection
+  0x85, ONEIOS_BARO_SPU_FEATURE_ID,    //   Report ID 2
+  0x0a, 0x0e, 0x03,                    //   Usage (Property: Report Interval), microseconds
+  0x17, 0x00, 0x00, 0x00, 0x00,        //   Logical Minimum (0)
+  0x27, 0xff, 0xff, 0xff, 0x7f,        //   Logical Maximum (2^31 - 1)
+  0x75, 0x20,                          //   Report Size (32)
+  0x95, 0x01,                          //   Report Count (1)
+  0xb1, 0x02,                          //   Feature (Data, Variable, Absolute)
+  0xc0,                                // End Collection
+};
+
+static inline void oneios_baro_spu_report(uint32_t pascals, uint32_t seq, uint8_t report[ONEIOS_BARO_SPU_REPORT_SIZE])
+{
+  if (pascals > 0x3fffffffu) pascals = 0x3fffffffu;
+  uint32_t x = pascals & 0x7fffu, y = pascals >> 15, z = seq & 0x7fffu;
+  report[0] = ONEIOS_BARO_SPU_INPUT_ID;
+  report[1] = (uint8_t)x; report[2] = (uint8_t)(x >> 8);
+  report[3] = (uint8_t)y; report[4] = (uint8_t)(y >> 8);
+  report[5] = (uint8_t)z; report[6] = (uint8_t)(z >> 8);
+}
+
+static inline uint32_t oneios_baro_spu_pascals(uint32_t x, uint32_t y) { return (y << 15) | (x & 0x7fffu); }
+
+// Pascals to Apple IOFixed (16.16) kPa for kIOHIDEventFieldAtmosphericPressureLevel (0x1F0000).
+static inline int32_t oneios_baro_kpa_fixed16(uint32_t pascals)
+{
+  uint64_t fixed = ((uint64_t)pascals * 65536ULL + 500ULL) / 1000ULL;
+  return fixed > 0x7fffffffULL ? 0x7fffffff : (int32_t)fixed;
+}
+
+// ---- oneios-prox=1: SPU proximity sensor {0xff00, 0x08} (Apple Vendor / Proximity) --------------------------------
+// Uses Consumer / Proximity (0x0c / 0x0109), which Apple's stock IOHIDEventDriver::handleProximityReport parses
+// natively into kIOHIDEventTypeProximity (14); OneiOSALSEvents.cpp sets IsBuiltIn and Receiver|LargeBodyContact mask.
+#define ONEIOS_PROX_SPU_PAGE         0xff00u
+#define ONEIOS_PROX_SPU_USAGE        0x0008u
+#define ONEIOS_PROX_SPU_INPUT_ID     1u
+#define ONEIOS_PROX_SPU_FEATURE_ID   2u
+#define ONEIOS_PROX_SPU_REPORT_SIZE  2u
+#define ONEIOS_PROX_SPU_FEATURE_SIZE 5u
+
+static const uint8_t oneios_prox_spu_descriptor[] = {
+  0x06, 0x00, 0xff,                    // Usage Page (Apple vendor 0xff00)
+  0x09, 0x08,                          // Usage (Proximity Sensor)
+  0xa1, 0x01,                          // Collection (Application)
+  0x85, ONEIOS_PROX_SPU_INPUT_ID,      //   Report ID 1
+  0x05, 0x0c,                          //   Usage Page (Consumer)
+  0x0a, 0x09, 0x01,                    //   Usage (Proximity: kHIDUsage_Csmr_Proximity = 0x0109)
+  0x15, 0x00,                          //   Logical Minimum (0)
+  0x26, 0xff, 0x00,                    //   Logical Maximum (255)
+  0x75, 0x08,                          //   Report Size (8)
+  0x95, 0x01,                          //   Report Count (1)
+  0x81, 0x02,                          //   Input (Data, Variable, Absolute)
+  0x85, ONEIOS_PROX_SPU_FEATURE_ID,    //   Report ID 2
+  0x05, 0x20,                          //   Usage Page (Sensor)
+  0x0a, 0x0e, 0x03,                    //   Usage (Property: Report Interval), microseconds
+  0x17, 0x00, 0x00, 0x00, 0x00,        //   Logical Minimum (0)
+  0x27, 0xff, 0xff, 0xff, 0x7f,        //   Logical Maximum (2^31 - 1)
+  0x75, 0x20,                          //   Report Size (32)
+  0x95, 0x01,                          //   Report Count (1)
+  0xb1, 0x02,                          //   Feature (Data, Variable, Absolute)
+  0xc0,                                // End Collection
+};
+
+static inline void oneios_prox_spu_report(uint32_t near, uint8_t report[ONEIOS_PROX_SPU_REPORT_SIZE])
+{
+  report[0] = ONEIOS_PROX_SPU_INPUT_ID;
+  report[1] = near ? 1u : 0u;
+}
+
 #endif

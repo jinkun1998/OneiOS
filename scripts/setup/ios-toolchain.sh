@@ -60,6 +60,14 @@ ROWS
   (cd "$src/cctools-port/cctools" &&
     CC=clang CXX=clang++ CPPFLAGS="$cpp" LDFLAGS="$ld" ./configure --prefix="$PREFIX/cctools" --with-libtapi="$PREFIX" >/dev/null &&
     make -j"$jobs" >/dev/null && make install >/dev/null)
+  # The tools find libtapi beside them ($ORIGIN/../../lib), not at this checkout's absolute path: an out/ios-toolchain
+  # built in another worktree failed with "libtapi.so.17: cannot open" once that worktree was removed (2026-12-06).
+  if command -v patchelf >/dev/null; then
+    for f in "$PREFIX"/cctools/bin/*; do
+      patchelf --print-rpath "$f" >/dev/null 2>&1 &&
+        patchelf --set-rpath "\$ORIGIN/../../lib${lib:+:$lib}" "$f"
+    done
+  fi
   "$PREFIX/cctools/bin/ld" -v 2>&1 | grep -q 'TAPI support' || { echo "ios-toolchain: the ld64 built has no TAPI support" >&2; exit 1; }
   echo "ios-toolchain: $("$PREFIX/cctools/bin/ld" -v 2>&1 | head -1), with TAPI, in $PREFIX/cctools/bin"
 }

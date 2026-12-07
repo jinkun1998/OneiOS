@@ -12,7 +12,6 @@
 //! nothing is written for it.
 
 use oneios_common::json::{self, Value};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// The sidecar's name in the set (xnuhost: `<kernel>.gpuaddon`, the kernel being the set's kernel.kc).
@@ -83,7 +82,7 @@ pub fn trust_with(text: &str, add: &[String]) -> Result<(String, usize), String>
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    oneios_common::sha256_hex(data)
 }
 
 /// The image a set is (`<device> <build>` of its manifest.json).

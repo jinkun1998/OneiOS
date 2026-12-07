@@ -90,9 +90,14 @@ static struct awdl_chan legal_stand_in(uint16_t legal, uint8_t channel)
 
 // A full advertised sequence takes 1.048576 s. Two cycles leave a full peer cycle after schedule installation.
 #define SWITCH_AWDL_SEARCH_US         (2 * AWDL_SEQ_US)
-#define SWITCH_AWDL_DATA_BURST        4u
+// The session of 2026-12-04 (`out/session-logs/2026-12-04-owner-new`) flipped "data active"/"data idle" every 2.2 s
+// during a transfer — one HOLD — and each dip to idle (2 of 16 slots on AWDL) deafens us for most of a second, so
+// peers hit the 10 s absence timeout ("lost (timeout)") and AirDrop responses crawl. Engage after two qualifying
+// bursts, and hold the engaged 4/16-slot sequence for 4 s: once a transfer flows, activity marks keep refreshing the
+// hold, so the extra hold only widens the engagement after it stops (12 of 16 slots stay on the AP's channel).
+#define SWITCH_AWDL_DATA_BURST        2u
 #define SWITCH_AWDL_DATA_WINDOW_US    1000000u
-#define SWITCH_AWDL_DATA_HOLD_US      2000000u
+#define SWITCH_AWDL_DATA_HOLD_US      4000000u
 #define SWITCH_AWDL_DISCOVERY_HOLD_US 3000000u
 
 static void reset_search(struct awdl_core *c, uint64_t now)

@@ -1,7 +1,7 @@
 //! userland/config: the device, the daemon policy and the preference seeds (roottweak/config.py).
 //!
 //! The three files are built into the tool (the phone has no checkout); `--config DIR` reads another folder, and
-//! the image build on a PC gives the checkout's own (scripts/image/build.sh), so an edit there is used at once.
+//! the image build on a PC gives the checkout's own (oneios-tool build image), so an edit there is used at once.
 
 use crate::plist::P;
 use crate::Refused;

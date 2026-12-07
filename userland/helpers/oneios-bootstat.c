@@ -41,14 +41,26 @@ static uint64_t state_of(int index, const char *name) {
   if (notify_get_state(tokens[index], &value) != NOTIFY_STATUS_OK) return 0;
   return value;
 }
-static int running(const char *name) {
+static pid_t find_pid(const char *name) {
   static pid_t pids[4096];
   int bytes = proc_listallpids(pids, sizeof pids);
   for (int i = 0; i < bytes / (int)sizeof(pid_t); i++) {
     char found[64] = "";
-    if (proc_name(pids[i], found, sizeof found) > 0 && !strcmp(found, name)) return 1;
+    if (proc_name(pids[i], found, sizeof found) > 0 && !strcmp(found, name)) return pids[i];
   }
   return 0;
+}
+static int running(const char *name) {
+  return find_pid(name) > 0;
+}
+static int springboard_running(pid_t *cached_pid) {
+  if (*cached_pid > 0) {
+    char found[64] = "";
+    if (proc_name(*cached_pid, found, sizeof found) > 0 && !strcmp(found, "SpringBoard")) return 1;
+    *cached_pid = 0;
+  }
+  *cached_pid = find_pid("SpringBoard");
+  return *cached_pid > 0;
 }
 #else
 static uint64_t fake(const char *name) {
@@ -68,6 +80,10 @@ static int running(const char *name) {
   char key[80];
   snprintf(key, sizeof key, "proc.%s", name);
   return fake(key) != 0;
+}
+static int springboard_running(pid_t *cached_pid) {
+  (void)cached_pid;
+  return running("SpringBoard");
 }
 #endif
 
@@ -117,14 +133,14 @@ int main(int argc, char **argv) {
   report("bootstat-up", NULL);
   keep("bootstat-up");
   int backboard = 0, process = 0, up = 0;
+  pid_t sb_pid = 0;
   long long locked = -1, dark = -1;
   for (long n = 0; polls < 0 || n < polls; n++) {
     if (!backboard && running("backboardd")) { backboard = 1; report("backboardd-up", NULL); keep("backboardd-up"); }
-    if (!process && running("SpringBoard")) { process = 1; report("springboard-process", NULL); keep("springboard-process"); }
-    uint64_t started = state_of(0, "com.apple.springboard.finishedstartup");
-    if (!up && process && started) { up = 1; report("springboard-up", NULL); keep("springboard-up"); }
+    if (!process && springboard_running(&sb_pid)) { process = 1; report("springboard-process", NULL); keep("springboard-process"); }
+    if (!up && process && state_of(0, "com.apple.springboard.finishedstartup")) { up = 1; report("springboard-up", NULL); keep("springboard-up"); }
     // The notify state outlives the process that set it, so a SpringBoard that died is seen by its name.
-    if (process && !running("SpringBoard")) { up = 0; process = 0; locked = dark = -1; report("springboard-gone", NULL); keep("springboard-gone"); continue; }
+    if (process && !springboard_running(&sb_pid)) { up = 0; process = 0; sb_pid = 0; locked = dark = -1; report("springboard-gone", NULL); keep("springboard-gone"); continue; }
     if (up) {
       // Until finishedstartup these two read "unlocked, lit" whatever will show (screen_unlock.md).
       long long l = state_of(1, "com.apple.springboard.lockstate") != 0, d = state_of(2, "com.apple.springboard.hasBlankedScreen") != 0;

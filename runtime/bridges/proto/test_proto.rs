@@ -40,6 +40,13 @@ fn bridge_proto_matches_the_c_header() {
         ("OB_THERMAL_QUERY", OB_THERMAL_QUERY.into()), ("OB_THERMAL_STATE", OB_THERMAL_STATE.into()),
         ("OB_THERMAL_UNKNOWN", OB_THERMAL_UNKNOWN.into()), ("OB_THERMAL_BY_CASE", OB_THERMAL_BY_CASE.into()),
         ("OB_THERMAL_BY_SOC", OB_THERMAL_BY_SOC.into()), ("OB_THERMAL_BY_BATTERY", OB_THERMAL_BY_BATTERY.into()),
+        ("OB_CH_KEYSTORE", OB_CH_KEYSTORE.into()),
+        ("OB_CH_OSLOG", OB_CH_OSLOG.into()),
+        ("OB_OSLOG_DATA", OB_OSLOG_DATA.into()), ("OB_OSLOG_MAX_CHUNK", OB_OSLOG_MAX_CHUNK as i64),
+        ("OB_KEYSTORE_REQUEST", OB_KEYSTORE_REQUEST.into()), ("OB_KEYSTORE_REPLY", OB_KEYSTORE_REPLY.into()),
+        ("OB_KS_WRAP", KEYSTORE_WRAP.into()), ("OB_KS_UNWRAP", KEYSTORE_UNWRAP.into()),
+        ("OB_KS_OK", KEYSTORE_OK.into()), ("OB_KS_INVALID", KEYSTORE_INVALID.into()), ("OB_KS_FAILED", KEYSTORE_FAILED.into()),
+        ("OB_KS_OVERHEAD", KEYSTORE_OVERHEAD as i64), ("OB_KS_MAX_PAYLOAD", KEYSTORE_MAX_BODY as i64),
     ];
     check_values(&h, &["OB_"], values);
     check_struct::<ObHeader>(&h, "ob_header", &["channel", "type", "length"]);

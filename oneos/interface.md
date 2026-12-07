@@ -422,7 +422,18 @@ What the fork does (`oneios_switch.sh`, `oneios_return.sh`):
 3. **At the return** the watcher ends in step 1 (`control/usb-watch.off`, then its pid; it also ends on the state
    `returning`), and in step 4, before One UI's zygote starts, `sys.usb.config` (with its triggers), adbd and the UDC
    file go back to the record where they differ (`return.log`: `usb: before the restore: ...`, `usb: after the
-   restore: ...`). Logged only; never a reason for the failsafe.
+   restore: ...`). Logged only; never a reason for the failsafe. **adb over USB is not back with it**: One UI's own
+   framework sets the gadget up again when it starts (at UsbDeviceManager's start without adb, at boot completed with
+   it), around the session's old adbd, which from then on serves nothing while every property looks right
+   (S24 Ultra, 2026-12-04: no USB transport in `adb devices` until USB debugging was toggled). So last in the return,
+   after user 0 is unlocked and One UI's framework is up, adb is re-armed by init's own triggers, as a USB-debugging
+   toggle does: `sys.usb.config none`, then One UI's config again (init stops adbd, starts it and binds the gadget).
+   Only with adb in that config and the cable in. `return.log`: `usb: before the re-arm: ...`, `usb: re-arm (boot
+   completed yes): sys.usb.config none, then ...`, `usb: after the re-arm: ...`, each with what the gadget really is
+   (the config's function links, `ffs.adb` among them or not, the configuration string, adbd's pid). The fork's
+   `docs/oneios.md`, "USB and adb during a session", has the evidence. Not run on a phone yet: the proof lines of the
+   next return are `usb: after the re-arm: ... links '... f3=ffs.adb ...' (ffs.adb yes) ... adbd running pid <a new pid>`
+   and the USB serial in `adb devices` with no toggle.
 
 Only properties and named files: the UDC by the name in `sys.usb.controller`, never a listing of `/sys/class/udc`,
 the gadget or `/sys/class/power_supply`. Nothing persist is written, nothing under `/sys/power`, no reboot, no input

@@ -17,6 +17,7 @@ path = "lib.rs"
 [dependencies]
 libc.workspace = true
 xh-core.workspace = true
+zeroize = "1.9"
 
 [lints]
 workspace = true

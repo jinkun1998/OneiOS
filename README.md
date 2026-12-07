@@ -67,6 +67,11 @@ Unknown or not a goal: Cellular modem, Face ID, Passcode, Phone calls, SMS, Wall
 Updated with `scripts/tracker/sync-readme.sh --write`; the tracker is the source of truth ([docs/fork-backport.md](docs/fork-backport.md) Phase 4).
 <!-- tracker:s24-ultra:end -->
 
+On 2026-12-04, the S24 Ultra upgraded an existing 27.0.1 Data store to 27.2.1 in 479 seconds. A subsequent
+recovery boot re-registered the stock Safari, Camera, and App Store bundles from the staged system image.
+See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-result) and
+[app recovery steps](docs/building.md#system-apps-after-an-ios-upgrade).
+
 [Hardware bridge details](docs/hardware.md) · [Release history](docs/releases.md) · [Kernel patch series](kernel/patches/oneios-hosted/README.md)
 
 ---
@@ -112,20 +117,15 @@ Every runtime and kernel knob is configurable in `/data/local/tmp/oneios/config/
 **Prerequisites:** Linux x86_64 host (recommended for kernel & runtime builds) or macOS (Xcode, Android NDK 28.2, Rust 1.95+ with `aarch64-linux-android` and `aarch64-unknown-none`). Full guide: [docs/building.md](docs/building.md).
 
 ```sh
-P=iphone18,2-ios27.0.1-24A446
+cargo build --release --manifest-path tools/oneios-tool/Cargo.toml
+T=tools/oneios-tool/target/release/oneios-tool
 
-# 1. Fetch pinned IPSW members directly from Apple into inputs/ (git-ignored)
-scripts/fetch/fetch.sh --list "$P"
-scripts/bg.sh fetch scripts/fetch/fetch.sh "$P"
+# Fetch once; build the kernel, Metal RT/camera/sapd/FairPlay kit, helpers,
+# runtime package, and verified image with full CPU parallelism and shared caches.
+$T build all --profile 24B156
 
-# 2. Fetch and build the hosted XNU kernel, then prelink kernel.kc
-kernel/fetch.sh
-scripts/bg.sh kernel-hosted env HOSTED_OUT=me kernel/build-hosted.sh
-scripts/bg.sh prelink env KERNEL=out/kernel/current-hosted-me/xnu.macho kernel/prelink/build.sh
-
-# 3. Assemble the image set and build the Rust runtime
-scripts/bg.sh image scripts/image/build.sh "$P" --kernel out/kernel/24A446/kernel.kc
-runtime/build.sh STAGE   # -> STAGE/bin/xnuhost and helpers
+# Any stage also works alone: build fetch/kernel/runtime/guest/helpers/package/image.
+$T build image --help
 ```
 
 Long jobs run in tmux via `scripts/bg.sh NAME COMMAND...` (check status with `scripts/bg.sh -s NAME`).

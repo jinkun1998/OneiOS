@@ -3,6 +3,7 @@
 //! Layouts: Apple's "Apple File System Reference". The checks and the messages are imagetool.py's.
 
 use crate::{crash, err, Fail};
+use oneios_common::bytes::{u16_le as u16_at, u32_le as u32_at, u64_le as u64_at};
 use oneios_common::json::Value;
 use oneios_common::Map;
 use rayon::prelude::*;
@@ -15,23 +16,13 @@ mod decmpfs;
 mod files;
 pub mod fuse;
 pub use check::{Checkpoint, Container, Opened, Pick};
-pub use files::{DirEnt, Stat, DT_DIR, DT_LNK, DT_REG};
+pub use files::{DirEnt, Stat, StatDecmpfs, DT_DIR, DT_LNK, DT_REG};
 pub use decmpfs::describe as describe_compressed;
 use std::sync::Arc;
 
 /// A read outside a block: Python's struct.error, which ends the tool with a traceback.
 fn outside(path: &str) -> Fail {
     crash!("{path}: a field is outside its block (the image is damaged or not what this tool reads)")
-}
-
-fn u16_at(d: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(d.get(at..at.checked_add(2)?)?.try_into().ok()?))
-}
-fn u32_at(d: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(d.get(at..at.checked_add(4)?)?.try_into().ok()?))
-}
-fn u64_at(d: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(d.get(at..at.checked_add(8)?)?.try_into().ok()?))
 }
 
 /// `str(uuid.UUID(bytes=b)).upper()`.
@@ -432,25 +423,57 @@ impl ApfsTree {
         let (mut from, mut level) = (check::NOWHERE, None);
         for depth in 0..64 {
             let n = self.node_at(paddr, check::Want { what: check::What::VolumeOmapNode, from, oid: Some(paddr), root: depth == 0, level })?;
-            let mut newest: Option<(u64, u64)> = None;
-            let mut child: Option<u64> = None;
-            for i in 0..n.nkeys {
-                let k = u16_at(n.data, n.toc + 4 * i).ok_or_else(bad)? as usize;
-                let v = u16_at(n.data, n.toc + 4 * i + 2).ok_or_else(bad)? as usize;
-                let key_oid = u64_at(n.data, n.keys + k).ok_or_else(bad)?;
-                let key_xid = u64_at(n.data, n.keys + k + 8).ok_or_else(bad)?;
-                let value = n.vals.checked_sub(v).ok_or_else(bad)?;
-                if n.level == 0 {
-                    if key_oid == oid && key_xid <= self.xid && newest.is_none_or(|(xid, _)| key_xid > xid) {
+            let found = if n.level == 0 {
+                // Binary search for the first key with key_oid >= oid, then scan only matching keys.
+                let (mut lo, mut hi) = (0usize, n.nkeys);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let k = u16_at(n.data, n.toc + 4 * mid).ok_or_else(bad)? as usize;
+                    let key_oid = u64_at(n.data, n.keys + k).ok_or_else(bad)?;
+                    if key_oid < oid {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let mut newest: Option<(u64, u64)> = None;
+                for i in lo..n.nkeys {
+                    let k = u16_at(n.data, n.toc + 4 * i).ok_or_else(bad)? as usize;
+                    let key_oid = u64_at(n.data, n.keys + k).ok_or_else(bad)?;
+                    if key_oid != oid {
+                        break;
+                    }
+                    let key_xid = u64_at(n.data, n.keys + k + 8).ok_or_else(bad)?;
+                    if key_xid <= self.xid && newest.is_none_or(|(xid, _)| key_xid > xid) {
+                        let v = u16_at(n.data, n.toc + 4 * i + 2).ok_or_else(bad)? as usize;
+                        let value = n.vals.checked_sub(v).ok_or_else(bad)?;
                         // checked: a mapping marked deleted (omap_val_t's flags) says the object is gone
                         let gone = self.strict && u32_at(n.data, value).ok_or_else(bad)? & 1 != 0;
                         newest = Some((key_xid, if gone { 0 } else { u64_at(n.data, value + 8).ok_or_else(bad)? }));
                     }
-                } else if key_oid <= oid {
-                    child = Some(u64_at(n.data, value).ok_or_else(bad)?);
                 }
-            }
-            let found = if n.level == 0 { newest.map(|(_, paddr)| paddr).filter(|paddr| !self.strict || *paddr != 0) } else { child };
+                newest.map(|(_, paddr)| paddr).filter(|paddr| !self.strict || *paddr != 0)
+            } else {
+                // Binary search for the last key with key_oid <= oid.
+                let (mut lo, mut hi) = (0usize, n.nkeys);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let k = u16_at(n.data, n.toc + 4 * mid).ok_or_else(bad)? as usize;
+                    let key_oid = u64_at(n.data, n.keys + k).ok_or_else(bad)?;
+                    if key_oid <= oid {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo == 0 {
+                    None
+                } else {
+                    let v = u16_at(n.data, n.toc + 4 * (lo - 1) + 2).ok_or_else(bad)? as usize;
+                    let value = n.vals.checked_sub(v).ok_or_else(bad)?;
+                    Some(u64_at(n.data, value).ok_or_else(bad)?)
+                }
+            };
             let Some(found) = found else {
                 return Err(err!("{}: object {oid} is not in the object map", self.path));
             };
@@ -485,35 +508,59 @@ impl ApfsTree {
             return Err(err!("{}: a file-system tree node with fixed-size entries", self.path));
         }
         const MASK: u64 = (1 << 60) - 1;
-        let mut children: Vec<(u64, u64)> = Vec::new();
-        for i in 0..n.nkeys {
+        // Binary search for the first entry with key_oid >= oid directly over the node's TOC bytes.
+        let (mut lo, mut hi) = (0usize, n.nkeys);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = n.toc + 8 * mid;
+            let k_off = u16_at(n.data, at).ok_or_else(bad)? as usize;
+            let k_len = u16_at(n.data, at + 2).ok_or_else(bad)? as usize;
+            let k_start = (n.keys + k_off).min(n.data.len());
+            let key = &n.data[k_start..(k_start + k_len).min(n.data.len())];
+            let key_oid = u64_at(key, 0).ok_or_else(bad)? & MASK;
+            if key_oid < oid {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if n.level == 0 {
+            for i in lo..n.nkeys {
+                let at = n.toc + 8 * i;
+                let k_off = u16_at(n.data, at).ok_or_else(bad)? as usize;
+                let k_len = u16_at(n.data, at + 2).ok_or_else(bad)? as usize;
+                // Python slices: an end past the block is cut at the block's end.
+                let k_start = (n.keys + k_off).min(n.data.len());
+                let key = &n.data[k_start..(k_start + k_len).min(n.data.len())];
+                let hdr = u64_at(key, 0).ok_or_else(bad)?;
+                if hdr & MASK != oid {
+                    break;
+                }
+                let v_off = u16_at(n.data, at + 4).ok_or_else(bad)? as usize;
+                let v_len = u16_at(n.data, at + 6).ok_or_else(bad)? as usize;
+                let v_start = n.vals.checked_sub(v_off).ok_or_else(bad)?;
+                each(hdr >> 60, key, &n.data[v_start..(v_start + v_len).min(n.data.len())])?;
+            }
+            return Ok(());
+        }
+        // Internal node: records for `oid` can start in the child just before `lo` and continue across any
+        // subsequent children whose first key equals `oid`.
+        let start = lo.saturating_sub(1);
+        for i in start..n.nkeys {
             let at = n.toc + 8 * i;
             let k_off = u16_at(n.data, at).ok_or_else(bad)? as usize;
             let k_len = u16_at(n.data, at + 2).ok_or_else(bad)? as usize;
-            let v_off = u16_at(n.data, at + 4).ok_or_else(bad)? as usize;
-            let v_len = u16_at(n.data, at + 6).ok_or_else(bad)? as usize;
-            // Python slices: an end past the block is cut at the block's end.
             let k_start = (n.keys + k_off).min(n.data.len());
             let key = &n.data[k_start..(k_start + k_len).min(n.data.len())];
-            let hdr = u64_at(key, 0).ok_or_else(bad)?;
-            let v_start = n.vals.checked_sub(v_off).ok_or_else(bad)?;
-            if n.level == 0 {
-                if hdr & MASK == oid {
-                    each(hdr >> 60, key, &n.data[v_start..(v_start + v_len).min(n.data.len())])?;
-                }
-            } else {
-                // the child's object id (a hashed node's value has the child's hash after it)
-                children.push((hdr & MASK, u64_at(n.data, v_start).ok_or_else(bad)?));
-            }
-        }
-        for (i, (first, child)) in children.iter().enumerate() {
-            if *first > oid {
+            let first = u64_at(key, 0).ok_or_else(bad)? & MASK;
+            if first > oid {
                 break;
             }
-            if i + 1 < children.len() && children[i + 1].0 < oid {
-                continue;
-            }
-            let (at, child_oid) = self.fs_child(*child, paddr)?;
+            let v_off = u16_at(n.data, at + 4).ok_or_else(bad)? as usize;
+            let v_start = n.vals.checked_sub(v_off).ok_or_else(bad)?;
+            // the child's object id (a hashed node's value has the child's hash after it)
+            let child = u64_at(n.data, v_start).ok_or_else(bad)?;
+            let (at, child_oid) = self.fs_child(child, paddr)?;
             if self.strict {
                 self.node_at(at, check::Want { what: check::What::FsNode, from: paddr, oid: Some(child_oid), root: false, level: Some(n.level - 1) })?;
             } else if u16_at(self.read(at)?, 34).ok_or_else(bad)? != n.level - 1 {

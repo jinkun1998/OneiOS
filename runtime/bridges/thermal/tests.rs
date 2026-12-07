@@ -718,3 +718,34 @@ fn dwell_cap_holds_a_drop_until_it_has_stood() {
     // equal caps pass through
     assert_eq!(dwell_cap(120_000, 2, 5_000, 2), 2);
 }
+
+#[test]
+fn clocks_read_with_stat_reuses_discovered_policies() {
+    let b = Base::new("clocks-reuse");
+    b.put("/proc/stat", "cpu  100 0 50 850 0 0 0 0\ncpu0 50 0 25 425 0 0 0 0\ncpu1 50 0 25 425 0 0 0 0\n");
+    b.put("/sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state", "1000000 100\n2000000 200\n");
+    b.put("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", "2000000\n");
+    b.put("/sys/devices/system/cpu/cpufreq/policy0/related_cpus", "0 1\n");
+
+    let (load1, stat1) = HostLoad::read_with_stat(&b.0);
+    assert!(load1.have_cpu && load1.ncpu == 2);
+    let c1 = Clocks::read_with_stat(&b.0, stat1.as_deref(), None);
+    assert_eq!(c1.policies.len(), 1);
+    assert_eq!(c1.policies[0].cpus, vec![0, 1]);
+    assert_eq!(c1.policies[0].top_khz, 2_000_000);
+
+    // Update only /proc/stat and stats/time_in_state (remove static files to prove cached metadata is reused).
+    fs::remove_file(format!("{}/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", b.0)).unwrap();
+    fs::remove_file(format!("{}/sys/devices/system/cpu/cpufreq/policy0/related_cpus", b.0)).unwrap();
+    b.put("/proc/stat", "cpu  200 0 100 1700 0 0 0 0\ncpu0 100 0 50 850 0 0 0 0\ncpu1 100 0 50 850 0 0 0 0\n");
+    b.put("/sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state", "1000000 150\n2000000 350\n");
+
+    let (_, stat2) = HostLoad::read_with_stat(&b.0);
+    let mut c2 = Clocks::read_with_stat(&b.0, stat2.as_deref(), Some(&c1));
+    c2.ms = c1.ms + 30_000;
+    assert_eq!(c2.policies.len(), 1);
+    assert_eq!(c2.policies[0].cpus, vec![0, 1]);
+    assert_eq!(c2.policies[0].top_khz, 2_000_000);
+    let line = Clocks::line(&c1, &c2).unwrap();
+    assert!(line.contains("policy0 (cpu0-1) busy 15%, mean 1750 of 2000 MHz"), "{line}");
+}

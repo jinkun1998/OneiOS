@@ -90,6 +90,47 @@ struct Knobs {
     last_out: Option<Arc<FakeStream>>,
     last_in: Option<Arc<FakeStream>>,
     out_opens: u32,
+    in_opens: u32,
+    last_in_preset: i32,
+    mic_fail_presets: Vec<i32>,
+    mic_fail_mono: bool,
+    mic_short_chunk: i32,
+    mic_disconnect_once: bool,
+    /// An input open takes this long inside AAudio (S24 Ultra Boot 15b: about 5 s in a session).
+    mic_open_delay_s: f64,
+}
+
+impl Knobs {
+    fn base() -> Self {
+        Self {
+            dac_ppm: 0.0,
+            dac_stall_s: 0.0,
+            dac_pull: 1600,
+            dac_burst: 1600,
+            mmap_policy_rc: 0,
+            mmap_policy_set: -1,
+            fake_mmap_used: false,
+            hal: Hal::NoMmap,
+            mmap_burst: 192,
+            mmap_capacity: 3072,
+            mmap_below: 240,
+            dead_mmap: false,
+            disconnect_once: false,
+            media_index: 7,
+            media_sets: 0,
+            media_bad: 0,
+            last_out: None,
+            last_in: None,
+            out_opens: 0,
+            in_opens: 0,
+            last_in_preset: 0,
+            mic_fail_presets: Vec::new(),
+            mic_fail_mono: false,
+            mic_short_chunk: 0,
+            mic_disconnect_once: false,
+            mic_open_delay_s: 0.0,
+        }
+    }
 }
 
 struct Fake {
@@ -300,7 +341,19 @@ impl AStream for FakeStream {
         frames
     }
     fn read(&self, pcm: &mut [i16], frames: i32, _timeout_ns: i64) -> i32 {
+        let short_chunk = {
+            let mut k = self.fake.k();
+            if k.mic_disconnect_once {
+                k.mic_disconnect_once = false;
+                return AAUDIO_ERROR_DISCONNECTED;
+            }
+            k.mic_short_chunk
+        };
+        let frames = if short_chunk > 0 { frames.min(short_chunk) } else { frames };
         loop {
+            if self.quit.load(Ordering::Relaxed) {
+                return 0;
+            }
             let (t0, read) = {
                 let s = self.st();
                 (s.t0, s.read)
@@ -313,7 +366,8 @@ impl AStream for FakeStream {
         let mut s = self.st();
         let channels = self.channels as usize;
         for (i, v) in pcm.iter_mut().take(frames as usize * channels).enumerate() {
-            *v = (100 + (s.read + (i / channels) as i64) % 1000) as i16;
+            let ch_bias = if i % channels == 1 { 200 } else { 0 };
+            *v = (100 + ch_bias + (s.read + (i / channels) as i64) % 1000) as i16;
         }
         s.read += i64::from(frames);
         frames
@@ -394,7 +448,19 @@ struct FakeAAudio(Arc<Fake>);
 
 impl AAudio for FakeAAudio {
     fn open(&self, r: &StreamRequest) -> Result<Arc<dyn AStream>, i32> {
+        let delay = self.0.k().mic_open_delay_s;
+        if !r.output && delay > 0.0 {
+            nap_s(delay); // the knobs' lock is not held: the speaker's opens go on meanwhile
+        }
         let mut k = self.0.k();
+        if !r.output {
+            if k.mic_fail_mono && r.channels == 1 {
+                return Err(-895);
+            }
+            if k.mic_fail_presets.contains(&r.input_preset) {
+                return Err(-895);
+            }
+        }
         let (mut burst, mut pull) = if r.output { (k.dac_burst, k.dac_pull) } else { (960, 960) };
         let mut sharing = SHARING_SHARED;
         // AAudio's MMAP: only for LOW_LATENCY, only when the policy is not NEVER (AudioStreamBuilder::build), exclusive
@@ -439,6 +505,8 @@ impl AAudio for FakeAAudio {
             *s.server.lock().unwrap() = Some(std::thread::spawn(move || server.server()));
         } else {
             k.last_in = Some(Arc::clone(&s));
+            k.in_opens += 1;
+            k.last_in_preset = r.input_preset;
         }
         Ok(s)
     }
@@ -765,30 +833,7 @@ fn audio_helper() {
         std::env::remove_var(v);
     }
     std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0"); // as in a session (the host's /proc is not looked at)
-    let fake = Arc::new(Fake {
-        knobs: Mutex::new(Knobs {
-            dac_ppm: 0.0,
-            dac_stall_s: 0.0,
-            dac_pull: 1600,
-            dac_burst: 1600,
-            mmap_policy_rc: 0,
-            mmap_policy_set: -1,
-            fake_mmap_used: false,
-            hal: Hal::NoMmap,
-            mmap_burst: 192,
-            mmap_capacity: 3072,
-            mmap_below: 240,
-            dead_mmap: false,
-            disconnect_once: false,
-            media_index: 7,
-            media_sets: 0,
-            media_bad: 0,
-            last_out: None,
-            last_in: None,
-            out_opens: 0,
-        }),
-        host_late_max: AtomicU64::new(0),
-    });
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
     // The canary: the lateness above was measured only on the fake server's pulls and the test's sends, not on the
     // helper's own writer thread, so a loaded host (release v0.1.29's tests lane, load average 24) could pass every
     // on-time check and still give the helper an underrun (`assert_eq!(s.underruns, 0)` in speaker_case). This thread
@@ -961,10 +1006,10 @@ fn audio_helper() {
         (s.target_peak, s.underruns)
     };
     fake.reset_late();
-    p.play(&run, 5.0, 0.0);
+    p.play(&run, 6.0, 0.0);
     let settled = run.helper.ring().target;
     eprintln!(
-        "   {late_underruns} underruns while late; the target up to {} ms, {} ms after 5 s on time",
+        "   {late_underruns} underruns while late; the target up to {} ms, {} ms after 6 s on time",
         frames_ms(peak),
         frames_ms(settled)
     );
@@ -1143,10 +1188,10 @@ fn audio_helper() {
         (s.target_peak, s.underruns)
     };
     fake.reset_late();
-    p.play(&run, 5.0, 0.0);
+    p.play(&run, 6.0, 0.0);
     let settled = run.helper.ring().target;
     eprintln!(
-        "   {late_underruns} underruns while late; the target up to {} ms, {} ms after 5 s on time",
+        "   {late_underruns} underruns while late; the target up to {} ms, {} ms after 6 s on time",
         frames_ms(peak),
         frames_ms(settled)
     );
@@ -1325,4 +1370,161 @@ fn resample_slips() {
     assert!(out[0] == 0 && out[2 * 240] == 2390);
     resample(&mut out, 240, &input, 100);
     assert!(out[2 * 99] == 990 && out[2 * 100] == 0 && out[2 * 239] == 0);
+}
+
+fn recv_mic_pcm(fd: RawFd, need_periods: usize) -> Vec<(u32, Vec<i16>)> {
+    let mut out = Vec::with_capacity(need_periods);
+    let mut buf = vec![0u8; AU_HEADER + AU_MAX_FRAMES as usize * 4];
+    let t0 = time::monotonic_s();
+    while out.len() < need_periods && time::monotonic_s() - t0 < 2.0 {
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: valid single pollfd.
+        if unsafe { libc::poll(&mut pfd, 1, 50) } <= 0 {
+            continue;
+        }
+        // SAFETY: valid buffer of its length.
+        let got = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if got < AU_HEADER as isize {
+            continue;
+        }
+        let h = AuHeader::read_from(&buf);
+        if h.kind != AU_PCM || h.output != 0 {
+            continue;
+        }
+        let bytes = (got as usize).saturating_sub(AU_HEADER);
+        let samples: Vec<i16> =
+            buf[AU_HEADER..AU_HEADER + bytes].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        out.push((h.value, samples));
+    }
+    out
+}
+
+#[test]
+fn mic_open_preset_and_stereo_fallback() {
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+
+    // 1. VOICE_RECOGNITION rejected by HAL -> falls back to GENERIC mono.
+    fake.k().mic_fail_presets = vec![INPUT_PRESET_VOICE_RECOGNITION];
+    let run = Run::up(&fake, "0");
+    run.header(AU_START, false, 1, 48000);
+    let pkts = recv_mic_pcm(run.guest.as_raw_fd(), 3);
+    run.header(AU_STOP, false, 0, 0);
+    run.down();
+    assert_eq!(pkts.len(), 3);
+    assert_eq!(fake.k().last_in_preset, INPUT_PRESET_GENERIC);
+    assert_eq!(fake.k().last_in.as_ref().unwrap().channels, 1);
+    assert_eq!(pkts[0].0, 240);
+    assert_eq!(pkts[0].1[0], 100);
+
+    // 2. Mono capture rejected by HAL -> falls back to stereo and averages L/R down to mono.
+    {
+        let mut k = fake.k();
+        k.mic_fail_presets.clear();
+        k.mic_fail_mono = true;
+    }
+    let run = Run::up(&fake, "0");
+    run.header(AU_START, false, 1, 48000);
+    let pkts = recv_mic_pcm(run.guest.as_raw_fd(), 3);
+    run.header(AU_STOP, false, 0, 0);
+    run.down();
+    assert_eq!(pkts.len(), 3);
+    assert_eq!(fake.k().last_in.as_ref().unwrap().channels, 2);
+    assert_eq!(pkts[0].0, 240);
+    assert_eq!(pkts[0].1.len(), 240);
+    // FakeStream writes L = 100 + n, R = 300 + n -> (L + R) / 2 = 200 + n.
+    assert_eq!(pkts[0].1[0], 200);
+    assert_eq!(pkts[0].1[1], 201);
+    assert_eq!(pkts[1].1[0], 440);
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+#[test]
+fn mic_short_reads_accumulate_and_reconnects_on_disconnect() {
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    fake.k().mic_short_chunk = 96; // 2 ms bursts, not a divisor of 240
+
+    let run = Run::up(&fake, "0");
+    run.header(AU_START, false, 1, 48000);
+    let before = recv_mic_pcm(run.guest.as_raw_fd(), 4);
+    assert_eq!(before.len(), 4);
+    // Every emitted packet must be a full 240-frame period with contiguous samples (no zero-padding gaps).
+    for (p, (frames, samples)) in before.iter().enumerate() {
+        assert_eq!(*frames, 240);
+        assert_eq!(samples.len(), 240);
+        for (i, &s) in samples.iter().enumerate() {
+            let expected = (100 + (p * 240 + i) % 1000) as i16;
+            assert_eq!(s, expected, "gap or drift at period {p} sample {i}");
+        }
+    }
+    let opens_before = fake.k().in_opens;
+    assert_eq!(opens_before, 1);
+
+    // Inject AAUDIO_ERROR_DISCONNECTED: reader flags reopen, helper restarts mic and resumes streaming.
+    fake.k().mic_disconnect_once = true;
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 2.0 && fake.k().in_opens < opens_before + 1 {
+        nap_s(0.02);
+    }
+    assert_eq!(fake.k().in_opens, opens_before + 1, "mic did not reopen after AAUDIO_ERROR_DISCONNECTED");
+    let after = recv_mic_pcm(run.guest.as_raw_fd(), 3);
+    assert_eq!(after.len(), 3, "reopened mic did not resume PCM packets");
+    assert_eq!(after[0].0, 240);
+
+    run.header(AU_STOP, false, 0, 0);
+    run.down();
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+/// fix-mic-open-thread (2026-12-06): a slow AAudio input open (S24 Ultra Boot 15b: about 5 s) runs on the reader's
+/// thread. The main loop goes on (the speaker starts at once), and a STOP of the microphone during the open closes the
+/// stream when the open returns: no microphone left running with nobody reading it.
+#[test]
+fn mic_slow_open_does_not_block_and_stop_during_open_closes() {
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    fake.k().mic_open_delay_s = 0.6;
+
+    // 1. A STOP during the open: the main loop answers at once, the stream is closed when the open returns.
+    let run = Run::up(&fake, "0");
+    run.header(AU_START, false, 1, 48000);
+    run.header(AU_START, true, 2, 48000);
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 0.4 && !run.helper.streams_open().0 {
+        nap_s(0.005);
+    }
+    assert!(run.helper.streams_open().0, "the speaker waited for the microphone's open");
+    assert!(time::monotonic_s() - t0 < 0.4);
+    run.header(AU_STOP, false, 0, 0);
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 2.0 && fake.k().in_opens == 0 {
+        nap_s(0.01);
+    }
+    let in_stream = fake.k().last_in.clone().expect("the open returned");
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 1.0 && !in_stream.closed.load(Ordering::Relaxed) {
+        nap_s(0.01);
+    }
+    assert!(in_stream.closed.load(Ordering::Relaxed), "a STOP during the open left the microphone open");
+    assert!(!run.helper.streams_open().1);
+    assert!(recv_mic_pcm(run.guest.as_raw_fd(), 1).is_empty());
+    run.header(AU_STOP, true, 0, 0);
+    run.down();
+
+    // 2. No STOP: after the slow open the microphone runs and its periods reach the guest.
+    let run = Run::up(&fake, "0");
+    run.header(AU_START, false, 1, 48000);
+    let pkts = recv_mic_pcm(run.guest.as_raw_fd(), 3);
+    assert_eq!(pkts.len(), 3);
+    assert_eq!(pkts[0].0, 240);
+    run.header(AU_STOP, false, 0, 0);
+    run.down();
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
 }

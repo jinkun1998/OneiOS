@@ -212,12 +212,17 @@ __attribute__((constructor)) static void rtSwitches() {
     } else if (name && strstr(name, "WebKit.GPU")) {
         // WebKit.GPU renders web tiles, canvases, and WebGL targets whose allocations cluster in 4-16 MiB (Batch 12
         // showed 145-187 blobs/10s @ 2.3-3.7 ms when block_mib=4 forced every >4 MiB tile into exact-size long
-        // allocations). Use 16 MiB pooled units so 4-16 MiB tiles share blocks without udmabuf churn, with 2 s
-        // reserve / 1.5 s idle age and a 48 MiB idle cap so tabs release promptly and host RSS stays bounded.
+        // allocations). Boot 13 (YouTube Music) still showed 19 blobs in 16-32 MiB and 68-89 blobs made/gone per 10 s
+        // (5.7-5.9 ms mean) when Turnip's default 16+8 MiB client BO cache (`tuc 16M`) could not cache >16 MiB long
+        // allocations or >1 16 MiB pool block across 1-2 s pauses. Keep 16 MiB pooled units and a 48 MiB surplus idle
+        // cap, widen reserve/surplus idle age to 5 s / 3 s, and raise Turnip's BO cache to 32+8 MiB (still reclaimed
+        // after 30 s idle by `tu_darwin_bo_cache_trim_idle`).
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "16", 0);
-        setenv("METAL2VULKAN_FREE_RESERVE_MS", "2000", 0);
-        setenv("METAL2VULKAN_IDLE_MS", "1500", 0);
+        setenv("METAL2VULKAN_FREE_RESERVE_MS", "5000", 0);
+        setenv("METAL2VULKAN_IDLE_MS", "3000", 0);
         setenv("METAL2VULKAN_IDLE_MAX_MIB", "48", 0);
+        setenv("TU_DARWIN_BO_CACHE_MB", "32", 0);
+        setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "8", 0);
     } else if (name && !strcmp(name, "MobileSafari")) {
         // MobileSafari's UI process uses modest GPU memory (~14 MiB; heavy web/WebGL rendering runs in WebKit.GPU):
         // keep 4 MiB blocks, 2 s reserve/idle age, and a 16 MiB idle cap.
@@ -225,6 +230,20 @@ __attribute__((constructor)) static void rtSwitches() {
         setenv("METAL2VULKAN_FREE_RESERVE_MS", "2000", 0);
         setenv("METAL2VULKAN_IDLE_MS", "2000", 0);
         setenv("METAL2VULKAN_IDLE_MAX_MIB", "16", 0);
+    } else if (name && strstr(name, "Poster")) {
+        // Wallpaper gallery and Lock Screen poster processes (PosterBoard, MercuryPosterExtension, WeatherPoster,
+        // AegirPoster, CollectionsPoster, etc.) run 6-9 concurrent Metal clients during gallery browsing under
+        // 130-150 MiB per-process jetsam limits. In boot11, holding the generic 1 s reserve / 16 MiB per-class idle
+        // cap + 16+8 MiB Turnip freed-BO cache across concurrent posters drove host GPU blobs from 1,314 -> 2,583 MiB
+        // (1,834 MiB wired IOKIT, 124 MiB free RAM, 208 jetsam kills, 176% kernel_task, and 0x8BADF00D watchdog kills
+        // on AegirPoster and WeatherPoster). Keep 4 MiB blocks, tighter reserve/surplus eviction (500 ms / 200 ms /
+        // 4 MiB idle cap), and an 8+4 MiB Turnip BO cache so finished gallery previews return wired RAM promptly.
+        if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);
+        setenv("METAL2VULKAN_FREE_RESERVE_MS", "500", 0);
+        setenv("METAL2VULKAN_IDLE_MS", "200", 0);
+        setenv("METAL2VULKAN_IDLE_MAX_MIB", "4", 0);
+        setenv("TU_DARWIN_BO_CACHE_MB", "8", 0);
+        setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "4", 0);
     } else {
         // Default client/daemon pooled GPU memory (rt 0019 + 0026 + 0033): 4 MiB blocks, 1 s reserve age, default
         // 250 ms surplus idle age, and a 16 MiB idle cap so memory-capped background daemons (cameracaptured,

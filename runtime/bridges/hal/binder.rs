@@ -472,9 +472,8 @@ impl Binder {
 
     /// Waits up to `ms` for something to read; false on the timeout.
     fn wait_readable(&self, ms: i32) -> bool {
-        let mut p = libc::pollfd { fd: self.fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: one pollfd of ours.
-        unsafe { libc::poll(&mut p, 1, ms) != 0 }
+        let mut p = [libc::pollfd { fd: self.fd(), events: libc::POLLIN, revents: 0 }];
+        !matches!(xh_core::fd::poll_slice(&mut p, ms, false), Ok(0))
     }
 
     /// A two-way call and its reply (calls into our objects that come meanwhile go to `handler`). The reply's
@@ -634,28 +633,17 @@ pub struct Looper {
     thread: Option<JoinHandle<()>>,
 }
 
-fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as RawFd; 2];
-    // SAFETY: pipe2 writes two fds, owned below.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: two new fds of ours.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
 impl Looper {
     pub fn start(binder: Arc<Binder>, handler: Arc<dyn Handler>) -> io::Result<Looper> {
-        let (read, wake) = pipe()?;
-        let thread = std::thread::Builder::new().spawn(move || {
+        let (read, wake) = xh_core::fd::pipe(libc::O_CLOEXEC)?;
+        let thread = xh_core::thread::spawn("xh-binder-loop", move || {
             binder.enter_looper();
             let mut fds = [
                 libc::pollfd { fd: binder.fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: read.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             ];
             loop {
-                // SAFETY: two pollfds of ours.
-                if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 && last_errno() != -libc::EINTR {
+                if xh_core::fd::poll_slice(&mut fds, -1, true).is_err() {
                     break;
                 }
                 if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {

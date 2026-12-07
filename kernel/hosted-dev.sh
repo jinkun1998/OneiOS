@@ -11,8 +11,9 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # HOSTED_OUT=NAME selects the work tree of `HOSTED_OUT=NAME kernel/build-hosted.sh`; HOSTED_PATCH=FILE (a name in
 # kernel/patches/oneios-hosted, default 0001-hosted-machine-layer.patch) is the patch that `base` leaves out and
 # `patch` writes. A new patch: build with it absent, `base`, edit, `patch`, add its name to `series`.
+# ONEIOS_OS_PROFILE names the OS profile of the tree (default ios-27.2.1-24B156, as kernel/build-hosted.sh).
 [ "${HOSTED_OUT:-}" != lead ] || HOSTED_OUT=
-WORK=$ROOT/out/kernel-hosted${HOSTED_OUT:+-$HOSTED_OUT}/unixnu/oneios/ios-27.0.1-24A446/oneios_hosted
+WORK=$ROOT/out/kernel-hosted${HOSTED_OUT:+-$HOSTED_OUT}/unixnu/oneios/${ONEIOS_OS_PROFILE:-ios-27.2.1-24B156}/oneios_hosted
 TREE=$WORK/tree/.cache/xnu-work
 PATCH=$ROOT/kernel/patches/oneios-hosted/${HOSTED_PATCH:-0001-hosted-machine-layer.patch}
 [ -d "$TREE/.git" ] || { echo "hosted-dev: no work tree; run kernel/build-hosted.sh first" >&2; exit 1; }

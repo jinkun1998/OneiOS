@@ -1,7 +1,7 @@
 # Native XNU Kernel + Project Treble VM Acceleration (`/dev/kvm` Primary, `/dev/gunyah` Workaround)
 
 > **Status: Host-tested only — not yet booted on a phone.**
-> **Galaxy S24 Ultra default is unchanged:** `vm-backend=xnuhost` remains the default, `scripts/image/build.sh PROFILE`
+> **Galaxy S24 Ultra default is unchanged:** `vm-backend=xnuhost` remains the default, `oneios-tool build image PROFILE`
 > without `--vm-backend` is byte-for-byte unchanged, and `kernel/build-hosted.sh` / `oneios_hosted_defconfig` are
 > untouched. `xnuhost`'s `switches:` log line is byte-for-byte unchanged (`line: false` on all VM backend switches).
 
@@ -58,7 +58,7 @@ out-of-tree Qualcomm kernel modules are needed**:
 2. **Kernel:** the non-hosted, native-EL1 virtio XNU kernel built by `kernel/build-native-vm.sh` (`oneios_defconfig`,
    without `CONFIG_XNU_HOSTED=y`), prelinked into `kernel.kc`.
 3. **Image set:** standard Format 1 image set ([image-format.md](image-format.md)) built with
-   `scripts/image/build.sh PROFILE --vm-backend kvm --kernel FILE` (or `--vm-backend auto`), which checks that the
+   `oneios-tool build image PROFILE --vm-backend kvm --kernel-kc FILE` (or `--vm-backend auto`), which checks that the
    kernel is not a hosted `oneios_hosted_defconfig` build and writes `vm-backend=kvm` (or `auto`) + `hw-backend=auto`
    into `overlay/userland/xnuhost.conf`.
 4. **Host bridges:** Project Treble standard interfaces (`hw-backend=auto|treble`: AIDL HALs via `servicemanager`,
@@ -134,36 +134,36 @@ scripts/bg.sh kernel-native-vm kernel/build-native-vm.sh
 Prelink the resulting `xnu.macho` into a native VM `kernel.kc` before building the image set (see [building.md](building.md)
 section 3 and [kernel/prelink/README.md](../kernel/prelink/README.md)).
 
-### Step 2: Format 1 image set with `--vm-backend` (`scripts/image/build.sh`)
+### Step 2: Format 1 image set with `--vm-backend` (`oneios-tool build image`)
 
-`scripts/image/build.sh` supports `--vm-backend xnuhost|auto|kvm|gunyah` (default `xnuhost`, 100% unchanged when omitted):
+`oneios-tool build image` supports `--vm-backend xnuhost|auto|kvm|gunyah` (default `xnuhost`, 100% unchanged when omitted):
 
 ```sh
 P='profiles/ios-27.0.1-iPhone18,2.toml'
 
 # Primary unlocked generic path (/dev/kvm + Project Treble hw-backend=auto)
-scripts/bg.sh image scripts/image/build.sh "$P" \
+scripts/bg.sh image oneios-tool build image "$P" --repo . --no-fetch \
   --vm-backend kvm \
-  --kernel out/kernel-native-vm/24A446/kernel.kc
+  --kernel-kc out/kernel-native-vm/24A446/kernel.kc
 
 # Auto-detect native VM backend (/dev/kvm, then /dev/gunyah, else xnuhost)
-scripts/bg.sh image scripts/image/build.sh "$P" \
+scripts/bg.sh image oneios-tool build image "$P" --repo . --no-fetch \
   --vm-backend auto \
-  --kernel out/kernel-native-vm/24A446/kernel.kc
+  --kernel-kc out/kernel-native-vm/24A446/kernel.kc
 
 # Unlocked Snapdragon Gunyah workaround (/dev/gunyah + Project Treble hw-backend=auto)
-scripts/bg.sh image scripts/image/build.sh "$P" \
+scripts/bg.sh image oneios-tool build image "$P" --repo . --no-fetch \
   --vm-backend gunyah \
-  --kernel out/kernel-native-vm/24A446/kernel.kc
+  --kernel-kc out/kernel-native-vm/24A446/kernel.kc
 ```
 
 When `--vm-backend` is `auto`, `kvm`, or `gunyah`:
 
-- **Hosted-kernel mismatch guard:** `build.sh` inspects the sibling build record (`<kernel_dir>/xnu.macho.build.json`,
+- **Hosted-kernel mismatch guard:** the Rust builder inspects the sibling build record (`<kernel_dir>/xnu.macho.build.json`,
   `${kernel%.kc}.build.json`, or `${kernel}.build.json` and its `inputs.kernel.path` record if present). If the record
-  is a hosted `oneios_hosted_defconfig` / `CONFIG_XNU_HOSTED=y` build, `build.sh` refuses with a clear error pointing to
+  is a hosted `oneios_hosted_defconfig` / `CONFIG_XNU_HOSTED=y` build, it refuses with a clear error pointing to
   `kernel/build-native-vm.sh`. Pass `--allow-hosted-kernel` only as an explicit testing escape hatch.
-- **Session config in overlay:** `build.sh` writes `vm-backend=<val>` and `hw-backend=auto` into
+- **Session config in overlay:** the builder writes `vm-backend=<val>` and `hw-backend=auto` into
   `overlay/userland/xnuhost.conf` (safely preserving any other lines a hook wrote). Because `overlay/userland/xnuhost.conf`
   is excluded from `manifest.json` hashing ([image-format.md](image-format.md) section 3), it can still be overridden at
   runtime by `/data/local/tmp/oneios/config/xnuhost.conf` via `oneios-tool phone conf set`.
@@ -184,7 +184,7 @@ All VM backend switches are registered in [runtime/switches/src/lib.rs](../runti
 | `gunyah-crosvm` | path (< 512 bytes) | `""` (empty) | Optional explicit path to the `crosvm` binary; empty auto-discovers. | Host-tested only (not booted) |
 | `gunyah-force` | `0\|1` | `0` | `1`: bypass host probe safety gates for experimental unlocked-kernel testing (may panic or reset a locked device). `0`: respect probe verdict. | Host-tested only (not booted) |
 
-Example fragment in `<stage>/config/xnuhost.conf` (or `overlay/userland/xnuhost.conf` written by `scripts/image/build.sh --vm-backend`):
+Example fragment in `<stage>/config/xnuhost.conf` (or `overlay/userland/xnuhost.conf` written by `oneios-tool build image --vm-backend`):
 
 ```text
 # Primary unlocked generic device (/dev/kvm + Project Treble)
@@ -244,13 +244,13 @@ See [releases.md](releases.md) for manifest and verification rules:
 
 ```sh
 # Standard package (no gunyah_runner field when bin/oneios-gunyah is absent)
-runtime/package.sh 0.1.0-dev
+oneios-tool build package 0.1.0-dev
 
 # Package requiring bin/oneios-gunyah (fails if not staged; records "gunyah_runner": "bin/oneios-gunyah")
-runtime/package.sh --with-gunyah 0.1.0-dev
+oneios-tool build package --with-gunyah 0.1.0-dev
 
 # Package with a prebuilt arm64 oneios-gunyah binary
-GUNYAH_BIN=out/gunyah/bin/oneios-gunyah runtime/package.sh --with-gunyah 0.1.0-dev
+GUNYAH_BIN=out/gunyah/bin/oneios-gunyah oneios-tool build package --with-gunyah 0.1.0-dev
 ```
 
 When `bin/oneios-gunyah` is staged and executable, `oneios-tool package manifest` includes it in `files` (`0755`) and
@@ -270,6 +270,6 @@ manifests remain byte-for-byte backward-compatible. Standard `scripts/release/re
     (`cargo test -p oneios-switches -p xnuhost --lib`).
   - `oneios-package` manifest emission with/without `bin/oneios-gunyah` and `.ko` kernel-module refusal
     (`cargo test -p oneios-package`).
-  - `runtime/package.sh --with-gunyah` staging, `gunyah_runner` manifest field, default-absent manifest check, and `.ko`
+  - `oneios-tool build package --with-gunyah` staging, `gunyah_runner` manifest field, default-absent manifest check, and `.ko`
     refusal (`runtime/package/test.sh`).
   - Static repository invariants (`.github/scripts/check-tracked-files.sh && .github/scripts/check-invariants.sh`).

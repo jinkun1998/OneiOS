@@ -22,6 +22,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "xh-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -31,6 +32,19 @@ dependencies = [
  "libc",
  "xh-core",
 ]
+
+[[package]]
+name = "onecell"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "onebridges",
+ "onecell-parse",
+]
+
+[[package]]
+name = "onecell-parse"
+version = "0.1.0"
 
 [[package]]
 name = "oneencoder"
@@ -86,6 +100,7 @@ dependencies = [
  "libc",
  "onebridges",
  "onecamera",
+ "onecell",
  "oneencoder",
  "oneios-display",
  "oneios-switches",
@@ -105,3 +120,9 @@ dependencies = [
  "xh-core",
  "xnuhost-abi",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"

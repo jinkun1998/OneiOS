@@ -118,11 +118,8 @@ impl Store {
                 std::fs::File::open(path)?.take(count as u64).read_to_end(&mut data)?;
                 Ok(data)
             }
-            _ => {
-                let mut data = self.read(node)?;
-                data.truncate(count);
-                Ok(data)
-            }
+            (Store::Image(tree, _), Node::Object(oid)) => tree.read_file_head(*oid, count).map_err(other),
+            _ => Err(other("a node of another store")),
         }
     }
 }

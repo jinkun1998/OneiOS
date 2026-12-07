@@ -228,6 +228,44 @@ fn json_and_paths() {
     for bad in ["", "/a", "a//b", "a/", ".a", "a/../b", "a b", "a/.hidden"] {
         assert!(!path_ok(bad), "{bad:?}");
     }
+    // a deep service-addon cache path (sapd's, 99 bytes: the S24 Ultra's boot of 2026-12-04 refused it at 96)
+    let deep = "overlay/userland/sapd/oneios/sapd/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/CommerceCore";
+    assert_eq!(deep.len(), 99);
+    assert!(path_ok(deep));
+    assert!(MANIFEST_PATH_MAX > deep.len());
+}
+
+/// A manifest that lists a deep service-addon cache path loads: the phone's own verifier (oneios-tool) accepted
+/// such a set while xnuhost refused it with "manifest.json: a file's path" (2026-12-04).
+#[test]
+fn a_deep_overlay_path_loads() {
+    let dir = std::env::temp_dir().join(format!("test-imageset-deep-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dirs = dir.to_str().unwrap().to_owned();
+    let deep = "overlay/userland/sapd/oneios/sapd/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/CommerceCore";
+    let data = b"asset";
+    let manifest = format!(
+        "{{\"format\": 1, \"name\": \"oneios-image\", \"build\": \"24B156\", \"files\": [{{\"path\": \"kernel.kc\", \"size\": 3, \"sha256\": \"{}\"}}, {{\"path\": \"{deep}\", \"size\": 5, \"sha256\": \"{}\", \"role\": \"overlay\"}}]}}",
+        hex(&sha256(b"kc")),
+        hex(&sha256(data))
+    );
+    fs::write(dir.join("manifest.json"), manifest.as_bytes()).unwrap();
+    let set = ImageSet::load(&dirs).expect("the manifest loads").expect("a manifest.json");
+    assert_eq!(set.files.len(), 2);
+    let f = set.find(deep).expect("the deep path is found");
+    assert_eq!(f.size, 5);
+    assert_eq!(f.role, "overlay");
+    // still bounded: a path past the allowance is refused, and the manifest is not JSON-escaped
+    let too_long = format!("overlay/userland/sapd/oneios/{}", "a".repeat(MANIFEST_PATH_MAX));
+    assert!(path_ok(&too_long));
+    let refused = format!(
+        "{{\"format\": 1, \"name\": \"oneios-image\", \"build\": \"24B156\", \"files\": [{{\"path\": \"{too_long}\", \"size\": 5, \"sha256\": \"{}\"}}]}}",
+        hex(&sha256(data))
+    );
+    fs::write(dir.join("manifest.json"), refused.as_bytes()).unwrap();
+    assert_eq!(ImageSet::load(&dirs), Err("manifest.json: a file's path"));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// ONEIOS_IMAGE_SET=DIR: a real set's every hash list opens, the first and last chunk of each image verify, and
@@ -363,4 +401,111 @@ fn duo_manifest_identity_and_target_type() {
     assert_eq!(legacy_set.chip_id, 0);
     assert_eq!(legacy_set.target_type(), None);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn bench_verify_cached_and_sha256() {
+    use std::hint::black_box;
+    use std::sync::Barrier;
+    use std::time::Instant;
+
+    const CHUNK: usize = 1 << 20; // 1 MiB
+    const SHA_ITERS: usize = 64;
+    const IMAGE_CHUNKS: usize = 4;
+    const IMAGE_BYTES: usize = CHUNK * IMAGE_CHUNKS;
+    const THREADS: usize = 4;
+    const VERIFY_PER_THREAD: usize = 250_000;
+
+    // Part 1: 64 x 1 MiB Sha256::update
+    let buf: Vec<u8> = (0..CHUNK).map(|i| ((i as u32).wrapping_mul(2654435761) >> 24) as u8).collect();
+    // Warmup
+    {
+        let mut s = Sha256::new();
+        for _ in 0..2 {
+            s.update(black_box(&buf));
+        }
+        black_box(s.finalize());
+    }
+    let t_sha = Instant::now();
+    let mut s = Sha256::new();
+    for _ in 0..SHA_ITERS {
+        s.update(black_box(&buf));
+    }
+    let digest = black_box(s.finalize());
+    let sha_elapsed = t_sha.elapsed();
+    assert_ne!(digest, [0u8; 32]);
+
+    // Part 2: 4-thread concurrent Verify::range on cached chunks (1,000,000 total)
+    let dir = std::env::temp_dir().join(format!("bench-imageset-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dirs = dir.to_str().unwrap().to_owned();
+
+    let mut image = Vec::with_capacity(IMAGE_BYTES);
+    for c in 0..IMAGE_CHUNKS {
+        image.extend_from_slice(&buf);
+        image[c * CHUNK] ^= c as u8;
+    }
+    let mut list = vec![0u8; 32 + IMAGE_CHUNKS * 32];
+    list[..5].copy_from_slice(b"OIHL1");
+    list[8..12].copy_from_slice(&(CHUNK as u32).to_le_bytes());
+    list[12..16].copy_from_slice(&1u32.to_le_bytes());
+    list[16..24].copy_from_slice(&(IMAGE_BYTES as u64).to_le_bytes());
+    list[24..32].copy_from_slice(&(IMAGE_CHUNKS as u64).to_le_bytes());
+    for c in 0..IMAGE_CHUNKS {
+        list[32 + c * 32..64 + c * 32].copy_from_slice(&sha256(&image[c * CHUNK..(c + 1) * CHUNK]));
+    }
+    let mut rig = Rig { dir: dir.clone(), entries: Vec::new() };
+    rig.entry("os.img", &image, ", \"role\": \"os\", \"hashes\": \"os.img.hashes\"");
+    rig.entry("os.img.hashes", &list, ", \"role\": \"hashes\"");
+    let manifest = format!(
+        "{{\"format\": 1, \"name\": \"oneios-image\", \"build\": \"24A446\", \"files\": [{}]}}\n",
+        rig.entries.join(",")
+    );
+    rig.put("manifest.json", manifest.as_bytes());
+
+    let set = ImageSet::load(&dirs).unwrap().unwrap();
+    let os = set.role("os").unwrap();
+    let verify = Verify::open(&set, os).unwrap();
+    let file = File::open(dir.join("os.img")).unwrap();
+    // Prime every chunk into the cached verified bitset.
+    verify.range(&file, 0, IMAGE_BYTES as u64).unwrap();
+
+    // Warmup
+    for i in 0..1_000u64 {
+        let off = (i % IMAGE_CHUNKS as u64) * CHUNK as u64;
+        verify.range(black_box(&file), black_box(off), 4096).unwrap();
+    }
+
+    let barrier = Barrier::new(THREADS);
+    let t_ver = Instant::now();
+    std::thread::scope(|scope| {
+        for tid in 0..THREADS as u64 {
+            let (verify, file, barrier) = (&verify, &file, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for i in 0..VERIFY_PER_THREAD as u64 {
+                    let off = ((i + tid) % IMAGE_CHUNKS as u64) * CHUNK as u64;
+                    let res = verify.range(black_box(file), black_box(off), 4096);
+                    debug_assert!(res.is_ok());
+                    let _ = black_box(res);
+                }
+            });
+        }
+    });
+    let ver_elapsed = t_ver.elapsed();
+    let _ = fs::remove_dir_all(&dir);
+
+    let sha_ms = sha_elapsed.as_secs_f64() * 1e3;
+    let sha_mb = (SHA_ITERS * CHUNK) as f64 / 1e6;
+    let sha_mb_s = sha_mb / sha_elapsed.as_secs_f64();
+    let ver_total = THREADS * VERIFY_PER_THREAD;
+    let ver_ms = ver_elapsed.as_secs_f64() * 1e3;
+    let ver_ns = ver_elapsed.as_secs_f64() * 1e9 / ver_total as f64;
+    let ver_mops = ver_total as f64 / ver_elapsed.as_secs_f64() / 1e6;
+    println!(
+        "BENCH bench_verify_cached_and_sha256: sha256 64 MiB in {sha_ms:.2} ms ({sha_mb_s:.1} MB/s); \
+         verify_range {ver_total} cached (4t) in {ver_ms:.2} ms ({ver_ns:.1} ns/op, {ver_mops:.2} Mops/s)"
+    );
 }

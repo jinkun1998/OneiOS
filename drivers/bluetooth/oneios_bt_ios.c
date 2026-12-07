@@ -73,23 +73,38 @@ obt_ios_ready(void)
 static void
 q_put(const uint8_t *p, uint32_t n)
 {
-	for (uint32_t i = 0; i < n; i++) {
-		t.q[t.qh] = p[i];
-		t.qh = (t.qh + 1u) % RXQ_SIZE;
+	uint32_t first = RXQ_SIZE - t.qh;
+
+	if (first > n) {
+		first = n;
 	}
+	memcpy(t.q + t.qh, p, first);
+	if (n > first) {
+		memcpy(t.q, p + first, n - first);
+	}
+	t.qh = (t.qh + n) & (RXQ_SIZE - 1u);
 	t.qn += n;
 }
 
 uint32_t
 obt_ios_take(uint8_t *b, uint32_t max)
 {
-	uint32_t n = 0;
+	uint32_t n;
 
 	lck_mtx_lock(&ios_lock);
-	while (n < max && t.qn) {
-		b[n++] = t.q[t.qt];
-		t.qt = (t.qt + 1u) % RXQ_SIZE;
-		t.qn--;
+	n = max < t.qn ? max : t.qn;
+	if (n > 0) {
+		uint32_t first = RXQ_SIZE - t.qt;
+
+		if (first > n) {
+			first = n;
+		}
+		memcpy(b, t.q + t.qt, first);
+		if (n > first) {
+			memcpy(b + first, t.q, n - first);
+		}
+		t.qt = (t.qt + n) & (RXQ_SIZE - 1u);
+		t.qn -= n;
 	}
 	lck_mtx_unlock(&ios_lock);
 	return n;
@@ -242,20 +257,65 @@ tx_frame(uint8_t *p, uint32_t n)
 	return oneios_bridge_send(OB_CH_HCI, p[0], p + 1, n - 1u) == 0 ? 0 : EIO;
 }
 
+static uint32_t
+h4_header_len(uint8_t type)
+{
+	switch (type) {
+	case 1:
+	case 3:
+		return 4u;
+	case 2:
+	case 5:
+		return 5u;
+	case 4:
+		return 3u;
+	default:
+		return 0u;
+	}
+}
+
 int
 obt_ios_send(const uint8_t *b, uint32_t n)
 {
 	int e = wait_ready();
+	uint32_t i = 0;
 
 	lck_mtx_lock(&tx_lock);
-	for (uint32_t i = 0; e == 0 && i < n; i++) {
-		int fl;
+	while (e == 0 && i < n) {
+		uint32_t hlen = t.txn > 0 ? h4_header_len(t.tx[0]) : h4_header_len(b[i]);
+		if (hlen == 0) {
+			i++;                    /* not an H4 frame start: drop the byte */
+			t.txn = 0;
+			continue;
+		}
+		if (t.txn < hlen) {
+			uint32_t need = hlen - t.txn;
+			uint32_t avail = n - i;
+			uint32_t take = avail < need ? avail : need;
 
-		t.tx[t.txn++] = b[i];
-		fl = obt_h4_frame_len(t.tx, t.txn);
+			memcpy(t.tx + t.txn, b + i, take);
+			t.txn += take;
+			i += take;
+			if (t.txn < hlen) {
+				break;
+			}
+		}
+		int fl = obt_h4_frame_len(t.tx, t.txn);
 		if (fl < 0) {
-			t.txn = 0;              /* not an H4 frame start: drop the byte */
-		} else if (fl > 0 && t.txn == (uint32_t)fl) {
+			t.txn = 0;              /* invalid header or oversized frame */
+			continue;
+		}
+		uint32_t want = (uint32_t)fl;
+		if (t.txn < want) {
+			uint32_t need = want - t.txn;
+			uint32_t avail = n - i;
+			uint32_t take = avail < need ? avail : need;
+
+			memcpy(t.tx + t.txn, b + i, take);
+			t.txn += take;
+			i += take;
+		}
+		if (t.txn == want) {
 			e = tx_frame(t.tx, t.txn);
 			t.txn = 0;
 		}

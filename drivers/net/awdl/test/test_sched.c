@@ -747,13 +747,15 @@ static void switch_test_rx_data_schedule(void)
         const struct awdl_rx_meta m = {20000 + (uint64_t)(s - 10) * 1000, 2437, -50};
         awdl_core_rx(core, frame, dlen, &m);
     }
-    SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
+    // The five group frames mark activity too (each burst count), so BURST 2 engaged during them.
+    SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
 
     const size_t dup_len = awdl_data_encap(eth, sizeof eth, src, 12, frame, sizeof frame);
     frame[1] |= 0x08;
     const struct awdl_rx_meta dup_meta = {23000, 2437, -50};
     awdl_core_rx(core, frame, dup_len, &dup_meta);
-    SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
+    // SWITCH_AWDL_DATA_BURST is 2: the second unicast mark (21 ms) already engaged the active sequence.
+    SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
 
     const size_t fourth_len = awdl_data_encap(eth, sizeof eth, src, 13, frame, sizeof frame);
     const struct awdl_rx_meta fourth_meta = {24000, 5220, -50};
@@ -769,27 +771,29 @@ static void switch_test_rx_data_schedule(void)
     switch_awdl_core_set_traffic(core, 1, 3000000);
     awdl_core_timer(core, 3600000);
     SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
-    switch_awdl_core_set_traffic(core, 0, 3700000);
-    SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
+    // Dropping traffic mode leaves the wide sequence while a data hold runs: setting it on at 3.0 s extended the
+    // peer's hold to 7.0 s (SWITCH_AWDL_DATA_HOLD_US), so 5.7 s is still the engaged sequence.
+    switch_awdl_core_set_traffic(core, 0, 5700000);
+    SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
 
     for (uint16_t s = 20; s < 24; ++s) {
         const size_t dlen = awdl_data_encap(eth, sizeof eth, src, s, frame, sizeof frame);
-        const struct awdl_rx_meta m = {4000000 + (uint64_t)(s - 20) * 1000, 5220, -50};
+        const struct awdl_rx_meta m = {5800000 + (uint64_t)(s - 20) * 1000, 5220, -50};
         awdl_core_rx(core, frame, dlen, &m);
     }
     SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
-    awdl_core_timer(core, 6003000);
+    awdl_core_timer(core, 9900000); // the 5.8 s marks hold to 9.8 s
     SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
 
     for (unsigned i = 0; i < AWDL_SEQ_SLOTS; ++i)
         peer_seq[i] = (struct awdl_chan){switch_mac[0][i], awdl_opclass_20mhz(switch_mac[0][i])};
-    awdl_core_set_sequence(peer, peer_seq, 6100000);
-    const size_t idle_len = awdl_core_build_af(peer, AWDL_SUBTYPE_MIF, 6100000, frame, sizeof frame);
-    const struct awdl_rx_meta idle_meta = {6100000, 5745, -55};
+    awdl_core_set_sequence(peer, peer_seq, 10000000);
+    const size_t idle_len = awdl_core_build_af(peer, AWDL_SUBTYPE_MIF, 10000000, frame, sizeof frame);
+    const struct awdl_rx_meta idle_meta = {10000000, 5745, -55};
     awdl_core_rx(core, frame, idle_len, &idle_meta);
     for (uint16_t s = 30; s < 35; ++s) {
         const size_t dlen = awdl_data_encap(eth, sizeof eth, src, s, frame, sizeof frame);
-        const struct awdl_rx_meta m = {6110000 + (uint64_t)(s - 30) * 1000, 2437, -50};
+        const struct awdl_rx_meta m = {10010000 + (uint64_t)(s - 30) * 1000, 2437, -50};
         awdl_core_rx(core, frame, dlen, &m);
     }
     SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
@@ -836,7 +840,9 @@ static void switch_test_tx_data_and_keepalive(void)
         const struct awdl_rx_meta m = {t, 2437, -50};
         awdl_core_rx(core, frame, dlen, &m);
         SCHECK(awdl_core_output(core, tx_eth, sizeof tx_eth, t + 1000) == 0);
-        SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
+        // The RX mark at 100 ms and our TX mark at 100.1 ms engage at once (BURST 2) and every later mark lands
+        // inside the peer's 4 s hold (2.1 s gaps < 4 s), so the whole loop stays in the active sequence.
+        SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
     }
 
     const uint64_t burst = 9000000;
@@ -845,13 +851,15 @@ static void switch_test_tx_data_and_keepalive(void)
     awdl_core_rx(core, frame, fresh_mif, &fresh_af);
     for (unsigned i = 0; i < 3; ++i)
         SCHECK(awdl_core_output(core, tx_eth, sizeof tx_eth, burst + i * 1000) == 0);
-    SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
+    SCHECK(awdl_slots_away(switch_installed, 2437) == 7); // engaged by the second TX mark (9.001 s)
     SCHECK(awdl_core_output(core, tx_eth, sizeof tx_eth, burst + 3000) == 0);
     SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
     SCHECK(awdl_core_output(core, tx_eth, sizeof tx_eth, burst + 1500000) == 0);
     awdl_core_timer(core, burst + 2500000);
     SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
     awdl_core_timer(core, burst + 3500000);
+    SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
+    awdl_core_timer(core, burst + 5600000); // the 10.5 s mark holds to 14.5 s
     SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
 
     awdl_core_stop(peer);
@@ -981,14 +989,14 @@ static void switch_test_syn_and_deferred_data_schedule(void)
     awdl_core_rx(core, frame, length, &af_meta);
     SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
 
-    awdl_core_timer(core, 2099999);
+    awdl_core_timer(core, 4099999); // the 100 ms SYN's immediate mark holds for 4 s, to 4.1 s
     SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
-    awdl_core_timer(core, 2100000);
+    awdl_core_timer(core, 4100000);
     SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
 
-    SCHECK(awdl_core_output(core, tx_syn, sizeof tx_syn, 2500000) == 0);
+    SCHECK(awdl_core_output(core, tx_syn, sizeof tx_syn, 4200000) == 0);
     SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
-    awdl_core_timer(core, 4500000);
+    awdl_core_timer(core, 8200000);
     SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
 
     uint8_t large_rx[1260] = {0};
@@ -999,29 +1007,34 @@ static void switch_test_syn_and_deferred_data_schedule(void)
     large_rx[14] = 0x60;
     large_rx[20] = 17;
     dlen = awdl_data_encap(large_rx, sizeof large_rx, them, 2, frame, sizeof frame);
-    data_meta.tsf = 5000000;
+    data_meta.tsf = 8300000;
     awdl_core_rx(core, frame, dlen, &data_meta);
     SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
 
-    awdl_core_set_sequence(peer, idle_seq, 5500000);
-    length = awdl_core_build_af(peer, AWDL_SUBTYPE_MIF, 5500000, frame, sizeof frame);
-    af_meta.tsf = 5500000;
+    awdl_core_set_sequence(peer, idle_seq, 8500000);
+    length = awdl_core_build_af(peer, AWDL_SUBTYPE_MIF, 8500000, frame, sizeof frame);
+    af_meta.tsf = 8500000;
     awdl_core_rx(core, frame, length, &af_meta);
     SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
 
-    awdl_core_set_sequence(peer, active_seq, 6000000);
-    length = awdl_core_build_af(peer, AWDL_SUBTYPE_MIF, 6000000, frame, sizeof frame);
-    af_meta.tsf = 6000000;
+    awdl_core_set_sequence(peer, active_seq, 9000000);
+    length = awdl_core_build_af(peer, AWDL_SUBTYPE_MIF, 9000000, frame, sizeof frame);
+    af_meta.tsf = 9000000;
     awdl_core_rx(core, frame, length, &af_meta);
-    SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
-    awdl_core_timer(core, 7000000);
+    SCHECK(awdl_slots_away(switch_installed, 2437) == 7); // the 8.3 s mark still holds (to 12.3 s)
+    awdl_core_timer(core, 13000000);
     SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
 
-    for (uint64_t t = 7500000; t <= 15000000; t += 1500000) {
+    for (uint64_t t = 14000000; t <= 21500000; t += 1500000) {
+        // macOS's peer keeps sending presence while it sends data: without a fresh MIF the peer's 10 s
+        // absence timeout (last seen at 9 s) would drop it and the tick's marks would stop counting.
+        length = awdl_core_build_af(peer, AWDL_SUBTYPE_MIF, t, frame, sizeof frame);
+        af_meta.tsf = t;
+        awdl_core_rx(core, frame, length, &af_meta);
         SCHECK(awdl_core_output(core, tx_syn, sizeof tx_syn, t) == 0);
         SCHECK(awdl_slots_away(switch_installed, 2437) == 7);
     }
-    awdl_core_timer(core, 16500000);
+    awdl_core_timer(core, 26000000);
     SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
 
     awdl_core_stop(peer);

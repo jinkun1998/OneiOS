@@ -75,9 +75,9 @@ fn tag_at(text: &str, at: usize) -> bool {
     false
 }
 
-/// Split a guest line's text where another record was appended: the pieces, in order.
-pub fn split_joined(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+/// Call `f` for each piece of a guest line's text where another record was appended, in order (zero allocations).
+#[inline]
+pub fn for_each_joined<'a>(text: &'a str, mut f: impl FnMut(&'a str)) {
     let mut start = 0;
     let bytes = text.as_bytes();
     let mut i = 1;
@@ -86,17 +86,26 @@ pub fn split_joined(text: &str) -> Vec<&str> {
             && text.is_char_boundary(i)
             && tag_at(&text[start..], i - start)
         {
-            out.push(&text[start..i]);
+            f(&text[start..i]);
             start = i;
         }
         i += 1;
     }
-    out.push(&text[start..]);
+    f(&text[start..]);
+}
+
+/// Split a guest line's text where another record was appended: the pieces, in order.
+pub fn split_joined(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for_each_joined(text, |piece| out.push(piece));
     out
 }
 
 /// A record that lost up to three first characters of `oneios-`: the text with them put back.
 fn repair_head(text: &str) -> Option<String> {
+    if !matches!(text.as_bytes().first(), Some(b'n' | b'e' | b'i')) {
+        return None;
+    }
     for lost in 1..=3 {
         let rest = &"oneios-"[lost..];
         if let Some(tail) = text.strip_prefix(rest) {
@@ -109,10 +118,10 @@ fn repair_head(text: &str) -> Option<String> {
     None
 }
 
-fn parse_line(no: usize, raw: &[u8]) -> Vec<Rec> {
+fn parse_line_into(no: usize, raw: &[u8], out: &mut Vec<Rec>) {
     let text = String::from_utf8_lossy(raw);
     let text = text.trim_end_matches(['\r', '\n']);
-    let rec = |time, src, text: &str| Rec {
+    let make_rec = |time, src, text: &str| Rec {
         line: no,
         time,
         src,
@@ -132,40 +141,58 @@ fn parse_line(no: usize, raw: &[u8]) -> Vec<Rec> {
         ))
     });
     let Some((time, rest)) = framed else {
-        return vec![rec(None, Src::Raw, text)];
+        out.push(make_rec(None, Src::Raw, text));
+        return;
     };
     if let Some(body) = rest.strip_prefix("xnuhost ") {
         let mut chars = body.chars();
         if let (Some(level), Some(' ')) = (chars.next(), chars.next()) {
             if level.is_ascii_uppercase() {
-                return vec![rec(Some(time), Src::Host(level), chars.as_str())];
+                out.push(make_rec(Some(time), Src::Host(level), chars.as_str()));
+                return;
             }
         }
-        return vec![rec(Some(time), Src::Host('?'), body)];
+        out.push(make_rec(Some(time), Src::Host('?'), body));
+        return;
     }
     let Some(body) = rest.strip_prefix("guest") else {
-        return vec![rec(Some(time), Src::Raw, rest)];
+        out.push(make_rec(Some(time), Src::Raw, rest));
+        return;
     };
     // The tag is `guest` padded to nine characters and a space; a record's own indent comes after it.
     let pad = body.bytes().take(5).take_while(|&b| b == b' ').count();
     let body = &body[pad..];
-    let mut out = Vec::new();
-    for (i, piece) in split_joined(body).into_iter().enumerate() {
-        let mut r = rec(Some(time), Src::Guest, piece);
-        r.appended = i > 0;
-        if i == 0 {
+    let start_len = out.len();
+    let mut i = 0usize;
+    for_each_joined(body, |piece| {
+        let r = if i == 0 {
             if let Some(fixed) = repair_head(piece) {
-                r.text = fixed;
-                r.head_cut = true;
+                Rec {
+                    line: no,
+                    time: Some(time),
+                    src: Src::Guest,
+                    text: fixed,
+                    appended: false,
+                    head_cut: true,
+                    tail_cut: false,
+                }
+            } else {
+                make_rec(Some(time), Src::Guest, piece)
             }
-        }
+        } else {
+            let mut r = make_rec(Some(time), Src::Guest, piece);
+            r.appended = true;
+            r
+        };
         out.push(r);
+        i += 1;
+    });
+    let end_len = out.len();
+    if end_len > start_len + 1 {
+        for r in &mut out[start_len..end_len - 1] {
+            r.tail_cut = true;
+        }
     }
-    let n = out.len();
-    for r in &mut out[..n - 1] {
-        r.tail_cut = true;
-    }
-    out
 }
 
 pub fn parse(path: &str, data: &[u8]) -> Log {
@@ -173,12 +200,24 @@ pub fn parse(path: &str, data: &[u8]) -> Log {
     if lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
     }
-    let per_line: Vec<Vec<Rec>> = lines
-        .par_iter()
+    const CHUNK: usize = 4096;
+    let chunks: Vec<Vec<Rec>> = lines
+        .par_chunks(CHUNK)
         .enumerate()
-        .map(|(i, raw)| parse_line(i + 1, raw))
+        .map(|(chunk_idx, chunk)| {
+            let base = chunk_idx * CHUNK;
+            let mut out = Vec::with_capacity(chunk.len());
+            for (offset, raw) in chunk.iter().enumerate() {
+                parse_line_into(base + offset + 1, raw, &mut out);
+            }
+            out
+        })
         .collect();
-    let mut recs: Vec<Rec> = per_line.into_iter().flatten().collect();
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut recs: Vec<Rec> = Vec::with_capacity(total);
+    for chunk in chunks {
+        recs.extend(chunk);
+    }
     // A record whose first characters are lost follows one whose end is lost.
     for i in 1..recs.len() {
         if recs[i].head_cut {

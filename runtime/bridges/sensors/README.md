@@ -1,16 +1,29 @@
 # runtime/bridges/sensors: the sensor hub (SSC) over QRTR
 
-The Galaxy S24 Ultra's accelerometer, gyroscope, magnetometer and **front** ambient light sensor are on Qualcomm's
-sensor hub (SSC: the ADSP's sensors PD, its Sensors Execution Environment "SEE"), not on `/dev/input`. The rear light
-sensor (`als_rear`, STK6D2x, evdev) gives 0 lux on the S24 (`docs/TODO.md`). This bridge reads the hub directly, with
-no Android framework (system_server is gone in a session): Linux's own QRTR sockets (`AF_QIPCRTR`), QMI service 400
-(the SNS client service), protobuf messages. The iOS side: `kernel/patches/oneios-hosted/hid` (the motion devices,
-`oneios-motion=`) and `drivers/brightness` (the SPU light sensor, `oneios-als-spu=1`). The switches: `sensors=`,
-`sensors-hz=`, `sensors-light=` (`docs/switches.md`, `docs/booter.md` "Sensors"); `sensors=auto` is the default since the
-merge into main (2026-11-25, the owner: every new fix on), `sensors=off` opens no socket (as before).
+The Galaxy S24 Ultra's accelerometer, gyroscope, magnetometer, barometer (`pressure`), proximity (`proximity`), and
+**front** ambient light sensor (`STK33F11 Light`) are on Qualcomm's sensor hub (SSC: the ADSP's sensors PD, its
+Sensors Execution Environment "SEE"), not on `/dev/input`. The rear light sensor (`als_rear`, STK6D2x, evdev) gives
+0 lux on the S24 (`docs/TODO.md`). This bridge reads the hub directly, with no Android framework (system_server is gone
+in a session): Linux's own QRTR sockets (`AF_QIPCRTR`), QMI service 400 (the SNS client service), protobuf messages. The
+iOS side: `kernel/patches/oneios-hosted/hid` (the motion devices `oneios-motion=`, plus SPU ALS/proximity/barometer
+wrappers) and `drivers/brightness` (SPU light `oneios-als-spu=1`, opt-in SPU proximity `oneios-prox=1`, opt-in SPU
+barometer `oneios-baro=1`). The switches: `sensors=`, `sensors-hz=`, `sensors-light=` (`docs/switches.md`,
+`docs/booter.md` "Sensors"); `sensors=auto` is the default since 2026-11-25, `sensors=off` opens no socket.
 
-**Not run on the phone.** Host tests pass (below); built on the build laptop; not booted. The first command on the
-phone is `oneios-tool phone qrtr` (below): it says whether this route is open on One UI at all.
+With the corresponding boot argument enabled, xnuhost sends pressure in Pascals and proximity as a near flag
+plus the raw reading over the brightness channel. The hub requests these streams only when a consumer is attached.
+
+**Phone status (S24 Ultra Boot 13, 2026-12-06):** `accel` (`lsm6dsv`), `gyro` (`lsm6dsv`), `mag` (`ak0991x`), and front
+`ambient_light` (`STK33F11 Light`) all open and stream over QRTR service 400 (node 5, port `0x17`) in a live session.
+Barometer (`pressure`), proximity (`proximity`), `pick_rate` (prevents `ak0991x` jumping to 50 Hz when asked for 25 Hz),
+and SEE error-name decoding are host-tested here and await Boot 15 phone verification.
+
+**iOS (Boot 15e, 2026-12-06):** this bridge, the kernel's motion devices and the light path all ran (about 1120 motion
+frames a minute reached the kernel; CoreBrightness ramped on the light readings), but CoreMotion logged `No accelerometer;
+not detecting orientation!` (no rotation, no CMMotionManager): the guest's tree had no `/product product-id`, so
+MobileGestalt's `MGIsDeviceOfType` answered NO for every product and CoreMotion knew no platform. xnuhost now gives the
+iPhone18,2's id (`product-id=auto`; not booted). The cause, the fix and the proof lines: `docs/hardware.md` 7i, "iOS did
+not use the motion sensors"; `oneios-tool ioslog health`'s `sensors` line says whether iOS uses the sensors.
 
 Marks: [F] read in a file or a source named here, [I] inference, [U] unknown until the phone runs it.
 
@@ -19,11 +32,11 @@ Marks: [F] read in a file or a source named here, [I] inference, [U] unknown unt
 | File | What |
 |---|---|
 | `pb.rs` | a protobuf (proto2 wire) coder: varint, zigzag, fixed32/64, float, bytes, nested messages, by field number |
-| `sns.rs` | the SEE client protocol: QMI framing (7-byte header, TLVs), `SNS_CLIENT_REQ` (0x20), reports (0x21, jumbo 0x22); SUID lookup (512/768), attributes (1/128), stream config (513), on-change (514), disable (10), samples (1025), errors (130) |
+| `sns.rs` | the SEE client protocol: QMI framing (7-byte header, TLVs), `SNS_CLIENT_REQ` (0x20), reports (0x21, jumbo 0x22); SUID lookup (512/768), attributes (1/128), stream config (513), on-change (514), disable (10), samples (1025), proximity events (`SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT`, 769), errors (130, `error_name`), and `pick_rate` |
 | `qrtr.rs` | Linux's QRTR datagram socket: the name server's lookup (`NEW_LOOKUP` to the control port, `NEW_SERVER` answers, an empty one at the end), `sendto`/`recvfrom`, `poll` |
-| `mod.rs` | the hub: [`Hub::open`] (service 400, each sensor's SUID and attributes, the front light chosen), [`Hub::start`] (one thread, the streams), [`display`] (pause while iOS's display is off), the 60 s line; the unit conversions for the guest |
-| `tests.rs` | host tests (below) |
-| `../tools/sensorctl.rs` | `sensorctl qrtr [--sensors]` (read only) and `sensorctl stream [--seconds N] [--hz N]` on the phone |
+| `mod.rs` | the hub: [`Hub::open`] (service 400, SUID + attributes for accel, gyro, mag, front light, pressure, proximity), [`Hub::start`] / [`Hub::start_with`] (`Listeners` with barometer & proximity callbacks), [`display`] (pause while iOS's display is off, re-send cached light/barometer/proximity on wake), the 60 s line; guest unit conversions (`pascals`, `kpa_fixed16`, `proximity_near_from_distance`) |
+| `tests.rs` | host tests (8 tests including barometer, proximity 769 + 1025 fallback, `pick_rate`, and `error_name`) |
+| `../tools/sensorctl.rs` | `sensorctl qrtr [--sensors]` (read only, probes 9 types including `rgb`) and `sensorctl stream [--seconds N] [--hz N]` (streams motion, light, barometer, and proximity) |
 
 Ported from [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) 23019ab4 `phone/sensors/`
 (MIT, Copyright (c) 2026 dipa-studio): `sns.c`, `pb.c` and `phone/wifi/qmi.c` (message build and parse: `sns.rs`,
@@ -106,7 +119,9 @@ timer, no busy loop. [I] well under 1 % of one core; the `oneios-cpu` and `oneio
 | Acceleration | m/s^2, the reaction to gravity (face up: z = +9.8) | `ABS_X/Y/Z`: the gravity vector, **256 per g**, iOS's sign (face up: z = -256); +-16 g |
 | Angular velocity | rad/s, counter-clockwise positive | `ABS_RX/RY/RZ`: **16 per degree per second**, same sign; +-2000 deg/s |
 | Magnetic field | microtesla | `ABS_HAT0X/HAT0Y/HAT1X`: **16 per microtesla**, same sign; +-2000 uT (only with a magnetometer) |
-| Light | lux, on change | `OB_BRIGHT_ALS` millilux |
+| Light | lux, on change | `OB_BRIGHT_ALS` millilux (SPU `IOHIDEvent` illuminance in 16.16 `IOFixed` lux) |
+| Pressure (barometer) | hPa (mbar), streaming (~1 Hz) | `OB_BRIGHT_PRESSURE` Pascals (`pascals(hpa)`), SPU `kIOHIDEventTypeAtmosphericPressure` (31) in kPa 16.16 `IOFixed` |
+| Proximity | `SNS_PROXIMITY_EVENT` (msg 769: `0=FAR, 1=NEAR`, raw) or msg 1025 distance (cm), on change | `OB_BRIGHT_PROXIMITY` (`near` + raw), SPU `kIOHIDEventTypeProximity` mask `0x42` (`LargeBodyContact \| Receiver`) |
 
 The phone's frame is iOS's panel frame (both portrait, y up the panel) [I: the S24's sensors are in Android's device
 frame; a rotated install would show as a wrong rotation in an app]. The device's units are UniXNU-droidvm's virtio motion
@@ -151,9 +166,10 @@ cd runtime
 cargo test -p onebridges sensors::      # unit tests: the protobuf coder, the requests against redfin's independently
                                         # encoded bytes, responses, lookups, attributes, samples (unpacked, packed,
                                         # jumbo), errors, cut messages; QRTR control packets; the guest's units; the
-                                        # front light's choice; samples to the listeners, the counters, the 60 s line;
-                                        # host-side ODR downsampling (`should_emit_motion`: 104 Hz -> 25 Hz, jittered
-                                        # 50 Hz zero-skip, and `take_with_limiter` keeping `Motion.accel` fresh)
+                                        # front light's choice; barometer + proximity (769 & 1025 fallback) + pick_rate +
+                                        # error_name; samples to the listeners, the counters, the 60 s line; host-side
+                                        # ODR downsampling (`should_emit_motion`: 104 Hz -> 25 Hz, jittered 50 Hz
+                                        # zero-skip, and `take_with_limiter` keeping `Motion.accel` fresh)
 cargo test -p onebridges brightness::external_light   # the hub's light through the brightness bridge
 cargo test -p xnuhost motion            # the guest's motion device: its frames, the drop when the guest is behind
 ```

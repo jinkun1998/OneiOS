@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::ptr;
 use xh_core::fd::retry;
@@ -145,21 +145,14 @@ pub fn recv_packet(fd: BorrowedFd<'_>, buf: &mut [u8], flags: libc::c_int) -> Re
     Ok(xh_core::fd::recv_with_fds(fd, buf, MAX_FDS, flags)?)
 }
 
-/// poll of `fds` (fd, events) for `timeout_ms` (-1: no end); EINTR is retried when `retry`. The revents, or the error.
-pub fn poll(fds: &[(BorrowedFd<'_>, i16)], timeout_ms: i32, retry: bool) -> Result<(usize, Vec<i16>)> {
-    let mut p: Vec<libc::pollfd> =
-        fds.iter().map(|(fd, events)| libc::pollfd { fd: fd.as_raw_fd(), events: *events, revents: 0 }).collect();
-    loop {
-        // SAFETY: p is a valid array of p.len() pollfds.
-        let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, timeout_ms) };
-        if n >= 0 {
-            return Ok((n as usize, p.iter().map(|x| x.revents).collect()));
-        }
-        let e = Errno::last();
-        if !retry || e.0 != libc::EINTR {
-            return Err(e);
-        }
-    }
+/// Zero-allocation `poll(2)` for a single descriptor; returns its `revents` (0 on timeout).
+pub fn poll_one(fd: BorrowedFd<'_>, events: i16, timeout_ms: i32, retry: bool) -> Result<i16> {
+    Ok(xh_core::fd::poll_one(fd, events, timeout_ms, retry)?)
+}
+
+/// Zero-allocation `poll(2)` over a caller-provided slice of [`libc::pollfd`].
+pub fn poll_slice(fds: &mut [libc::pollfd], timeout_ms: i32, retry: bool) -> Result<usize> {
+    Ok(xh_core::fd::poll_slice(fds, timeout_ms, retry)?)
 }
 
 // ---- memory ----------------------------------------------------------------------------------------------------
@@ -244,11 +237,7 @@ pub fn memfd(name: &str, bytes: usize) -> Result<OwnedFd> {
 
 /// A pipe with O_CLOEXEC | O_NONBLOCK: (read end, write end).
 pub fn pipe() -> Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as RawFd; 2];
-    // SAFETY: pipe2 writes two descriptors into the array.
-    check(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) })?;
-    // SAFETY: two new descriptors nobody else owns.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    Ok(xh_core::fd::pipe(libc::O_CLOEXEC | libc::O_NONBLOCK)?)
 }
 
 /// The program's own path (/proc/self/exe).

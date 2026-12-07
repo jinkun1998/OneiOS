@@ -1,8 +1,8 @@
-//! Links the static Unicorn library that `scripts/sapd/build.sh` builds
-//! (pinned Unicorn 2.1.4 + ipatool's iOS patch, tools/sapd/patches/
-//! unicorn-ios.patch). The path is taken from `SAPD_UNICORN_LIB`; without it
-//! the default host build location under `out/unicorn/` is used. Fails with a
-//! clear message so a missing library is never silently linked.
+//! Links the Unicorn library that `oneios-tool build guest sapd` prepares:
+//! the verified host wheel, or pinned Unicorn 2.1.4 + ipatool's iOS patch
+//! (tools/sapd/patches/unicorn-ios.patch) for iOS. The path is taken from
+//! `SAPD_UNICORN_LIB`; without it the default host location under
+//! `out/unicorn/host/` is used. Fails clearly rather than linking silently.
 
 use std::env;
 use std::path::PathBuf;
@@ -14,16 +14,16 @@ fn main() {
     let lib = match env::var_os("SAPD_UNICORN_LIB") {
         Some(p) => PathBuf::from(p),
         None => {
-            // Default host build location (repo out/unicorn/build/libunicorn.a).
+            // Default host location prepared by the Rust guest build.
             let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-            crate_dir.join("../../out/unicorn/build/libunicorn.a")
+            crate_dir.join("../../out/unicorn/host/libunicorn.so")
         }
     };
 
     if !lib.is_file() {
         panic!(
-            "no Unicorn static library at {} — run scripts/sapd/build.sh (it builds \
-             pinned Unicorn 2.1.4 with the iOS patch) or set SAPD_UNICORN_LIB to a built libunicorn.a",
+            "no Unicorn library at {} — run oneios-tool build guest sapd (it prepares \
+             the pinned Unicorn 2.1.4 library) or set SAPD_UNICORN_LIB to a built library",
             lib.display()
         );
     }

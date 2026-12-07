@@ -104,10 +104,7 @@ fn parse(args: &[String]) -> Option<Opts> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    let mut h = sha2::Sha256::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{:02x}", b)).collect::<String>()
+    oneios_common::sha256_hex(bytes)
 }
 
 /// Find the local materials: --libs (an extracted dir, or an APK/XAPK to unpack

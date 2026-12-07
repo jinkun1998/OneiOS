@@ -1,6 +1,7 @@
 //! `ioslog health`: the counts of a boot that tell lag and heat apart, from iOS's own log (the owner's request,
 //! 2026-11-15): HangTracer's hangs, watchdog kills, XPC timeouts, jetsam kills, crashes, memorystatus' stuck idle
-//! demotions, CMPhoto encode failures and (2026-11-23) VirtualAudio's start in audiomxd. One line per kind: its count,
+//! demotions, CMPhoto encode failures, (2026-11-23) VirtualAudio's start in audiomxd and (2026-12-06) whether CoreMotion and
+//! CoreBrightness use the sensors. One line per kind: its count,
 //! where the lines carry seconds their total and the longest, and the top processes.
 //!
 //! **A count is a number of log lines.** One event may be logged more than once (RunningBoard's exit status is
@@ -17,7 +18,7 @@
 
 use crate::{base_name, open_source, pick_boot, text_line, time_text, uuid_text, How};
 use anyhow::{bail, Context, Result};
-use chrono::NaiveDateTime;
+use chrono::NaiveDate;
 use regex::{Regex, RegexSet};
 use std::collections::HashMap;
 use std::io::{BufRead, Read};
@@ -160,6 +161,23 @@ pub const KINDS: &[Kind] = &[
         over: 0.0,
         texts_in_line: true,
     },
+    Kind {
+        name: "sensors",
+        what: "whether iOS uses the motion and light sensors (2026-12-06, docs/hardware.md 7i): `no accelerometer` CoreMotion's `No accelerometer; not detecting orientation!` (backboardd's and SpringBoard's orientation: no rotation; CoreMotion knows no platform, as with no /product product-id), `no deviceMotion` LightSourceSupport's `no deviceMotion available on this device`, `orientation timeout` CoreMotion's `Orientation blocking: timeout exceeded!`, `hid services` CoreMotion's `[CLIoHidInterface] Service ref with usage pair {page, usage}` (a sensor service it found; the pairs as the names: {65280, 3} accelerometer, {65280, 9} gyroscope, {32, 138} orientation, {65280, 8} proximity), `lux` CoreBrightness' `trusted Lux` (a light reading auto-brightness took), `ramps` its `[BRT update: ALS]: Begin ramp` (auto-brightness moved the backlight); by the process that logged the line",
+        texts: &[
+            ("no accelerometer", r"No accelerometer; not detecting orientation"),
+            ("no deviceMotion", r"no deviceMotion available on this device"),
+            ("orientation timeout", r"Orientation blocking: timeout exceeded"),
+            ("hid services", r"\[CLIoHidInterface\] Service ref with usage pair (?P<who>\{\d+, \d+\})"),
+            ("lux", r"trusted Lux: "),
+            ("ramps", r"\[BRT update: ALS\]: Begin ramp"),
+        ],
+        by: By::Logger,
+        names: "usage pairs",
+        who: &[],
+        over: 0.0,
+        texts_in_line: true,
+    },
 ];
 
 /// A count, and for a kind with seconds their sum, the longest and how many were over the kind's limit.
@@ -262,6 +280,17 @@ pub struct Counter {
     last: f64,
 }
 
+#[inline]
+fn add_tally(map: &mut HashMap<String, Tally>, key: &str, seconds: Option<f64>, limit: f64) {
+    if let Some(t) = map.get_mut(key) {
+        t.add(seconds, limit);
+    } else {
+        let mut t = Tally::default();
+        t.add(seconds, limit);
+        map.insert(key.to_string(), t);
+    }
+}
+
 fn sorted(map: HashMap<String, Tally>) -> Vec<(String, Tally)> {
     let mut list: Vec<(String, Tally)> = map.into_iter().collect();
     list.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(b.1.seconds.partial_cmp(&a.1.seconds).unwrap_or(std::cmp::Ordering::Equal)).then(a.0.cmp(&b.0)));
@@ -326,20 +355,21 @@ impl Counter {
                 .as_ref()
                 .and_then(|c| c.name("who"))
                 .or_else(|| self.who[*k].iter().find_map(|re| re.captures(message).and_then(|c| c.name("who"))))
-                .map(|m| m.as_str().to_string());
+                .map(|m| m.as_str());
             let b = &mut self.building[*k];
             if seconds.is_some_and(|s| s > b.all.longest) {
-                b.longest_by = process.to_string();
+                b.longest_by.clear();
+                b.longest_by.push_str(process);
             }
             b.all.add(seconds, kind.over);
             b.first = b.first.min(time);
             b.last = b.last.max(time);
             b.texts[*t] += 1;
-            b.text_loggers[*t].entry(process.to_string()).or_default().add(seconds, kind.over);
-            b.loggers.entry(process.to_string()).or_default().add(seconds, kind.over);
+            add_tally(&mut b.text_loggers[*t], process, seconds, kind.over);
+            add_tally(&mut b.loggers, process, seconds, kind.over);
             match named {
-                Some(name) => b.names.entry(name).or_default().add(seconds, kind.over),
-                None if kind.by == By::Named => b.names.entry(NOT_NAMED.to_string()).or_default().add(seconds, kind.over),
+                Some(name) => add_tally(&mut b.names, name, seconds, kind.over),
+                None if kind.by == By::Named => add_tally(&mut b.names, NOT_NAMED, seconds, kind.over),
                 None => {}
             }
             if b.examples.len() < self.examples {
@@ -492,11 +522,138 @@ impl Report {
 }
 
 /// The first line of an entry in `ioslog show`'s text: `TIME PROCESS[PID] TYPE` and the rest.
+#[cfg(test)]
 const TEXT_HEAD: &str = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)Z (.*?)\[\d+\] [A-Za-z]+(?: (.*))?$";
 /// `[SUBSYSTEM:CATEGORY] ` before the message. RunningBoard's `[osservice<NAME>:PID]` is a message's own start and
 /// stays. A message that itself begins with `[word:word] ` in an entry without a subsystem loses that start: the
 /// text form cannot tell the two apart.
+#[cfg(test)]
 const TEXT_SCOPE: &str = r"^\[[A-Za-z0-9._-]*:[^\]\[<>]*\] ?";
+
+#[inline]
+fn parse_2(b: &[u8], at: usize) -> Option<u32> {
+    let d0 = b[at].wrapping_sub(b'0');
+    let d1 = b[at + 1].wrapping_sub(b'0');
+    (d0 < 10 && d1 < 10).then_some(u32::from(d0) * 10 + u32::from(d1))
+}
+
+#[inline]
+fn parse_4(b: &[u8], at: usize) -> Option<i32> {
+    Some(parse_2(b, at)? as i32 * 100 + parse_2(b, at + 2)? as i32)
+}
+
+/// Strip `TEXT_SCOPE` (`^\[[A-Za-z0-9._-]*:[^\]\[<>]*\] ?`) from `rest` without regex or allocation.
+#[inline]
+fn strip_text_scope(rest: &str) -> &str {
+    let b = rest.as_bytes();
+    if b.first() != Some(&b'[') {
+        return rest;
+    }
+    let mut i = 1;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'.' | b'_' | b'-')) {
+        i += 1;
+    }
+    if b.get(i) != Some(&b':') {
+        return rest;
+    }
+    i += 1;
+    while i < b.len() && !matches!(b[i], b']' | b'[' | b'<' | b'>') {
+        i += 1;
+    }
+    if b.get(i) != Some(&b']') {
+        return rest;
+    }
+    i += 1;
+    if b.get(i) == Some(&b' ') {
+        i += 1;
+    }
+    &rest[i..]
+}
+
+/// Direct parser for `ioslog show`'s first line (`YYYY-MM-DD HH:MM:SS(.f)?Z PROCESS[PID] TYPE( REST)?`),
+/// avoiding regex and `NaiveDateTime::parse_from_str` overhead while matching `TEXT_HEAD` + `TEXT_SCOPE`.
+fn parse_text_head<'a>(line: &'a str, day_cache: &mut Option<((i32, u32, u32), i64)>) -> Option<(f64, &'a str, &'a str)> {
+    let b = line.as_bytes();
+    // Minimum: "YYYY-MM-DD HH:MM:SSZ [0] A" (26 bytes)
+    if b.len() < 26 || b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year = parse_4(b, 0)?;
+    let month = parse_2(b, 5)?;
+    let day = parse_2(b, 8)?;
+    let hour = parse_2(b, 11)?;
+    let min = parse_2(b, 14)?;
+    let sec = parse_2(b, 17)?;
+    if hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let mut pos = 19;
+    let mut nanos = 0u32;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        let mut scale = 100_000_000u32;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            if scale > 0 {
+                nanos += u32::from(b[pos] - b'0') * scale;
+                scale /= 10;
+            }
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+    if b.get(pos..pos + 2) != Some(b"Z ") {
+        return None;
+    }
+    pos += 2;
+
+    // Match non-greedy `(.*?)\[\d+\] [A-Za-z]+(?: (.*))?$`.
+    let mut scan = pos;
+    let (proc_end, rest_start) = loop {
+        let rel = b[scan..].iter().position(|&c| c == b'[')?;
+        let br = scan + rel;
+        let mut i = br + 1;
+        let pid_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > pid_start && b.get(i..i + 2) == Some(b"] ") {
+            i += 2;
+            let ty_start = i;
+            while i < b.len() && b[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if i > ty_start {
+                if i == b.len() {
+                    break (br, b.len());
+                }
+                if b[i] == b' ' {
+                    break (br, i + 1);
+                }
+            }
+        }
+        scan = br + 1;
+    };
+
+    let day_secs = match *day_cache {
+        Some((ymd, secs)) if ymd == (year, month, day) => secs,
+        _ => {
+            let secs = NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(0, 0, 0)?.and_utc().timestamp();
+            *day_cache = Some(((year, month, day), secs));
+            secs
+        }
+    };
+    let total_secs = day_secs + i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec);
+    let time_ns = total_secs.checked_mul(1_000_000_000)?.checked_add(i64::from(nanos))?;
+    // the text has the time cut to the microsecond: half of one more, so that it is written as it was read
+    // (the times are f64 nanoseconds, in steps of 256 ns at these dates)
+    let time = time_ns as f64 + 500.0;
+    let process = &line[pos..proc_end];
+    let message = strip_text_scope(&line[rest_start..]);
+    Some((time, process, message))
+}
 
 /// True when the file's first line is an entry of `ioslog show`'s text.
 fn is_text(path: &str) -> bool {
@@ -506,48 +663,55 @@ fn is_text(path: &str) -> bool {
         return false;
     }
     let text = String::from_utf8_lossy(&start);
-    Regex::new(TEXT_HEAD).expect("a constant").is_match(text.lines().next().unwrap_or_default())
+    let mut cache = None;
+    parse_text_head(text.lines().next().unwrap_or_default(), &mut cache).is_some()
 }
 
 /// Count the entries of `ioslog show`'s text. A line that is no entry's first line belongs to the message of
 /// the entry before it.
-pub fn count_text(text: impl BufRead, counter: &mut Counter) -> Result<()> {
-    let head = Regex::new(TEXT_HEAD)?;
-    let scope = Regex::new(TEXT_SCOPE)?;
-    // the entry being read: its time, its process, its message, and its lines as they are
-    let mut entry: Option<(f64, String, String, String)> = None;
-    let flush = |entry: &mut Option<(f64, String, String, String)>, counter: &mut Counter| {
-        if let Some((time, process, message, raw)) = entry.take() {
-            counter.add(time, &process, &message, || raw.clone());
+pub fn count_text(mut text: impl BufRead, counter: &mut Counter) -> Result<()> {
+    let mut day_cache = None;
+    let mut line_buf = Vec::with_capacity(512);
+    // Reusable buffers for the entry currently being accumulated (multi-line messages).
+    let mut has_entry = false;
+    let mut cur_time = 0.0f64;
+    let mut cur_proc = String::with_capacity(64);
+    let mut cur_msg = String::with_capacity(256);
+    let mut cur_raw = String::with_capacity(320);
+    loop {
+        line_buf.clear();
+        if text.read_until(b'\n', &mut line_buf)? == 0 {
+            break;
         }
-    };
-    for line in text.split(b'\n') {
-        let line = line?;
-        let line = String::from_utf8_lossy(&line);
-        let line = line.strip_suffix('\r').unwrap_or(&line);
-        let first = head.captures(line).and_then(|c| {
-            let time = NaiveDateTime::parse_from_str(&c[1], "%Y-%m-%d %H:%M:%S%.f").ok()?.and_utc().timestamp_nanos_opt()?;
-            let rest = c.get(3).map(|m| m.as_str()).unwrap_or_default();
-            // the text has the time cut to the microsecond: half of one more, so that it is written as it was read
-            // (the times are f64 nanoseconds, in steps of 256 ns at these dates)
-            Some((time as f64 + 500.0, c[2].to_string(), scope.replace(rest, "").into_owned()))
-        });
-        match (first, &mut entry) {
-            (Some((time, process, message)), _) => {
-                flush(&mut entry, counter);
-                entry = Some((time, process, message, line.to_string()));
+        if line_buf.last() == Some(&b'\n') {
+            line_buf.pop();
+        }
+        if line_buf.last() == Some(&b'\r') {
+            line_buf.pop();
+        }
+        let line = String::from_utf8_lossy(&line_buf);
+        if let Some((time, process, message)) = parse_text_head(&line, &mut day_cache) {
+            if has_entry {
+                counter.add(cur_time, &cur_proc, &cur_msg, || cur_raw.clone());
             }
-            (None, Some((_, _, message, raw))) => {
-                message.push('\n');
-                message.push_str(line);
-                raw.push('\n');
-                raw.push_str(line);
-            }
-            // lines before the first entry: not `show`'s
-            (None, None) => {}
+            cur_time = time;
+            cur_proc.clear();
+            cur_proc.push_str(process);
+            cur_msg.clear();
+            cur_msg.push_str(message);
+            cur_raw.clear();
+            cur_raw.push_str(&line);
+            has_entry = true;
+        } else if has_entry {
+            cur_msg.push('\n');
+            cur_msg.push_str(&line);
+            cur_raw.push('\n');
+            cur_raw.push_str(&line);
         }
     }
-    flush(&mut entry, counter);
+    if has_entry {
+        counter.add(cur_time, &cur_proc, &cur_msg, || cur_raw.clone());
+    }
     Ok(())
 }
 

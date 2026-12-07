@@ -1,12 +1,14 @@
 //! Shared helpers of oneios-tool: read-only file maps, the JSON of the records and reports (`json`: serde_json
 //! with an object that keeps its key order), a request's limits (`job`).
 
+pub mod bytes;
 pub mod job;
 pub mod json;
 pub mod pyrepr;
 
 use anyhow::{Context, Result};
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 /// A file mapped read-only. An empty file maps to an empty slice.
@@ -57,6 +59,26 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex(&sha2::Sha256::digest(data))
 }
 
+/// Streaming SHA-256 of a file, returning `(byte_count, lower_case_hex)`.
+/// Reads in 256 KiB chunks so large images and kernels never need to be buffered whole in RAM.
+pub fn sha256_file(path: impl AsRef<Path>) -> Result<(u64, String)> {
+    use sha2::Digest;
+    let path = path.as_ref();
+    let mut file = File::open(path).with_context(|| format!("{}", path.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).with_context(|| format!("{}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, hex(&hasher.finalize())))
+}
+
 /// Write a file through a temporary name in the same folder, then rename it in place.
 pub fn atomic_write(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
     let path = path.as_ref();
@@ -76,6 +98,9 @@ pub fn panic_head(text: &str) -> Option<usize> {
         return Some(at + "panic(cpu ".len());
     }
     let body = text.trim_start();
+    if !matches!(body.as_bytes().first(), Some(b'a' | b'n' | b'i' | b'c' | b'(')) {
+        return None;
+    }
     let lead = text.len() - body.len();
     for cut in 1..="panic".len() {
         let word = &"panic"[cut..];

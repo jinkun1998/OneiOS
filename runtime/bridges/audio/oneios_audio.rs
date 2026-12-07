@@ -23,7 +23,6 @@ mod ndk {
     const FORMAT_PCM_I16: i32 = 1;
     const USAGE_MEDIA: i32 = 1;
     const CONTENT_TYPE_MUSIC: i32 = 2;
-    const INPUT_PRESET_VOICE_RECOGNITION: i32 = 6;
 
     #[link(name = "aaudio")]
     extern "C" {
@@ -238,7 +237,7 @@ mod ndk {
                     AAudioStreamBuilder_setUsage(b, USAGE_MEDIA);
                     AAudioStreamBuilder_setContentType(b, CONTENT_TYPE_MUSIC);
                 } else {
-                    AAudioStreamBuilder_setInputPreset(b, INPUT_PRESET_VOICE_RECOGNITION);
+                    AAudioStreamBuilder_setInputPreset(b, r.input_preset);
                 }
                 let mut s = std::ptr::null_mut();
                 let rc = AAudioStreamBuilder_openStream(b, &mut s);

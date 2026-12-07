@@ -1,7 +1,32 @@
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -1083,7 +1083,20 @@
+@@ -218,13 +218,14 @@
+ // Every diagnostic of this process (the frame trace, the sampler, Turnip's pass stamps and submission ring, the runtime's stage ring) runs only
+ // with SHENG_DIAG set, which the plugin sets from the boot argument sheng-diag=1 before the device opens (NativeAdrenoMetalPlugin.mm).
+ static bool diagOn() {static const bool on=getenv("SHENG_DIAG")!=nullptr;return on;}
++static bool traceWanted() {static const bool on=diagOn() && !strcmp(getprogname(),"backboardd");return on;}
+ static uint32_t threadCpuUs() {
++ if(!traceWanted())return 0;
+  thread_basic_info_data_t info;mach_msg_type_number_t count=THREAD_BASIC_INFO_COUNT;
+  if(thread_info(pthread_mach_thread_np(pthread_self()),THREAD_BASIC_INFO,(thread_info_t)&info,&count)!=KERN_SUCCESS)return 0;
+  return (uint32_t)((uint64_t)(info.user_time.seconds+info.system_time.seconds)*1000000ull+(uint64_t)(info.user_time.microseconds+info.system_time.microseconds));
+ }
+-static uint32_t threadIdLow() {uint64_t id=0;pthread_threadid_np(NULL,&id);return (uint32_t)id;}
+-static bool traceWanted() {static const bool on=diagOn() && !strcmp(getprogname(),"backboardd");return on;}
++static uint32_t threadIdLow() {if(!traceWanted())return 0;uint64_t id=0;pthread_threadid_np(NULL,&id);return (uint32_t)id;}
+ static void tracePush(const TraceRec &rec) {
+  if(!traceWanted())return;
+  const uint32_t at=gTraceHead.fetch_add(1);
+@@ -237,6 +238,7 @@
+  traceStartWriter();
+ }
+ static void traceNote(uint32_t tid) {
++ if(!traceWanted())return;
+  static std::atomic<uint32_t> seen[64];
+  for(unsigned i=0;i<64;i++){uint32_t v=seen[i].load();if(v==tid)return;if(!v){uint32_t zero=0;if(seen[i].compare_exchange_strong(zero,tid))break;if(seen[i].load()==tid)return;}}
+  TraceRec rec={};rec.type=4;rec.tid=tid;pthread_getname_np(pthread_self(),(char *)&rec.t0,24);tracePush(rec);
+@@ -1083,7 +1086,20 @@
   gNoCopyReleased++;
   void (^deallocator)(void *,NSUInteger)=(__bridge_transfer void (^)(void *,NSUInteger))context;deallocator(pointer,(NSUInteger)length);
  }
@@ -89,3 +114,12 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
  }
  // One L line per library made (its source, size and function names), and with /private/var/ngpu/debug/dump-libraries each library made
  // from data written beside the journal (libs/<size>-<hash>.metallib): RenderBox links a function of a library it builds at run time
+@@ -4996,7 +5029,7 @@
+  std::vector<NmbBinaryArchive *> archives;
+  if(!pipelineArchives(d.binaryArchives,archives,error)){delete p;return nil;}
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+- const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
++ const uint64_t pipelineBegan=nowUs();const NBCost costBegan=gJournalPath.empty()?NBCost{}:NBCost::now();
+  uint64_t cacheBefore[10]={};if(!gJournalPath.empty())nmb_device_work_stats(gDevice,cacheBefore);
+  uint32_t programVs=0,programFs=0;nbLastProgram(&programVs,&programFs);   // clear what an earlier creation on this thread left
+  NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);gTimePipeline.add(pipelineBegan);

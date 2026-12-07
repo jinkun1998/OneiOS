@@ -85,6 +85,41 @@ int main(void)
   CHECK(oneios_als_spu_interval(feature, sizeof feature) == 100000);
   CHECK(oneios_als_spu_interval(feature, 4) == -1 && oneios_als_spu_interval(spu, sizeof spu) == -1);
   CHECK(oneios_als_spu_is_wake(0, 100000) && !oneios_als_spu_is_wake(100000, 50000) && !oneios_als_spu_is_wake(100000, 0));
-  printf("drivers: light sensor HID descriptors (HID Sensor page and SPU) %s\n", failures ? "FAILED" : "ok");
+  CHECK(oneios_als_spu_illuminance_fixed16(0, 500) == 32768);
+  CHECK(oneios_als_spu_illuminance_fixed16(10, 250) == (10 << 16) + 16384);
+  CHECK(oneios_als_spu_illuminance_fixed16(50000, 0) == 0x7fffffff);
+
+  // SPU barometer (oneios-baro=1): {0x0020, 0x0031}, Pascals carried via Accelerometer 3D + Report Interval feature.
+  w = walk(oneios_baro_spu_descriptor, sizeof oneios_baro_spu_descriptor);
+  CHECK(!w.overrun && w.depth == 0 && w.ids == 2);
+  CHECK(w.usage_first == (ONEIOS_BARO_SPU_PAGE << 16 | ONEIOS_BARO_SPU_USAGE));
+  CHECK(has(&w, 0x200073) && has(&w, 0x200453) && has(&w, 0x200454) && has(&w, 0x200455) && has(&w, 0x20030e));
+  CHECK(!has(&w, 0xff0c0003) && w.inputs == 1 && w.features == 1);
+  CHECK(w.input_bits == 8 * (ONEIOS_BARO_SPU_REPORT_SIZE - 1) && w.feature_bits == 8 * (ONEIOS_BARO_SPU_FEATURE_SIZE - 1));
+  uint8_t baro[ONEIOS_BARO_SPU_REPORT_SIZE];
+  static const uint32_t pascals[] = {0, 30000, 101325, 110000, 200000};
+  for (unsigned i = 0; i < sizeof pascals / sizeof pascals[0]; i++) {
+    oneios_baro_spu_report(pascals[i], i + 7, baro);
+    unsigned x = baro[1] | baro[2] << 8, y = baro[3] | baro[4] << 8, z = baro[5] | baro[6] << 8;
+    CHECK(baro[0] == ONEIOS_BARO_SPU_INPUT_ID && x <= 32767 && y <= 32767 && z == i + 7);
+    CHECK(oneios_baro_spu_pascals(x, y) == pascals[i]);
+  }
+  CHECK(oneios_baro_kpa_fixed16(101325) == 6640435);
+  CHECK(oneios_baro_kpa_fixed16(0) == 0);
+
+  // SPU proximity (oneios-prox=1): {0xff00, 0x08}, native Consumer/Proximity (0x0c/0x0109) + Report Interval feature.
+  w = walk(oneios_prox_spu_descriptor, sizeof oneios_prox_spu_descriptor);
+  CHECK(!w.overrun && w.depth == 0 && w.ids == 2);
+  CHECK(w.usage_first == (ONEIOS_PROX_SPU_PAGE << 16 | ONEIOS_PROX_SPU_USAGE));
+  CHECK(has(&w, 0x0c0109) && has(&w, 0x20030e));
+  CHECK(!has(&w, 0xff0c0003) && w.inputs == 1 && w.features == 1);
+  CHECK(w.input_bits == 8 * (ONEIOS_PROX_SPU_REPORT_SIZE - 1) && w.feature_bits == 8 * (ONEIOS_PROX_SPU_FEATURE_SIZE - 1));
+  uint8_t prox[ONEIOS_PROX_SPU_REPORT_SIZE];
+  oneios_prox_spu_report(0, prox);
+  CHECK(prox[0] == ONEIOS_PROX_SPU_INPUT_ID && prox[1] == 0);
+  oneios_prox_spu_report(1, prox);
+  CHECK(prox[0] == ONEIOS_PROX_SPU_INPUT_ID && prox[1] == 1);
+
+  printf("drivers: sensor HID descriptors (ALS, SPU ALS, Barometer, Proximity) %s\n", failures ? "FAILED" : "ok");
   return failures ? 1 : 0;
 }

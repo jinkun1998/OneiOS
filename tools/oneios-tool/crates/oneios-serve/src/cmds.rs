@@ -1110,9 +1110,10 @@ fn cpu(rq: &Rq) -> Result<Done, Fail> {
 /// fork for another device sends "profile".
 const DEFAULT_DEVICE: &str = "iPhone18,2";
 
-/// The iOS build of [`DEFAULT_DEVICE`] a request without "profile" gets when the runtime packs several (iOS 27.0.1;
-/// 27.2.1, 24B156, is offered second until a phone boot of it passes: the app names its profile).
-const DEFAULT_BUILD: &str = "24A446";
+/// The iOS build of [`DEFAULT_DEVICE`] a request without "profile" gets when the runtime packs several and its
+/// kernel's build does not choose one: iOS 27.2.1, 24B156 (since 2026-12-04, the build the S24 Ultra boots; until
+/// then 27.0.1's 24A446, "until a phone boot of it passes").
+const DEFAULT_BUILD: &str = "24B156";
 
 /// The IPSW profile of a stage's runtime (`runtime/lib/profiles/`) for a request without "profile": the only file
 /// there; else the one the fetch's `inputs.json` names; else, of the IPSW profiles there (`image profile` reads them;

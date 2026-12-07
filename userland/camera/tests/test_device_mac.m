@@ -94,17 +94,43 @@ int main(void)
             [f3[@"VideoMaxFrameRate"] intValue] == 30 && [f3[@"FES"] boolValue]);
       CMFormatDescriptionRef fd = (__bridge CMFormatDescriptionRef)f0[@"FormatDescription"];
       CHECK(fd && CMVideoFormatDescriptionGetDimensions(fd).height == 3024);
+      NSDictionary *so = f0[@"SupportedOutputs"];
+      CHECK(so[@"PrimaryScaler"] != nil && so[@"StillImage"] != nil && so[@"StillImageRaw"] != nil &&
+            so[@"Raw"] != nil && so[@"HueMap"] != nil && so[@"Depth"] != nil && so[@"Metadata"] != nil);
+      NSArray *rawPfs = so[@"StillImageRaw"][@"SupportedPixelFormats"];
+      CHECK(rawPfs != nil && [rawPfs containsObject:@(kCVPixelFormatType_14Bayer_BGGR)]);
     }
     CHECK(prop(stream, "PixelSize") != NULL && prop(stream, "Clock") != NULL && prop(stream, "SupportedPropertiesDictionary") != NULL);
-    // ModuleInfo: sensorID plus module IDs required by FigMotionGetGravityFactor / BWFigVideoCaptureStream init
+    // ModuleInfo: sensorID plus module IDs required by FigMotionGetGravityFactor / FigMotionGetCameraCharacterizationData
     NSDictionary *mi = (__bridge_transfer NSDictionary *)prop(stream, "ModuleInfo");
     CHECK(mi && mi[@"sensorID"] != nil && mi[@"ModuleLensID"] != nil && mi[@"ModuleActuatorID"] != nil &&
-          mi[@"ModuleIntegratorID"] != nil && mi[@"ModuleFocusID"] != nil && mi[@"ModuleIRFilterID"] != nil);
+          mi[@"ModuleIntegratorID"] != nil && mi[@"ModuleFocusID"] != nil && [mi[@"ModuleFocusID"] intValue] != 0 &&
+          mi[@"ModuleIRFilterID"] != nil);
+    // SensorRawOutputBufferPoolRequirements (NSDictionary) &
+    // ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements (NSArray<NSDictionary *>):
+    // all 6 CoreVideo keys checked by BWFigVideoCaptureDevice sensorRawPixelFormat
+    NSDictionary *rawReqs = (__bridge_transfer NSDictionary *)prop(stream, "SensorRawOutputBufferPoolRequirements");
+    NSArray *rawReqsArr = (__bridge_transfer NSArray *)prop(stream, "ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements");
+    CHECK([rawReqs isKindOfClass:[NSDictionary class]]);
+    CHECK([rawReqsArr isKindOfClass:[NSArray class]] && rawReqsArr.count == 1 && [rawReqsArr[0] isKindOfClass:[NSDictionary class]]);
+    for (NSDictionary *d in @[ rawReqs ?: @{}, (rawReqsArr.count ? rawReqsArr[0] : @{}) ]) {
+      CHECK(d[(id)kCVPixelBufferPoolMinimumBufferCountKey] != nil &&
+            d[(id)kCVPixelBufferWidthKey] != nil && d[(id)kCVPixelBufferHeightKey] != nil &&
+            d[(id)kCVPixelBufferBytesPerRowAlignmentKey] != nil &&
+            d[(id)kCVPixelBufferPlaneAlignmentKey] != nil &&
+            [d[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue] == kCVPixelFormatType_14Bayer_BGGR);
+    }
     // WhiteBalanceGain: listed (CMCapture asks it with requireSupported) and 1.0 each in 4.12 fixed point
     NSDictionary *wb = (__bridge_transfer NSDictionary *)prop(stream, "WhiteBalanceGain");
     CHECK(wb && [wb[@"RedGain"] intValue] == 4096 && [wb[@"GreenGain"] intValue] == 4096 && [wb[@"BlueGain"] intValue] == 4096);
     NSDictionary *supported = (__bridge NSDictionary *)prop(stream, "SupportedPropertiesDictionary");
     CHECK(supported[@"WhiteBalanceGain"] != nil && supported[@"ModuleInfo"] != nil && supported[@"Manufacturer"] != nil);
+    // SceneClassifierVersion: listed read-write (the still-image graph sets it with requireSupported; unlisted, Boot 15's
+    // graph failed -16401) and read back as set
+    CHECK([supported[@"SceneClassifierVersion"][@"ReadWriteStatus"] isEqual:@"ReadWrite"]);
+    CHECK(vt(stream)->base->set(stream, CFSTR("SceneClassifierVersion"), (__bridge CFTypeRef)@1282) == 0);
+    NSNumber *scene = (__bridge_transfer NSNumber *)prop(stream, "SceneClassifierVersion");
+    CHECK(scene != nil && scene.intValue == 1282);
     CHECK(prop(stream, "NoSuchProperty") == NULL);
     CHECK(prop(device, "SupportedPropertiesDictionary") != NULL);
 
@@ -142,7 +168,8 @@ int main(void)
     CHECK(sv->base->set(stream, CFSTR("FormatIndex"), (__bridge CFTypeRef)@1) == 0);
     CHECK(sv->base->set(stream, CFSTR("FormatIndex"), (__bridge CFTypeRef)@9) != 0);
     CFDictionaryRef back_configs = prop(stream, "VideoOutputConfigurations");
-    CHECK(back_configs && CFDictionaryGetCount(back_configs) == 1);
+    CHECK(back_configs && CFDictionaryContainsKey(back_configs, CFSTR("PrimaryScaler")) &&
+          CFDictionaryContainsKey(back_configs, CFSTR("StillImageRaw")));
     const struct stream_class *sc = sv->derived;
     const struct device_class *dc = vt(device)->derived;
     CHECK(sc->version == 2 && dc->version == 3);

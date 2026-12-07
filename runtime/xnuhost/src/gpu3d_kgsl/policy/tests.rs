@@ -351,7 +351,7 @@ fn run_kgsl_down(s: &Stream, mode: Mode, ratio_x16: u32, bottom: bool) -> (f64, 
             }
             frames += 1;
             let level = if top { Level::Top } else { Level::Governor };
-            p.frame_done(&Frame { level, cold: f.cold, budget_us: f.budget_us }, gpu);
+            p.frame_done(&Frame { level, cold: f.cold, render: f.render, budget_us: f.budget_us }, gpu);
         }
         at += period;
     }
@@ -778,10 +778,10 @@ fn down_with_a_wide_clock_range() {
     let mut p = Policy::new(Mode::Deadline);
     p.ratio_x16 = wide;
     p.top_us = 2000;
-    p.frame_done(&Frame { level: Level::Governor, cold: false, budget_us: 8333 }, 3000);
+    p.frame_done(&Frame { level: Level::Governor, cold: false, render: true, budget_us: 8333 }, 3000);
     assert_eq!(p.gov_x16, 24); // x1.5
     assert_eq!(p.at_governor(2000), 3000);
-    p.frame_done(&Frame { level: Level::Governor, cold: false, budget_us: 8333 }, 900_000);
+    p.frame_done(&Frame { level: Level::Governor, cold: false, render: true, budget_us: 8333 }, 900_000);
     assert!(p.gov_x16 <= wide);
     // Unmeasured: half the top's clock, never more than KGSL's own ratio.
     let mut p = Policy::new(Mode::Deadline);
@@ -795,7 +795,7 @@ fn down_with_a_wide_clock_range() {
     p.gov_x16 = 126;
     p.level = Level::Top;
     for _ in 0..120 {
-        p.frame_done(&Frame { level: Level::Top, cold: false, budget_us: 8333 }, 2000);
+        p.frame_done(&Frame { level: Level::Top, cold: false, render: true, budget_us: 8333 }, 2000);
     }
     assert_eq!(p.gov_x16, DOWN_GUESS_X16);
     assert!(p.downs > 0, "gov_x16 decayed and allowed stepping down from TOP");
@@ -1308,4 +1308,178 @@ fn anim_hold_keeps_top_and_120hz_budget_across_app_launch_stalls_then_steps_down
     assert_eq!(off_act, Action::Governor);
     assert!(!p.in_anim_hold(t + 100 * MS));
     assert_eq!(p.level, Level::Governor);
+}
+
+/// Regression test for boot11 wallpaper gallery GPU clock-drop spiral:
+/// Interleaving hundreds of short sub-ms/2 ms submits from non-render clients (`PosterBoard`, `MercuryPosterExtension`,
+/// `WeatherPoster`, `AegirPoster`) between heavy `10-14 ms` `backboardd` frames previously dragged `top_us` down to
+/// `648-845 us` and incremented `easy`/`mid_easy`, tripping `Top -> Mid -> Governor (80 MHz)` 4-9 times every 10 s;
+/// non-render submits bridging a >= 100 ms `backboardd` stall also poisoned `interval_us` to `229 ms`.
+/// Non-render submits must never lower `top_us`/`mid_us`/`gov_us`, accumulate easy step-down frames, or poison
+/// `interval_us`, while heavy non-render submits still escalate on misses and hold `Top`.
+#[test]
+fn non_render_subframes_do_not_drop_clock_or_poison_estimates() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 200; // S24U 80-1000 MHz
+    p.configure_mid(25); // 629 MHz (x1.56)
+    let mut t = 50_000 * MS;
+
+    // 1. Seed a heavy backboardd frame that escalates straight to Top (10 ms > 8.33 ms budget).
+    let (_, f0) = p.frame_start(Class::Render, t, 0);
+    p.frame_done(&f0, 10_000);
+    assert_eq!(p.level, Level::Top);
+
+    // 2. Interleave 10 ms backboardd frames with 6 short (600 us) poster/widget submits per frame.
+    for _ in 0..30 {
+        for _ in 0..6 {
+            t += 2 * MS;
+            let (_, fp) = p.frame_start(Class::Front, t, 0);
+            assert!(!fp.render);
+            p.frame_done(&fp, 600);
+            assert!(p.take_step_down_action().is_none(), "short non-render submit must never step down from Top");
+        }
+        t += 4 * MS;
+        let (_, fr) = p.frame_start(Class::Render, t, 0);
+        assert!(fr.render);
+        assert_eq!(fr.level, Level::Top);
+        p.frame_done(&fr, 10_000);
+    }
+    assert_eq!(p.level, Level::Top, "gallery compositing must stay at Top");
+    assert_eq!(p.downs, 0, "zero spurious Top -> Mid -> Governor drops");
+    assert!(p.top_us >= 9_000, "top_us must reflect backboardd (~10 ms), not 600 us posters (got {})", p.top_us);
+
+    // 3. A >= 100 ms backboardd pause bridged by frequent non-render submits must not poison interval_us.
+    let prev_interval = p.interval_us;
+    for _ in 0..10 {
+        t += 20 * MS; // 200 ms total gap since last Render, < 100 ms gap between frames
+        let (_, fp) = p.frame_start(Class::Front, t, 0);
+        p.frame_done(&fp, 600);
+    }
+    t += 20 * MS;
+    let (_, fr) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(p.interval_us, prev_interval, "render pause >= idle_us bridged by clients must not poison interval_us");
+    assert_eq!(fr.budget_us, 8333, "budget must stay at 120 Hz, not widen to slow_budget_us");
+    p.frame_done(&fr, 10_000);
+
+    // 4. Heavy non-render submit at Mid still escalates Mid -> Top on a budget miss.
+    p.level = Level::Mid;
+    p.told = Level::Mid;
+    t += 8333 * US;
+    let (_, fp) = p.frame_start(Class::Front, t, 0);
+    assert_eq!(fp.level, Level::Mid);
+    p.frame_done(&fp, 12_000);
+    assert_eq!(p.level, Level::Top, "heavy non-render submit at Mid must still escalate to Top");
+}
+
+/// Regression test for boot13 Safari / YouTube Music GPU clock ping-pong (`up +11 down +11; missed at the governor's
+/// +7, over budget +7` with stale `gov_x16 = x1.12` and stale `interval_us = 9239 us`):
+/// 1. A stale low `gov_x16` (`18 = x1.12`, below `mid_hw_x16 = 25`) must not make `at_governor_from_mid()` return
+///    `1.0x` and drop heavy `5.5 ms` Safari frames from `Mid` into `Governor` misses; light `3.0 ms` frames still step
+///    down cleanly to `Governor`.
+/// 2. A miss at `Governor` (even on a non-render or cold frame) must lift a stale low `gov_x16` up to at least
+///    `DOWN_GUESS_X16`.
+/// 3. A genuine `>= quiet_us` (500 ms) idle gap without touch/anim hold must clear a stale fast `interval_us` (e.g.
+///    `9239 us` frozen from an earlier swipe) so 1 Hz playback follow-up submits (`WebKit.GPU` taking `13.9 ms`) get
+///    `slow_budget_us` (`16.67 ms`) instead of missing an `8.33 ms` 120 Hz deadline and bouncing `Mid -> Top -> Mid`
+///    every second; a real 120 Hz burst snaps back to `8333 us` immediately.
+/// 4. Across a brief `100..500 ms` stall mid-session (`< quiet_us`), an already-escalated `Top` with active miss
+///    backoff (`down_need > down_frames`) stays at `Top` instead of dropping `Top -> Mid`.
+#[test]
+fn safari_stale_gov_ratio_and_1hz_playback_no_pingpong() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 200; // S24U 80-1000 MHz
+    p.configure_mid(25); // 629 MHz (x1.56)
+    let mut t = 100_000 * MS;
+
+    // 1. Seed boot13's stale low gov_x16 (x1.12 = 18/16 < mid_hw_x16 = 25) and heavy warm Mid frames (~5.6 ms).
+    p.top_us = 3600;
+    p.gov_x16 = 18;
+    p.last_frame_ns = t;
+    p.last_render_ns = t;
+    p.level = Level::Mid;
+    p.told = Level::Mid;
+    assert!(
+        p.at_governor_from_mid(5600) > p.fit(8333),
+        "stale gov_x16=18 must not estimate 5.6 ms Mid frame as fitting at Governor (got {})",
+        p.at_governor_from_mid(5600)
+    );
+    assert!(
+        p.at_governor_from_mid(3000) <= p.fit(8333),
+        "light 3.0 ms Mid frame must still estimate as fitting at Governor (got {})",
+        p.at_governor_from_mid(3000)
+    );
+    for _ in 0..32 {
+        t += 16 * MS;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        assert_eq!(f.level, Level::Mid, "heavy 5.6 ms Safari frames must stay at Mid instead of dropping to Governor");
+        p.frame_done(&f, 5600);
+    }
+    assert_eq!(p.level, Level::Mid);
+    assert_eq!(p.downs, 0);
+
+    // 2. A miss at Governor lifts stale gov_x16=18 up to DOWN_GUESS_X16 even on a non-render frame.
+    p.level = Level::Governor;
+    p.told = Level::Governor;
+    p.gov_x16 = 18;
+    t += 16 * MS;
+    let (_, fg) = p.frame_start(Class::Front, t, 0);
+    assert_eq!(fg.level, Level::Governor);
+    p.frame_done(&fg, 9000);
+    assert_eq!(p.level, Level::Mid);
+    assert!(
+        p.gov_x16 >= DOWN_GUESS_X16,
+        "Governor miss must lift stale gov_x16=18 to >= {}, got {}",
+        DOWN_GUESS_X16,
+        p.gov_x16
+    );
+
+    // 3. Simulate 1 Hz YouTube Music idle ticks (1000 ms gap >= quiet_us) after a prior 120 Hz swipe froze interval_us
+    //    at 9239 us: backboardd (4.7 ms) + WebKit.GPU (13.9 ms) 5 ms later must NOT miss or bounce Mid -> Top!
+    p.interval_us = 9239;
+    p.top_us = 4500;
+    p.mid_x16 = 17; // backboardd's measured Mid/Top ratio in boot13
+    p.level = Level::Governor;
+    p.told = Level::Governor;
+    let misses_before = p.misses;
+    let late_before = p.late;
+    let ups_before = p.ups;
+    for _ in 0..10 {
+        t += 1000 * MS; // 1 Hz tick (>= quiet_us = 500 ms)
+        let (_, fr) = p.frame_start(Class::Render, t, 0);
+        assert_eq!(fr.level, Level::Mid);
+        p.frame_done(&fr, 4700);
+
+        t += 5 * MS; // WebKit.GPU follow-up draw
+        let (_, fw) = p.frame_start(Class::Front, t, 0);
+        assert_eq!(fw.level, Level::Mid);
+        assert_eq!(fw.budget_us, p.slow_budget_us, "1 Hz playback follow-up must get 60 Hz slow_budget_us");
+        p.frame_done(&fw, 13_900);
+        assert_eq!(p.level, Level::Mid, "13.9 ms WebKit.GPU 1 Hz draw must not escalate Mid -> Top");
+
+        // Mid expires cleanly to Governor after 500 ms idle.
+        let dl = p.next_idle_deadline_ns().expect("Mid must have idle deadline");
+        assert_eq!(p.expire_idle(dl), Some(Action::Governor));
+    }
+    assert_eq!(p.misses, misses_before, "zero Mid/Governor misses during 1 Hz playback");
+    assert_eq!(p.late, late_before, "zero over-budget frames during 1 Hz playback");
+    assert_eq!(p.ups - ups_before, 10, "only one clean Governor -> Mid wake per 1 Hz tick, never Mid -> Top");
+
+    // 4. Real 120 Hz burst after 1 Hz idle snaps interval_us and budget_us back to 8333 us immediately.
+    t += 1000 * MS;
+    let (_, f_wake) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f_wake.budget_us, 8333);
+    p.frame_done(&f_wake, 3000);
+    t += 8333 * US;
+    let (_, f_burst) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f_burst.budget_us, 8333, "120 Hz burst after 1 Hz idle must immediately restore 8333 us budget");
+    assert!(p.interval_us <= SLOW_INTERVAL_US);
+    p.frame_done(&f_burst, 3000);
+
+    // 5. Brief 150 ms stall (< quiet_us) while at Top with active miss backoff stays at Top instead of dropping to Mid.
+    p.level = Level::Top;
+    p.told = Level::Top;
+    p.down_need = 32; // active miss backoff (> down_frames = 8)
+    t += 150 * MS;
+    let (_, f_stall) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f_stall.level, Level::Top, "brief 150 ms stall with active miss backoff must hold Top");
 }

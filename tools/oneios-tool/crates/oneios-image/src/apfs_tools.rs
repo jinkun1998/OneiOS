@@ -2,7 +2,7 @@
 //! APFS image without mounting it. Only in this tool (imagetool.py has no such command).
 
 use crate::apfs::fuse::{self, Backend, Mount};
-use crate::apfs::{ApfsTree, Container, Pick, DT_DIR, DT_LNK, DT_REG};
+use crate::apfs::{ApfsTree, Container, Pick, Stat, DT_DIR, DT_LNK, DT_REG};
 use crate::{crash, err, say, Fail};
 use oneios_common::job;
 use std::path::Path;
@@ -119,7 +119,7 @@ fn copy_one(tree: &ApfsTree, id: u64, kind: u16, dst: &Path, done: &mut Copied) 
         }
         DT_REG => {
             let st = tree.stat(id)?;
-            let data = match tree.read_file(id) {
+            let data = match tree.read_file_with_stat(&st) {
                 Ok(data) => data,
                 // a compressed file this reader cannot decode (LZBITMAP) is said, counted and left out
                 Err(e) if ApfsTree::is_compressed(&st) => {
@@ -155,6 +155,8 @@ struct Item {
     dst: std::path::PathBuf,
     /// A file's size (a compressed file's: its plain size).
     size: u64,
+    /// The file's `Stat`, collected during `scan` so `copy_tree` never re-stats.
+    stat: Option<Stat>,
 }
 
 /// The entries below `id`, in `copy_one`'s order: a folder, then what it holds, entry by entry. The folders are
@@ -169,12 +171,15 @@ fn scan(tree: &ApfsTree, id: u64, kind: u16, dst: &Path) -> Result<Vec<Item>, Fa
                 return Err(err!("a name in the volume's records is not a file name: {:?}", e.name));
             }
             let below: Vec<Vec<Item>> = entries.par_iter().map(|e| scan(tree, e.id, e.kind, &dst.join(&e.name))).collect::<Result<_, Fail>>()?;
-            let mut out = vec![Item { id, kind, dst: dst.to_path_buf(), size: 0 }];
+            let mut out = vec![Item { id, kind, dst: dst.to_path_buf(), size: 0, stat: None }];
             out.extend(below.into_iter().flatten());
             Ok(out)
         }
-        DT_REG => Ok(vec![Item { id, kind, dst: dst.to_path_buf(), size: tree.stat(id)?.size }]),
-        DT_LNK => Ok(vec![Item { id, kind, dst: dst.to_path_buf(), size: 0 }]),
+        DT_REG => {
+            let st = tree.stat(id)?;
+            Ok(vec![Item { id, kind, dst: dst.to_path_buf(), size: st.size, stat: Some(st) }])
+        }
+        DT_LNK => Ok(vec![Item { id, kind, dst: dst.to_path_buf(), size: 0, stat: None }]),
         _ => Ok(Vec::new()),
     }
 }
@@ -257,19 +262,19 @@ fn copy_tree(tree: &ApfsTree, id: u64, kind: u16, dst: &Path, done: &mut Copied)
             }
             let one = || -> Result<(), Fail> {
                 job_check()?;
-                let st = tree.stat(item.id)?;
+                let st = item.stat.as_ref().expect("regular file scanned with stat");
                 let held = budget.take(st.size);
-                let read = tree.read_file(item.id);
+                let read = tree.read_file_with_stat(st);
                 let written = match read {
                     Ok(data) => {
-                        if ApfsTree::is_compressed(&st) {
+                        if ApfsTree::is_compressed(st) {
                             compressed.fetch_add(1, Ordering::Relaxed);
                         }
                         let n = data.len() as u64;
                         std::fs::write(&item.dst, &data).map(|()| n).map_err(|e| bad(&item.dst, e))
                     }
                     // a compressed file this reader cannot decode is said, counted and left out
-                    Err(e) if ApfsTree::is_compressed(&st) => {
+                    Err(e) if ApfsTree::is_compressed(st) => {
                         skipped.lock().unwrap().push((at, format!("{}: {e}", item.dst.display())));
                         budget.give(held);
                         progress.add(item.size);
@@ -463,14 +468,15 @@ pub fn check_tree(tree: &ApfsTree, image: &str, path: &str, verbose: bool) -> Re
         .par_iter()
         .map(|(p, id)| -> Result<Option<(String, String)>, Fail> {
             job_check()?;
-            if !ApfsTree::is_compressed(&tree.stat(*id)?) {
+            let info = tree.stat_and_decmpfs(*id)?;
+            if !ApfsTree::is_compressed(&info.stat) {
                 return Ok(None);
             }
             compressed.fetch_add(1, Ordering::Relaxed);
             if verbose {
-                eprintln!("/{p}: {}", tree.compressed_layout(*id)?.unwrap_or_default());
+                eprintln!("/{p}: {}", ApfsTree::compressed_layout_of(&info).unwrap_or_default());
             }
-            Ok(tree.compressed_problem(*id)?.map(|why| (p.clone(), why)))
+            Ok(ApfsTree::compressed_problem_of(&info).map(|why| (p.clone(), why)))
         })
         .collect::<Result<Vec<_>, Fail>>()?
         .into_iter()

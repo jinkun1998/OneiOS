@@ -54,30 +54,75 @@ struct oa_request {
 };
 
 static inline struct oa_request
-oa_period(struct oa_state *s, const int16_t *frames, uint32_t count, uint32_t channels)
+oa_period_with_peak(struct oa_state *s, const int16_t *frames, uint32_t count, uint32_t channels, uint32_t *out_peak)
 {
 	struct oa_request r = { OA_NONE, 0, 0, 0 };
 	uint32_t peak = 0, crossings = 0;
 	uint32_t period_us = (uint32_t)((uint64_t)count * 1000000u / OA_RATE);
+	int8_t sign = s->sign;
 
-	if (channels == 0) {
-		channels = 1;
-	}
-	for (uint32_t i = 0; i < count; i++) {
-		for (uint32_t c = 0; c < channels; c++) {
-			int32_t v = frames[i * channels + c];
-			uint32_t m = (uint32_t)(v < 0 ? -v : v);
-			peak = m > peak ? m : peak;
-		}
-		int16_t x = frames[i * channels];
-		uint32_t m = (uint32_t)(x < 0 ? -(int32_t)x : x);
-		if (m > OA_SILENT) {            /* a crossing with hysteresis: the sign of loud samples only */
-			int8_t sign = x < 0 ? -1 : 1;
-			if (s->sign != 0 && sign != s->sign) {
-				crossings++;
+	if (channels <= 1u) {
+		for (uint32_t i = 0; i < count; i++) {
+			int32_t x = frames[i];
+			uint32_t m = (uint32_t)(x < 0 ? -x : x);
+			if (m > peak) {
+				peak = m;
 			}
-			s->sign = sign;
+			if (m > OA_SILENT) {    /* a crossing with hysteresis: the sign of loud samples only */
+				int8_t cur = x < 0 ? -1 : 1;
+				if (sign != 0 && cur != sign) {
+					crossings++;
+				}
+				sign = cur;
+			}
 		}
+	} else if (channels == 2u) {
+		const int16_t *p = frames;
+		for (uint32_t i = 0; i < count; i++, p += 2) {
+			int32_t x0 = p[0];
+			int32_t x1 = p[1];
+			uint32_t m0 = (uint32_t)(x0 < 0 ? -x0 : x0);
+			uint32_t m1 = (uint32_t)(x1 < 0 ? -x1 : x1);
+			uint32_t m = m0 > m1 ? m0 : m1;
+			if (m > peak) {
+				peak = m;
+			}
+			if (m0 > OA_SILENT) {
+				int8_t cur = x0 < 0 ? -1 : 1;
+				if (sign != 0 && cur != sign) {
+					crossings++;
+				}
+				sign = cur;
+			}
+		}
+	} else {
+		const int16_t *p = frames;
+		for (uint32_t i = 0; i < count; i++, p += channels) {
+			int32_t x0 = p[0];
+			uint32_t m0 = (uint32_t)(x0 < 0 ? -x0 : x0);
+			uint32_t m = m0;
+			for (uint32_t c = 1u; c < channels; c++) {
+				int32_t v = p[c];
+				uint32_t mc = (uint32_t)(v < 0 ? -v : v);
+				if (mc > m) {
+					m = mc;
+				}
+			}
+			if (m > peak) {
+				peak = m;
+			}
+			if (m0 > OA_SILENT) {
+				int8_t cur = x0 < 0 ? -1 : 1;
+				if (sign != 0 && cur != sign) {
+					crossings++;
+				}
+				sign = cur;
+			}
+		}
+	}
+	s->sign = sign;
+	if (out_peak) {
+		*out_peak = peak;
 	}
 	s->now_us += period_us;
 	if (s->on && s->now_us >= s->until_us) {
@@ -137,6 +182,12 @@ oa_period(struct oa_state *s, const int16_t *frames, uint32_t count, uint32_t ch
 		s->until_us = 0;
 	}
 	return r;
+}
+
+static inline struct oa_request
+oa_period(struct oa_state *s, const int16_t *frames, uint32_t count, uint32_t channels)
+{
+	return oa_period_with_peak(s, frames, count, channels, (uint32_t *)0);
 }
 
 #endif

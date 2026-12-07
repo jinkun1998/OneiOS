@@ -30,7 +30,7 @@ const APPLE_MAP: [u8; 50] = [
 ];
 
 fn u32_le(d: &[u8], at: usize) -> Option<usize> {
-    Some(u32::from_le_bytes(d.get(at..at + 4)?.try_into().ok()?) as usize)
+    oneios_common::bytes::u32_le(d, at).map(|v| v as usize)
 }
 
 /// The kind and the plain size of a decmpfs attribute.
@@ -38,63 +38,97 @@ pub fn header(attr: &[u8]) -> Option<(u32, u64)> {
     if attr.get(..4)? != b"fpmc" {
         return None;
     }
-    Some((u32::from_le_bytes(attr.get(4..8)?.try_into().ok()?), u64::from_le_bytes(attr.get(8..16)?.try_into().ok()?)))
+    Some((oneios_common::bytes::u32_le(attr, 4)?, oneios_common::bytes::u64_le(attr, 8)?))
 }
 
 pub fn in_resource_fork(kind: u32) -> bool {
     matches!(kind, 4 | 8 | 10 | 12 | 14)
 }
 
-fn zlib(src: &[u8], want: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(want);
-    flate2::read::ZlibDecoder::new(src).take(want as u64 + 1).read_to_end(&mut out).map_err(|e| format!("zlib: {e}"))?;
-    Ok(out)
+fn zlib_into(src: &[u8], want: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    flate2::read::ZlibDecoder::new(src)
+        .take(want as u64 + 1)
+        .read_to_end(out)
+        .map_err(|e| format!("zlib: {e}"))?;
+    Ok(())
 }
 
-fn lzfse(src: &[u8], want: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(want);
-    lzfse_rust::decode_bytes(src, &mut out).map_err(|e| format!("LZFSE: {e}"))?;
-    Ok(out)
+fn lzfse_into(src: &[u8], out: &mut Vec<u8>, dec: &mut Option<lzfse_rust::LzfseDecoder>) -> Result<(), String> {
+    dec.get_or_insert_with(lzfse_rust::LzfseDecoder::default)
+        .decode_bytes(src, out)
+        .map_err(|e| format!("LZFSE: {e}"))?;
+    Ok(())
 }
 
 /// A bare LZVN payload, as one `bvxn` block of an LZFSE stream.
-fn lzvn(src: &[u8], want: usize) -> Result<Vec<u8>, String> {
-    let mut stream = Vec::with_capacity(src.len() + 16);
+fn lzvn_into(
+    src: &[u8],
+    want: usize,
+    out: &mut Vec<u8>,
+    dec: &mut Option<lzfse_rust::LzfseDecoder>,
+    stream: &mut Vec<u8>,
+) -> Result<(), String> {
+    stream.clear();
+    stream.reserve(src.len() + 16);
     stream.extend_from_slice(b"bvxn");
     stream.extend_from_slice(&(want as u32).to_le_bytes());
     stream.extend_from_slice(&(src.len() as u32).to_le_bytes());
     stream.extend_from_slice(src);
     stream.extend_from_slice(b"bvx$");
-    let mut out = Vec::with_capacity(want);
-    lzfse_rust::decode_bytes(&stream, &mut out).map_err(|e| format!("LZVN: {e}"))?;
-    Ok(out)
+    dec.get_or_insert_with(lzfse_rust::LzfseDecoder::default)
+        .decode_bytes(stream, out)
+        .map_err(|e| format!("LZVN: {e}"))?;
+    Ok(())
 }
 
-/// One piece (the inline data, or a chunk of the resource fork) of `want` plain bytes.
-fn piece(kind: u32, src: &[u8], want: usize) -> Result<Vec<u8>, String> {
+/// Decode one piece (the inline data, or a chunk of the resource fork) of `want` plain bytes directly into `out`.
+fn piece_into(
+    kind: u32,
+    src: &[u8],
+    want: usize,
+    out: &mut Vec<u8>,
+    dec: &mut Option<lzfse_rust::LzfseDecoder>,
+    lzvn_buf: &mut Vec<u8>,
+) -> Result<(), String> {
     let first = *src.first().ok_or("an empty piece")?;
-    let stored = || src[1..].to_vec();
-    let out = match kind {
-        3 | 4 if first == 0x78 => zlib(src, want)?,
-        3 if first == 0xff => stored(),
-        4 if first & 0x0f == 0x0f => stored(),
+    let base = out.len();
+    match kind {
+        3 | 4 if first == 0x78 => zlib_into(src, want, out)?,
+        3 if first == 0xff => out.extend_from_slice(&src[1..]),
+        4 if first & 0x0f == 0x0f => out.extend_from_slice(&src[1..]),
         3 | 4 => return Err(format!("zlib data starts with {first:#04x}")),
-        7 | 8 if first == 0x06 => stored(),
-        7 | 8 => lzvn(src, want)?,
-        9 | 10 => stored(),
-        11 | 12 => lzfse(src, want)?,
-        13 | 14 if first == 0xff => stored(),
+        7 | 8 if first == 0x06 => out.extend_from_slice(&src[1..]),
+        7 | 8 => lzvn_into(src, want, out, dec, lzvn_buf)?,
+        9 | 10 => out.extend_from_slice(&src[1..]),
+        11 | 12 => lzfse_into(src, out, dec)?,
+        13 | 14 if first == 0xff => out.extend_from_slice(&src[1..]),
         13 | 14 => {
-            let mut out = Vec::with_capacity(want);
-            zbitmap::decompress(src, &mut out, want).map_err(|e| format!("LZBITMAP: {e}"))?;
-            out
+            zbitmap::decompress(src, out, want).map_err(|e| format!("LZBITMAP: {e}"))?;
         }
         _ => return Err(format!("decmpfs kind {kind} is not known")),
-    };
-    if out.len() != want {
-        return Err(format!("a piece decoded to {} bytes, {want} were expected", out.len()));
     }
-    Ok(out)
+    let got = out.len() - base;
+    if got != want {
+        return Err(format!("a piece decoded to {got} bytes, {want} were expected"));
+    }
+    Ok(())
+}
+
+/// Where chunk `k` is in `fork`: `(start, length)`.
+#[inline]
+fn chunk_place(kind: u32, fork: &[u8], k: usize) -> Option<(usize, usize)> {
+    if kind == 4 {
+        // a resource fork: big-endian header, the data's place first; there a length, then the table
+        let base = u32_be(fork, 0)? + 4;
+        if k >= u32_le(fork, base)? {
+            return None;
+        }
+        Some((base + u32_le(fork, base + 4 + 8 * k)?, u32_le(fork, base + 8 + 8 * k)?))
+    } else {
+        // a list of chunks + 1 offsets from the fork's start
+        let start = u32_le(fork, 4 * k)?;
+        Some((start, u32_le(fork, 4 * k + 4)?.checked_sub(start)?))
+    }
 }
 
 /// The plain contents of a compressed file: `attr` is its `com.apple.decmpfs` attribute, `fork` reads its
@@ -102,38 +136,55 @@ fn piece(kind: u32, src: &[u8], want: usize) -> Result<Vec<u8>, String> {
 pub fn decode(attr: &[u8], fork: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
     let (kind, size) = header(attr).ok_or("the decmpfs attribute has no fpmc header")?;
     let size = usize::try_from(size).map_err(|_| "the plain size does not fit")?;
+    let mut dec = None;
+    let mut lzvn_buf = Vec::new();
     if !in_resource_fork(kind) {
-        return if size == 0 { Ok(Vec::new()) } else { piece(kind, &attr[16..], size) };
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(size);
+        piece_into(kind, &attr[16..], size, &mut out, &mut dec, &mut lzvn_buf)?;
+        return Ok(out);
     }
     let fork = fork()?;
     let chunks = size.div_ceil(CHUNK);
-    // where chunk k is in the fork: (start, length)
-    let place = |k: usize| -> Option<(usize, usize)> {
-        if kind == 4 {
-            // a resource fork: big-endian header, the data's place first; there a length, then the table
-            let base = u32::from_be_bytes(fork.get(..4)?.try_into().ok()?) as usize + 4;
-            if k >= u32_le(&fork, base)? {
-                return None;
-            }
-            Some((base + u32_le(&fork, base + 4 + 8 * k)?, u32_le(&fork, base + 8 + 8 * k)?))
-        } else {
-            // a list of chunks + 1 offsets from the fork's start
-            let start = u32_le(&fork, 4 * k)?;
-            Some((start, u32_le(&fork, 4 * k + 4)?.checked_sub(start)?))
-        }
-    };
     let mut out = Vec::with_capacity(size);
     for k in 0..chunks {
         let want = (size - k * CHUNK).min(CHUNK);
-        let (start, len) = place(k).ok_or_else(|| format!("the resource fork has no chunk {k} of {chunks}"))?;
+        let (start, len) = chunk_place(kind, &fork, k).ok_or_else(|| format!("the resource fork has no chunk {k} of {chunks}"))?;
         let src = fork.get(start..start + len).ok_or_else(|| format!("chunk {k} is outside the resource fork"))?;
-        out.extend_from_slice(&piece(kind, src, want).map_err(|e| format!("chunk {k}: {e}"))?);
+        piece_into(kind, src, want, &mut out, &mut dec, &mut lzvn_buf).map_err(|e| format!("chunk {k}: {e}"))?;
     }
     Ok(out)
 }
 
+/// Validate every chunk of a compressed file without materializing the full uncompressed output in RAM.
+pub fn verify(attr: &[u8], fork: Option<&[u8]>) -> Result<(), String> {
+    let (kind, size) = header(attr).ok_or("the decmpfs attribute has no fpmc header")?;
+    let size = usize::try_from(size).map_err(|_| "the plain size does not fit")?;
+    let mut dec = None;
+    let mut lzvn_buf = Vec::new();
+    let mut scratch = Vec::with_capacity(size.min(CHUNK));
+    if !in_resource_fork(kind) {
+        if size == 0 {
+            return Ok(());
+        }
+        return piece_into(kind, &attr[16..], size, &mut scratch, &mut dec, &mut lzvn_buf);
+    }
+    let fork = fork.ok_or_else(|| "no resource fork".to_string())?;
+    let chunks = size.div_ceil(CHUNK);
+    for k in 0..chunks {
+        let want = (size - k * CHUNK).min(CHUNK);
+        let (start, len) = chunk_place(kind, fork, k).ok_or_else(|| format!("the resource fork has no chunk {k} of {chunks}"))?;
+        let src = fork.get(start..start + len).ok_or_else(|| format!("chunk {k} is outside the resource fork"))?;
+        scratch.clear();
+        piece_into(kind, src, want, &mut scratch, &mut dec, &mut lzvn_buf).map_err(|e| format!("chunk {k}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn u32_be(d: &[u8], at: usize) -> Option<usize> {
-    Some(u32::from_be_bytes(d.get(at..at + 4)?.try_into().ok()?) as usize)
+    oneios_common::bytes::u32_be(d, at).map(|v| v as usize)
 }
 
 /// What iOS's own reader (AppleFSCompression) needs of a compressed file's layout, beyond what `decode` reads: the

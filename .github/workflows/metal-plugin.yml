@@ -120,7 +120,8 @@ jobs:
           JOBS: '6'
         run: |
           set -euo pipefail
-          userland/metal/build.sh all 2>&1 | tee metal-build.log
+          cargo build --release --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          tools/oneios-tool/target/release/oneios-tool build guest metal --build "${ONEIOS_METAL_TARGET##* }" --out out/userland 2>&1 | tee metal-build.log
       - name: Verify the target-tagged bundle and GPU addon
         env:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}

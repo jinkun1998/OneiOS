@@ -2,6 +2,7 @@
 //! Python until 2026-11-21 (scripts/ios/ios-sign.py, macho-check.py, make-tbds.py, userland/metal/shim/codesign
 //! and userland/metal/build.sh's inline blocks): README "ios" has what each one was compared with.
 
+pub mod addon;
 pub mod check;
 pub mod codesign;
 pub mod diff;
@@ -122,8 +123,8 @@ pub enum Command {
         gl: Option<PathBuf>,
     },
     /// The boot addon (the kernel.kc.gpuaddon sidecar, NGPUADD2) with the Metal plug-in (addons/, hosted 0031), the
-    /// capture plug-in (camera/, hosted 0090) or both, and OUTPUT.cdhashes (its Mach-O files' CDHashes, for the
-    /// image's owner-trust.json; `phone addon OUTPUT` stages both)
+    /// capture plug-in (camera/, hosted 0090), OneiOS services (oneios/, hosted 0121), or a composition of them, and
+    /// OUTPUT.cdhashes (its Mach-O files' CDHashes, for the image's owner-trust.json; `phone addon OUTPUT` stages both)
     Addon {
         output: PathBuf,
         /// NativeAdrenoMetal.bundle (userland/metal/build.sh's)
@@ -135,6 +136,17 @@ pub enum Command {
         /// the Galaxy A56's OpenGL ES, OneiOSRadeonGL.bundle (userland/metal-amd/gl), beside the Metal plug-in
         #[arg(long)]
         gl: Option<PathBuf>,
+        /// an existing NGPUADD2 sidecar whose files are kept (Metal/camera behavior is not displaced)
+        #[arg(long)]
+        merge: Option<PathBuf>,
+        /// with --merge: the files of --metal, --gl, --camera and --service-tree replace the same paths of the merged
+        /// sidecar (and --camera all of its camera/), to rebuild one component of a staged addon; without it a
+        /// duplicate path is refused
+        #[arg(long, requires = "merge")]
+        replace: bool,
+        /// a TREE/oneios service addon layout: services.d, enabled, sapd payload and optional bin/oneios-init (0121)
+        #[arg(long, value_name = "DIR")]
+        service_tree: Option<PathBuf>,
     },
 }
 
@@ -175,8 +187,8 @@ fn run(command: Command) -> anyhow::Result<i32> {
         Command::MetalRecord { root, bundle, record, hooks, target } => metal::record(&root, &bundle, &record, &hooks, &target).map(|()| 0),
         Command::BundleRecord { root, bundle, record, target, sources } => metal::bundle_record(&root, &bundle, &record, &target, &sources).map(|()| 0),
         Command::Gpuaddon { bundle, output, gl } => metal::gpuaddon(&bundle, &output, gl.as_deref()).map(|()| 0),
-        Command::Addon { output, metal, camera, gl } => {
-            metal::addon(&output, metal.as_deref(), camera.as_deref(), gl.as_deref()).map(|()| 0)
+        Command::Addon { output, metal, camera, gl, merge, replace, service_tree } => {
+            metal::addon_with(&output, metal.as_deref(), camera.as_deref(), gl.as_deref(), merge.as_deref(), replace, service_tree.as_deref()).map(|()| 0)
         }
     }
 }

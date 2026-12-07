@@ -29,7 +29,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAGIC: &[u8; 8] = b"ONEIOSDX";
-pub const VERSION: u32 = 2;
+/// 3 (2026-12-06): at one address a real name wins over the cache's `<redacted>` placeholder.
+pub const VERSION: u32 = 3;
 const HEADER: usize = 128;
 /// dsc.py's slide step, and the page size the call bitmap is laid out by.
 pub const SLIDE_STEP: u64 = 0x4000;
@@ -429,6 +430,9 @@ fn build_calls(cache: &Cache) -> Result<(u64, u64, usize, Vec<AtomicU64>)> {
     Ok((page_base, pages, row_words, words))
 }
 
+/// The name the cache gives a symbol whose name it removed.
+const REDACTED: &[u8] = b"<redacted>";
+
 struct ImageSyms {
     /// (value, offset in `names`).
     entries: Vec<(u64, u32)>,
@@ -443,15 +447,28 @@ fn image_syms(cache: &Cache, index: usize, text: Option<(u64, u64)>) -> Result<I
     let mut raw = cache.raw_symbols(index)?;
     out.read = raw.len();
     raw.retain(|&(value, _)| value < text_end);
-    // dsc.py sorts (value, name) with the names decoded; equal values keep their last name.
+    // dsc.py sorts (value, name) with the names decoded; equal values keep their last name, except that the
+    // cache's `<redacted>` placeholder never replaces a real name (it sorts after `-[` and `+[`, so ObjC methods
+    // were named `<redacted>` in every answer before index format 3).
     raw.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| String::from_utf8_lossy(a.1).as_bytes().cmp(String::from_utf8_lossy(b.1).as_bytes()))
+        a.0.cmp(&b.0).then_with(|| {
+            if a.1 == b.1 {
+                return std::cmp::Ordering::Equal;
+            }
+            match (std::str::from_utf8(a.1), std::str::from_utf8(b.1)) {
+                (Ok(sa), Ok(sb)) => sa.as_bytes().cmp(sb.as_bytes()),
+                _ => String::from_utf8_lossy(a.1).as_bytes().cmp(String::from_utf8_lossy(b.1).as_bytes()),
+            }
+        })
     });
     let mut kept: Vec<(u64, &[u8])> = Vec::with_capacity(raw.len());
     for entry in raw {
         match kept.last_mut() {
-            Some(last) if last.0 == entry.0 => *last = entry,
+            Some(last) if last.0 == entry.0 => {
+                if entry.1 != REDACTED || last.1 == REDACTED {
+                    *last = entry;
+                }
+            }
             _ => kept.push(entry),
         }
     }
@@ -459,10 +476,30 @@ fn image_syms(cache: &Cache, index: usize, text: Option<(u64, u64)>) -> Result<I
     for &(value, name) in &kept[below.saturating_sub(1)..] {
         let off = u32::try_from(out.names.len()).map_err(|_| anyhow!("image {index}: over 4 GiB of names"))?;
         out.entries.push((value, off));
-        out.names.extend_from_slice(String::from_utf8_lossy(name).as_bytes());
+        match std::str::from_utf8(name) {
+            Ok(s) => out.names.extend_from_slice(s.as_bytes()),
+            Err(_) => out.names.extend_from_slice(String::from_utf8_lossy(name).as_bytes()),
+        }
         out.names.push(0);
     }
     Ok(out)
+}
+
+fn write_calls_bin(path: &Path, words: &[AtomicU64]) -> Result<u64> {
+    let file = std::fs::File::create(path).with_context(|| format!("{}", path.display()))?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    for slice in words.chunks(chunk.len() / 8) {
+        let bytes_len = slice.len() * 8;
+        for (dst, w) in chunk[..bytes_len].chunks_exact_mut(8).zip(slice) {
+            dst.copy_from_slice(&w.load(Ordering::Relaxed).to_le_bytes());
+        }
+        out.write_all(&chunk[..bytes_len]).with_context(|| format!("{}", path.display()))?;
+        total += bytes_len as u64;
+    }
+    out.flush().with_context(|| format!("{}", path.display()))?;
+    Ok(total)
 }
 
 fn write_file(path: &Path, parts: &[&[u8]]) -> Result<u64> {
@@ -592,14 +629,14 @@ fn build_into(cache: &Cache, dir: &Path) -> Result<BuildReport> {
     meta.extend_from_slice(&images);
     meta.extend_from_slice(&paths);
 
-    let call_bytes: Vec<u8> = words.iter().flat_map(|w| w.load(Ordering::Relaxed).to_le_bytes()).collect();
+    let calls_size = write_calls_bin(&dir.join("calls.bin"), &words)?;
     drop(words);
     let name_parts: Vec<&[u8]> = syms.iter().map(|s| s.names.as_slice()).collect();
     let files = vec![
         ("meta.bin", write_file(&dir.join("meta.bin"), &[&meta])?),
         ("syms.bin", write_file(&dir.join("syms.bin"), &[&sym_bytes])?),
         ("names.bin", write_file(&dir.join("names.bin"), &name_parts)?),
-        ("calls.bin", write_file(&dir.join("calls.bin"), &[&call_bytes])?),
+        ("calls.bin", calls_size),
     ];
     Ok(BuildReport {
         dir: dir.to_path_buf(),

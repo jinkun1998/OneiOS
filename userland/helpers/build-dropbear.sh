@@ -53,7 +53,10 @@ H
 
 export CC="$IOS_DIR/ios-clang"
 (cd "$src" && ./configure --host=arm-apple-darwin CC="$CC" --disable-zlib --disable-lastlog --disable-utmp --disable-wtmp >/dev/null)
-make -C "$src" PROGRAMS=dropbear dropbear -j"$(sysctl -n hw.ncpu)" >/dev/null
+if [ -z "${JOBS:-}" ]; then
+  if command -v nproc >/dev/null; then JOBS=$(nproc); else JOBS=$(sysctl -n hw.ncpu); fi
+fi
+make -C "$src" PROGRAMS=dropbear dropbear -j"$JOBS" >/dev/null
 
 ENT=$OUT/dropbear-entitlements.plist
 cat >"$ENT" <<'P'

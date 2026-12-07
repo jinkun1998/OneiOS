@@ -18,7 +18,7 @@ fn health(args: &[&str]) -> (i32, String, String) {
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
-const KINDS: [&str; 8] = ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio"];
+const KINDS: [&str; 9] = ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio", "sensors"];
 
 #[test]
 fn the_command() {
@@ -53,7 +53,8 @@ fn the_command() {
     let unindented: Vec<&str> = saved.lines().filter(|l| !l.starts_with(' ')).collect();
     assert_eq!(unindented, plain.lines().collect::<Vec<_>>());
     assert!(saved.contains("\n    texts: exit status 1 (SpringBoard 1), extension 3 (chronod 3), fired 1 (backboardd 1)\n") && saved.contains("\n    logged by: kernel 4\n"), "{saved}");
-    assert_eq!(saved.lines().filter(|l| l.starts_with("    e.g. ")).count(), 3 * KINDS.len());
+    // three examples of every kind but `sensors`, which has no line in the fixture (its counts: health_tests.rs)
+    assert_eq!(saved.lines().filter(|l| l.starts_with("    e.g. ")).count(), 3 * (KINDS.len() - 1));
     let (_, none, _) = health(&[fixture, "--detail", "--examples", "0"]);
     assert!(!none.contains("e.g.") && none.contains("\n    by process: profiled 2, coreauthd 1\n"), "{none}");
 

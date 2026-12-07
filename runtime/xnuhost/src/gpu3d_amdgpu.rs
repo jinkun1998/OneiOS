@@ -62,7 +62,7 @@ pub const DEFAULT_NODE: &str = "/dev/dri/renderD128";
 /// /dev/dri/renderD128"); "sgpu", Samsung's own name for its Xclipse driver in its kernel sources, is a guess.
 pub const DRIVERS: [&str; 2] = ["amdgpu", "sgpu"];
 /// The pool's first bytes that are never handed out (drm2kgsl's base guard: the same guest-visible layout).
-const POOL_GUARD: u64 = 2 << 20;
+use crate::gpu3d::{Pool, POOL_GUARD};
 /// The most a QUERY_INFO may return (upstream's MAX_SIZE).
 const QUERY_MAX: u32 = 1 << 20;
 /// GEM_NEWs not yet followed by their blob, per context (a guest that never makes the blobs is refused past this).
@@ -407,43 +407,6 @@ struct Context {
     pending: HashMap<u32, GemNew>,
     amd: HashSet<u32>,
     rings: Vec<Ring>,
-}
-
-/// First-fit extents of the pool, page-granular.
-struct Pool {
-    free: Vec<(u64, u64)>,
-}
-
-impl Pool {
-    fn new(size: u64) -> Pool {
-        Pool { free: if size > POOL_GUARD { vec![(POOL_GUARD, size - POOL_GUARD)] } else { Vec::new() } }
-    }
-
-    fn alloc(&mut self, size: u64) -> Option<u64> {
-        let size = size.checked_add(0xfff)? & !0xfff;
-        let i = self.free.iter().position(|&(_, s)| s >= size)?;
-        let (off, s) = self.free[i];
-        if s == size {
-            self.free.remove(i);
-        } else {
-            self.free[i] = (off + size, s - size);
-        }
-        Some(off)
-    }
-
-    fn release(&mut self, off: u64, size: u64) {
-        let size = (size + 0xfff) & !0xfff;
-        let i = self.free.partition_point(|&(o, _)| o < off);
-        self.free.insert(i, (off, size));
-        if i + 1 < self.free.len() && self.free[i].0 + self.free[i].1 == self.free[i + 1].0 {
-            self.free[i].1 += self.free[i + 1].1;
-            self.free.remove(i + 1);
-        }
-        if i > 0 && self.free[i - 1].0 + self.free[i - 1].1 == self.free[i].0 {
-            self.free[i - 1].1 += self.free[i].1;
-            self.free.remove(i);
-        }
-    }
 }
 
 #[derive(Default)]

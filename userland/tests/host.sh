@@ -7,7 +7,8 @@
 #
 # The cases are the eleven of userland/tests/test_helpers.py (Python, ported 2026-11-21 and deleted): oneios-init's
 # services (run once, kept alive with a throttle, a second manager refused, SIGHUP, the bootstrap port, files it
-# ignores, a program that is not there), oneios-bootstat's stages, oneios-thermal's level, and oneios-seed's unpack,
+# ignores, a program that is not there, and a 0121-style service addon beside a seed service), oneios-bootstat's
+# stages, oneios-thermal's level, and oneios-seed's unpack,
 # extended attributes and refusals. The seed archives are written by `oneios-tool debug mktar` (the bytes Python's
 # tarfile wrote for the old test, checked: tools/oneios-tool/README.md "debug"); the tool is found or built as the
 # build scripts do (scripts/lib/oneios-tool.sh; ONEIOS_TOOL=PATH for another). Needs cc; CC=... for another.
@@ -89,11 +90,14 @@ service() {
   chmod "$mode" "$R/services.d/$n.conf"
   [ "$en" = 0 ] || : > "$R/enabled/$n"
 }
-# init [VAR=VALUE...]: start the manager on R; its pid in IP
-init() {
-  env "$@" "$B/oneios-init" "$R" 2>/dev/null &
+# init_from MANAGER [VAR=VALUE...]: start this manager on R; its pid in IP
+init_from() {
+  manager=$1; shift
+  env "$@" "$manager" "$R" 2>/dev/null &
   IP=$!; PIDS="$PIDS $IP"
 }
+# init [VAR=VALUE...]: start the host-built manager on R
+init() { init_from "$B/oneios-init" "$@"; }
 # st NAME FIELD: a field of the service's status line (1 pid, 2 state, 3 starts, 4 last exit)
 st() { awk -v n="$1" -v f="$2" '$1 == n { print $(f + 1) }' "$R/state/status" 2>/dev/null; }
 logof() { cat "$R/log/$1.log" 2>/dev/null; }
@@ -184,6 +188,81 @@ test_missing_program() {
   e127() { [ "$(st missing 4)" = 127 ]; }
   wait_for 10 e127 && ok "init: a program that is not there ends with 127" || bad "init: a program that is not there ends with 127" "$(cat "$R/state/status" 2>/dev/null)"
   has "init: its log says exec failed" "$(logof missing)" "exec /nonexistent/program"
+  stop "$IP" >/dev/null
+}
+
+test_service_addon_layout() {
+  fresh
+  # hosted 0121's read-only unions make the addon's files appear beside the seed's in these same directories. Use a
+  # real payload under oneios/sapd and the ordinary root-owned 0644 configuration: the manager needs no special case.
+  service seed arg=/bin/sh arg=-c 'arg=echo from-seed' bootstrap=0
+  mkdir -p "$R/sapd"
+  printf '#!/bin/sh\necho from-service-addon\n' > "$R/sapd/sapd-ios"
+  chmod 0755 "$R/sapd/sapd-ios"
+  service sapd "arg=$R/sapd/sapd-ios" bootstrap=0
+  chmod 0644 "$R/services.d/sapd.conf" "$R/enabled/sapd"
+  init
+  addon_ran() { [ "$(logof sapd)" = from-service-addon ] && [ "$(logof seed)" = from-seed ]; }
+  wait_for 10 addon_ran && ok "init: a service addon runs beside the seed's services" || bad "init: a service addon runs beside the seed's services" "$(logof oneios-init)"
+  rm -f "$R/enabled/sapd"
+  kill -HUP "$IP"
+  sapd_disabled() { [ "$(st sapd 2)" = disabled ] && [ "$(st seed 2)" = done ]; }
+  wait_for 10 sapd_disabled && ok "init: removing only the addon's enabled marker disables sapd, not the seed service" || bad "init: addon disable" "$(cat "$R/state/status" 2>/dev/null)"
+  stop "$IP" >/dev/null
+}
+
+# addon_sapd ADDON UNION_ROOT: the manager-independent part of a 0121 sapd addon. The configuration names its final
+# path in the union, just as the guest configuration names /private/var/oneios/sapd/sapd-ios.
+addon_sapd() {
+  a=$1; union_root=$2
+  mkdir -p "$a/oneios/services.d" "$a/oneios/enabled" "$a/oneios/sapd"
+  printf '#!/bin/sh\necho from-service-addon\n' > "$a/oneios/sapd/sapd-ios"
+  chmod 0755 "$a/oneios/sapd/sapd-ios"
+  printf 'arg=%s/sapd/sapd-ios\nbootstrap=0\n' "$union_root" > "$a/oneios/services.d/sapd.conf"
+  chmod 0644 "$a/oneios/services.d/sapd.conf"
+  : > "$a/oneios/enabled/sapd"; chmod 0644 "$a/oneios/enabled/sapd"
+}
+# union_service_addon ADDON: model the upper addon over the lower seed without changing the lower tree. R becomes the
+# union's oneios root. cp is only the host model; hosted 0121 makes the four bindfs unions in the guest kernel.
+union_service_addon() {
+  a=$1; lower=$R; U=$T/union
+  mkdir -p "$U/oneios"
+  cp -R "$lower/." "$U/oneios/"
+  cp -R "$a/oneios/." "$U/oneios/"
+  R=$U/oneios
+}
+addon_services_ran() { [ "$(logof sapd)" = from-service-addon ] && [ "$(logof seed)" = from-seed ]; }
+
+test_service_addon_bootstraps_missing_manager() {
+  fresh
+  service seed arg=/bin/sh arg=-c 'arg=echo from-seed' bootstrap=0
+  [ ! -e "$R/bin/oneios-init" ] && ok "init addon: the lower store starts without a manager" || bad "init addon: manager-less setup"
+  a=$T/addon
+  addon_sapd "$a" "$T/union/oneios"
+  mkdir -p "$a/oneios/bin"; cp "$B/oneios-init" "$a/oneios/bin/oneios-init"; chmod 0755 "$a/oneios/bin/oneios-init"
+  union_service_addon "$a"
+  [ -x "$R/bin/oneios-init" ] && ok "init addon: a manager-less store gets oneios-init in the bin union" || bad "init addon: manager missing from union"
+  [ ! -e "$T/oneios/bin/oneios-init" ] && ok "init addon: installing the union does not write the lower store" || bad "init addon: lower store changed"
+  init_from "$R/bin/oneios-init"
+  wait_for 10 addon_services_ran && ok "init addon: the addon manager starts sapd and the seed service" || bad "init addon: manager + sapd" "$(logof oneios-init)"
+  stop "$IP" >/dev/null
+}
+
+test_service_addon_preserves_existing_manager_and_binaries() {
+  fresh
+  service seed arg=/bin/sh arg=-c 'arg=echo from-seed' bootstrap=0
+  mkdir -p "$R/bin"
+  cp "$B/oneios-init" "$R/bin/oneios-init"; chmod 0755 "$R/bin/oneios-init"
+  printf 'other seed binary\n' > "$R/bin/seed-only"
+  cp "$R/bin/oneios-init" "$T/manager.before"
+  a=$T/addon
+  addon_sapd "$a" "$T/union/oneios"
+  mkdir -p "$a/oneios/bin"; cp "$B/oneios-init" "$a/oneios/bin/oneios-init"; chmod 0755 "$a/oneios/bin/oneios-init"
+  union_service_addon "$a"
+  cmp -s "$T/manager.before" "$T/oneios/bin/oneios-init" && ok "init addon: an existing lower manager is preserved" || bad "init addon: lower manager changed"
+  [ -f "$R/bin/seed-only" ] && [ -x "$R/bin/oneios-init" ] && ok "init addon: manager and other seed binaries share one bin union" || bad "init addon: existing bin contents not unioned"
+  init_from "$R/bin/oneios-init"
+  wait_for 10 addon_services_ran && ok "init addon: an existing-manager store runs sapd beside its seed service" || bad "init addon: existing manager + sapd" "$(logof oneios-init)"
   stop "$IP" >/dev/null
 }
 
@@ -375,7 +454,9 @@ test_seed_damaged() {
 }
 
 for t in test_run_once_or_kept_alive test_long_running_stopped_and_hup test_bootstrap_port test_ignored_service_files \
-         test_missing_program test_bootstat test_thermal test_seed_unpacks test_seed_xattrs test_seed_refuses test_seed_damaged; do
+         test_missing_program test_service_addon_layout test_service_addon_bootstraps_missing_manager \
+         test_service_addon_preserves_existing_manager_and_binaries test_bootstat test_thermal test_seed_unpacks \
+         test_seed_xattrs test_seed_refuses test_seed_damaged; do
   echo "== $t"
   $t
 done

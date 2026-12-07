@@ -26,7 +26,7 @@ fn the_table() {
     // every text and name compiles, and the names are one word each and differ
     Counter::new(0).unwrap();
     let names: Vec<&str> = KINDS.iter().map(|k| k.name).collect();
-    assert_eq!(names, ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio"]);
+    assert_eq!(names, ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio", "sensors"]);
     for kind in KINDS {
         assert!(!kind.texts.is_empty() && !kind.what.is_empty() && !kind.name.contains(' '), "{}", kind.name);
         // a kind filed by the name in its lines needs a way to find it; one filed by the logger that also names
@@ -107,6 +107,7 @@ fn the_lines() {
             "stuck-idle         3  profiled 2, coreauthd 1",
             "encode-fail        3  chronod 2, SpringBoard 1; errors: kCMBaseObjectError_UnsupportedOperation [-12782] 2, -16993 1",
             "audio              6  started 0, webcam 1, failed at 1, failed 1, status 1, not ready 2; audiomxd 6; failures: RoutingSettings_N71.cpp:1196 1, webcamRecordingDSPList && \"Need valid DSPConfig for webcam recording\" 1",
+            "sensors            0  no accelerometer 0, no deviceMotion 0, orientation timeout 0, hid services 0, lux 0, ramps 0",
         ]
     );
     // the report: the head, a line per kind; with the details the indented lines below each
@@ -132,7 +133,7 @@ fn the_lines() {
 fn nothing_found() {
     let r = report("2026-11-15 09:00:00.000000Z SpringBoard[30] Default [com.apple.SpringBoard:Common] a quiet boot\n");
     assert_eq!(r.entries, 1);
-    assert_eq!(r.summary(TOP), ["hangs              0", "watchdog           0", "xpc-timeouts       0", "jetsam             0", "crashes            0", "stuck-idle         0", "encode-fail        0", "audio              0  started 0, webcam 0, failed at 0, failed 0, status 0, not ready 0"]);
+    assert_eq!(r.summary(TOP), ["hangs              0", "watchdog           0", "xpc-timeouts       0", "jetsam             0", "crashes            0", "stuck-idle         0", "encode-fail        0", "audio              0  started 0, webcam 0, failed at 0, failed 0, status 0, not ready 0", "sensors            0  no accelerometer 0, no deviceMotion 0, orientation timeout 0, hid services 0, lux 0, ramps 0"]);
     assert!(r.text(TOP, true).contains("hangs              0\n    counts: HangTracer's"));
     // no entry at all: the head says so, and has no times
     let r = report("not a line of ioslog show\n");
@@ -249,4 +250,27 @@ fn audio_start() {
         "2026-11-22 17:54:43.274282Z audiomxd[103] Default [com.apple.coreaudio:va_vaplug]    VirtualAudio_PlugIn.mm:2220  VA Init Status: 0\n",
     ));
     assert_eq!(r.line(kind(&r, "audio"), TOP), "audio              1  started 1, webcam 0, failed at 0, failed 0, status 0, not ready 0; audiomxd 1");
+}
+
+#[test]
+fn sensors_in_use() {
+    // S24 Ultra Boot 15e (2026-12-06, no /product product-id): CoreMotion found the proximity service but knew no
+    // platform, so no accelerometer and no rotation; CoreBrightness took the light readings and ramped
+    let r = report(concat!(
+        "2026-12-06 17:17:18.652544Z backboardd[65] Default [com.apple.locationd.Motion:Motion] [CLIoHidInterface] Adding new Device with usage pair {32, 138}\n",
+        "2026-12-06 17:17:18.654804Z backboardd[65] Fault [com.apple.locationd.Motion:Orientation] No accelerometer; not detecting orientation!\n",
+        "2026-12-06 17:17:19.660712Z backboardd[65] Error [com.apple.locationd.Motion:Orientation] Orientation blocking: timeout exceeded!\n",
+        "2026-12-06 17:17:20.100000Z backboardd[65] Error [com.apple.LightSourceSupport:MotionBasedLightService] no deviceMotion available on this device\n",
+        "2026-12-06 17:17:22.893657Z SpringBoard[31] Fault [com.apple.locationd.Motion:Orientation] No accelerometer; not detecting orientation!\n",
+        "2026-12-06 17:17:22.905169Z SpringBoard[31] Default [com.apple.locationd.Motion:Motion] [CLIoHidInterface] Service ref with usage pair {65280, 8} is <private> with matching properties <private>\n",
+        "2026-12-06 17:17:46.144707Z backboardd[65] Default [com.apple.CoreBrightness.AABC.1:default] trusted Lux: 4.000000, trusted capped Lux: 4.000000\n",
+        "2026-12-06 17:17:46.145125Z backboardd[65] Default [com.apple.CoreBrightness.AABC.1:default] [BRT update: ALS]: Begin ramp: L_target=94.6065 Lmax=500.000000 Lmin=0.038986 timeConstant=1.0000 _Esensor_trusted=4.0000\n",
+    ));
+    let sensors = kind(&r, "sensors");
+    assert_eq!(sensors.texts, [2, 1, 1, 1, 1, 1]);
+    assert_eq!(counts(&sensors.names), [("{65280, 8}", 1)]);
+    assert_eq!(
+        r.line(sensors, TOP),
+        "sensors            7  no accelerometer 2, no deviceMotion 1, orientation timeout 1, hid services 1, lux 1, ramps 1; backboardd 5, SpringBoard 2; usage pairs: {65280, 8} 1"
+    );
 }

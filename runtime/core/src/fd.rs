@@ -67,6 +67,43 @@ pub fn socket_pair(kind: libc::c_int) -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
+/// A pipe created via `pipe2(2)` with `flags` (e.g. `O_CLOEXEC`, `O_CLOEXEC | O_NONBLOCK`): `(read_end, write_end)`.
+pub fn pipe(flags: libc::c_int) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    // SAFETY: pipe2 writes two descriptors into the array.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: two new descriptors nobody else owns.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Zero-allocation `poll(2)` over a caller-provided slice of [`libc::pollfd`].
+/// Retries on `EINTR` when `retry_eintr` is true.
+pub fn poll_slice(fds: &mut [libc::pollfd], timeout_ms: i32, retry_eintr: bool) -> io::Result<usize> {
+    for p in fds.iter_mut() {
+        p.revents = 0;
+    }
+    loop {
+        // SAFETY: `fds` is a valid mutable slice of `pollfd` entries.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if !retry_eintr || e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// Zero-allocation `poll(2)` for a single descriptor. Returns its `revents` (0 on timeout).
+pub fn poll_one(fd: BorrowedFd<'_>, events: i16, timeout_ms: i32, retry_eintr: bool) -> io::Result<i16> {
+    let mut p = [libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 }];
+    let n = poll_slice(&mut p, timeout_ms, retry_eintr)?;
+    Ok(if n > 0 { p[0].revents } else { 0 })
+}
+
 /// F_ADD_SEALS F_SEAL_SHRINK: the file can no longer shrink (udmabuf takes no memfd without it). The memfd must have
 /// been made with MFD_ALLOW_SEALING.
 pub fn seal_shrink(fd: BorrowedFd<'_>) -> io::Result<()> {
@@ -267,5 +304,27 @@ mod tests {
             seal_shrink(memfd(c"xh-core-unsealable", libc::MFD_CLOEXEC).unwrap().as_fd()).unwrap_err().raw_os_error(),
             Some(libc::EPERM)
         );
+    }
+
+    #[test]
+    fn pipe_and_poll() {
+        let (r, w) = pipe(libc::O_CLOEXEC | libc::O_NONBLOCK).unwrap();
+        // SAFETY: fcntl F_GETFD / F_GETFL on open descriptors.
+        assert_ne!(unsafe { libc::fcntl(r.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        // SAFETY: fcntl F_GETFL on an open descriptor.
+        assert_ne!(unsafe { libc::fcntl(r.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK, 0);
+        // Nothing written yet -> timeout returns 0 revents.
+        assert_eq!(poll_one(r.as_fd(), libc::POLLIN, 0, true).unwrap(), 0);
+        let byte = 0x5au8;
+        // SAFETY: writing one byte to our own pipe write end.
+        assert_eq!(unsafe { libc::write(w.as_raw_fd(), &byte as *const u8 as *const libc::c_void, 1) }, 1);
+        assert_ne!(poll_one(r.as_fd(), libc::POLLIN, 100, true).unwrap() & libc::POLLIN, 0);
+        let mut pfds = [
+            libc::pollfd { fd: r.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLOUT, revents: 0 },
+        ];
+        assert_eq!(poll_slice(&mut pfds, 100, true).unwrap(), 2);
+        assert_ne!(pfds[0].revents & libc::POLLIN, 0);
+        assert_ne!(pfds[1].revents & libc::POLLOUT, 0);
     }
 }

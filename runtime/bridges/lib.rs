@@ -19,6 +19,8 @@ pub mod hal;
 pub mod haptics;
 /// The hardware backends and the host device.
 pub mod hw;
+/// The experimental Android Keystore 2 helper transport.
+pub mod keystore;
 /// The bridges' log (br_log): every bridge's lines, a sink xnuhost sets.
 pub mod log;
 /// The network bridge.

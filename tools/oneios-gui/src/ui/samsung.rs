@@ -34,6 +34,7 @@ pub fn page(s: &Studio, p: &Pal) -> El {
         .gap(28.0)
         .child(session(p))
         .child(staging(s, p))
+        .child(system_apps(p))
         .child(app(s, p))
         .child(conf(s, p));
     col()
@@ -104,6 +105,29 @@ fn session(p: &Pal) -> El {
     )
 }
 
+fn system_apps(p: &Pal) -> El {
+    section(
+        p,
+        "sam-system-apps",
+        "System apps",
+        "In One UI, prepare stock apps before booting an upgrade or request a rebuild if stock apps show cloud icons. Switch to iOS to apply, then clear the request after checking the apps.",
+        actions("sam-system-app-actions", vec![
+            btn(p, "sam-app-prepare", "Prepare upgrade", ButtonVariant::Neutral, None).on_press(|s: &mut Studio| {
+                let spec = commands::phone_system_apps(&s.paths, s.serial().as_deref(), "prepare-upgrade", "Prepare system apps for upgrade");
+                s.run_hub(spec)
+            }),
+            btn(p, "sam-app-restore", "Restore stock app registrations", ButtonVariant::Neutral, None).on_press(|s: &mut Studio| {
+                let spec = commands::phone_system_apps(&s.paths, s.serial().as_deref(), "restore", "Rebuild stock app registrations");
+                s.run_hub(spec)
+            }),
+            btn(p, "sam-app-clear", "Clear request", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
+                let spec = commands::phone_system_apps(&s.paths, s.serial().as_deref(), "clear", "Clear system app request");
+                s.run_hub(spec)
+            }),
+        ]),
+    )
+}
+
 fn staging(s: &Studio, p: &Pal) -> El {
     let fields = row()
         .key("stage-fields")
@@ -112,7 +136,7 @@ fn staging(s: &Studio, p: &Pal) -> El {
         .flex_wrap()
         .child(labeled(p, "l-vc", "versionCode for Switch (optional)", field(p, "in-vc", &s.inputs.version_code, "e.g. 580", |s: &mut Studio| &mut s.inputs.version_code)))
         .child(labeled(p, "l-rt", "Runtime directory", field(p, "in-rt", &s.inputs.stage_runtime, "out/stage/runtime", |s: &mut Studio| &mut s.inputs.stage_runtime)))
-        .child(labeled(p, "l-mf", "Image files (kernel.kc, ...)", field(p, "in-mf", &s.inputs.stage_manifest, "out/kernel/24A446", |s: &mut Studio| &mut s.inputs.stage_manifest)));
+        .child(labeled(p, "l-mf", "Image files (kernel.kc, ...)", field(p, "in-mf", &s.inputs.stage_manifest, "out/kernel/24B156", |s: &mut Studio| &mut s.inputs.stage_manifest)));
     let buttons = actions(
         "stage-actions",
         vec![
@@ -206,7 +230,10 @@ fn visible_switches(s: &Studio) -> Vec<&SwitchSpec> {
     } else {
         s.switches
             .iter()
-            .filter(|w| w.name.to_ascii_lowercase().contains(&q) || w.help.to_ascii_lowercase().contains(&q))
+            .filter(|w| {
+                crate::logs::contains_ignore_ascii_case(&w.name, &q)
+                    || crate::logs::contains_ignore_ascii_case(&w.help, &q)
+            })
             .take(24)
             .collect()
     };

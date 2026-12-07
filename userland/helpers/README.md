@@ -1,9 +1,12 @@
 # Guest helpers
 
-Small programs of ours that run inside the iOS guest. Source only; built by `build.sh` with the toolchain of
-`scripts/ios` (docs/building.md section 9): Xcode's clang, ld and iPhoneOS SDK on macOS, the cross toolchain on
-Linux, linked against the guest's iOS 27 stubs and signed by `oneios-tool ios sign`. Built on the Mac
-(Xcode 27.2) on 2026-11-12; not built on Linux since the theos branch went.
+Small programs of ours that run inside the iOS guest. Source only; built by `oneios-tool build helpers core [OUT_DIR]`
+with the toolchain of `scripts/ios` (docs/building.md section 9): Xcode's clang, ld and iPhoneOS SDK on macOS, the
+cross toolchain on Linux, linked against the guest's iOS 27 stubs and signed by the same Rust signer as
+`oneios-tool ios sign`. Independent compilations run in parallel under the tool's bounded job count. OUT_DIR defaults
+to `out/userland/helpers`. `oneios-tool build helpers host [OUT_DIR]` (or `--host`) builds the four testable helpers
+for the host without the iOS SDK. Built on the Mac (Xcode 27.2) on 2026-11-12; not built on Linux since the theos
+branch went.
 
 | File | What | Host test |
 |---|---|---|
@@ -17,7 +20,7 @@ CDHash in `owner-trust.json`. The guest runs a binary only if the kernel's owner
 
 ## A debug shell
 
-Not built here. Two sources that fit, both signed for the same trust path:
+Optional, not part of the default `core` build. Two external sources that fit, both signed for the same trust path:
 
 - [Droid-VM/ownervisor](https://github.com/Droid-VM/ownervisor) `build.py` with
   `DROIDVM_IOS_TARGET=arm64e-apple-ios27.0` (macOS): dropbear 2022.83, zsh, applebox, debugserver.
@@ -26,6 +29,9 @@ Not built here. Two sources that fit, both signed for the same trust path:
 Copy `dropbear` (and the shell it logs into) into the helpers output directory before `oneios-tool image tweaks apply`:
 `services.d/dropbear.conf` starts it on port 2222 (`-R`: host keys made at first use) when the binary is there.
 Keys go in `/private/var/root/.ssh/authorized_keys`, which the image build may add to the Data tree.
-In-tree builders for both (macOS + iOS SDK + network; arm64e, signed, 4 KiB pages): `build-dropbear.sh [OUT_DIR]`
-(dropbear 2022.83, pubkey-only, fixed shell and authorized-keys path) and `build-zsh.sh [OUT_DIR]` (the login
-shell). OUT defaults to `out/userland/helpers` (git-ignored).
+Build them explicitly with `oneios-tool build helpers dropbear [OUT_DIR]` (dropbear 2022.83, pubkey-only, fixed shell
+and authorized-keys path) and `oneios-tool build helpers zsh [OUT_DIR]` (the login shell), or build the core helpers
+and both optional programs together with `oneios-tool build helpers all [OUT_DIR]`. These need macOS + iOS SDK +
+network and produce arm64e signatures with 4 KiB pages. Their pinned upstream configure/make scripts remain the
+compatibility entry points; the Rust command supplies the current signer and bounded parallelism. OUT_DIR defaults
+to `out/userland/helpers` (git-ignored).

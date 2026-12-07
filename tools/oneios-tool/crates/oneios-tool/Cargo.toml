@@ -31,9 +31,9 @@ oneios-corefp.workspace = true
 oneios-sapd.workspace = true
 oneios-common.workspace = true
 rayon.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 # tests/serve.rs: the lines of `serve`, and SIGTERM to it
-serde_json.workspace = true
 libc.workspace = true
-sha2.workspace = true

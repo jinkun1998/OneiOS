@@ -122,9 +122,13 @@ fn cpu() {
     assert_eq!(d.read(0x10, 4), 2265600);
     assert!(d.read(7 * CPUFREQ_WINDOW + 0x08, 4) == 3 && d.read(7 * CPUFREQ_WINDOW + 0x14, 4) == 1);
     d.write(7 * CPUFREQ_WINDOW + 0x04, 4, 3398400);
-    assert!(d.requested(7) == 3398400 && d.read(7 * CPUFREQ_WINDOW, 4) == 3398400);
+    assert!(d.requested(7) == 3398400 && d.read(7 * CPUFREQ_WINDOW, 4) == 3398400 && d.requested_util(7) == 1024);
+    d.write(7 * CPUFREQ_WINDOW + 0x04, 4, 1699200);
+    assert_eq!(d.requested_util(7), 512);
     d.write(7 * CPUFREQ_WINDOW + 0x04, 4, 480000); // the lowest entry drops the request
     assert_eq!(d.requested(7), 0);
+    assert_eq!(d.requested_util(7), 0);
+    assert_eq!(d.requested_util(9), 0);
     assert_eq!(d.read(9 * CPUFREQ_WINDOW + 0x08, 4), 0);
     // A VMM that keeps the clamp itself (xnuhost): each change of a request reaches it once, as a uclamp.min.
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -159,6 +163,36 @@ fn cpu() {
     assert!(plan.n_e == 1 && plan.n_p == 1);
     let plan = CpuPlan::make(&t, 1, false).unwrap();
     assert!(plan.n_e == 0 && plan.v[0].kind == P);
+    // cpu-pin's one core a vCPU (pin_mask) in CPU order: vCPU 2 on CPU 0, the prime cores for vCPUs 6-7, as described.
+    let plan = CpuPlan::make(&t, 8, false).unwrap();
+    let pins: Vec<u64> = (0..8).map(|i| plan.pin_mask(&plan, i)).collect();
+    assert_eq!(pins, [0x10, 0x20, 0x01, 0x02, 0x04, 0x08, 0x40, 0x80]);
+    // fast_first (the S25 Ultra row, ONEIOS_CPU_FAST_FIRST=1): the first P vCPUs, which XNU fills first, on the prime
+    // cores, described as them (their clock table and capacity); the E vCPUs and masks as before.
+    let fast = CpuPlan::make_ordered(&t, 8, false, true).unwrap();
+    let hosts: Vec<u32> = fast.v.iter().map(|v| v.host_cpu).collect();
+    assert_eq!(hosts, [4, 5, 6, 7, 0, 1, 2, 3]);
+    assert!(fast.affinity(0) == 0x30 && fast.affinity(2) == 0xcf && fast.v[2].kind == P && fast.v[0].kind == E);
+    assert!(fast.v[2].max_khz == 4473600 && fast.v[2].capacity == 1024 && fast.v[4].max_khz == 3532800);
+    let pins: Vec<u64> = (0..8).map(|i| fast.pin_mask(&fast, i)).collect();
+    assert_eq!(pins, [0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08]);
+    // No lending (the S25 Ultra row's ONEIOS_CPU_ALL_P=1): eight P vCPUs, fastest first, each pinned to its own core.
+    let all_p = CpuPlan::make_with(&t, 8, false, true, false).unwrap();
+    assert!(all_p.n_e == 0 && all_p.n_p == 8 && all_p.v.iter().all(|v| v.kind == P));
+    let hosts: Vec<u32> = all_p.v.iter().map(|v| v.host_cpu).collect();
+    assert_eq!(hosts, [6, 7, 0, 1, 2, 3, 4, 5]);
+    assert_eq!(all_p.affinity(0), 0xff);
+    let pins: Vec<u64> = (0..8).map(|i| all_p.pin_mask(&all_p, i)).collect();
+    assert_eq!(pins, [0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20]);
+    assert!(all_p.v[0].max_khz == 4473600 && all_p.v[7].max_khz == 3532800);
+    // In CPU order with no lending as well: vCPU i on CPU i.
+    let all_p = CpuPlan::make_with(&t, 8, false, false, false).unwrap();
+    let pins: Vec<u64> = (0..8).map(|i| all_p.pin_mask(&all_p, i)).collect();
+    assert_eq!(pins, [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80]);
+    // A thermal step that takes a core away: the rank in CPU order over what is left, as before.
+    let narrowed = CpuPlan::make_ordered(&t, 8, false, true).unwrap();
+    narrowed.v[2].affinity.store(0x7f, std::sync::atomic::Ordering::Relaxed); // CPU 7 gone, the E cores lent
+    assert_eq!(narrowed.pin_mask(&fast, 2), 0x01);
 
     // The Galaxy S26 Ultra's SM8850 (docs/s26.md), as YMGPwcca/OneiOS read it on its SM-S948B (port-sm8850-s26): cpu0-5
     // capacity 741, 384000..3628800 kHz; cpu6-7 capacity 1024, 768000..4742400 kHz; every MIDR 0x510f0021 (Qualcomm

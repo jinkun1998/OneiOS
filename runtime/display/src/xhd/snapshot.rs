@@ -862,3 +862,194 @@ pub fn hash_tile(p: &[u8], pixels: u32) -> u64 {
     h ^= h >> 29;
     h | 1
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::{self, Map};
+    use crate::xhd::direct::{Seg, Slot};
+    use crate::xhd::protocol::{drain_direct, memfd, Kind, Message};
+    use std::hint::black_box;
+    use std::os::fd::AsFd;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn row_view_zero_copy_and_non_contiguous_fallback() {
+        const W: u32 = 16;
+        const H: u32 = 4;
+        const STRIDE: usize = W as usize * 4; // 64 bytes/row
+        const RAM: usize = 4096;
+        const SLOT_BYTES: usize = 4096;
+
+        let ram_fd = memfd("test-rv-ram", RAM).unwrap();
+        let tab_fd = memfd("test-rv-tab", SLOT_BYTES).unwrap();
+        let mut ram_map = Map::new(ram_fd.as_fd(), RAM, true).unwrap();
+        let mut tab_map = Map::new(tab_fd.as_fd(), SLOT_BYTES, true).unwrap();
+
+        // Populate two non-contiguous regions in RAM:
+        // seg 0: [0..96) (row 0 = 0..64 fits in 1 seg; row 1 = 64..128 crosses non-contiguous seg 0 -> seg 1)
+        // seg 1: [512..672) (160 bytes: second half of row 1 + row 2 + row 3)
+        for i in 0..RAM {
+            ram_map.bytes_mut()[i] = ((i * 7 + 3) & 0xff) as u8;
+        }
+        let slot = Slot {
+            seq: 1,
+            offset: 0,
+            stride: STRIDE as u32,
+            width: W,
+            height: H,
+            nsegs: 2,
+            x: 0,
+            y: 0,
+            w: W,
+            h: H,
+            format: 1,
+        };
+        tab_map.bytes_mut()[..Slot::BYTES].copy_from_slice(&slot.encode());
+        let segs = [Seg { offset: 0, length: 96 }, Seg { offset: 512, length: 160 }];
+        for (i, seg) in segs.iter().enumerate() {
+            let at = Slot::BYTES + i * Seg::BYTES;
+            tab_map.bytes_mut()[at..at + Seg::BYTES].copy_from_slice(&seg.encode());
+        }
+
+        let (x, helper) = sys::seqpacket_pair().unwrap();
+        Message::new(Kind::Memory, RAM as u32, 0, 1, SLOT_BYTES as u32)
+            .send(x.as_fd(), &[ram_fd.as_fd(), tab_fd.as_fd()], 0)
+            .unwrap();
+        Message::new(Kind::Frame, 0, 1, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+
+        let mut direct = Direct::new();
+        let mut damage = Rect::EMPTY;
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+
+        let mut walk = direct.walk().unwrap();
+        // Row 0 fits inside seg 0 -> Some zero-copy view.
+        assert_eq!(walk.row_view(0, 0, STRIDE).unwrap().unwrap(), &ram_map.bytes()[0..64]);
+        // Row 1 crosses non-contiguous seg 0 -> seg 1 -> None (fallback required).
+        assert!(walk.row_view(1, 0, STRIDE).unwrap().is_none());
+        // Row 2 fits inside seg 1 -> Some zero-copy view at 512 + 32..512 + 96.
+        assert_eq!(walk.row_view(2, 0, STRIDE).unwrap().unwrap(), &ram_map.bytes()[544..608]);
+
+        // Verify Snapshot::update matches Direct::copy_direct byte-for-byte.
+        let mut snap = Snapshot::new(W, H).unwrap();
+        let (r, res) = snap.update(&direct);
+        assert!(res.is_ok() && r == Rect::whole(W, H));
+        let mut expected = vec![0u8; H as usize * STRIDE];
+        direct.copy_direct(&mut expected, STRIDE, W, H, false, None).unwrap();
+        assert_eq!(snap.pixels(), &expected);
+        // Second unchanged update must report empty rect.
+        let (r2, res2) = snap.update(&direct);
+        assert!(res2.is_ok() && r2.is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_snapshot_update_1440x3120() {
+        const W: u32 = 1440;
+        const H: u32 = 3120;
+        const STRIDE: usize = W as usize * 4;
+        const FRAME_BYTES: usize = STRIDE * H as usize;
+        const RAM: usize = 18 << 20;
+        const SEG_LEN: usize = 16 << 10; // realistic 16 KiB guest pages
+        const NSEGS: usize = FRAME_BYTES.div_ceil(SEG_LEN);
+        const SLOTS: usize = 2;
+        const SLOT_BYTES: usize = 32 << 10;
+        const FRAMES: usize = 30;
+        const CHANGED_ROWS: usize = (H as usize) / 20; // 5% of rows (156 rows)
+
+        const { assert!(FRAME_BYTES <= RAM) };
+        const { assert!(Slot::BYTES + NSEGS * Seg::BYTES <= SLOT_BYTES) };
+
+        let ram_fd = memfd("bench-snap-ram", RAM).unwrap();
+        let tab_fd = memfd("bench-snap-tab", SLOTS * SLOT_BYTES).unwrap();
+        let mut ram_map = Map::new(ram_fd.as_fd(), RAM, true).unwrap();
+        let mut tab_map = Map::new(tab_fd.as_fd(), SLOTS * SLOT_BYTES, true).unwrap();
+
+        // Populate synthetic 18 MiB BGRX frame deterministically.
+        for (i, b) in ram_map.bytes_mut()[..FRAME_BYTES].iter_mut().enumerate() {
+            *b = ((i as u32).wrapping_mul(2654435761) >> 24) as u8;
+        }
+
+        // Write slot 0 + 16 KiB segment table.
+        let slot = Slot {
+            seq: 1,
+            offset: 0,
+            stride: STRIDE as u32,
+            width: W,
+            height: H,
+            nsegs: NSEGS as u32,
+            x: 0,
+            y: 0,
+            w: W,
+            h: H,
+            format: 1,
+        };
+        tab_map.bytes_mut()[..Slot::BYTES].copy_from_slice(&slot.encode());
+        for i in 0..NSEGS {
+            let off = i * SEG_LEN;
+            let len = SEG_LEN.min(RAM - off);
+            let seg = Seg { offset: off as u64, length: len as u64 };
+            let at = Slot::BYTES + i * Seg::BYTES;
+            tab_map.bytes_mut()[at..at + Seg::BYTES].copy_from_slice(&seg.encode());
+        }
+
+        let (x, helper) = sys::seqpacket_pair().unwrap();
+        let mem_msg = Message::new(Kind::Memory, RAM as u32, 0, SLOTS as u32, SLOT_BYTES as u32);
+        let frame_msg = Message::new(Kind::Frame, 0, 1, 0, 0);
+        mem_msg.send(x.as_fd(), &[ram_fd.as_fd(), tab_fd.as_fd()], 0).unwrap();
+        frame_msg.send(x.as_fd(), &[], 0).unwrap();
+
+        let mut direct = Direct::new();
+        let mut damage = Rect::EMPTY;
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+
+        let mut snap = Snapshot::new(W, H).unwrap();
+        let tile_bytes = snap.tile as usize * 4;
+        let tiles_x = snap.tiles_x as usize;
+
+        // Prime 1 full frame.
+        let (r0, e0) = snap.update(&direct);
+        assert!(e0.is_ok() && snap.full && r0 == Rect::whole(W, H));
+
+        let mutate_5pct = |ram: &mut [u8], step: usize| {
+            for r in 0..CHANGED_ROWS {
+                let row = (step * CHANGED_ROWS + r) % H as usize;
+                let row_off = row * STRIDE;
+                for t in 0..tiles_x {
+                    // Flip a B byte in every tile of this row so the whole row is dirty.
+                    ram[row_off + t * tile_bytes] ^= 0x5a;
+                }
+            }
+        };
+
+        // Warmup (2 frames)
+        for w in 0..2 {
+            mutate_5pct(ram_map.bytes_mut(), w);
+            let (rect, res) = snap.update(black_box(&direct));
+            assert!(res.is_ok() && !rect.is_empty());
+            black_box(rect);
+        }
+
+        // Timed: 30 frames with 5% rows changed each frame.
+        let mut total = Duration::ZERO;
+        let mut changed_rows_sum = 0u64;
+        for f in 0..FRAMES {
+            mutate_5pct(ram_map.bytes_mut(), f + 2);
+            let t0 = Instant::now();
+            let (rect, res) = snap.update(black_box(&direct));
+            total += t0.elapsed();
+            assert!(res.is_ok() && !rect.is_empty());
+            changed_rows_sum += u64::from(rect.h);
+            black_box(rect);
+        }
+        black_box(changed_rows_sum);
+
+        let ms = total.as_secs_f64() * 1e3;
+        let ms_per_frame = ms / FRAMES as f64;
+        let mb_s = (FRAMES * FRAME_BYTES) as f64 / total.as_secs_f64() / 1e6;
+        println!(
+            "BENCH bench_snapshot_update_1440x3120: {FRAMES} frames (1440x3120, 5% dirty) in {ms:.2} ms \
+             ({ms_per_frame:.2} ms/frame, {mb_s:.1} MB/s)"
+        );
+    }
+}

@@ -16,9 +16,9 @@
 #
 # The crate builds for two targets from one source tree:
 #   - the host (Linux/macOS), for the build-time asset fetch and the host tests
-#     (scripts/sapd/build.sh --host, scripts/sapd/host-test.sh);
-#   - aarch64-apple-ios, the phone binary (scripts/sapd/build.sh --ios).
-# The Unicorn C library is built separately by scripts/sapd/build.sh (pinned
+#     (oneios-tool build guest sapd --component host, scripts/sapd/host-test.sh);
+#   - aarch64-apple-ios, the phone binary (oneios-tool build guest sapd --component ios).
+# The Unicorn C library is prepared separately by the guest build (pinned
 # Unicorn 2.1.4 + ipatool's iOS patch, tools/sapd/patches/unicorn-ios.patch)
 # and linked here through build.rs.
 

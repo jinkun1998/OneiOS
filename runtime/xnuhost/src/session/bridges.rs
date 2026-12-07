@@ -3,7 +3,8 @@
 //! thermal steps, the network (the phone's Wi-Fi, a tap, the stand-in radio), sound, the camera, the video encoder.
 //! Each one whose Linux side is missing says so and is left out; nothing else changes.
 
-use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use onebridges::devices::{self, bridge_dev, virtio_net, virtio_snd, BridgeConfig
 use onebridges::haptics::{self, Haptic};
 use onebridges::hw::{Backend, Bridge};
 use onebridges::net::{Net, NetConfig};
-use onebridges::sensors::{Hub, Kind as SensorKind, LightFn, Motion, MotionFn};
+use onebridges::sensors::{Hub, Kind as SensorKind, LightFn, Listeners, Motion, MotionFn, PressureFn, ProximityFn};
 use onebridges::thermal::{self, Thermal};
 use onecamera::link::Camera;
 use onecamera::proto::{OC_ROLE_FRONT, OC_ROLE_TELE5, OC_ROLE_WIDE};
@@ -26,6 +27,7 @@ use xh_core::{loge, logi};
 use xnuloader::machine::{self as xm, Cluster, DeviceKind, Mac, Machine};
 
 use super::board::{add_boot_arg, Slots};
+use super::BootFailed;
 use crate::config::{self as cfg, Bluetooth, CameraVm, Config, CpuPin, Encoder, Haptics, Wifi};
 use crate::{cpu, task};
 
@@ -326,6 +328,14 @@ fn place(tid: i32, vcpu: usize) {
             loge!("cpu: vCPU {} on host CPUs {:#x}: {}", vcpu, mask, xh_core::sys::error_text(&e));
         }
     }
+    // A vCPU thread starting while a thermal-cap-uclamp-max ceiling already stands inherits the ceiling at once.
+    if tid == 0 {
+        let hi = cpu::THERMAL_UCLAMP_MAX.load(Acquire);
+        if hi < 1024 {
+            let (flags, lo, max) = vcpu_ceiling_setattr(hi, 0);
+            let _ = task::sched_setattr_uclamp(0, flags, lo, max);
+        }
+    }
 }
 
 /// Refreshes vCPU affinities on clusters with Qualcomm `core_ctl` isolation when the kernel wakes up isolated
@@ -387,13 +397,46 @@ fn vcpu_tid(vcpu: usize) -> i32 {
     }
 }
 
+/// `sched_setattr(2)` flags: keep policy & nice, set `uclamp.max` alone (safe when lifting to 1024).
+const SCHED_FLAG_UCLAMP_MAX: u64 = 0x18 | 0x40;
+/// `sched_setattr(2)` flags: keep policy & nice, set `uclamp.min` and `uclamp.max` atomically (required when lowering
+/// `uclamp.max` so Linux never rejects the call with `EINVAL` when the thread's existing `uclamp.min` exceeds `hi`).
+const SCHED_FLAG_UCLAMP_BOTH: u64 = 0x18 | 0x20 | 0x40;
+
+/// Clamps a vCPU's requested `uclamp.min` so `cpu::quantize_uclamp` (which rounds non-zero values up to 64-unit
+/// buckets) never exceeds the active thermal ceiling `hi`.
+const fn clamp_for_own_uclamp(lo: u32, hi: u32) -> u32 {
+    let hi = if hi > 1024 { 1024 } else { hi };
+    if cpu::quantize_uclamp(lo) <= hi {
+        lo
+    } else {
+        hi & !63
+    }
+}
+
+/// `sched_setattr(2)` `(flags, uclamp.min, uclamp.max)` for applying thermal ceiling `hi` to a vCPU carrying `cur_lo`:
+/// - Lowering (`hi < 1024`): sets both `UTIL_CLAMP_MIN` and `UTIL_CLAMP_MAX` atomically with `lo <= hi` (and
+///   `quantize_uclamp(lo) <= hi`). Setting `UTIL_CLAMP_MAX` alone returns `EINVAL` whenever the vCPU's current
+///   `uclamp.min > hi` (boot11 on S24 Ultra: 7 of 8 vCPU threads rejected `uclamp.max 448` at `sleeping` 50.2 C).
+/// - Lifting (`hi >= 1024`): sets `UTIL_CLAMP_MAX = 1024` alone so concurrent `own_uclamp` updates are untouched.
+const fn vcpu_ceiling_setattr(hi: u32, cur_lo: u32) -> (u64, u32, u32) {
+    if hi < 1024 {
+        (SCHED_FLAG_UCLAMP_BOTH, clamp_for_own_uclamp(cur_lo, hi), hi)
+    } else {
+        (SCHED_FLAG_UCLAMP_MAX, 0, 1024)
+    }
+}
+
 /// The guest's request for a vCPU as a clamp (cpu.rs set_uclamp): what its CLPC stand-in asks for it (DroidVMCpufreq's
-/// SET_PERF, Cpufreq::requested). thread_run gives the iOS thread it releases cpu::release_floor of it, which adds the
-/// thread's class and the GPU path's animation clamp.
+/// SET_PERF, Cpufreq::requested_util). thread_run gives the iOS thread it releases cpu::release_floor of it, which adds
+/// the thread's class and the GPU path's animation clamp.
 fn vcpu_uclamp(vcpu: usize) -> u32 {
     let Some(p) = PLACEMENT.get() else { return 0 };
     match p.cpufreq.as_ref().filter(|_| vcpu < p.plan.nvcpu()) {
-        Some(f) => p.plan.util_for(vcpu, f.requested(vcpu)).min(1024),
+        Some(f) => {
+            let raw = f.requested_util(vcpu).min(1024);
+            clamp_for_own_uclamp(raw, cpu::THERMAL_UCLAMP_MAX.load(Acquire))
+        }
         None => 0,
     }
 }
@@ -403,16 +446,79 @@ fn vcpu_uclamp(vcpu: usize) -> u32 {
 /// Before 2026-11-23 the device set the vCPU thread's clamp itself, and drm2kgsl's boost overwrote it (and back).
 fn cpufreq_apply(vcpu: usize, util: u32) {
     if let Some(v) = cpu::current().filter(|v| v.index() == vcpu) {
-        cpu::own_uclamp_active(v, util, cpu::counter());
+        let clamped = clamp_for_own_uclamp(util, cpu::THERMAL_UCLAMP_MAX.load(Acquire));
+        cpu::own_uclamp_active(v, clamped, cpu::counter());
     }
 }
 
+/// thermal-cap-uclamp-max (0: off, the default): the thermal step's uclamp.max ceiling in place of fewer cores
+/// ([`set_thermal_ceiling`]; `cpu::THERMAL_UCLAMP_MAX` says why).
+static THERMAL_CEILING: AtomicU32 = AtomicU32::new(0);
+
+/// Sets thermal-cap-uclamp-max's ceiling (1..=1023; 0 off) before the thermal bridge opens: the config key's value, or
+/// else `ONEIOS_THERMAL_CAP_UCLAMP_MAX` from xnuhost's environment.
+pub fn set_thermal_ceiling(ceiling: u32) {
+    THERMAL_CEILING.store(if ceiling < 1024 { ceiling } else { 0 }, Relaxed);
+}
+
 /// The thermal bridge's step (cap_for): the vCPUs and the iOS threads they run keep to fewer, slower cores while the
-/// phone is hot. Affinities of xnuhost's own threads and its tasks' only: they end with the session, nothing outside
+/// phone is hot; with thermal-cap-uclamp-max, all their cores at a uclamp.max instead. Affinities of xnuhost's own threads and its tasks' only: they end with the session, nothing outside
 /// the process is written, so a SIGKILL leaves nothing to restore.
 fn thermal_step(state: &thermal::State) {
     let Some(p) = PLACEMENT.get() else { return };
     let Some(host) = &p.host else { return };
+    if let Some(hi) = cpu::thermal_ceiling(state.cap, THERMAL_CEILING.load(Relaxed)) {
+        // thermal-cap-uclamp-max (opt-in): every vCPU keeps its cores (the plan is not narrowed, no thread is moved);
+        // the step sets uclamp.max (and lowers uclamp.min <= hi atomically so Linux never rejects with EINVAL) on
+        // every vCPU thread now and on each iOS thread at its next release (cpu::THERMAL_UCLAMP_MAX, task.rs
+        // thread_run). Ordering: publish a lowered ceiling before clamping threads; lift threads before clearing.
+        let n = p.plan.nvcpu().min(cpu::ncpu());
+        let (mut set, mut active) = (0usize, 0usize);
+        if hi < 1024 {
+            cpu::THERMAL_UCLAMP_MAX.store(hi, Release);
+            for i in 0..n {
+                let v = cpu::vcpu(i);
+                // Keep cpu-ui-hold-ms idle clamp within the ceiling too.
+                let ui_cap = clamp_for_own_uclamp(v.ui_clamp.load(Relaxed), hi);
+                v.ui_clamp.fetch_min(ui_cap, Relaxed);
+                let tid = v.tid.load(Acquire);
+                if tid > 0 {
+                    active += 1;
+                    // Never boost an idle vCPU thread when applying a thermal ceiling; store `lo` (not `fetch_min`)
+                    // on success so `v.own_uclamp` always reflects the kernel's actual `uclamp.min`.
+                    let cur_lo = if v.idle.load(Acquire) != 0 { 0 } else { v.own_uclamp.load(Relaxed) };
+                    let (flags, lo, max) = vcpu_ceiling_setattr(hi, cur_lo);
+                    if task::sched_setattr_uclamp(tid, flags, lo, max) == 0 {
+                        v.own_uclamp.store(lo, Relaxed);
+                        set += 1;
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                let tid = cpu::vcpu(i).tid.load(Acquire);
+                if tid > 0 {
+                    active += 1;
+                    let (flags, lo, max) = vcpu_ceiling_setattr(1024, 0);
+                    if task::sched_setattr_uclamp(tid, flags, lo, max) == 0 {
+                        set += 1;
+                    }
+                }
+            }
+            cpu::THERMAL_UCLAMP_MAX.store(1024, Release);
+        }
+        let of_active = if set != active { format!(" (of {active})") } else { String::new() };
+        logi!(
+            "thermal: step {} ({}): every vCPU keeps its host CPUs; uclamp.max {} on {}{} vCPU threads and on the iOS \
+             threads at their next release (thermal-cap-uclamp-max)",
+            state.cap,
+            thermal::level_name(state.level),
+            hi,
+            set,
+            of_active
+        );
+        return;
+    }
     p.plan.cap(&p.base, host, state.cap);
     task::PLACE_EPOCH.fetch_add(1, AcqRel);
     for i in 0..p.plan.nvcpu() {
@@ -538,8 +644,14 @@ fn log_governors(host: &Topology) {
 /// The CPU plan: E vCPUs first, then P, each placed on its kind of host core; the cpufreq device; the uclamp hook.
 fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
     let n = config.ncpu as usize;
+    // cpu-fast-first=1 / ONEIOS_CPU_FAST_FIRST=1 (a host row's environment, the S25 Ultra's): the P vCPUs XNU fills
+    // first on the fastest cores (bridges/cpu/topology.rs CpuPlan::make_ordered).
+    let fast_first =
+        config.cpu_fast_first.unwrap_or_else(|| std::env::var("ONEIOS_CPU_FAST_FIRST").is_ok_and(|v| v == "1"));
+    // ONEIOS_CPU_ALL_P=1 (the S25 Ultra's row): no host core lent as E (CpuPlan::make_with): every vCPU is P.
+    let lend_e = !std::env::var("ONEIOS_CPU_ALL_P").is_ok_and(|v| v == "1");
     let Some((mut host, mut plan)) =
-        Topology::read("/sys").and_then(|h| CpuPlan::make(&h, n, false).map(|p| (h, p)))
+        Topology::read("/sys").and_then(|h| CpuPlan::make_with(&h, n, false, fast_first, lend_e).map(|p| (h, p)))
     else {
         logi!("cpu: no host topology under /sys: vCPUs are not placed");
         return false;
@@ -549,7 +661,9 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
         if !changes.is_empty() {
             logi!("cpu: core_ctl unisolated: {} (restored on exit)", changes.join(", "));
         }
-        if let Some((h, p)) = Topology::read("/sys").and_then(|h| CpuPlan::make(&h, n, false).map(|p| (h, p))) {
+        if let Some((h, p)) =
+            Topology::read("/sys").and_then(|h| CpuPlan::make_with(&h, n, false, fast_first, lend_e).map(|p| (h, p)))
+        {
             host = h;
             plan = p;
         }
@@ -581,7 +695,15 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
         Err(_) => None,
     };
     let pin = config.cpu_pin != CpuPin::Off;
-    let core_ctl_mask = host.core_ctl_mask();
+    // cpu-pin-core-ctl=1 / ONEIOS_CPU_PIN_CORE_CTL=1 (a host row's environment, the S25 Ultra's): one core a vCPU even
+    // where core_ctl may isolate idle cores. On the SM-S938B the pins held in every session before the cluster masks
+    // (0.1.53-s25u.25/.27: `cpu2` always on host CPU 6); with the masks (0.1.54-s25u.1) the vCPUs and their iOS threads
+    // ran on different cores, the host's irq time went from 12-25 % to 98 %, and backboardd's system calls took 3-8
+    // times as long.
+    let pin_core_ctl =
+        config.cpu_pin_core_ctl.unwrap_or_else(|| std::env::var("ONEIOS_CPU_PIN_CORE_CTL").is_ok_and(|v| v == "1"));
+    let host_core_ctl = host.core_ctl_mask();
+    let core_ctl_mask = if pin_core_ctl { 0 } else { host_core_ctl };
     let placement = Placement { base: plan.clone(), plan, host: Some(host), pin, core_ctl_mask, cpufreq };
     let p = PLACEMENT.get_or_init(|| placement);
     cpu::set_place(Some(place));
@@ -594,7 +716,12 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
         p.plan.n_p,
         host.n_e,
         host.n_p,
-        if pin {
+        if pin && fast_first {
+            concat!(
+                "; each vCPU and the iOS thread it runs on one core (cpu-pin=1), ",
+                "the P vCPUs on the fastest cores first (ONEIOS_CPU_FAST_FIRST=1)"
+            )
+        } else if pin {
             "; each vCPU and the iOS thread it runs on one core (cpu-pin=1)"
         } else {
             " (cpu-pin=0: a vCPU on any core of its kind)"
@@ -604,6 +731,11 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
         logi!(
             "cpu: Qualcomm core_ctl isolation active on host CPUs {:#x}: using cluster mask instead of single-core pins there",
             core_ctl_mask
+        );
+    } else if pin && pin_core_ctl && host_core_ctl != 0 {
+        logi!(
+            "cpu: keeping 1:1 core pins despite Qualcomm core_ctl on host CPUs {:#x} (ONEIOS_CPU_PIN_CORE_CTL=1)",
+            host_core_ctl
         );
     }
     if pin {
@@ -642,12 +774,15 @@ pub struct Bridges {
     pub brightness: Option<Arc<Bright>>,
     pub battery: Option<Arc<Battery>>,
     pub thermal: Option<Arc<Thermal>>,
+    pub(super) keystore: Option<super::keystore::Keystore>,
     /// the sensor hub's streams (closed first at the stop)
     pub sensors: Option<Arc<Hub>>,
     /// a tap and oneios-net.sh's NAT are up (undone at the stop)
     pub net_up: bool,
     /// wlan0 is the guest's en0 (runtime/bridges/wifi)
     pub wifi_up: bool,
+    /// opt-in AIDL IRadio* v2 client when wifi=cell runs with ONEIOS_CELL_IRADIO=1 (detached at stop)
+    pub cell: Option<onecell::client::RadioClient>,
     runtime: String,
     /// the haptics line's counters at its last line, and when
     haptic_shown: Mutex<Option<(u64, onebridges::haptics::HapticStats)>>,
@@ -683,12 +818,104 @@ fn net_script(runtime: &str, verb: &str) -> bool {
         return false;
     }
     let script = format!("{runtime}/bin/oneios-net.sh");
-    let status = std::process::Command::new("sh").arg(&script).arg(verb).status();
-    let code = status.map_or(-1, |s| s.into_raw_status_code());
+    let output = std::process::Command::new("sh").arg(&script).arg(verb).output();
+    let code = output.as_ref().map_or(-1, |o| o.status.into_raw_status_code());
+    if let Ok(o) = output.as_ref() {
+        // Its lines into this log as before, and the uplink's gateway for the bridge's DNS relay (`gateway: A.B.C.D`
+        // or `gateway: none`, at each `up`, also one a `follow` runs).
+        for line in String::from_utf8_lossy(&o.stdout).lines().chain(String::from_utf8_lossy(&o.stderr).lines()) {
+            logi!("{line}");
+            if let Some(gateway) = line.strip_prefix("oneios-net: gateway: ") {
+                onebridges::net::set_dns_gateway(net_gateway(gateway));
+            }
+        }
+    }
     if code != 0 {
         loge!("network: `oneios-net.sh {}` ended with status {}: the guest has no route out", verb, code);
     }
     code == 0
+}
+
+/// The phone's interfaces with an IPv4 address, as `ip -4 -o addr show` gives them (`N: NAME    inet A/P ...`).
+fn host_ipv4() -> Vec<(String, String)> {
+    let Ok(out) = std::process::Command::new("ip").args(["-4", "-o", "addr", "show"]).output() else {
+        return Vec::new();
+    };
+    parse_ipv4(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_ipv4(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let name = w.nth(1)?.trim_end_matches(':');
+            (w.next()? == "inet").then(|| (name.to_owned(), w.next().unwrap_or("").to_owned()))
+        })
+        .filter(|(n, _)| n != "lo")
+        .collect()
+}
+
+/// The mobile data interface to use instead of the Wi-Fi chip: None while wlan0 has an address (One UI was on Wi-Fi at
+/// the switch, which iOS then joins itself). The modem's own (rmnet*, ccmni*) before 464XLAT's IPv4 side (v4-*).
+fn mobile_instead_of_wifi(ipv4: &[(String, String)]) -> Option<String> {
+    if ipv4.iter().any(|(n, _)| n.starts_with("wlan")) {
+        return None;
+    }
+    let mobile =
+        |prefixes: &[&str]| ipv4.iter().map(|(n, _)| n).find(|n| prefixes.iter().any(|p| n.starts_with(p))).cloned();
+    mobile(&["rmnet", "ccmni"]).or_else(|| mobile(&["v4-rmnet", "v4-ccmni"]))
+}
+
+/// Builds the lasting `cell:` startup line for `wifi=cell` from `getprop` and `ip -4 route get 1.1.1.1`
+/// (both work when zygote/system_server is stopped in a session).
+#[cfg(test)]
+fn cell_startup_line(getprop: &str, route_get: &str) -> String {
+    onecell::Snapshot::parse_session(getprop, route_get).summary()
+}
+
+/// Logs the phone's cellular / uplink summary at `wifi=cell` startup (never invokes `dumpsys`, since zygote
+/// is stopped in a session) and gives the 0-based slot whose SIM is READY (else has a card), from `gsm.sim.state`.
+fn log_cell_startup() -> Option<usize> {
+    let getprop = std::process::Command::new("getprop")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let route = std::process::Command::new("ip")
+        .args(["-4", "route", "get", "1.1.1.1"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let snap = onecell::Snapshot::parse_session(&getprop, &route);
+    logi!("{}", snap.summary());
+    snap.data_slot()
+}
+
+/// A `key=0|1` of xnuhost.conf when given, else the environment variable NAME (`1`: on), else off.
+fn env_or_conf(conf: Option<bool>, name: &str) -> bool {
+    conf.unwrap_or_else(|| std::env::var(name).is_ok_and(|v| v == "1"))
+}
+
+/// `oneios-net.sh`'s gateway text as an address: `A.B.C.D`, or None (`none`, anything else).
+fn net_gateway(text: &str) -> Option<[u8; 4]> {
+    let ip: std::net::Ipv4Addr = text.trim().parse().ok()?;
+    Some(ip.octets()).filter(|o| *o != [0; 4])
+}
+
+/// The tap is the guest's: `oneios-net.sh follow` once a minute from the tap's receive thread, on a thread of its own
+/// (the script takes some milliseconds), so the guest's route follows the phone's default network: Wi-Fi gone ->
+/// mobile data, or back, or a first uplink when there was none at `up` (2026-11-30: `up` bound the route to the
+/// network of the switch, wlan0 in every S25 Ultra session, for the whole session). True: the tap's routing is ours
+/// to undo at the stop (`down` is idempotent, also after an `up` that found no uplink).
+fn net_follow(runtime: &str) -> bool {
+    if runtime.is_empty() {
+        return false;
+    }
+    let runtime = runtime.to_owned();
+    onebridges::net::on_minute(Box::new(move || {
+        let runtime = runtime.clone();
+        let _ = std::thread::Builder::new().name("net-follow".into()).spawn(move || net_script(&runtime, "follow"));
+    }));
+    true
 }
 
 trait RawStatus {
@@ -802,6 +1029,20 @@ fn encoder_device(
     true
 }
 
+/// Minimum host interval between motion frames sent to the guest, honouring `sensors-hz` (`5..=200`, default `50` ->
+/// `20_000_000 ns == motion::MIN_INTERVAL_NS`). On hosts where the sensor hub ignores the requested ODR (Samsung SSC
+/// streams at ~237 Hz on SM-S928B), this ensures lowering `sensors-hz` actually caps virtio-input motion wakeups.
+const fn motion_interval_ns(sensors_hz: u32) -> u64 {
+    let hz = if sensors_hz < 5 {
+        5
+    } else if sensors_hz > 200 {
+        200
+    } else {
+        sensors_hz
+    };
+    1_000_000_000 / (hz as u64)
+}
+
 /// A bridge device with its config; adds its slot.
 fn bridge_device(slots: &mut Slots, config: BridgeConfig) -> bool {
     let (base, spi) = slots.next();
@@ -810,6 +1051,42 @@ fn bridge_device(slots: &mut Slots, config: BridgeConfig) -> bool {
         slots.add(DeviceKind::Bridge);
     }
     ok
+}
+
+fn resolve_oslog_path_from(
+    env_val: Option<&str>,
+    session_dir: &str,
+    logs_dir_exists: bool,
+) -> Option<std::path::PathBuf> {
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(trimmed));
+    }
+    if !session_dir.is_empty() {
+        return Some(std::path::PathBuf::from(session_dir).join("ioslog.log"));
+    }
+    if logs_dir_exists {
+        return Some(std::path::PathBuf::from("logs/ioslog.log"));
+    }
+    None
+}
+
+fn open_oslog_sink(session_dir: &str) -> Option<Arc<bridge_dev::OsLogSink>> {
+    let env_val = std::env::var("ONEIOS_OSLOG_FILE").ok();
+    let path = resolve_oslog_path_from(env_val.as_deref(), session_dir, std::path::Path::new("logs").is_dir())?;
+    match bridge_dev::OsLogSink::open(&path, bridge_dev::OSLOG_MAX_BYTES) {
+        Ok(sink) => {
+            logi!("oslog: streaming live iOS os_log to {}", path.display());
+            Some(Arc::new(sink))
+        }
+        Err(e) => {
+            loge!("oslog: {}: {}: live iOS os_log stream disabled", path.display(), xh_core::sys::error_text(&e));
+            None
+        }
+    }
 }
 
 /// The phone's Wi-Fi or a tap or the stand-in radio as the guest's en0.
@@ -825,14 +1102,15 @@ fn net_device(slots: &mut Slots, net: &NetConfig, open: onebridges::net::NetOpen
 impl Bridges {
     /// main.c's bridge part of boot(): every bridge the config asks for, its device in the next slot.
     pub fn start(
+        &mut self,
         config: &mut Config,
         machine: &mut Machine,
         slots: &mut Slots,
         pool: MediaPool,
         pen_ic: bool,
         sensors: Option<(Arc<Hub>, Option<crate::virtio_input::InputDev>)>,
-    ) -> Bridges {
-        let mut b = Bridges { runtime: config.runtime.clone(), ..Bridges::default() };
+    ) -> Result<(), BootFailed> {
+        self.runtime.clone_from(&config.runtime);
         // haptic-min-intensity=N (0..1000, default 0): pass to the haptics bridge before opening it (both session and
         // sim paths), without overriding an explicit ONEIOS_HAPTIC_MIN_INTENSITY in the environment.
         if config.haptic_min_intensity != 0
@@ -846,7 +1124,7 @@ impl Bridges {
         }
         let encoder_sim = config.encoder == Encoder::Sim;
         if config.bridges {
-            b.start_session_bridges(config, machine, slots, pool, pen_ic, encoder_sim, sensors);
+            self.start_session_bridges(config, machine, slots, pool, pen_ic, encoder_sim, sensors)?;
         }
         // The video encoder with no phone: encoder=sim, or encoder=auto with the bridges off (a PC boot: no MediaCodec
         // there, and the Android helper cannot run). The stand-in encoder runs inside xnuhost behind the same device
@@ -879,11 +1157,13 @@ impl Bridges {
         let (bt_sim, haptic_sim) = (config.bluetooth == Bluetooth::Sim, config.haptics == Haptics::Sim);
         if !config.bridges && (bt_sim || haptic_sim) && !slots.full() {
             if haptic_sim {
-                b.haptic = Haptic::open_sim().map(Arc::new);
+                self.haptic = Haptic::open_sim().map(Arc::new);
             }
             let factory: Option<devices::HciFactory> =
                 bt_sim.then(|| Box::new(hci_sim::open_sim) as devices::HciFactory);
-            let bridge = BridgeConfig { haptic: b.haptic.clone(), hci_factory: factory, ..BridgeConfig::default() };
+            let oslog = open_oslog_sink(&config.session);
+            let bridge =
+                BridgeConfig { haptic: self.haptic.clone(), hci_factory: factory, oslog, ..BridgeConfig::default() };
             if bridge_device(slots, bridge) {
                 if bt_sim {
                     bt_sim_on(machine);
@@ -895,7 +1175,7 @@ impl Bridges {
                 );
             }
         }
-        b
+        Ok(())
     }
 
     // (one call, from start_bridges above: the parts it starts are its arguments)
@@ -909,7 +1189,7 @@ impl Bridges {
         pen_ic: bool,
         encoder_sim: bool,
         sensors: Option<(Arc<Hub>, Option<crate::virtio_input::InputDev>)>,
-    ) {
+    ) -> Result<(), BootFailed> {
         // Bluetooth: the phone's controller through its HAL (hidl), or none (virtual). auto: hidl when the HAL is
         // registered; the HAL itself is opened only when bluetoothd connects.
         let sim = config.bluetooth == Bluetooth::Sim;
@@ -969,26 +1249,7 @@ impl Bridges {
             logi!("brightness: no light sensor: sensors=ssc and the sensor hub has no ambient_light (the rear sensor is not used)");
         }
         self.brightness = Bright::open(&bright).map(Arc::new);
-        // The hub's streams: motion frames to the guest's motion device (capped at 50 Hz so a 236 Hz sensor hub does
-        // not flood the shared virtio-input IRQ/worker), light readings to the brightness bridge.
-        if let Some((hub, motion_dev)) = sensors {
-            let motion: Option<MotionFn> = motion_dev.map(|dev| {
-                let limiter = crate::motion::RateLimiter::new(crate::motion::MIN_INTERVAL_NS);
-                Arc::new(move |m: &Motion| limiter.send(&dev, m)) as MotionFn
-            });
-            let light: Option<LightFn> = self
-                .brightness
-                .clone()
-                .filter(|_| hub_light)
-                .map(|b| Arc::new(move |mlx: u32| b.als_feed(mlx)) as LightFn);
-            if hub.start(motion, light) {
-                logi!(
-                    "sensors: streaming: {} (paused while iOS's display is off)",
-                    hub.found().sensors.iter().map(|(k, ..)| k.name()).collect::<Vec<_>>().join(", ")
-                );
-                self.sensors = Some(hub);
-            }
-        }
+
         if let Some(br) = &self.brightness {
             let _ = BRIGHT.set(br.clone());
             crate::input::set_power_key(Some(power_key_pressed)); // the touch IC is woken at each press
@@ -998,7 +1259,20 @@ impl Bridges {
         if !config.thermal_cap {
             topts.cap_off = true;
         }
-        topts.cap_dwell_ms = config.thermal_cap_dwell_ms;
+        if config.thermal_cap_dwell_ms != 0 {
+            topts.cap_dwell_ms = config.thermal_cap_dwell_ms;
+        }
+        let ceiling = config.thermal_cap_uclamp_max.unwrap_or_else(|| {
+            std::env::var("ONEIOS_THERMAL_CAP_UCLAMP_MAX").ok().map_or(0, |text| cpu::parse_thermal_ceiling(&text))
+        });
+        set_thermal_ceiling(ceiling);
+        if ceiling != 0 && !topts.cap_off {
+            logi!(
+                "thermal: the step keeps every core and sets uclamp.max {} on the vCPUs and the iOS threads instead \
+                 (thermal-cap-uclamp-max)",
+                ceiling
+            );
+        }
         self.thermal = Thermal::open(&topts).map(Arc::new);
         if let Some(t) = &self.thermal {
             t.on_cap(Some(Arc::new(thermal_step)));
@@ -1010,6 +1284,7 @@ impl Bridges {
         } else {
             None
         };
+        let oslog = open_oslog_sink(&config.session);
         let bridge = BridgeConfig {
             haptic: self.haptic.clone(),
             hci_factory: factory,
@@ -1017,8 +1292,51 @@ impl Bridges {
             brightness: self.brightness.clone(),
             battery: self.battery.clone(),
             thermal: self.thermal.clone(),
+            keystore: self.keystore.as_ref().map(super::keystore::Keystore::endpoint),
+            oslog,
         };
         let have_bridge = bridge_device(slots, bridge);
+        // The hub's streams: motion frames to the guest's motion device (rate-limited to `sensors-hz`, default 50 Hz,
+        // so a 236 Hz sensor hub does not flood the shared virtio-input IRQ/worker and lowering `sensors-hz` takes
+        // effect even when the hub ignores the requested ODR), light readings to the brightness bridge.
+        if let Some((hub, motion_dev)) = sensors {
+            let interval_ns = motion_interval_ns(config.sensors_hz);
+            let motion: Option<MotionFn> = motion_dev.map(|dev| {
+                let limiter = crate::motion::RateLimiter::new(interval_ns);
+                Arc::new(move |m: &Motion| limiter.send(&dev, m)) as MotionFn
+            });
+            let light: Option<LightFn> = self
+                .brightness
+                .clone()
+                .filter(|_| hub_light)
+                .map(|b| Arc::new(move |mlx: u32| b.als_feed(mlx)) as LightFn);
+            let enabled = |flag| have_bridge && config.boot_args.split_ascii_whitespace().any(|arg| arg == flag);
+            let pressure: Option<PressureFn> = if enabled("oneios-baro=1") {
+                Some(Arc::new(|pa| {
+                    bridge_dev::send_sensor(onebridges::proto::OB_BRIGHT_PRESSURE, pa, 0);
+                }))
+            } else {
+                None
+            };
+            let proximity: Option<ProximityFn> = if enabled("oneios-prox=1") {
+                Some(Arc::new(|near, raw| {
+                    bridge_dev::send_sensor(onebridges::proto::OB_BRIGHT_PROXIMITY, u32::from(near), raw);
+                }))
+            } else {
+                None
+            };
+            if hub.start_with(Listeners { motion, light, pressure, proximity }) {
+                logi!(
+                    "sensors: streaming: {} (paused while iOS's display is off)",
+                    hub.found().sensors.iter().map(|(k, ..)| k.name()).collect::<Vec<_>>().join(", ")
+                );
+                self.sensors = Some(hub);
+            }
+        }
+        if self.keystore.is_some() && !have_bridge {
+            loge!("keystore-tee: cannot attach the opted-in bridge device");
+            return Err(BootFailed);
+        }
         if sim && have_bridge {
             bt_sim_on(machine);
         } else if sim {
@@ -1060,19 +1378,75 @@ impl Bridges {
         // address, frames go between them as they are, scans and joins go to the vendor's Wi-Fi stack; no NAT.
         // wifi=tap: the old route (a tap and oneios-net.sh's NAT), for a bench.
         let mut net = NetConfig { guest_mac: machine.mac(Mac::Wifi), ..NetConfig::default() }; // en0 (the tap's)
-        match config.wifi {
+
+        // What the phone had at the switch (a lasting line), and with ONEIOS_WIFI_CELL_IF_NO_WIFI=1 (the S25 Ultra row)
+        // wifi=auto becomes wifi=cell over mobile data when One UI had no Wi-Fi connection but mobile data had an address.
+        let ipv4 = host_ipv4();
+        logi!(
+            "net: the phone's IPv4 interfaces at the start: {}",
+            if ipv4.is_empty() {
+                "none".to_owned()
+            } else {
+                ipv4.iter().map(|(n, a)| format!("{n} {a}")).collect::<Vec<_>>().join(", ")
+            }
+        );
+        let mut wifi = config.wifi;
+        // wifi-cell-if-no-wifi=1 in xnuhost.conf (`phone conf set`), else ONEIOS_WIFI_CELL_IF_NO_WIFI=1 (a host row's).
+        // Without either, the S24 Ultra's wifi=auto always gave iOS the Wi-Fi chip, so a switch made on mobile data
+        // alone left iOS with no network and no line saying why (docs/cellular.md 4).
+        if wifi == Wifi::Auto {
+            if let Some(mobile) = mobile_instead_of_wifi(&ipv4) {
+                if env_or_conf(config.wifi_cell_if_no_wifi, "ONEIOS_WIFI_CELL_IF_NO_WIFI") {
+                    logi!(
+                        "wifi: One UI had no Wi-Fi connection and mobile data on {mobile}: iOS gets the made-up network \
+                         over it (wifi=cell; wifi-cell-if-no-wifi=1); with Wi-Fi connected before the switch, the Wi-Fi chip"
+                    );
+                    std::env::set_var("ONEIOS_NET_UPLINK", &mobile); // oneios-net.sh routes the tap there
+                    wifi = Wifi::Cell;
+                } else {
+                    logi!(
+                        "wifi: One UI had no Wi-Fi connection but mobile data on {mobile}: iOS gets the Wi-Fi chip and no \
+                         data until it joins a network; wifi-cell-if-no-wifi=1 (phone conf set) gives it the mobile data"
+                    );
+                }
+            }
+        }
+        match wifi {
             Wifi::Tap => {
+                net.dns_relay = true; // the guest's DNS through xnuhost's own socket (onebridges::net DnsRelay)
                 if net_device(slots, &net, Net::tap_opener()) {
-                    self.net_up = net_script(&config.runtime, "up"); // address, forwarding and NAT; undone at stop
+                    net_script(&config.runtime, "up"); // address, forwarding and NAT; undone at stop
+                    self.net_up = net_follow(&config.runtime);
                 }
             }
             Wifi::Cell => {
                 // The phone's uplink as a made-up, already-joined network with no 802.11 (wifi::cell): iOS's
                 // configd leases an address from the bridge and its frames go to the tap and oneios-net.sh's NAT,
                 // so data works over mobile data when there is no Wi-Fi.
+                let data_slot = log_cell_startup();
+                if env_or_conf(config.cell_iradio, "ONEIOS_CELL_IRADIO") {
+                    // The slot whose SIM is READY at the switch (gsm.sim.state; on this dual-SIM phone the active
+                    // line, an eSIM often, can be slot 2, and slot 1 was hard-wired), ONEIOS_CELL_SLOT=1|2 over it.
+                    let slot = match std::env::var("ONEIOS_CELL_SLOT").ok().as_deref() {
+                        Some("2") => onecell::iradio::RadioSlot::Slot2,
+                        Some("1") => onecell::iradio::RadioSlot::Slot1,
+                        _ if data_slot == Some(1) => onecell::iradio::RadioSlot::Slot2,
+                        _ => onecell::iradio::RadioSlot::Slot1,
+                    };
+                    match onecell::client::RadioClient::open(None, slot) {
+                        Ok(client) => {
+                            let st = client.refresh_all(Duration::from_millis(1500));
+                            logi!("{}", st.summary_line());
+                            self.cell = Some(client);
+                        }
+                        Err(e) => logi!("cell: iradio slot{}: {e}", slot.number()),
+                    }
+                }
+                net.dns_relay = true;
                 let open = onebridges::wifi::cell::prepare(net.guest_mac);
                 if net_device(slots, &net, open) {
-                    self.net_up = net_script(&config.runtime, "up");
+                    net_script(&config.runtime, "up");
+                    self.net_up = net_follow(&config.runtime);
                 }
             }
             Wifi::Auto => {
@@ -1179,6 +1553,7 @@ impl Bridges {
                 ),
             }
         }
+        Ok(())
     }
 
     /// The cameras iOS is told about (the loader's /arm-io/isp and /product/camera): the roles the helper lists.
@@ -1287,6 +1662,7 @@ impl Bridges {
 
     /// The stop: each bridge closed, the phone's state as it was.
     pub fn close(&mut self) {
+        self.keystore.take();
         // The bridge device holds Arcs of the bridges for the process's life and the exit runs no destructor: what
         // main.c's br_*_close did is done here, explicitly.
         if let Some(s) = self.sensors.take() {
@@ -1311,9 +1687,13 @@ impl Bridges {
             b.shutdown(); // One UI's backlight level again, the touch and pen ICs awake, the light sensor as it was
         }
         self.battery = None; // read only: the worker stops
-        self.thermal = None; // read only; the step was affinities of our own threads
+        self.thermal = None; // read only; the step was affinities/clamps of our own threads
+        cpu::THERMAL_UCLAMP_MAX.store(1024, Release);
         if self.wifi_up {
             onebridges::wifi::wlan::close(); // the network left, the supplicant and wlan0 as One UI left them
+        }
+        if let Some(cell) = self.cell.take() {
+            cell.close(); // detach IRadio* callbacks cleanly before One UI's com.android.phone restarts
         }
         if self.net_up {
             net_script(&self.runtime, "down");
@@ -1335,6 +1715,7 @@ pub fn request_shutdown() -> bool {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
 
     #[test]
     fn core_ctl_unisolate_and_restore_roundtrip() {
@@ -1549,5 +1930,138 @@ mod tests {
         assert!(SWAPPINESS_SAVED.lock().unwrap().is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thermal_ceiling_uclamp_helpers() {
+        // Uncapped (1024): requested floors pass through unchanged.
+        assert_eq!(clamp_for_own_uclamp(0, 1024), 0);
+        assert_eq!(clamp_for_own_uclamp(897, 1024), 897);
+        assert_eq!(clamp_for_own_uclamp(1024, 1024), 1024);
+
+        // 64-aligned ceiling (448, S24 Ultra A/B value): floors > 448 clamp to 448; <= 448 pass through.
+        assert_eq!(clamp_for_own_uclamp(1024, 448), 448);
+        assert_eq!(clamp_for_own_uclamp(897, 448), 448);
+        assert_eq!(clamp_for_own_uclamp(448, 448), 448);
+        assert_eq!(clamp_for_own_uclamp(384, 448), 384);
+        assert_eq!(clamp_for_own_uclamp(0, 448), 0);
+
+        // Non-64-aligned ceiling (500, 50): quantized result must NEVER round up past `hi`.
+        for hi in [1, 50, 63, 64, 448, 450, 500, 1023, 1024] {
+            for lo in [0, 1, 32, 64, 384, 448, 450, 512, 768, 897, 1024] {
+                let c = clamp_for_own_uclamp(lo, hi);
+                assert!(c <= hi, "clamped {c} > hi {hi} for lo {lo}");
+                assert!(
+                    cpu::quantize_uclamp(c) <= hi,
+                    "quantize_uclamp({c}) = {} > hi {hi} for lo {lo}",
+                    cpu::quantize_uclamp(c)
+                );
+            }
+        }
+
+        // Lowering ceiling: must pass UTIL_CLAMP_MIN | UTIL_CLAMP_MAX atomically with lo <= hi.
+        assert_eq!(vcpu_ceiling_setattr(448, 1024), (SCHED_FLAG_UCLAMP_BOTH, 448, 448));
+        assert_eq!(vcpu_ceiling_setattr(448, 897), (SCHED_FLAG_UCLAMP_BOTH, 448, 448));
+        assert_eq!(vcpu_ceiling_setattr(448, 384), (SCHED_FLAG_UCLAMP_BOTH, 384, 448));
+        assert_eq!(vcpu_ceiling_setattr(448, 0), (SCHED_FLAG_UCLAMP_BOTH, 0, 448));
+        assert_eq!(vcpu_ceiling_setattr(500, 768), (SCHED_FLAG_UCLAMP_BOTH, 448, 500));
+
+        // Lifting ceiling: UTIL_CLAMP_MAX alone (cannot EINVAL, preserves concurrent own_uclamp).
+        assert_eq!(vcpu_ceiling_setattr(1024, 448), (SCHED_FLAG_UCLAMP_MAX, 0, 1024));
+        assert_eq!(vcpu_ceiling_setattr(1024, 0), (SCHED_FLAG_UCLAMP_MAX, 0, 1024));
+    }
+
+    #[test]
+    fn motion_rate_limiter_honors_sensors_hz() {
+        assert_eq!(motion_interval_ns(50), crate::motion::MIN_INTERVAL_NS);
+        assert_eq!(motion_interval_ns(25), 40_000_000);
+        assert_eq!(motion_interval_ns(20), 50_000_000);
+        assert_eq!(motion_interval_ns(10), 100_000_000);
+        assert_eq!(motion_interval_ns(0), 200_000_000); // clamped to 5 Hz
+        assert_eq!(motion_interval_ns(500), 5_000_000); // clamped to 200 Hz
+    }
+
+    #[test]
+    fn oslog_path_resolution() {
+        assert_eq!(
+            resolve_oslog_path_from(Some("/tmp/custom.log"), "/data/local/tmp/oneios/session", true),
+            Some(PathBuf::from("/tmp/custom.log"))
+        );
+        assert_eq!(resolve_oslog_path_from(Some(""), "/data/local/tmp/oneios/session", true), None);
+        assert_eq!(resolve_oslog_path_from(Some("0"), "/data/local/tmp/oneios/session", true), None);
+        assert_eq!(resolve_oslog_path_from(Some("off"), "/data/local/tmp/oneios/session", true), None);
+        assert_eq!(resolve_oslog_path_from(Some("OFF"), "/data/local/tmp/oneios/session", true), None);
+        assert_eq!(
+            resolve_oslog_path_from(None, "/data/local/tmp/oneios/session", true),
+            Some(PathBuf::from("/data/local/tmp/oneios/session/ioslog.log"))
+        );
+        assert_eq!(resolve_oslog_path_from(None, "", true), Some(PathBuf::from("logs/ioslog.log")));
+        assert_eq!(resolve_oslog_path_from(None, "", false), None);
+    }
+}
+
+#[cfg(test)]
+mod uplink_tests {
+    use super::{cell_startup_line, mobile_instead_of_wifi, parse_ipv4};
+
+    #[test]
+    fn cell_startup_line_summarises_mobile_data_and_nosim() {
+        let gp = "[gsm.sim.state]: [READY,ABSENT]\n[gsm.network.type]: [NR,Unknown]\n\
+                  [persist.radio.multisim.config]: [dsds]\n[ril.data.intfprefix]: [rmnet_data]\n\
+                  [gsm.version.baseband]: [S928BXXS6EZJ1,S928BXXS6EZJ1]\n";
+        let route = "1.1.1.1 dev rmnet_data2 table rmnet_data2 src 10.120.7.33 uid 0\n";
+        let line = cell_startup_line(gp, route);
+        assert!(line.starts_with("cell: SIM1 ready, NR; SIM2 absent (dsds);"), "{line}");
+        assert!(line.contains("wifi=cell: over mobile data (rmnet_data2, SIM1 NR)"), "{line}");
+        assert!(line.contains("baseband S928BXXS6EZJ1"), "{line}");
+
+        let nosim = "[gsm.sim.state]: [ABSENT,ABSENT]\n[persist.radio.multisim.config]: [dsds]\n";
+        let none = cell_startup_line(nosim, "RTNETLINK answers: Network is unreachable\n");
+        assert!(none.contains("wifi=cell: no uplink: no SIM"), "{none}");
+    }
+
+    // The IRadio client's slot: the READY SIM's (an eSIM active in slot 2 was asked on slot 1 before).
+    #[test]
+    fn iradio_slot_is_the_ready_sims() {
+        let slot = |gp: &str| onecell::Snapshot::parse_session(gp, "").data_slot();
+        assert_eq!(slot("[gsm.sim.state]: [ABSENT,READY]\n"), Some(1));
+        assert_eq!(slot("[gsm.sim.state]: [READY,READY]\n"), Some(0));
+        assert_eq!(slot("[gsm.sim.state]: [PIN_REQUIRED,ABSENT]\n"), Some(0));
+        assert_eq!(slot("[gsm.sim.state]: [ABSENT,ABSENT]\n"), None);
+    }
+
+    // xnuhost.conf's key wins over the host row's environment, both ways.
+    #[test]
+    fn conf_key_over_env() {
+        let name = "ONEIOS_TEST_ENV_OR_CONF";
+        std::env::set_var(name, "1");
+        assert!(super::env_or_conf(None, name));
+        assert!(!super::env_or_conf(Some(false), name));
+        std::env::remove_var(name);
+        assert!(!super::env_or_conf(None, name));
+        assert!(super::env_or_conf(Some(true), name));
+    }
+
+    // `ip -4 -o addr show` as toybox prints it on the phone; Wi-Fi connected at the switch keeps the Wi-Fi chip.
+    #[test]
+    fn mobile_only_when_no_wifi() {
+        let text = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n\
+                    25: rmnet_data2    inet 10.120.7.33/30 scope global rmnet_data2\\       valid_lft forever\n\
+                    44: wlan0    inet 192.168.1.216/24 brd 192.168.1.255 scope global wlan0\\       valid_lft forever\n";
+        let all = parse_ipv4(text);
+        assert_eq!(
+            all,
+            [
+                ("rmnet_data2".to_owned(), "10.120.7.33/30".to_owned()),
+                ("wlan0".to_owned(), "192.168.1.216/24".to_owned())
+            ]
+        );
+        assert_eq!(mobile_instead_of_wifi(&all), None);
+        let mobile = parse_ipv4(&text.lines().take(2).collect::<Vec<_>>().join("\n"));
+        assert_eq!(mobile_instead_of_wifi(&mobile).as_deref(), Some("rmnet_data2"));
+        // An IPv6-only carrier: 464XLAT's IPv4 side.
+        let clat = parse_ipv4("30: v4-rmnet_data1    inet 192.0.0.4/32 scope global v4-rmnet_data1\n");
+        assert_eq!(mobile_instead_of_wifi(&clat).as_deref(), Some("v4-rmnet_data1"));
+        assert_eq!(mobile_instead_of_wifi(&[]), None);
     }
 }

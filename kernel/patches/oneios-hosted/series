@@ -37,6 +37,8 @@
 # q5-keystore: the AppleKeyStore service in software (keystore/: UniXNU's AppleKeyStoreState, class keys, key wrap) is
 # started from the board's late start; owner-dataprotect (a file's protection class kept in an extended attribute) is
 # on by default. Not a security boundary: keystore/README.md.
+# Hosted upgrade queries 34/93 report no stash and no SEP metadata. Unsupported calls log their argument shapes.
+# The hosted archive also includes opt-in Android KeyMint wrapping over bridge channel 7.
 0022-keystore.patch
 # q4a-framebuffer (Q4a): the display. The graphics family is loaded and the framebuffer backend (display/: UniXNU's
 # NativeMobileDisplay under the collection's IOMobileFramebufferLegacy, scanned out through the virtio GPU) is started
@@ -87,7 +89,7 @@
 # the class chains adopted: the iPhone's profiles refused iconservicesagent (no icons on the home screen).
 0033-gpu-grant-decides.patch
 # lead, a debugging aid (off without its boot argument): oneios-sysfail=NAME,... prints the file system calls of
-# those processes that fail, with the path and the errno. The guest's user-space log is not on the console.
+# those processes that fail, with the path and errno. It also names failed MAC policy and code-signing selectors.
 # 2026-11-29 (pr/kernel-bootstrap-pmap-runs-diag, from YMGPwcca/OneiOS 3b2406bf/43676bb5): oneios-errno-summary=1
 # (off by default, a TUNABLE checked before anything is read) counts every failed BSD call by pid, call and errno in a
 # fixed 1024-key table and prints "oneios-errno: NAME[pid] bsd N errno E count C" at a key's 64th, 128th, ... (ENOSYS:
@@ -648,8 +650,8 @@
 # MallocAllowInternalSecurity=1, MallocDeferredReclaim=1 at exec for exact basename matches so libmalloc xzone batches
 # frees in the vm_reclaim ring instead of issuing ~58k madvise syscalls/30 s. Default off. README.md, "0117".
 0117-malloc-deferred-reclaim.patch
-# 0118 (2026-12-03): the opt-in FairPlayIOKit bridge (oneios-fairplay=1, default off — no booted A/B comparison
-# exists yet: an S24 Ultra default is not flipped). The real kext is FORCE_OUT (obfuscated), so fairplayd found no
+# 0118 (2026-12-03): the FairPlayIOKit bridge, on by default in this branch (oneios-fairplay=0 disables;
+# no tagged release before its S24 Ultra A/B boot). The real kext is FORCE_OUT (obfuscated), so fairplayd found no
 # service and droidvm saw it hang lockdownd and the apps behind it. kernel/patches/oneios-hosted/fairplay's
 # software IOService (class FairPlayIOKit, a user client answering and logging every IOConnectCallStructMethod
 # selector) makes the channel complete instead of hanging; under the RECOVERED wire shapes of fairplayd.H2
@@ -661,7 +663,9 @@
 # 0xE00002BD (the lockdownd reopen trigger); the three entitled user-client spellings register as classes
 # sharing the table; the stager is oneios-tool image fairplay-patch / build.sh --patch-fairplay, the evidence
 # oneios-tool corefp boot LOG. Not a security boundary, not the real FairPlay. README.md, "0118"; the
-# mirrored selector table is tools/oneios-tool/crates/oneios-corefp/src/selectors.rs.
+# mirrored selector table is tools/oneios-tool/crates/oneios-corefp/src/selectors.rs. 2026-12-05: the device root is
+# read from the device-tree plane's /arm-io/data-store first (the registered-service lookup alone found nothing at
+# oneios_board_late_start: the boot of 2026-12-04 logged "device root constant fallback"); fairplay/README.md.
 0118-fairplayiokit.patch
 # 0119 (2026-12-03): the hotfix for the backboardd crash loop (out/session-logs/2026-12-03-sbcrash). Apple's
 # shader-graph compiler in backboardd (DG::GenerateFunctionDigraph, E5DB::GetE5FunctionInformation,
@@ -677,9 +681,53 @@
 # reach the hook (the audit and the whole-0x4147 sweep: kernel/tests/host.sh, gpu/tests/test_open_answer.c).
 # README.md, "0119"; the line's shape in docs/gpu.md, "The Metal discovery".
 0119-gpu-open-answer-as.patch
-# 0120 (2026-12-02): allow arm64e binaries in ml_grade_binary/grade_arm64e_binary when hosted_arm64e_slices_on() is
+# root domain: the IOPMrootDomain service now publishes the sandbox grant (NativeSandboxGrantProcess) beside its
+# user client class, so the granted processes' IORegisterForSystemPower opens are decided by the grant (0033) and
+# not refused by profiles that name no RootDomainUserClient: the 2026-12-04 boot's browser opens were refused
+# ("IOUC RootDomainUserClient failed MACF in process pid 803, MobileSafari", twice "pid 823, com.apple.Safari"),
+# losing Safari's power and thermal notices. The grant names backboardd, SpringBoard, MobileSafari and
+# com.apple.Safari (each within the 16-character name native_sandbox_grant matches); every other process keeps the
+# sandbox's verdict. docs/userland.md, "Sandbox grants for the paravirtualized services"; host-checked by
+# kernel/tests/host.sh (0120's grant line, XNU_HOSTED gate and 16-character names).
+0120-root-domain-grant.patch
+# sapd existing-Data migration (2026-12-04/06): an NGPUADD2 addon may carry oneios/services.d/NAME.conf,
+# oneios/enabled/NAME, oneios/sapd/** and the signed arm64e helpers oneios/bin/oneios-init and oneios/bin/oneios-oslog
+# (oneios-tool image sapd-patch --addon, or ios addon --service-tree). The tool requires the bin helpers to be mode
+# 0755 and signed arm64e Mach-Os, and emits their CDHashes with the addon trust. The installer validates every service
+# path and mode before any write and never traverses an existing symlink below its two OneiOS roots. 0121 then shows
+# only services.d, enabled, sapd and bin from /private/var/ngpu/oneios over their counterparts in /private/var/oneios
+# as read-only unions: an old Data store gains oneios-init, oneios-oslog, and sapd without replacing data.seed or
+# writing Apple's OS/launchd cache, while other seed binaries stay visible beside the addon helpers. Present addons
+# mount by default; oneios-service-addon=0 is the explicit opt-out. Invalid paths or any failed service write: no
+# service mounts. Metal/camera counting and mounts (0090) are independent; merged addons keep them. oneios-init's
+# uid/mode checks stay. README.md, "0121". Booted 2026-12-06 on S24 Ultra (all four mounts stage 5 status 0).
+0121-oneios-service-boot-addon.patch
+# 24B156 migration: opt-in oneios-airfair-deadline=1 bounds AirFair's untimed Mach RPCs in the
+# migration wrapper by their complete wire shapes. The real server can answer and the client
+# receives the normal timeout on a stall. No migration result is substituted. README.md, "0122".
+0122-airfair-migration-deadline.patch
+# System apps: an explicit upgrade request publishes the complete stock app tree from the booted OS on Data
+# before launchd. A separate recovery request rebuilds LaunchServices caches from the mounted app view.
+0123-stage-system-apps-upgrade.patch
+# sapd Mescal hook + FairPlay fast-fail MIG/XPC responder on the addon path (no OS/launchd-cache rewrite): when sapd
+# is installed and enabled (0121's enabled/sapd marker; oneios-sapd-inject=0 is the opt-out), inject
+# /System/Library/Extensions/libhakios-mescal.dylib into the 29 store/AMS/Weather/media daemons and apps, and
+# /System/Library/Extensions/liboneios-fairplay.dylib into fairplayd.H2 (so FairPlay MIG/XPC calls fail fast instead
+# of hanging AMSURLRequestEncoder). Both dylibs ride in the addon's addons/ dir (0031) so Sandbox and System Policy
+# permit read + file-map-executable. Gate checked before any image field read. Inert without sapd. README.md, "0124".
+# Booted 2026-12-06 on S24 Ultra (Weather forecasts, App Store Today/catalog, and Music browse signed live via sapd).
+0124-sapd-dyld-inject.patch
+# 0125 (2026-12-06, ported from DriftCore647/OneiOS-S25-Ultra@2c07baaf's 0116): oneios-disable-jobs-add=LABEL[,...]
+# adds labels to 0053's disable list (the default, 0096's loops-only list, or an explicit oneios-disable-jobs=) instead
+# of replacing it: the default is 0.6 KiB, too long to repeat in a boot-arg beside the others. Default off (absent or
+# empty: nothing added). README.md, "0125". Not booted.
+0125-disable-jobs-add.patch
+# Opt-in oneios-reusable-keep=1 preserves mappings when pages first become reusable. Keeps reusable accounting
+# and reports dirty on disconnect so reclaim saves later writes. MADV_FREE still uses 0116. README.md, "0126".
+0126-reusable-keep-mapped.patch
+# Fold4 0120 (2026-12-02): allow arm64e binaries in ml_grade_binary/grade_arm64e_binary when hosted_arm64e_slices_on() is
 # true, even if hostsubtype is CPU_SUBTYPE_ARM64_V8 (39-bit user VA) or execfeatures lacks CPU_SUBTYPE_PTRAUTH_ABI.
 # Fixes EBADARCH (86) on /sbin/newfs_apfs in iOS 27.2.1 (24B91034) on Galaxy Z Fold4.
 0120-arm64e-grade-hosted.patch
-# 0121 (2026-12-02): log the exact branch and CPU type/subtype when exec or Mach-O loading returns EBADARCH / LOAD_BADARCH under XNU_HOSTED.
+# Fold4 0121 (2026-12-02): log the exact branch and CPU type/subtype when exec or Mach-O loading returns EBADARCH / LOAD_BADARCH under XNU_HOSTED.
 0121-ebadarch-diag.patch

@@ -1,9 +1,9 @@
 #!/bin/bash
 # CI: the pinned NDK (through the SDK's own manager), a current stable Rust with rustfmt and clippy, and the Rust
 # targets (aarch64-linux-android: the runtime and oneios-tool for the phone; aarch64-unknown-none: the task stub and the
-# test kernel), qemu-user (the test kernel's boots, runtime/tests/host.sh), for runtime/build.sh and runtime/package.sh, and oneios-tool (tools/oneios-tool, Rust 1.95 or newer): runtime/package.sh checks the package
+# test kernel), qemu-user (the test kernel's boots, runtime/tests/host.sh), for runtime/build.sh and oneios-tool build package, and oneios-tool (tools/oneios-tool, Rust 1.95 or newer): oneios-tool build package checks the package
 # with it (`oneios-tool package`: no Apple file may go in) and kernel/tests/host.sh runs its checks.
-# The revision is the one runtime/package.sh checks.
+# The revision is the one oneios-tool build package checks.
 set -euo pipefail
 NDK_REVISION=28.2.13676358
 SDK=${ANDROID_SDK_ROOT:-${ANDROID_HOME:?no Android SDK on this runner}}

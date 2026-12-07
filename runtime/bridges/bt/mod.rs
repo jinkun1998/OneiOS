@@ -15,4 +15,5 @@ pub mod hci; // bt/hci.c
 pub mod hci_hidl; // bt/hci_hidl.c (HIDL; AIDL from the A56 fork, 26a2276)
 pub mod hci_sim; // bt/hci_sim.c
 pub mod hidl_parcel; // bt/hidl_parcel.c (the generic HIDL wire format: hal::hidl)
+pub mod le_adv; // LE extended advertising 0x2035-after-0x2036 replay for strict BT 5.x controllers
 pub mod le_scan; // bt/le_scan.c

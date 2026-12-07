@@ -725,7 +725,7 @@ pub fn open_hidl(rx: RxFn, state: StateFn) -> Option<Arc<Hci>> {
             let looper = Looper::start(Arc::clone(&bt.binder), bt.clone()).ok();
             let caller = {
                 let bt = Arc::clone(&bt);
-                std::thread::Builder::new().spawn(move || bt.caller()).ok()
+                xh_core::thread::spawn("xh-bt-caller", move || bt.caller()).ok()
             };
             failed = looper.is_none() || caller.is_none();
             HidlBackend { bt, caller, looper }

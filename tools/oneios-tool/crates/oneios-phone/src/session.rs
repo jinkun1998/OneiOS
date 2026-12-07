@@ -459,6 +459,101 @@ pub fn backlight_set(adb: &Adb, level: u32) -> Result<()> {
     Ok(())
 }
 
+
+// ---------------------------------------------------------------- injected touches
+
+/// A touch to inject: points in percent of the screen (0 to 100; x across, y down).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Gesture {
+    Tap { x: f64, y: f64 },
+    /// `steps` moves spread over `ms` milliseconds: UIKit decides a page swipe (the Cover Sheet's camera page, the
+    /// home pages) by the finger's speed at the lift, so a swipe must have a known duration.
+    Swipe { x1: f64, y1: f64, x2: f64, y2: f64, steps: u32, ms: u32 },
+}
+
+/// A percent of an axis whose largest value is `max` (Samsung's touch screen: 4095).
+fn axis(p: f64, max: i32) -> Result<i32> {
+    if !(0.0..=100.0).contains(&p) || p.is_nan() {
+        bail!("{p} is outside 0..100 (percent of the screen)");
+    }
+    Ok((p / 100.0 * f64::from(max)).round() as i32)
+}
+
+/// Finds the touch screen's evdev node by its name (Samsung's `sec_touchscreen`) and prints `NODE MAX_X MAX_Y`.
+const INJECT_PROBE: &str = "for n in /sys/class/input/event*; do [ \"$(cat $n/device/name 2>/dev/null)\" = sec_touchscreen ] && D=/dev/input/${n##*/}; done\n\
+[ -n \"$D\" ] || { echo 'no sec_touchscreen input device' >&2; exit 2; }\n\
+P=$(getevent -pl $D)\n\
+mx() { echo \"$P\" | awk -v a=$1 '$0 ~ a { for (i = 1; i <= NF; i++) if ($i == \"max\") print $(i + 1) }' | tr -d ,; }\n\
+echo $D $(mx ABS_MT_POSITION_X) $(mx ABS_MT_POSITION_Y)\n";
+
+/// One `struct input_event` (arm64: a 16-byte timeval the kernel fills in, type, code, value) as mksh `print`
+/// octal escapes.
+fn event(out: &mut String, kind: u16, code: u16, value: i32) {
+    let mut b = [0u8; 24];
+    b[16..18].copy_from_slice(&kind.to_le_bytes());
+    b[18..20].copy_from_slice(&code.to_le_bytes());
+    b[20..24].copy_from_slice(&value.to_le_bytes());
+    for x in b {
+        out.push_str(&format!("\\0{x:o}"));
+    }
+}
+
+/// The script that writes one gesture into node `dev` (multitouch protocol B, slot 0). Each frame (its events and
+/// SYN_REPORT) is one write by the shell's builtin `print` on a descriptor opened once, so the frames arrive whole and
+/// at the pace asked (`usleep` between moves), not one forked `sendevent` per event at whatever speed the forks
+/// allow. A write reaches xnuhost even while it holds the device (EVIOCGRAB: an event written to the node goes to the
+/// grabber).
+pub fn inject_script(g: &Gesture, dev: &str, max_x: i32, max_y: i32) -> Result<String> {
+    if !dev.starts_with("/dev/input/event") || dev.contains(|c: char| c.is_whitespace() || c == '\'' || c == '"') {
+        bail!("{dev:?} is not an evdev node");
+    }
+    let (points, pause_us) = match *g {
+        Gesture::Tap { x, y } => (vec![(axis(x, max_x)?, axis(y, max_y)?)], 60_000),
+        Gesture::Swipe { x1, y1, x2, y2, steps, ms } => {
+            let (a, b, c, d) = (axis(x1, max_x)?, axis(y1, max_y)?, axis(x2, max_x)?, axis(y2, max_y)?);
+            let n = steps.clamp(2, 200) as i32;
+            let pts = (0..=n).map(|i| (a + (c - a) * i / n, b + (d - b) * i / n)).collect();
+            (pts, u64::from(ms.clamp(20, 10_000)) * 1000 / n as u64)
+        }
+    };
+    let id = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1) % 60_000) as i32;
+    let mut s = format!("exec 3>{dev} || exit 2\n");
+    for (i, &(x, y)) in points.iter().enumerate() {
+        let mut f = String::new();
+        if i == 0 {
+            event(&mut f, 3, 47, 0); // ABS_MT_SLOT
+            event(&mut f, 3, 57, id); // ABS_MT_TRACKING_ID
+        }
+        event(&mut f, 3, 53, x); // ABS_MT_POSITION_X
+        event(&mut f, 3, 54, y); // ABS_MT_POSITION_Y
+        if i == 0 {
+            event(&mut f, 3, 48, 8); // ABS_MT_TOUCH_MAJOR
+            event(&mut f, 1, 330, 1); // BTN_TOUCH
+            event(&mut f, 1, 325, 1); // BTN_TOOL_FINGER
+        }
+        event(&mut f, 0, 0, 0); // SYN_REPORT
+        s.push_str(&format!("print -nu3 \"{f}\"\nusleep {pause_us}\n"));
+    }
+    let mut lift = String::new();
+    event(&mut lift, 3, 57, -1);
+    event(&mut lift, 1, 330, 0);
+    event(&mut lift, 1, 325, 0);
+    event(&mut lift, 0, 0, 0);
+    s.push_str(&format!("print -nu3 \"{lift}\"\nexec 3>&-\necho \"injected {} frames on {dev} (range {max_x} x {max_y})\"\n", points.len() + 1));
+    Ok(s)
+}
+
+/// `phone inject tap|swipe`: only during a session (One UI's own input is not touched while it runs).
+pub fn inject(adb: &Adb, g: &Gesture) -> Result<()> {
+    need_session(adb, "the touch screen")?;
+    let probe = adb.root_ok(INJECT_PROBE, "finding the touch screen's evdev node")?;
+    let f: Vec<&str> = probe.split_whitespace().collect();
+    let [dev, mx, my] = f[..] else { bail!("the touch screen probe said {probe:?}, not NODE MAX_X MAX_Y") };
+    let (mx, my) = (mx.parse::<i32>().with_context(|| format!("max x {mx:?}"))?, my.parse::<i32>().with_context(|| format!("max y {my:?}"))?);
+    let out = adb.root_ok(&inject_script(g, dev, mx, my)?, "writing the gesture to the touch screen")?;
+    println!("inject: {g:?}: {}", out.trim());
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,5 +640,43 @@ mod tests {
         assert!((DEX.is)(b"dex\n035\0rest") && !(LIB.is)(b"dex\n035\0rest and more bytes here"));
         elf[18] = 0x3e; // x86_64: a host build
         assert!(!(LIB.is)(&elf));
+    }
+}
+
+#[cfg(test)]
+mod inject_tests {
+    use super::*;
+
+    fn frames(s: &str) -> Vec<Vec<u8>> {
+        // decode each `print -nu3 "..."` line's octal escapes back into bytes
+        s.lines()
+            .filter_map(|l| l.strip_prefix("print -nu3 \"")?.strip_suffix('"').map(str::to_string))
+            .map(|l| l.split("\\0").skip(1).map(|o| u8::from_str_radix(o, 8).unwrap()).collect())
+            .collect()
+    }
+    fn events(f: &[u8]) -> Vec<(u16, u16, i32)> {
+        f.chunks(24).map(|e| (u16::from_le_bytes([e[16], e[17]]), u16::from_le_bytes([e[18], e[19]]), i32::from_le_bytes([e[20], e[21], e[22], e[23]]))).collect()
+    }
+
+    #[test]
+    fn a_tap_and_a_swipe_become_whole_protocol_b_frames() {
+        let tap = inject_script(&Gesture::Tap { x: 50.0, y: 100.0 }, "/dev/input/event7", 4095, 4095).unwrap();
+        let f = frames(&tap);
+        assert_eq!(f.len(), 2, "{tap}"); // down, lift
+        assert!(f.iter().all(|f| f.len() % 24 == 0));
+        let down = events(&f[0]);
+        assert_eq!(down[0], (3, 47, 0));
+        assert_eq!(&down[2..], &[(3, 53, 2048), (3, 54, 4095), (3, 48, 8), (1, 330, 1), (1, 325, 1), (0, 0, 0)]);
+        assert_eq!(events(&f[1]), vec![(3, 57, -1), (1, 330, 0), (1, 325, 0), (0, 0, 0)]);
+        assert!(tap.starts_with("exec 3>/dev/input/event7"));
+
+        let swipe = inject_script(&Gesture::Swipe { x1: 90.0, y1: 50.0, x2: 10.0, y2: 50.0, steps: 4, ms: 200 }, "/dev/input/event7", 4095, 4095).unwrap();
+        let f = frames(&swipe);
+        assert_eq!(f.len(), 6, "{swipe}"); // down, 4 moves, lift
+        assert_eq!(events(&f[4]), vec![(3, 53, 410), (3, 54, 2048), (0, 0, 0)]);
+        assert_eq!(swipe.matches("usleep 50000").count(), 5); // 200 ms over 4 moves
+        assert!(inject_script(&Gesture::Tap { x: 101.0, y: 0.0 }, "/dev/input/event7", 4095, 4095).is_err());
+        assert!(inject_script(&Gesture::Tap { x: f64::NAN, y: 0.0 }, "/dev/input/event7", 4095, 4095).is_err());
+        assert!(inject_script(&Gesture::Tap { x: 1.0, y: 0.0 }, "/dev/input/event7; reboot", 4095, 4095).is_err());
     }
 }

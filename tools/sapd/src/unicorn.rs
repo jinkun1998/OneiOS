@@ -1,9 +1,9 @@
 //! The Unicorn C API (uc_*) and a small engine wrapper, mirroring ipatool
 //! v2.7.0 `internal/sap/unicorn` (MIT). Where the reference loads the library
-//! at run time (purego + dlsym), this crate links the static
-//! `libunicorn.a` at build time (build.rs), built from pinned Unicorn 2.1.4
-//! with ipatool's iOS patch by `scripts/sapd/build.sh` — the same library the
-//! reference builds, exported the same way.
+//! at run time (purego + dlsym), this crate links Unicorn at build time
+//! (build.rs): the verified host dylib or the iOS static `libunicorn.a`, from
+//! pinned Unicorn 2.1.4 with ipatool's iOS patch where applicable. The guest
+//! build prepares it; the exported C API is the same as the reference's.
 
 use std::os::raw::{c_char, c_int, c_void};
 use anyhow::bail;
@@ -39,7 +39,6 @@ extern "C" {
     fn uc_query(uc: *mut c_void, query: c_int, result: *mut u64) -> c_int;
     fn uc_strerror(code: c_int) -> *const c_char;
     fn uc_mem_map(uc: *mut c_void, address: u64, size: u64, perms: u32) -> c_int;
-    fn uc_mem_unmap(uc: *mut c_void, address: u64, size: u64) -> c_int;
     fn uc_mem_read(uc: *mut c_void, address: u64, bytes: *mut u8, size: u64) -> c_int;
     fn uc_mem_write(uc: *mut c_void, address: u64, bytes: *const u8, size: u64) -> c_int;
     fn uc_reg_read(uc: *mut c_void, regid: c_int, value: *mut u64) -> c_int;
@@ -109,12 +108,19 @@ impl Engine {
         check(unsafe { uc_mem_map(self.handle, address, size, UC_PROT_ALL) }, &format!("mem_map {address:#x}"))
     }
 
+    pub fn mem_read_into(&self, address: u64, dst: &mut [u8]) -> crate::Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        check(
+            unsafe { uc_mem_read(self.handle, address, dst.as_mut_ptr(), dst.len() as u64) },
+            "mem_read",
+        )
+    }
+
     pub fn mem_read(&self, address: u64, size: u64) -> crate::Result<Vec<u8>> {
         let mut data = vec![0u8; size as usize];
-        if size == 0 {
-            return Ok(data);
-        }
-        check(unsafe { uc_mem_read(self.handle, address, data.as_mut_ptr(), size) }, "mem_read")?;
+        self.mem_read_into(address, &mut data)?;
         Ok(data)
     }
 
@@ -123,6 +129,20 @@ impl Engine {
             return Ok(());
         }
         check(unsafe { uc_mem_write(self.handle, address, data.as_ptr(), data.len() as u64) }, "mem_write")?;
+        Ok(())
+    }
+
+    /// Write `size` zero bytes starting at `address` in 64 KiB chunks without heap allocation.
+    pub fn mem_zero(&self, address: u64, size: u64) -> crate::Result<()> {
+        static ZEROS: [u8; 65536] = [0u8; 65536];
+        let mut remaining = size;
+        let mut cursor = address;
+        while remaining > 0 {
+            let chunk = remaining.min(ZEROS.len() as u64) as usize;
+            self.mem_write(cursor, &ZEROS[..chunk])?;
+            cursor += chunk as u64;
+            remaining -= chunk as u64;
+        }
         Ok(())
     }
 

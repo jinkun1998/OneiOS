@@ -393,6 +393,7 @@ extern "C" {
     fn AHardwareBuffer_unlock(buffer: *mut AHardwareBuffer, fence: *mut i32) -> i32;
     fn AHardwareBuffer_release(buffer: *mut AHardwareBuffer);
     fn ASurfaceControl_createFromWindow(parent: *mut ANativeWindow, name: *const c_char) -> *mut ASurfaceControl;
+    fn ASurfaceControl_create(parent: *mut ASurfaceControl, name: *const c_char) -> *mut ASurfaceControl;
     fn ASurfaceControl_release(sc: *mut ASurfaceControl);
     fn ASurfaceTransaction_create() -> *mut ASurfaceTransaction;
     fn ASurfaceTransaction_delete(t: *mut ASurfaceTransaction);
@@ -453,9 +454,35 @@ extern "C" fn completed(context: *mut c_void, stats: *mut ASurfaceTransactionSta
     (c.done)(fence);
 }
 
+/// ASurfaceControl_fromJava (API 34): the layer's SurfaceControl as the NDK's, one reference (ASurfaceControl_release).
+/// Looked up at run time: the runtime links against API 30 stubs only (runtime/package/elf-check.sh). Null: not this
+/// Android, or no layer given.
+fn surface_control_from_java(env: Env, layer: Jobject) -> *mut ASurfaceControl {
+    type FromJava = unsafe extern "C" fn(Env, Jobject) -> *mut ASurfaceControl;
+    if layer.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: libandroid is already loaded (a NEEDED library), so dlopen only takes another reference; the symbol, when
+    // there, has the C signature of surface_control.h.
+    unsafe {
+        let lib = libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW);
+        if lib.is_null() {
+            return std::ptr::null_mut();
+        }
+        let sym = libc::dlsym(lib, c"ASurfaceControl_fromJava".as_ptr());
+        if sym.is_null() {
+            return std::ptr::null_mut();
+        }
+        let from_java: FromJava = std::mem::transmute(sym);
+        from_java(env, layer)
+    }
+}
+
 /// xhd::present's NDK half on the layer's window: a child surface of it and three write-only buffers.
 struct Ahb {
     window: *mut ANativeWindow,
+    /// The layer's SurfaceControl (surface_control_from_java), for xhd::child's second way; null: none. Ours to release.
+    parent: *mut ASurfaceControl,
     sc: *mut ASurfaceControl,
     buffers: [*mut AHardwareBuffer; xhd::present::SLOTS],
     hz: i32,
@@ -467,8 +494,8 @@ unsafe impl Send for Ahb {}
 
 impl Ahb {
     /// window: the layer's (owned by its Window, which outlives this: both are in nRun's Present, the window last).
-    fn new(window: *mut ANativeWindow, hz: i32) -> Ahb {
-        Ahb { window, sc: std::ptr::null_mut(), buffers: [std::ptr::null_mut(); xhd::present::SLOTS], hz }
+    fn new(window: *mut ANativeWindow, hz: i32, parent: *mut ASurfaceControl) -> Ahb {
+        Ahb { window, parent, sc: std::ptr::null_mut(), buffers: [std::ptr::null_mut(); xhd::present::SLOTS], hz }
     }
 
     fn desc(width: u32, height: u32, format: i32) -> AHardwareBufferDesc {
@@ -495,11 +522,15 @@ impl xhd::present::Backend for Ahb {
     }
 
     fn open_child(&mut self) -> Result<(), String> {
-        // SAFETY: the layer's live window; a NUL-terminated name.
-        self.sc = unsafe { ASurfaceControl_createFromWindow(self.window, c"OneiOS frame".as_ptr()) };
-        if self.sc.is_null() {
-            return Err("ASurfaceControl_createFromWindow gave none".into());
-        }
+        let window = self.window;
+        // SAFETY: the layer's live window and SurfaceControl (both outlive this Ahb); a NUL-terminated name.
+        let (sc, route) = xhd::child::open(
+            || unsafe { ASurfaceControl_createFromWindow(window, c"OneiOS frame".as_ptr()) },
+            self.parent,
+            |parent| unsafe { ASurfaceControl_create(parent, c"OneiOS frame".as_ptr()) },
+        )?;
+        self.sc = sc;
+        eprintln!("oneios-display: display-present=ahb: the child surface by {}", route.as_str());
         Ok(())
     }
 
@@ -594,12 +625,27 @@ impl xhd::present::Backend for Ahb {
             }
             self.sc = std::ptr::null_mut();
         }
+        if !self.parent.is_null() {
+            // SAFETY: the reference surface_control_from_java gave, let go once.
+            unsafe { ASurfaceControl_release(self.parent) };
+            self.parent = std::ptr::null_mut();
+        }
         for b in self.buffers.iter_mut() {
             if !b.is_null() {
                 // SAFETY: our reference, let go once (a buffer still in the compositor keeps its own).
                 unsafe { AHardwareBuffer_release(*b) };
                 *b = std::ptr::null_mut();
             }
+        }
+    }
+}
+
+impl Drop for Ahb {
+    fn drop(&mut self) {
+        if !self.parent.is_null() {
+            // SAFETY: if Present never ran close() (window path or early exit), still release our reference once.
+            unsafe { ASurfaceControl_release(self.parent) };
+            self.parent = std::ptr::null_mut();
         }
     }
 }
@@ -635,6 +681,7 @@ pub extern "C" fn Java_OneiOSDisplay_nRun(
     _type: Jobject,
     handle: Jlong,
     surface: Jobject,
+    layer: Jobject,
     format: Jint,
     dataspace: Jint,
     ready_path: Jstring,
@@ -655,8 +702,10 @@ pub extern "C" fn Java_OneiOSDisplay_nRun(
     // display-present (xnuhost's options, or ONEIOS_DISPLAY_PRESENT): write-only buffers on a child of the layer, else
     // the window; xhd::present chooses at the first post and falls back to the window by itself.
     let raw = window.0;
+    let env_jni = env;
     let env = std::env::var(xhd::present::ENV).ok();
-    let present = xhd::present::Present::new(window, Ahb::new(raw, c.hz), f.format, env);
+    let parent = surface_control_from_java(env_jni, layer);
+    let present = xhd::present::Present::new(window, Ahb::new(raw, c.hz, parent), f.format, env);
     let end = run::run(c.fd.as_fd(), f, &mut c.direct, &present, format, dataspace, ready, signal_fd, &stopping);
     drop(present); // the child hidden and let go, then the window
     end as Jint

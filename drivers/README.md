@@ -35,6 +35,8 @@ command of its universe (Mach, BSD, IOKit) plus `-Wall -Wextra -Werror`. No Appl
    Its last call is `oneios_hid_input_start()`: the touch screen, the buttons and the light sensor's HID device,
    which subclass a class of the kernel collection and live in the hosted kernel's own archive
    (`kernel/patches/oneios-hosted/hid`); `OneiOSBridge.c` has an empty weak default for a kernel without it.
+   The hosted bridge clears channel 7 key requests after the host returns their TX slots and clears replies
+   after dispatch, before reposting the RX slots. See [KeyMint wrapping](../docs/keystore-tee.md).
 3. Symbols it needs from the rest of the board: `armcpu_spi_attach` (ArmCpu). Everything else is XNU's.
 4. For the CPU: `droidvm-amp.patch` in the series and `DroidVMCpufreq.c` in the board's devices archive
    (`cpu/README.md`).

@@ -389,7 +389,9 @@ fn thread_cpu_ns(v: &Vcpu) -> u64 {
 
 /// How long a thread of this process waited runnable for a host CPU, in ns (/proc/self/task/TID/schedstat: run time,
 /// wait time, timeslices; CONFIG_SCHED_INFO), 0 if unknown. One named file per vCPU per report, as [`thread_psr`].
-fn thread_wait_ns(tid: i32) -> u64 {
+/// The vCPU thread's runnable-not-running ns since boot (Linux's proc_pid_schedstat), 0 with no thread or no
+/// CONFIG_SCHED_INFO. frame-gap-probe reads it per flush too (pub for cpu.rs; the probe is opt-in).
+pub(crate) fn thread_wait_ns(tid: i32) -> u64 {
     if tid <= 0 {
         return 0;
     }

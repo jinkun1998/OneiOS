@@ -2,9 +2,8 @@
 //! "Rust tools"). Same subcommands, options, output text, exit status and output files, byte for byte.
 //!
 //! In Rust: `profile`, `apfs-info`, `apfs-owners`, `hashes`, `tree-copy`, `seed-pack`, `manifest`, `im4p` (LZFSE by
-//! the lzfse_rust crate: no `lzfse` program) and `verify` of a set folder. The others (`check-ipsw`, `fetch`,
-//! `record-plain`, `aea-info`, `pack`, and `verify` of a `.tar.zst`) are run by the Python tool: this one starts
-//! `python3 -I scripts/image/imagetool.py ...` for them. Only here: `apfs-ls`, `apfs-copy` (apfs/files.rs) and
+//! the lzfse_rust crate: no `lzfse` program), IPSW fetch/check, AEA records, archive pack, and `verify` of a set or
+//! its `.tar.zst` (archive compression still uses the `zstd` program). Only here: `apfs-ls`, `apfs-copy` (apfs/files.rs) and
 //! `apfs-checkpoints` (apfs/check.rs: the checkpoints of a store copied after use, and the checks before a read) and
 //! `aea-decrypt` (aea_decrypt.rs: the IPSW's AEA images, the key from Apple's key service).
 //!
@@ -30,6 +29,7 @@ mod py;
 mod seed;
 mod aea;
 pub mod aea_decrypt;
+pub mod build_fetch;
 mod archive;
 mod ipsw;
 pub mod rangeserve;
@@ -385,6 +385,16 @@ pub fn verify_set(set: &str, quick: bool) -> Result<String, Fail> {
     Ok(manifest::ok_line(&manifest::verify_dir(set, quick)?))
 }
 
+/// Pack a verified image set as a zstd archive and write its SHA-256 sidecar.
+pub fn pack_archive(set: &str, archive_path: &str) -> Result<String, Fail> {
+    archive::pack(set, archive_path)
+}
+
+/// Verify the archive sidecar, tar rules, and every entry against the manifest.
+pub fn check_archive(path: &str) -> Result<(), Fail> {
+    archive::verify_archive(path).map(|_| ())
+}
+
 /// Run a parsed command (oneios-tool's main parses it); the exit status.
 pub fn main(command: Command) -> i32 {
     match dispatch(command) {
@@ -551,6 +561,20 @@ fn opt<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>, Fail> {
 /// `image profile PROFILE --shell` (form "shell") or `--members` (form "members"): the text the command prints.
 pub fn profile_text(profile: &str, form: &str) -> Result<String, Fail> {
     profile::cmd_profile(&[profile.to_string(), format!("--{form}")])
+}
+
+/// `image tree-copy SRC DST META [--owners-from IMAGE --owners-path DIR]`: the line the command prints.
+/// Used by host image builds with an already-mounted OS volume; the default build reads raw APFS in process.
+pub fn tree_copy_line(src: &str, dst: &str, meta: &str, owners_from: Option<&str>, owners_path: &str) -> Result<String, Fail> {
+    let (count, skipped) = seed::tree_copy(src, dst, meta, owners_from, owners_path)?;
+    let more = if skipped.is_empty() { String::new() } else { format!(", skipped {} special files", skipped.len()) };
+    Ok(format!("copied {count} entries{more}"))
+}
+
+/// The Data volume's name for a macOS APFS seed (`[data] volume_name`, default `Data`).
+pub fn profile_data_volume_name(path: &str) -> Result<String, Fail> {
+    let profile = profile::load_profile(path)?;
+    Ok(profile.table("data").get("volume_name").and_then(Value::as_str).unwrap_or("Data").to_string())
 }
 
 /// `image seed-pack TREE META OUT --epoch N [--owners FILE]`: the JSON line the command prints (build.sh keeps it

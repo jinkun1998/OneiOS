@@ -184,6 +184,15 @@ polls at the 5 s poll) is the starting point for an A/B. The open line names it 
 (thermal-cap-dwell-ms)`). Tests: `cargo test -p onebridges thermal::tests::dwell_cap_zero_is_today` and
 `...::dwell_cap_holds_a_drop_until_it_has_stood`. Not run on the phone.
 
+**`thermal-cap-uclamp-max` vCPU ceiling fix (2026-12-06):** in S24 Ultra boot11 (`thermal-cap-uclamp-max=448`),
+`thermal_step` passed `UTIL_CLAMP_MAX` alone to `sched_setattr(2)` on vCPU threads; Linux returns `EINVAL` whenever the
+thread's current `uclamp.min` exceeds the requested `uclamp.max`, so 7 of 8 vCPU threads rejected the ceiling
+(`uclamp.max 448 on 1 vCPU threads`). `thermal_step` (`runtime/xnuhost/src/session/bridges.rs`) now lowers `uclamp.min`
+and `uclamp.max` atomically (`UTIL_CLAMP_MIN | UTIL_CLAMP_MAX` with `lo <= hi` bucket-aligned so `quantize_uclamp` never
+rounds above `hi`), clamps `v.ui_clamp`, `cpufreq_apply`, `vcpu_uclamp`, and late-starting vCPU threads in `place(0,
+vcpu)` to `THERMAL_UCLAMP_MAX`, and lifts with `UTIL_CLAMP_MAX` alone before restoring `THERMAL_UCLAMP_MAX = 1024`.
+Host-tested (`cargo test -p xnuhost --lib session::bridges::tests::thermal_ceiling_uclamp_helpers`); awaiting phone boot.
+
 Log lines (xnuhost's log): `thermal: on: 29 zones; case 31.9 C (lrp), SoC 37.4 C (cpu-2-1-1), battery 29.2 C; nominal;
 read every 5000 ms`, then `thermal: heavy (was moderate; by case): ...` at each new level and `thermal: step 2 (sleeping): P
 vCPUs on host CPUs 0x63` (and `thermal: step 0 (...): ... (all of their kind)` when it lifts) at each new step: since 2026-11-15 only with the case or the cell at 50 C.

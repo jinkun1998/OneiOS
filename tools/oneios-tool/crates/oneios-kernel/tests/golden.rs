@@ -289,6 +289,7 @@ fn the_motion_edits_fit_the_pinned_sources() {
     assert!(motion.contains("        source->setTimeoutMS(1000);\n") && !motion.contains("        source->setTimeoutMS(10);\n"));
     assert!(motion.contains("if (kind < 4) oneios_motion_timers[kind] = timer;"));
     assert!(motion.contains("oneios_motion_reports[self->kind] = oneios_motion_reports[self->kind] + 1;"));
+    assert!(!motion.contains("0x06, 0x0c, 0xff, 0x09, 0x03"), "must not advertise {{0xff0c, 3}} Wake Gesture");
     assert!(motion.trim_end().ends_with("if (timer) timer->setTimeoutUS(1);\n    }\n}"));
     assert!(build_oneios_hid::staged_motion_hid(motion).is_err());
     // NativeHidInput's slot table exported for the light sensor's wrapper, inside its pointer-authentication branch.

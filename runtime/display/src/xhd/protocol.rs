@@ -240,8 +240,8 @@ pub fn send_done(fd: BorrowedFd<'_>, seq: u64, flags: u32) -> Result<()> {
 
 /// Receive the hello and map the frame.
 pub fn recv_hello(fd: BorrowedFd<'_>, timeout_ms: i32) -> Result<Frame> {
-    let (ready, _) = sys::poll(&[(fd, libc::POLLIN)], timeout_ms, true)?;
-    if ready == 0 {
+    let revents = sys::poll_one(fd, libc::POLLIN, timeout_ms, true)?;
+    if revents == 0 {
         return Err(Errno(libc::ETIMEDOUT));
     }
     let mut packet = [0u8; Message::BYTES];

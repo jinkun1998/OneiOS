@@ -36,9 +36,11 @@ fn is_control(frame: &[u8]) -> bool {
     frame.len() >= 14 && u16::from_be_bytes([frame[12], frame[13]]) == CONTROL_TYPE
 }
 
-/// The guest's kicks of the receive queue: a count that a waiting frame watches.
+/// The guest's kicks of the receive queue: an atomic sequence for the lock-free fast path in [`to_guest`], backed by
+/// `kicks` + `more` when a frame actually waits for the guest to return buffers.
 #[derive(Default)]
 struct Posted {
+    seq: AtomicU64,
     kicks: Mutex<u64>,
     more: Condvar,
 }
@@ -93,10 +95,11 @@ impl Device for NetDevice {
         if size > NET_HDR + CONTROL_FRAME_MAX {
             return Some(0); // larger than even a jumbo AWDL control frame: dropped
         }
-        let mut packet = vec![0u8; size];
-        virtio::read_chain(iov, 0, &mut packet);
+        let mut buf = [0u8; NET_HDR + CONTROL_FRAME_MAX];
+        let packet = &mut buf[..size];
+        virtio::read_chain(iov, 0, packet);
         if size > NET_HDR {
-            let frame = &packet[NET_HDR..];
+            let frame = &packet[NET_HDR..size];
             if frame.len() > FRAME_MAX && !is_control(frame) {
                 return Some(0); // non-control Ethernet frame larger than MTU: dropped
             }
@@ -113,9 +116,17 @@ impl Device for NetDevice {
     /// The guest gave receive buffers back (queue 0 is the device's own: `manual`).
     fn kick(&self, _dev: &Virtio<Self>, queue: u32) {
         if queue == 0 {
-            *self.posted.kicks.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            let mut k = self.posted.kicks.lock().unwrap_or_else(PoisonError::into_inner);
+            *k += 1;
+            self.posted.seq.store(*k, Ordering::Release);
+            drop(k);
             self.posted.more.notify_all();
         }
+    }
+
+    /// Queue 0 honors the guest's `VIRTQ_AVAIL_F_NO_INTERRUPT` flag so active guest RX polling avoids redundant SPIs.
+    fn quiet_queues(&self) -> u32 {
+        1
     }
 }
 
@@ -149,11 +160,11 @@ fn to_guest(dev: &Virtio<NetDevice>, posted: &Posted, rx: &RxCounts, frame: &[u8
     let mut iov = [Viov::EMPTY; 4];
     let mut started: Option<Instant> = None;
     let (guard, head, n) = loop {
-        // The count before the look: a kick between the look and the wait ends the wait at once.
-        let kicks = *posted.kicks.lock().unwrap_or_else(PoisonError::into_inner);
+        // Lock-free sequence snapshot before inspecting the ring: `posted.kicks` is locked only when the ring is full.
+        let kicks = posted.seq.load(Ordering::Acquire);
         let guard = dev.lock();
         if let Some((head, n)) = dev.pop(0, &mut iov) {
-            break (guard, head, n); // the lock stays for the copy below
+            break (guard, head, n);
         }
         drop(guard);
         let t0 = *started.get_or_insert_with(|| {
@@ -171,16 +182,15 @@ fn to_guest(dev: &Virtio<NetDevice>, posted: &Posted, rx: &RxCounts, frame: &[u8
     if let Some(t0) = started {
         rx.longest_us.fetch_max(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
-    let mut packet = vec![0u8; NET_HDR + frame.len()];
-    packet[10] = 1; // num_buffers = 1
-    packet[NET_HDR..].copy_from_slice(frame);
-    let mut done = virtio::write_chain(&iov[..n], 0, &packet);
-    let ok = done == packet.len();
+    const HDR: [u8; NET_HDR] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]; // num_buffers = 1
+    let hdr_done = virtio::write_chain(&iov[..n], 0, &HDR);
+    let body_done = if hdr_done == NET_HDR { virtio::write_chain(&iov[..n], NET_HDR, frame) } else { 0 };
+    let done = hdr_done + body_done;
+    let ok = hdr_done == NET_HDR && body_done == frame.len();
     if ok {
         rx.frames.fetch_add(1, Ordering::Relaxed);
     } else {
         rx.dropped.fetch_add(1, Ordering::Relaxed);
-        done = 0;
     }
     dev.push(0, head, done as u32);
     drop(guard);
@@ -220,3 +230,108 @@ pub fn take_ring_waits() -> (u64, u64) {
 }
 
 static LAST: Mutex<Weak<RxCounts>> = Mutex::new(Weak::new());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::RxFn;
+    use std::hint::black_box;
+    use xh_core::virtio::testing::{install, Driver, GuestRam, RING_BYTES};
+
+    struct NoopBackend(Arc<AtomicU64>);
+    impl NetBackend for NoopBackend {
+        fn send(&self, frame: &[u8]) -> Result<(), i32> {
+            self.0.fetch_add(frame.len() as u64, Ordering::Relaxed);
+            black_box(frame[0]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_net_tx_rx() {
+        const ITERS: usize = 50_000;
+        const FRAME_LEN: usize = 1400;
+        const QN: u16 = 16;
+        const BUF: usize = 0x10000;
+
+        install();
+        let tx_bytes = Arc::new(AtomicU64::new(0));
+        let rx_slot: Arc<Mutex<Option<RxFn>>> = Arc::default();
+        let config = NetConfig { guest_mac: [0x02, 0xd7, 0x01, 0x02, 0x03, 0x04], ..NetConfig::default() };
+        let open: NetOpen = {
+            let tx_bytes = Arc::clone(&tx_bytes);
+            let rx_slot = Arc::clone(&rx_slot);
+            Box::new(move |_c, rx| {
+                *rx_slot.lock().unwrap() = Some(rx);
+                Some(Box::new(NoopBackend(tx_bytes)) as Box<dyn NetBackend>)
+            })
+        };
+        let dev = create(0, 41, &config, Some(open)).unwrap();
+        let guest_rx = rx_slot.lock().unwrap().take().unwrap();
+
+        let ram = GuestRam::new(BUF + 0x10000);
+        assert!(2 * RING_BYTES as usize <= BUF);
+        let mut drv = Driver::up(dev.clone(), NET_F_MAC, 2, QN, ram.pa(0)).unwrap();
+
+        let mut frame = vec![0u8; FRAME_LEN];
+        frame[..6].copy_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        frame[6..12].copy_from_slice(&config.guest_mac);
+        frame[12] = 0x08;
+        frame[13] = 0x00;
+        for (i, b) in frame[14..].iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) + 7) as u8;
+        }
+
+        let tx_off = BUF;
+        let rx_off = BUF + 0x4000;
+        let tx_pa = ram.pa(tx_off);
+        let rx_pa = ram.pa(rx_off);
+        let mut tx_pkt = vec![0u8; NET_HDR + FRAME_LEN];
+        tx_pkt[NET_HDR..].copy_from_slice(&frame);
+        ram.write(tx_off, &tx_pkt);
+
+        // Warmup
+        for _ in 0..500 {
+            drv.post(1, &[(tx_pa, (NET_HDR + FRAME_LEN) as u32, false)]);
+            assert_eq!(drv.reap(1).map(|(_, n)| n), Some(0));
+            drv.post(0, &[(rx_pa, 2048, true)]);
+            assert!(guest_rx(black_box(&frame)));
+            assert_eq!(drv.reap(0).map(|(_, n)| n), Some((NET_HDR + FRAME_LEN) as u32));
+        }
+
+        // Benchmark 50,000 TX frames
+        let t_tx = Instant::now();
+        for _ in 0..ITERS {
+            drv.post(1, &[(tx_pa, (NET_HDR + FRAME_LEN) as u32, false)]);
+            let used = drv.reap(1).map(|(_, n)| n);
+            black_box(used);
+        }
+        let tx_elapsed = t_tx.elapsed();
+
+        // Benchmark 50,000 RX frames
+        let t_rx = Instant::now();
+        for _ in 0..ITERS {
+            drv.post(0, &[(rx_pa, 2048, true)]);
+            let ok = guest_rx(black_box(&frame));
+            let used = drv.reap(0).map(|(_, n)| n);
+            black_box((ok, used));
+        }
+        let rx_elapsed = t_rx.elapsed();
+
+        assert!(dev.lock().tx_frames.load(Ordering::Relaxed) >= ITERS as u64);
+        assert!(dev.lock().rx.frames.load(Ordering::Relaxed) >= ITERS as u64);
+        assert_eq!(dev.lock().rx.dropped.load(Ordering::Relaxed), 0);
+
+        let tx_ms = tx_elapsed.as_secs_f64() * 1e3;
+        let rx_ms = rx_elapsed.as_secs_f64() * 1e3;
+        let total_ms = tx_ms + rx_ms;
+        let mb = (ITERS * FRAME_LEN) as f64 / 1e6;
+        let tx_mb_s = mb / tx_elapsed.as_secs_f64();
+        let rx_mb_s = mb / rx_elapsed.as_secs_f64();
+        println!(
+            "BENCH bench_net_tx_rx: {ITERS} TX ({tx_ms:.2} ms, {tx_mb_s:.1} MB/s) + \
+             {ITERS} RX ({rx_ms:.2} ms, {rx_mb_s:.1} MB/s) = {total_ms:.2} ms"
+        );
+    }
+}

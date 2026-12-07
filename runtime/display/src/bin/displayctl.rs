@@ -332,7 +332,7 @@ fn serve(o: &Options, pattern: &mut Pattern, memfd: &OwnedFd, server: &OwnedFd, 
             eprintln!("displayctl: the helper ended before it connected (status {})", status.into_raw());
             return Served::HelperGone;
         }
-        if matches!(sys::poll(&[(server.as_fd(), libc::POLLIN)], 200, false), Ok((n, _)) if n > 0) {
+        if matches!(sys::poll_one(server.as_fd(), libc::POLLIN, 200, false), Ok(r) if r != 0) {
             client = sys::accept(server.as_fd()).ok();
         }
     }

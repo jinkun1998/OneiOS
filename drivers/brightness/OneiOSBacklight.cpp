@@ -59,6 +59,7 @@
 
 #include "oneios_bridge.h"
 #include "oneios_bl_request.h"
+#include "oneios_als_hid.h"
 
 extern "C" void proc_selfname(char *buf, int size);
 extern "C" void proc_name(int pid, char *buf, int size);
@@ -94,7 +95,8 @@ private:
 	void logRequest(OSDictionary *d, uint32_t level, uint32_t ms, bool linear);
 	/* Whether the next request is logged: the first 64, then every 64th (a slider drag sends some 550 a second). */
 	bool logged() const { uint32_t n = fRequests + 1; return n <= 64 || n % 64 == 0; }
-	int32_t displayBrightness(OSObject *value, uint32_t *fadeMs, char *raw, size_t rawSize);
+	int32_t displayBrightness(OSObject *value, uint32_t *fadeMs);
+	void describeDisplayBrightness(OSObject *value, char *raw, size_t rawSize) const;
 };
 
 /* What an OSObject holds, for the log (DisplayBrightness): its type and its value as the kernel received it. */
@@ -133,6 +135,14 @@ static struct ob_bright_state obl_state;
 static volatile uint32_t obl_als_seen, obl_als_millilux;
 static oneios_als_handler volatile obl_als_fn;
 static void * volatile obl_als_ctx;
+typedef void (*oneios_prox_handler)(void *context, uint32_t near, uint32_t raw);
+typedef void (*oneios_pressure_handler)(void *context, uint32_t pascals);
+static volatile uint32_t obl_prox_seen, obl_prox_near, obl_prox_raw;
+static oneios_prox_handler volatile obl_prox_fn;
+static void * volatile obl_prox_ctx;
+static volatile uint32_t obl_baro_seen, obl_baro_pascals;
+static oneios_pressure_handler volatile obl_baro_fn;
+static void * volatile obl_baro_ctx;
 
 /* ---- from the host (the bridge's worker thread) -------------------------------------------------- */
 
@@ -156,6 +166,25 @@ obl_from_host(void *context, uint16_t type, const uint8_t *payload, uint32_t len
 		if (bl != NULL) {
 			bl->hostAls(&als);
 		}
+	} else if (type == OB_BRIGHT_PROXIMITY && length >= sizeof(struct oneios_ob_bright_proximity)) {
+		struct oneios_ob_bright_proximity prox;
+		memcpy(&prox, payload, sizeof(prox));
+		__atomic_store_n(&obl_prox_near, prox.near ? 1u : 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&obl_prox_raw, prox.raw, __ATOMIC_RELAXED);
+		__atomic_store_n(&obl_prox_seen, 1, __ATOMIC_RELEASE);
+		oneios_prox_handler fn = obl_prox_fn;
+		if (fn != NULL) {
+			fn(obl_prox_ctx, prox.near ? 1u : 0u, prox.raw);
+		}
+	} else if (type == OB_BRIGHT_PRESSURE && length >= sizeof(struct oneios_ob_bright_pressure)) {
+		struct oneios_ob_bright_pressure baro;
+		memcpy(&baro, payload, sizeof(baro));
+		__atomic_store_n(&obl_baro_pascals, baro.pascals, __ATOMIC_RELAXED);
+		__atomic_store_n(&obl_baro_seen, 1, __ATOMIC_RELEASE);
+		oneios_pressure_handler fn = obl_baro_fn;
+		if (fn != NULL) {
+			fn(obl_baro_ctx, baro.pascals);
+		}
 	}
 }
 
@@ -175,6 +204,49 @@ oneios_als_listen(oneios_als_handler fn, void *context)
 	obl_als_fn = NULL;
 	obl_als_ctx = context;
 	obl_als_fn = fn;
+}
+
+extern "C" bool
+oneios_prox_read(uint32_t *near, uint32_t *raw)
+{
+	if (!__atomic_load_n(&obl_prox_seen, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	if (near != NULL) {
+		*near = __atomic_load_n(&obl_prox_near, __ATOMIC_RELAXED);
+	}
+	if (raw != NULL) {
+		*raw = __atomic_load_n(&obl_prox_raw, __ATOMIC_RELAXED);
+	}
+	return true;
+}
+
+extern "C" void
+oneios_prox_listen(oneios_prox_handler fn, void *context)
+{
+	obl_prox_fn = NULL;
+	obl_prox_ctx = context;
+	obl_prox_fn = fn;
+}
+
+extern "C" bool
+oneios_pressure_read(uint32_t *pascals)
+{
+	if (!__atomic_load_n(&obl_baro_seen, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	if (pascals != NULL) {
+		*pascals = __atomic_load_n(&obl_baro_pascals, __ATOMIC_RELAXED);
+	}
+	return true;
+}
+
+extern "C" void
+oneios_pressure_listen(oneios_pressure_handler fn, void *context)
+{
+	obl_baro_fn = NULL;
+	obl_baro_ctx = context;
+	obl_baro_fn = fn;
 }
 
 /* ---- the service --------------------------------------------------------------------------------- */
@@ -363,29 +435,19 @@ OneiOSBacklight::logRequest(OSDictionary *d, uint32_t level, uint32_t ms, bool l
  * was received, for the log.
  */
 int32_t
-OneiOSBacklight::displayBrightness(OSObject *value, uint32_t *fadeMs, char *raw, size_t rawSize)
+OneiOSBacklight::displayBrightness(OSObject *value, uint32_t *fadeMs)
 {
 	OSDictionary *dict = OSDynamicCast(OSDictionary, value);
 	OSObject *position = value;
-	size_t used = 0;
 	if (dict != NULL) {
 		position = dict->getObject("Brightness");
 		OSNumber *period = OSDynamicCast(OSNumber, dict->getObject("Period"));
-		used += (size_t)scnprintf(raw + used, rawSize - used, "dictionary: Brightness ");
-		used += obl_describe(position, raw + used, rawSize - used);
 		if (period != NULL) {
 			int32_t ms = obl_period_ms(period->unsigned64BitValue(), period->numberOfBits());
-			used += (size_t)scnprintf(raw + used, rawSize - used, ", Period 0x%llx (%d ms)", period->unsigned64BitValue(), ms);
 			if (ms >= 0) {
 				*fadeMs = (uint32_t)ms;
 			}
 		}
-		OSBoolean *commit = OSDynamicCast(OSBoolean, dict->getObject("Commit"));
-		if (commit != NULL) {
-			(void)scnprintf(raw + used, rawSize - used, ", Commit %s", commit->isTrue() ? "true" : "false");
-		}
-	} else {
-		(void)obl_describe(value, raw, rawSize);
 	}
 	OSNumber *n = OSDynamicCast(OSNumber, position);
 	OSData *data = OSDynamicCast(OSData, position);
@@ -400,6 +462,30 @@ OneiOSBacklight::displayBrightness(OSObject *value, uint32_t *fadeMs, char *raw,
 		return obl_string_fraction(str->getCStringNoCopy());
 	}
 	return OBL_NOT_A_NUMBER;
+}
+
+void
+OneiOSBacklight::describeDisplayBrightness(OSObject *value, char *raw, size_t rawSize) const
+{
+	OSDictionary *dict = OSDynamicCast(OSDictionary, value);
+	size_t used = 0;
+	raw[0] = 0;
+	if (dict != NULL) {
+		OSObject *position = dict->getObject("Brightness");
+		OSNumber *period = OSDynamicCast(OSNumber, dict->getObject("Period"));
+		used += (size_t)scnprintf(raw + used, rawSize - used, "dictionary: Brightness ");
+		used += obl_describe(position, raw + used, rawSize - used);
+		if (period != NULL) {
+			int32_t ms = obl_period_ms(period->unsigned64BitValue(), period->numberOfBits());
+			used += (size_t)scnprintf(raw + used, rawSize - used, ", Period 0x%llx (%d ms)", period->unsigned64BitValue(), ms);
+		}
+		OSBoolean *commit = OSDynamicCast(OSBoolean, dict->getObject("Commit"));
+		if (commit != NULL) {
+			(void)scnprintf(raw + used, rawSize - used, ", Commit %s", commit->isTrue() ? "true" : "false");
+		}
+	} else {
+		(void)obl_describe(value, raw, rawSize);
+	}
 }
 
 IOReturn
@@ -495,10 +581,10 @@ OneiOSBacklight::setProperties(OSObject *properties)
 	}
 	OSObject *db = d != NULL ? d->getObject("DisplayBrightness") : NULL;
 	if (db != NULL) {
-		char raw[160];
-		raw[0] = 0;
-		int32_t fraction = displayBrightness(db, &set.fade_ms, raw, sizeof(raw));
+		int32_t fraction = displayBrightness(db, &set.fade_ms);
 		if (fraction >= 0) {
+			char raw[160];
+			describeDisplayBrightness(db, raw, sizeof(raw));
 			/* The slider's position: as `brightness` (of the slider; the host's curve squares it). */
 			set.level = (uint32_t)fraction * OBL_FULL / OBL_FRACTION_FULL;
 			set.flags = 0;
@@ -509,10 +595,12 @@ OneiOSBacklight::setProperties(OSObject *properties)
 			publish(value, nits16For(value));
 			return kIOReturnSuccess;
 		}
-		OSDictionary *dict = OSDynamicCast(OSDictionary, db);
-		OSNumber *position = OSDynamicCast(OSNumber, dict != NULL ? dict->getObject("Brightness") : db);
-		bool lost = position != NULL && obl_number_was_float(position->numberOfBits());
 		if (logged()) {
+			char raw[160];
+			describeDisplayBrightness(db, raw, sizeof(raw));
+			OSDictionary *dict = OSDynamicCast(OSDictionary, db);
+			OSNumber *position = OSDynamicCast(OSNumber, dict != NULL ? dict->getObject("Brightness") : db);
+			bool lost = position != NULL && obl_number_was_float(position->numberOfBits());
 			logRequest(d, OBL_FULL + 1, 0, false);
 			IOLog("ONEIOS BACKLIGHT: DisplayBrightness %s: %s, nothing sent\n", raw,
 			    lost ? "a float IOKit truncated to an integer on the way (31 bits: Float32, 63: Float64); the position comes as "

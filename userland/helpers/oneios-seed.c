@@ -32,6 +32,7 @@
 #define BLOCK 512
 #define PATH_LIMIT 4096
 #define MAX_XATTRS 32
+#define READ_BUF_SIZE (64 * 1024)
 
 struct xattr { char *name; unsigned char *value; size_t size; };
 static struct xattr xattrs[MAX_XATTRS];
@@ -39,6 +40,12 @@ static int xattr_count;
 static char pax_path[PATH_LIMIT], pax_link[PATH_LIMIT], gnu_path[PATH_LIMIT], gnu_link[PATH_LIMIT];
 static long long pax_size = -1, pax_uid = -1, pax_gid = -1;
 static int archive = -1;
+static unsigned char read_buf[READ_BUF_SIZE];
+static size_t read_pos, read_len;
+static char *body_buf;
+static size_t body_cap;
+static char safe_parent[PATH_LIMIT];
+static size_t safe_parent_len;
 static unsigned long long files, dirs, links, bytes, xattr_set, xattr_failed, chown_skipped;
 
 static void die(const char *what, const char *path) {
@@ -50,12 +57,29 @@ static void bad(const char *what, const char *path) { errno = 0; die(what, path)
 
 // Reads exactly n bytes; 0 at a clean end of the archive before the first byte.
 static int read_all(void *buffer, size_t n) {
+  char *dst = (char *)buffer;
   size_t have = 0;
   while (have < n) {
-    ssize_t got = read(archive, (char *)buffer + have, n - have);
-    if (got < 0) { if (errno == EINTR) continue; die("read", "archive"); }
-    if (!got) { if (!have) return 0; bad("the archive ends inside an entry", NULL); }
-    have += (size_t)got;
+    if (read_pos < read_len) {
+      size_t avail = read_len - read_pos;
+      size_t take = (n - have) < avail ? (n - have) : avail;
+      memcpy(dst + have, read_buf + read_pos, take);
+      read_pos += take;
+      have += take;
+      continue;
+    }
+    if (n - have >= READ_BUF_SIZE) {
+      ssize_t got = read(archive, dst + have, n - have);
+      if (got < 0) { if (errno == EINTR) continue; die("read", "archive"); }
+      if (!got) { if (!have) return 0; bad("the archive ends inside an entry", NULL); }
+      have += (size_t)got;
+    } else {
+      ssize_t got = read(archive, read_buf, sizeof read_buf);
+      if (got < 0) { if (errno == EINTR) continue; die("read", "archive"); }
+      if (!got) { if (!have) return 0; bad("the archive ends inside an entry", NULL); }
+      read_pos = 0;
+      read_len = (size_t)got;
+    }
   }
   return 1;
 }
@@ -140,11 +164,41 @@ static void pax_records(char *data, size_t size) {
 static char *read_body(long long size) {
   if (size < 0 || size > 16 * 1024 * 1024) bad("an extended header is too large", NULL);
   size_t padded = ((size_t)size + BLOCK - 1) / BLOCK * BLOCK;
-  char *body = malloc(padded + 1);
-  if (!body) die("malloc", NULL);
-  if (padded && !read_all(body, padded)) bad("the archive ends inside an entry", NULL);
-  body[size] = 0;
-  return body;
+  size_t need = padded + 1;
+  if (need > body_cap) {
+    char *next = realloc(body_buf, need);
+    if (!next) die("malloc", NULL);
+    body_buf = next;
+    body_cap = need;
+  }
+  if (padded && !read_all(body_buf, padded)) bad("the archive ends inside an entry", NULL);
+  body_buf[size] = 0;
+  return body_buf;
+}
+
+static void invalidate_safe_parent(void) {
+  safe_parent[0] = 0;
+  safe_parent_len = 0;
+}
+
+static void set_safe_parent(const char *path, size_t len) {
+  if (len == 0 || len >= sizeof safe_parent) return;
+  memcpy(safe_parent, path, len);
+  safe_parent[len] = 0;
+  safe_parent_len = len;
+}
+
+static int is_canonical_rel(const char *path, size_t n) {
+  if (!n || path[0] == '/') return 0;
+  size_t start = 0;
+  for (size_t i = 0; i <= n; i++) {
+    if (path[i] != '/' && path[i]) continue;
+    size_t clen = i - start;
+    if (clen == 0 || (clen == 1 && path[start] == '.') || (clen == 2 && path[start] == '.' && path[start + 1] == '.'))
+      return 0;
+    start = i + 1;
+  }
+  return 1;
 }
 
 // A path of the seed: relative, no "..", and none of its parent folders is a symbolic link in the target.
@@ -153,17 +207,45 @@ static void check_path(const char *path) {
   char prefix[PATH_LIMIT];
   size_t n = strlen(path);
   if (n >= sizeof prefix) bad("a path is too long", path);
+  // Always validate every path component for ".." first (never skipped by the parent cache).
+  int canonical = 1;
+  size_t parent_len = 0;
+  size_t start = 0;
   for (size_t i = 0; i <= n; i++) {
     if (path[i] != '/' && path[i]) continue;
-    size_t start = i;
-    while (start && path[start - 1] != '/') start--;
-    if (i - start == 2 && path[start] == '.' && path[start + 1] == '.') bad("an entry's path has ..", path);
-    if (!path[i]) break;
+    size_t clen = i - start;
+    if (clen == 2 && path[start] == '.' && path[start + 1] == '.') bad("an entry's path has ..", path);
+    if (clen == 0 || (clen == 1 && path[start] == '.')) canonical = 0;
+    if (path[i] == '/') parent_len = i;
+    start = i + 1;
+  }
+  if (parent_len == 0) return;
+  // Find the longest directory-boundary prefix already verified as non-symlink directories.
+  size_t common = 0;
+  if (canonical && safe_parent_len > 0) {
+    size_t lim = parent_len < safe_parent_len ? parent_len : safe_parent_len;
+    size_t k = 0;
+    while (k < lim && path[k] == safe_parent[k]) k++;
+    if (k == lim && (k == safe_parent_len || safe_parent[k] == '/') && path[k] == '/') {
+      common = k;
+    } else {
+      while (k > 0 && path[k - 1] != '/') k--;
+      if (k > 0) common = k - 1;
+    }
+  }
+  if (common == parent_len) return;
+  size_t verified = common;
+  for (size_t i = common ? common + 1 : 0; i <= parent_len; i++) {
+    if (path[i] != '/') continue;
     memcpy(prefix, path, i);
     prefix[i] = 0;
     struct stat st;
-    if (!lstat(prefix, &st) && S_ISLNK(st.st_mode)) bad("an entry's path goes through a symbolic link", path);
+    if (!lstat(prefix, &st)) {
+      if (S_ISLNK(st.st_mode)) bad("an entry's path goes through a symbolic link", path);
+      if (S_ISDIR(st.st_mode)) verified = i;
+    }
   }
+  if (canonical && verified > common) set_safe_parent(path, verified);
 }
 
 static void own(const char *path, long long uid, long long gid) {
@@ -205,6 +287,7 @@ static void extract(const char *path, int type, mode_t mode, long long uid, long
     if (mkdir(clean, 0700) && errno != EEXIST) die("mkdir", clean);
     struct stat st;
     if (lstat(clean, &st) || !S_ISDIR(st.st_mode)) bad("something that is not a folder is in the way", clean);
+    if (is_canonical_rel(clean, n)) set_safe_parent(clean, n);
     own(clean, uid, gid);
     if (chmod(clean, mode)) die("chmod", clean);
     set_xattrs(clean);
@@ -212,6 +295,7 @@ static void extract(const char *path, int type, mode_t mode, long long uid, long
   } else if (type == '2') {
     if (size) bad("a symbolic link with content", clean);
     if (!target[0]) bad("a symbolic link without a target", clean);
+    invalidate_safe_parent();
     if (unlink(clean) && errno != ENOENT) die("unlink", clean);
     if (symlink(target, clean)) die("symlink", clean);
     own(clean, uid, gid);
@@ -267,6 +351,8 @@ int main(int argc, char **argv) {
   }
   archive = open(argv[at], O_RDONLY);
   if (archive < 0) die("open", argv[at]);
+  read_pos = read_len = 0;
+  invalidate_safe_parent();
   if (chdir(argv[at + 1])) die("chdir", argv[at + 1]);
   umask(0);
   if (hash) {
@@ -286,13 +372,12 @@ int main(int argc, char **argv) {
     if (sum != (unsigned)number(header + 148, 8)) bad("a header's checksum is wrong: not a tar, or damaged", NULL);
     long long size = number(header + 124, 12);
     int type = header[156] ? header[156] : '0';
-    if (type == 'x') { char *body = read_body(size); pax_records(body, (size_t)size); free(body); continue; }
-    if (type == 'g') { free(read_body(size)); continue; }  // global header: nothing of it applies to an entry
+    if (type == 'x') { char *body = read_body(size); pax_records(body, (size_t)size); continue; }
+    if (type == 'g') { (void)read_body(size); continue; }  // global header: nothing of it applies to an entry
     if (type == 'L' || type == 'K') {
       char *body = read_body(size);
       if ((size_t)size >= PATH_LIMIT) bad("a path is too long", NULL);
       snprintf(type == 'L' ? gnu_path : gnu_link, PATH_LIMIT, "%s", body);
-      free(body);
       continue;
     }
     char name[PATH_LIMIT], target[PATH_LIMIT];
@@ -321,5 +406,8 @@ int main(int argc, char **argv) {
   if (xattr_failed) printf(", %llu extended attributes NOT set", xattr_failed);
   if (chown_skipped) printf(", %llu owners not set (not root)", chown_skipped);
   printf("\n");
+  free(body_buf);
+  body_buf = NULL;
+  body_cap = 0;
   return 0;
 }

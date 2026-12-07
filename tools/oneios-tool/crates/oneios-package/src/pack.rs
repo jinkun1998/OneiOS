@@ -80,16 +80,9 @@ fn io<T>(result: std::io::Result<T>, path: &Path) -> Result<T> {
 }
 
 pub fn sha256(path: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    let mut file = io(File::open(path), path)?;
-    let (mut digest, mut block) = (Sha256::new(), vec![0u8; 1 << 20]);
-    loop {
-        let n = io(file.read(&mut block), path)?;
-        if n == 0 {
-            return Ok(oneios_common::hex(&digest.finalize()));
-        }
-        digest.update(&block[..n]);
-    }
+    oneios_common::sha256_file(path)
+        .map(|(_, hash)| hash)
+        .map_err(|e| Stop::Failed(format!("{e:#}")))
 }
 
 /// `SEGMENT.match(segment)` for `^[A-Za-z0-9_][A-Za-z0-9._+-]*$`. Python's `$` also matches before a newline that

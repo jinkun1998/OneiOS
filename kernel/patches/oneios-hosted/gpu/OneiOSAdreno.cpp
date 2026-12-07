@@ -505,6 +505,28 @@ void report(uint32_t every, uint32_t round)
 #include <mach/vm_region.h>
 extern "C" kern_return_t mach_vm_region_recurse(vm_map_t, uint64_t *, uint64_t *, uint32_t *, int *, mach_msg_type_number_t *);
 
+namespace {
+// Parsed once from oneios-gpu-report (default 10 s; 0 disables both the periodic report and its diagnostic hooks).
+int gReportEvery = -1;
+uint32_t gpuReportInterval()
+{
+    int every = __atomic_load_n(&gReportEvery, __ATOMIC_ACQUIRE);
+    if (every < 0) {
+        uint32_t val = 10;
+        PE_parse_boot_argn("oneios-gpu-report", &val, sizeof val);
+        every = int(val);
+        __atomic_store_n(&gReportEvery, every, __ATOMIC_RELEASE);
+    }
+    return uint32_t(every);
+}
+inline bool gpuReportEnabled()
+{
+    int every = __atomic_load_n(&gReportEvery, __ATOMIC_RELAXED);
+    if (__builtin_expect(every >= 0, 1)) return every != 0;
+    return gpuReportInterval() != 0;
+}
+}  // namespace
+
 namespace blobs {
 enum : uint32_t { Capacity = 32768, KindHostVisible = 1, KindWired = 2, KindTaskPages = 4, KindMappable = 1u << 4 };
 enum : uint8_t { TagNone, TagIOSurface, TagMalloc, TagOther };
@@ -763,11 +785,17 @@ void printPixels()
     struct Count { uint32_t surfaces, cls[4], changed, shared; uint64_t bytes; uint16_t peers[64]; };
     Count *count = static_cast<Count *>(IOMallocZero(sizeof(Count) * 64));
     if (!count) return;
+    uint16_t *keptIdx = static_cast<uint16_t *>(IOMalloc(sizeof(uint16_t) * PageCapacity));
+    if (!keptIdx) { IOFree(count, sizeof(Count) * 64); return; }
     uint32_t untracked;
     IOLockLock(plock);
+    uint32_t keptCount = 0;
     for (uint32_t i = 0; i < PageCapacity; i++) {
-        Pages &e = pages[i];
-        if (!e.id || !e.kept || e.slot >= 64) continue;
+        const Pages &e = pages[i];
+        if (e.id && e.kept && e.slot < 64) keptIdx[keptCount++] = uint16_t(i);
+    }
+    for (uint32_t idx = 0; idx < keptCount; idx++) {
+        Pages &e = pages[keptIdx[idx]];
         uint32_t words[Samples * Words], n = 0;
         uint64_t hash = 1469598103934665603ull;
         for (uint32_t k = 0; k < Samples; k++) {
@@ -787,10 +815,19 @@ void printPixels()
         if (e.look && e.hash != hash) c.changed++;
         e.hash = hash;
         e.look = 1;
-        if (e.peer < 64) { c.shared++; c.peers[e.peer]++; }
+        uint8_t peer = NoSlot;
+        if (e.first) {
+            for (uint32_t j = 0; j < keptCount; j++) {
+                const Pages &other = pages[keptIdx[j]];
+                if (other.first == e.first && other.slot != e.slot) { peer = other.slot; break; }
+            }
+        }
+        e.peer = peer;
+        if (peer < 64) { c.shared++; c.peers[peer]++; }
     }
     untracked = pagesUntracked;
     IOLockUnlock(plock);
+    IOFree(keptIdx, sizeof(uint16_t) * PageCapacity);
     for (uint32_t s = 0; s < 64; s++) {
         const Count &c = count[s];
         uint32_t top = NoSlot;
@@ -817,6 +854,7 @@ void print(uint32_t every)
 // A command buffer names an IOSurface it renders into (write) or samples, as it commits (DroidVMVirtioGpu3D.cpp surfaceAccess).
 extern "C" void oneios_gpu_surface_use(uint32_t id, uint32_t write, uint32_t slot, uint64_t)
 {
+    if (!gpuReportEnabled()) return;
     using namespace trail;
     if (!id || slot >= 64 || !surfacesReady()) return;
     const uint32_t now = blobs::secondsNow();
@@ -844,6 +882,7 @@ extern "C" void oneios_gpu_surface_use(uint32_t id, uint32_t write, uint32_t slo
 // The command buffer completed (ticket ended), or its connection closed (ticket 0): a write of the surface is done.
 extern "C" void oneios_gpu_surface_done(uint32_t id, uint32_t write, uint32_t slot, uint64_t ticket)
 {
+    if (!gpuReportEnabled()) return;
     using namespace trail;
     if (!write || slot >= 64 || !slock || !surfaces) return;
     const uint32_t now = blobs::secondsNow();
@@ -860,6 +899,7 @@ extern "C" void oneios_gpu_surface_done(uint32_t id, uint32_t write, uint32_t sl
 // A CPU lock of a surface (IOSurfaceRootUserClient's lock trap), in the locking process; only surfaces the GPU used.
 extern "C" void oneios_gpu_surface_lock(uint32_t id, uint32_t options)
 {
+    if (!gpuReportEnabled()) return;
     using namespace trail;
     if (!slock || !surfaces) return;
     char name[16] = "";
@@ -885,6 +925,7 @@ extern "C" void oneios_gpu_surface_lock(uint32_t id, uint32_t options)
 }
 extern "C" void oneios_gpu_submit(uint32_t slot)
 {
+    if (!gpuReportEnabled()) return;
     if (slot < 64) __atomic_fetch_add(&trail::slots[slot].submits, 1, __ATOMIC_RELAXED);
 }
 // The GPU's per-process policy on the host (runtime/xnuhost/drm2kgsl/oneios_gpu_policy.h, docs/gpu.md 2.2b): who submits.
@@ -942,9 +983,10 @@ extern "C" bool oneios_gpu_reader_waits(int pid)
 // report reads, and whether another client already imported the same first page.
 extern "C" void oneios_gpu_blob_segments(uint32_t id, uint32_t slot, uint64_t bytes, const void *list, uint32_t count)
 {
+    if (!gpuReportEnabled()) return;
     using namespace trail;
     struct Segment { uint64_t address; uint32_t length, padding; };
-    if (!id || slot >= 64 || !count || !bytes || !pagesReady()) return;
+    if (!id || slot >= 64 || !count || !bytes || !list || !pagesReady()) return;
     const Segment *segment = static_cast<const Segment *>(list);
     Pages p = {};
     p.id = id; p.slot = uint8_t(slot); p.peer = uint8_t(NoSlot); p.bytes = bytes; p.first = segment[0].address;
@@ -958,9 +1000,6 @@ extern "C" void oneios_gpu_blob_segments(uint32_t id, uint32_t slot, uint64_t by
         p.pa[k] = i < count ? segment[i].address + (want - at) : 0;
     }
     IOLockLock(plock);
-    for (uint32_t j = 0; j < PageCapacity; j++) {
-        if (pages[j].id && pages[j].kept && pages[j].first == p.first && pages[j].slot != slot) { p.peer = pages[j].slot; break; }
-    }
     if (pagesUsed >= PageCapacity / 4 * 3) {
         pagesUntracked++;
     } else {
@@ -973,6 +1012,7 @@ extern "C" void oneios_gpu_blob_segments(uint32_t id, uint32_t slot, uint64_t by
 }
 extern "C" void oneios_gpu_blob_made(uint32_t id, uint32_t slot, uint64_t bytes, uint32_t kind, task_t task, uint64_t user)
 {
+    if (!gpuReportEnabled()) return;
     using namespace blobs;
     if (!id || slot >= 64) return;
     if (!lock) {
@@ -1002,6 +1042,7 @@ extern "C" void oneios_gpu_blob_made(uint32_t id, uint32_t slot, uint64_t bytes,
 }
 extern "C" void oneios_gpu_blob_closed(uint32_t id)
 {
+    if (!gpuReportEnabled()) return;
     using namespace blobs;
     if (!lock) return;
     const uint32_t now = secondsNow();
@@ -1011,6 +1052,7 @@ extern "C" void oneios_gpu_blob_closed(uint32_t id)
 }
 extern "C" void oneios_gpu_blob_gone(uint32_t id)
 {
+    if (!gpuReportEnabled()) return;
     using namespace blobs;
     trail::gone(id);          // before its pages go back (the driver unwires them after this hook)
     if (!lock) return;
@@ -1049,34 +1091,40 @@ void print(uint64_t (&wasMade)[64], uint64_t (&wasGone)[64])
     if (!lock || !table) return;
     Census *all = static_cast<Census *>(IOMallocZero(sizeof(Census) * 64));
     if (!all) return;
-    uint64_t madeNow[64], goneNow[64];
+    uint64_t madeNow[64] = {}, goneNow[64] = {};
+    uint32_t lost = 0;
     const uint32_t now = secondsNow();
-    IOSimpleLockLock(lock);
-    for (uint32_t i = 0; i < Capacity; i++) {
-        const Entry &e = table[i];
-        if (!e.id || e.slot >= 64) continue;
-        Census &c = all[e.slot];
-        const uint64_t mib = e.bytes;
-        if (e.kind & KindWired) {
-            if (e.tag == TagIOSurface) { c.iosurface++; c.iosurfaceBytes += mib; }
-            else if (e.tag == TagMalloc) { c.malloc++; c.mallocBytes += mib; }
-            else { c.other++; c.otherBytes += mib; }
-        } else if (!(e.kind & KindHostVisible)) {
-            if (e.kind & KindTaskPages) { c.task++; c.taskBytes += mib; } else { c.kernel++; c.kernelBytes += mib; }
-            if (e.kind & KindMappable) c.mappable++;
+    // Chunk the 32,768-entry scan so other vCPUs are not stalled behind IOSimpleLock.
+    for (uint32_t base = 0; base < Capacity; base += 256) {
+        IOSimpleLockLock(lock);
+        for (uint32_t i = base; i < base + 256; i++) {
+            const Entry &e = table[i];
+            if (!e.id || e.slot >= 64) continue;
+            Census &c = all[e.slot];
+            const uint64_t mib = e.bytes;
+            if (e.kind & KindWired) {
+                if (e.tag == TagIOSurface) { c.iosurface++; c.iosurfaceBytes += mib; }
+                else if (e.tag == TagMalloc) { c.malloc++; c.mallocBytes += mib; }
+                else { c.other++; c.otherBytes += mib; }
+            } else if (!(e.kind & KindHostVisible)) {
+                if (e.kind & KindTaskPages) { c.task++; c.taskBytes += mib; } else { c.kernel++; c.kernelBytes += mib; }
+                if (e.kind & KindMappable) c.mappable++;
+            }
+            if (e.bytes < (1u << 20)) c.small[e.bytes < (16u << 10) ? 0 : e.bytes < (64u << 10) ? 1 : e.bytes < (256u << 10) ? 2 : 3]++;
+            const uint32_t age = now - e.born;
+            c.age[age < 10 ? 0 : age < 60 ? 1 : age < 600 ? 2 : 3]++;
+            if (e.closed) {
+                c.held++; c.heldBytes += e.bytes;
+                if (now - e.closed > c.heldOldest) c.heldOldest = now - e.closed;
+            }
         }
-        if (e.bytes < (1u << 20)) c.small[e.bytes < (16u << 10) ? 0 : e.bytes < (64u << 10) ? 1 : e.bytes < (256u << 10) ? 2 : 3]++;
-        const uint32_t age = now - e.born;
-        c.age[age < 10 ? 0 : age < 60 ? 1 : age < 600 ? 2 : 3]++;
-        if (e.closed) {
-            c.held++; c.heldBytes += e.bytes;
-            if (now - e.closed > c.heldOldest) c.heldOldest = now - e.closed;
+        if (base + 256 == Capacity) {
+            memcpy(madeNow, made, sizeof madeNow);
+            memcpy(goneNow, gone, sizeof goneNow);
+            lost = untracked;
         }
+        IOSimpleLockUnlock(lock);
     }
-    memcpy(madeNow, made, sizeof madeNow);
-    memcpy(goneNow, gone, sizeof goneNow);
-    const uint32_t lost = untracked;
-    IOSimpleLockUnlock(lock);
     for (unsigned s = 0; s < 64; s++) {
         const DroidVMClientMemory &m = droidvm_virtgpu_client_memory[s];
         const Census &c = all[s];
@@ -1099,8 +1147,7 @@ void print(uint64_t (&wasMade)[64], uint64_t (&wasGone)[64])
 namespace {
 void report(void *, wait_result_t)
 {
-    uint32_t every = 10;
-    PE_parse_boot_argn("oneios-gpu-report", &every, sizeof every);
+    const uint32_t every = gpuReportInterval();
     if (!every) return;
     uint64_t was[8] = {}, fences[3] = {}, hist[10] = {}, closed[2] = {}, live[4] = {}, askedBefore = 0;
     for (uint32_t round = 1;; round++) {
@@ -1194,6 +1241,7 @@ void report(void *, wait_result_t)
 void oneios_adreno_start(void)
 {
     if (oneios_adreno_stage) return;
+    (void)gpuReportInterval();
     if (!oneios_adreno_wanted()) {
         oneios_adreno_stage = 1;
         if (oneios_gpu_accelerator_why == ONEIOS_WHY_NOT_MSM)

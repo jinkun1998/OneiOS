@@ -188,9 +188,6 @@ fn bare(result: anyhow::Result<()>) -> i32 {
 }
 
 fn pin(profile: &str) -> anyhow::Result<()> {
-    use anyhow::Context;
-    let table: toml::Table = std::fs::read_to_string(profile).with_context(|| profile.to_string())?.parse().with_context(|| profile.to_string())?;
-    let pinned = table.get("kernel").and_then(|k| k.get("prelink")).and_then(|p| p.get("kernelcache_sha256")).and_then(|v| v.as_str());
-    println!("{}", pinned.ok_or_else(|| anyhow::anyhow!("{profile}: no [kernel.prelink] kernelcache_sha256"))?);
+    println!("{}", build::pinned(profile)?);
     Ok(())
 }

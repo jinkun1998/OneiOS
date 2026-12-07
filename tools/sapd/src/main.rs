@@ -12,8 +12,8 @@
 //!                          missing)
 //!   sapd --help
 //!
-//! Build: scripts/sapd/build.sh (host and aarch64-apple-ios). No Python, no
-//! Apple code in the tree: the four files and Unicorn live in git-ignored out/.
+//! Build: oneios-tool build guest sapd (host and aarch64-apple-ios). No Python,
+//! no Apple code in the tree: the four files and Unicorn live in git-ignored out/.
 
 use std::path::{Path, PathBuf};
 
@@ -66,9 +66,6 @@ fn main() {
 fn serve() {
     let home = home_override();
     let service = Service::new(Config::oneios(), home);
-    // Listen first, warm in the background (the phone starts sapd before Wi-Fi
-    // is up; if the warm-up fails, the first /sign rebuilds the signer).
-    service.warm();
     if let Err(e) = service.serve() {
         eprintln!("sapd: {e:#}");
         std::process::exit(1);
@@ -76,14 +73,12 @@ fn serve() {
 }
 
 fn assets_fetch(dir: &Path) {
-    eprintln!("sapd: fetching Apple SAP assets into {}", dir.display());
-    match sapd::assets::download() {
-        Ok(bundle) => {
+    eprintln!("sapd: verifying Apple SAP assets in {}", dir.display());
+    // Reuse a complete, digest-verified cache. `load` downloads only when the
+    // cache is absent or invalid, and writes a newly downloaded bundle back.
+    match sapd::assets::load(Some(dir)) {
+        Ok(_) => {
             let cache = sapd::assets::cache_directory(Some(dir));
-            if let Err(e) = sapd::assets::write_cache(&cache, &bundle) {
-                eprintln!("sapd: write cache: {e:#}");
-                std::process::exit(1);
-            }
             eprintln!("sapd: four Apple SAP assets verified and cached in {}", cache.display());
         }
         Err(e) => {

@@ -466,6 +466,41 @@ impl FlushNote {
     }
 }
 
+const FAST_LANE_NICE: i32 = -5;
+const FAST_LANE_UCLAMP_MIN: u32 = 384;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SchedAttr {
+    size: u32,
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+    util_min: u32,
+    util_max: u32,
+}
+
+const fn fast_lane_sched_attr() -> SchedAttr {
+    // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20):
+    // Keep SCHED_OTHER (never realtime) while applying CFS nice = -5 and uclamp.min = 384.
+    SchedAttr {
+        size: std::mem::size_of::<SchedAttr>() as u32,
+        policy: 0,
+        flags: 0x08 | 0x20,
+        nice: FAST_LANE_NICE,
+        priority: 0,
+        runtime: 0,
+        deadline: 0,
+        period: 0,
+        util_min: FAST_LANE_UCLAMP_MIN,
+        util_max: 0,
+    }
+}
+
 /// Non-realtime UI utilisation clamp (`uclamp.min = 384`, matching Samsung One UI Hyper `UCLAMP_MIN_BOOST` 350-400 so
 /// copy threads land on fast mid/big cores without pinning them to 3.4 GHz / 95 C; keeping `SCHED_OTHER` and existing
 /// nice/cgroup/namespace). Best-effort: silently ignored on hosts without uclamp (`ENOSYS`/`EINVAL`/`EPERM`).
@@ -474,6 +509,28 @@ fn apply_ui_uclamp() {
     const FLAGS: u64 = 0x08 | 0x10 | 0x20;
     const UI_UCLAMP_MIN: u32 = 384;
     while crate::task::sched_setattr_uclamp(0, FLAGS, UI_UCLAMP_MIN, 0) != 0 && xh_core::sys::errno() == libc::EINTR {}
+}
+
+/// Gives the `virtio-gpu-f` fast-lane worker CFS `SCHED_OTHER` priority `nice = -5` plus `uclamp.min = 384`
+/// (matching `input::reader_main` and One UI Hyper `UCLAMP_MIN_BOOST`, never realtime). Falls back to
+/// [`apply_ui_uclamp`] on `EPERM`/`EACCES` (e.g. unprivileged test runs without `CAP_SYS_NICE`).
+fn apply_fast_lane_priority() {
+    let attr = fast_lane_sched_attr();
+    loop {
+        // SAFETY: `attr` is a complete `sched_attr` struct of `attr.size` bytes; pid 0 targets the calling thread.
+        let rc = unsafe { libc::syscall(libc::SYS_sched_setattr, 0i32, &attr as *const SchedAttr, 0u32) };
+        if rc == 0 {
+            return;
+        }
+        let err = xh_core::sys::errno();
+        if err == libc::EINTR {
+            continue;
+        }
+        if err == libc::EPERM || err == libc::EACCES {
+            apply_ui_uclamp();
+        }
+        return;
+    }
 }
 
 /// Number of horizontal strips for large DRM scanout copies (`xh-drm-copy` + 3 persistent workers `xh-drm-cp1..3`).
@@ -2491,6 +2548,7 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
 }
 
 fn worker(dev: Arc<Virtio<Gpu>>) {
+    apply_fast_lane_priority();
     crate::gpu3d_kgsl_svm::boost_thread_if_active();
     let g = dev.device();
     let wake = g.wake.as_ref().expect("the 3D device's eventfd").as_raw_fd();
@@ -3827,5 +3885,20 @@ mod concurrent_tests {
         assert!(pos31 < pos21, "ctx=3 res=31 must complete before unrelated ctx=2 res=21 starts: {ev:?}");
         drop(ev);
         shutdown(&h.dev);
+    }
+
+    #[test]
+    fn fast_lane_sched_attr_and_priority_keep_sched_other() {
+        let attr = fast_lane_sched_attr();
+        assert_eq!(attr.size, std::mem::size_of::<SchedAttr>() as u32);
+        assert_eq!(attr.policy, 0);
+        assert_eq!(attr.flags, 0x08 | 0x20);
+        assert_eq!(attr.nice, -5);
+        assert_eq!(attr.priority, 0);
+        assert_eq!(attr.util_min, 384);
+        assert_eq!(attr.util_max, 0);
+
+        // Verify applying priority on an ephemeral thread handles both CAP_SYS_NICE and non-root fallback cleanly.
+        std::thread::spawn(apply_fast_lane_priority).join().unwrap();
     }
 }

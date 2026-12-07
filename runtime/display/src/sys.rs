@@ -318,24 +318,67 @@ pub(crate) fn compute_pcore_fit_uclamp(capacities: &[u32]) -> u32 {
     (p_cap.saturating_mul(3) / 4).clamp(384, 704)
 }
 
-/// Applies P-core fit `uclamp.min` to the calling thread while keeping `SCHED_OTHER` (never realtime).
+/// Returns `(flags, nice)` for `SYS_sched_setattr` while keeping `SCHED_OTHER` (`policy = 0`).
+///
+/// When `try_nice` is `true`, requests `SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_UTIL_CLAMP_MIN` with `nice = -10` so CFS
+/// prioritizes `oneios-display` threads over normal background load. When `try_nice` is `false`, falls back to
+/// `SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN` (`nice = 0`) when the caller lacks
+/// `CAP_SYS_NICE`.
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+pub(crate) const fn sched_attr_flags_and_nice(try_nice: bool) -> (u64, i32) {
+    const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
+    const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
+    const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
+    if try_nice {
+        (SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_UTIL_CLAMP_MIN, -10)
+    } else {
+        (SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN, 0)
+    }
+}
+
+/// Applies P-core fit `uclamp.min` and CFS `nice = -10` (falling back to keeping existing nice on `EPERM`/`EACCES`)
+/// to the calling thread while keeping `SCHED_OTHER` (never realtime).
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub fn boost_pcore_fit_uclamp() {
-    #[repr(C)]
-    struct Attr {
-        size: u32,
-        policy: u32,
-        flags: u64,
-        nice: i32,
-        priority: u32,
-        runtime: u64,
-        deadline: u64,
-        period: u64,
-        util_min: u32,
-        util_max: u32,
+    fn try_sched_setattr(try_nice: bool, fit: u32) -> Result<()> {
+        #[repr(C)]
+        struct Attr {
+            size: u32,
+            policy: u32,
+            flags: u64,
+            nice: i32,
+            priority: u32,
+            runtime: u64,
+            deadline: u64,
+            period: u64,
+            util_min: u32,
+            util_max: u32,
+        }
+        let (flags, nice) = sched_attr_flags_and_nice(try_nice);
+        let attr = Attr {
+            size: size_of::<Attr>() as u32,
+            policy: 0,
+            flags,
+            nice,
+            priority: 0,
+            runtime: 0,
+            deadline: 0,
+            period: 0,
+            util_min: fit,
+            util_max: 0,
+        };
+        loop {
+            // SAFETY: `attr` is a valid `sched_attr` struct of `attr.size` bytes; pid 0 targets the calling thread.
+            let rc = unsafe { libc::syscall(libc::SYS_sched_setattr, 0i32, &attr as *const Attr, 0u32) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = Errno::last();
+            if err.0 != libc::EINTR {
+                return Err(err);
+            }
+        }
     }
-    // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
-    const FLAGS: u64 = 0x08 | 0x10 | 0x20;
     static FIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let fit = *FIT.get_or_init(|| {
         let mut caps = Vec::with_capacity(8);
@@ -351,27 +394,22 @@ pub fn boost_pcore_fit_uclamp() {
         }
         compute_pcore_fit_uclamp(&caps)
     });
-    let attr = Attr {
-        size: size_of::<Attr>() as u32,
-        policy: 0,
-        flags: FLAGS,
-        nice: 0,
-        priority: 0,
-        runtime: 0,
-        deadline: 0,
-        period: 0,
-        util_min: fit,
-        util_max: 0,
-    };
-    loop {
-        // SAFETY: `attr` is a valid `sched_attr` struct of `attr.size` bytes; pid 0 targets the calling thread.
-        let rc = unsafe { libc::syscall(libc::SYS_sched_setattr, 0i32, &attr as *const Attr, 0u32) };
-        if rc == 0 || Errno::last().0 != libc::EINTR {
-            break;
-        }
+    if matches!(try_sched_setattr(true, fit), Err(Errno(libc::EPERM | libc::EACCES))) {
+        let _ = try_sched_setattr(false, fit);
     }
 }
 
-/// Applies P-core fit `uclamp.min` to the calling thread while keeping `SCHED_OTHER` (no-op outside Linux/Android).
+/// Applies P-core fit `uclamp.min` and CFS nice tuning while keeping `SCHED_OTHER` (no-op outside Linux/Android).
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
 pub fn boost_pcore_fit_uclamp() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sched_attr_flags_and_nice_policies() {
+        assert_eq!(sched_attr_flags_and_nice(true), (0x08 | 0x20, -10));
+        assert_eq!(sched_attr_flags_and_nice(false), (0x08 | 0x10 | 0x20, 0));
+    }
+}

@@ -502,11 +502,12 @@ static TABLE: [HostDevice; 11] = [
     // encoder-10bit=8bit [F] (2026-12-06, Boot 14): SM8475's c2.qti.hevc.encoder wedges MediaCodec::returnBuffersToCodecOnPort
     // in a nice -16 100% CPU loop on 128x128 P010 Main10 tile encodes, whereas NV12 8-bit encodes cleanly.
     // sensors-hz=25 [F] (2026-12-06, Boot 19 & Boot 20) + host-side ODR decimation, gpu-level=hold +
-    // gpu-anim-hold-ms=1500 + cpu-ui-hold-ms=250 + thermal-cap-uclamp-max=448 + thermal-cap-dwell-ms=120000,
+    // gpu-anim-hold-ms=1500 + cpu-ui-hold-ms=100 + thermal-cap-uclamp-max=448 + thermal-cap-dwell-ms=120000,
     // cpu-core-ctl-unisolate=1 (core_ctl 3/3 & 1/1 in Boot 22), cpu-walt-tune=1 + takeover-swappiness=10 (Boot 23),
     // ONEIOS_CPU_FAST_FIRST=1 + ONEIOS_CPU_PIN_CORE_CTL=1 (Prime X2 + A710 placement/1:1 pins), and hosted
-    // 0115/0117/0036/0111 boot-args (`oneios-cpufreq-classes=0x3c8`, `oneios-malloc-reclaim=backboardd,SpringBoard`,
-    // `oneios-icons-generation=8`, `oneios-gpu-role=1`).
+    // 0115/0117/0036/0111/0080/0112 boot-args (`oneios-cpufreq-classes=0x3c8`,
+    // `oneios-malloc-reclaim=backboardd,SpringBoard`, `oneios-icons-generation=8`, `oneios-gpu-role=1`,
+    // `oneios-protect-runs=1`, `oneios-display-trim-layers=1`).
     HostDevice {
         name: "galaxy-zfold4",
         label: "Galaxy Z Fold4 (SM-F936, SM8475)",
@@ -532,13 +533,13 @@ static TABLE: [HostDevice; 11] = [
             "sensors-hz=25",
             "gpu-level=hold",
             "gpu-anim-hold-ms=1500",
-            "cpu-ui-hold-ms=250",
+            "cpu-ui-hold-ms=100",
             "cpu-core-ctl-unisolate=1",
             "cpu-walt-tune=1",
             "takeover-swappiness=10",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
-            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",

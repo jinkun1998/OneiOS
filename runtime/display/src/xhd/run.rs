@@ -1264,6 +1264,18 @@ mod tests {
             assert!(m.is(Kind::Done) && m.a == seq, "unexpected message {m:?} for seq={seq}");
             m.c
         }
+        fn queue_first_direct_frame(&mut self, pixels: &[u8]) {
+            Message::new(Kind::Options, OPTION_PRESENT_AHB | OPTION_SERIAL_POST, 0, 0, 0)
+                .send(self.x.as_fd(), &[], 0)
+                .unwrap();
+            self.write_frame_and_send(1, pixels);
+        }
+
+        fn finish_first_direct_frame(&self, ahb: &TestAhb) {
+            assert_eq!(self.wait_done(1), 0);
+            ahb.wait_posts(1);
+            Message::new(Kind::Options, OPTION_PRESENT_AHB, 0, 0, 0).send(self.x.as_fd(), &[], 0).unwrap();
+        }
     }
 
     #[test]
@@ -1272,17 +1284,20 @@ mod tests {
         let win = TestWin::new(usize::MAX);
         let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
         let p = present::Present::new(win.clone(), ahb.clone(), FORMAT_BGRX, None);
+        g.queue_first_direct_frame(&pattern(1, g.bytes));
 
         let end = std::thread::scope(|s| {
             let poster = s.spawn(|| {
                 let mut d = Direct::new();
                 run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
             });
-            for seq in 1..=6 {
+            g.finish_first_direct_frame(&ahb);
+            for seq in 2..=6 {
                 let px = pattern(seq, g.bytes);
                 g.write_frame_and_send(seq, &px);
                 assert_eq!(g.wait_done(seq), 0);
             }
+            ahb.wait_posts(6);
             drop(g);
             poster.join().unwrap()
         });
@@ -1303,15 +1318,17 @@ mod tests {
         let win = TestWin::new(usize::MAX);
         let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
         let p = present::Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+        g.queue_first_direct_frame(&pattern(1, g.bytes));
 
         let end = std::thread::scope(|s| {
             let poster = s.spawn(|| {
                 let mut d = Direct::new();
                 run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
             });
+            g.finish_first_direct_frame(&ahb);
             // Prime 4 frames so `frames == 4` (entering incremental stale tracking) and all 3 AHB slots are filled.
             let steady = pattern(10, g.bytes);
-            for seq in 1..=4 {
+            for seq in 2..=4 {
                 let px = if seq < 4 { pattern(seq, g.bytes) } else { steady.clone() };
                 g.write_frame_and_send(seq, &px);
                 assert_eq!(g.wait_done(seq), 0);
@@ -1362,14 +1379,16 @@ mod tests {
             }
         };
 
+        g.queue_first_direct_frame(&pattern(1, g.bytes));
         let end = std::thread::scope(|s| {
             let poster = s.spawn(|| {
                 let mut d = Direct::new();
                 run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
             });
-            // Prime 4 distinct frames -> slots 0, 1, 2, 0 posted (`frames == 4`).
+            g.finish_first_direct_frame(&ahb);
+            // Prime remaining distinct frames 2..=4 -> slots 0, 1, 2, 0 posted (`frames == 4`).
             let mut img = Vec::new();
-            for seq in 1..=4 {
+            for seq in 2..=4 {
                 img = pattern(seq, g.bytes);
                 g.write_frame_and_send(seq, &img);
                 assert_eq!(g.wait_done(seq), 0);
@@ -1423,15 +1442,17 @@ mod tests {
         let win = TestWin::new(usize::MAX);
         let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
         let p = present::Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+        g.queue_first_direct_frame(&pattern(1, g.bytes));
 
         let end = std::thread::scope(|s| {
             let poster = s.spawn(|| {
                 let mut d = Direct::new();
                 run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
             });
+            g.finish_first_direct_frame(&ahb);
 
-            // 1. Direct AHB frames.
-            for seq in 1..=3 {
+            // 1. Remaining direct AHB frames.
+            for seq in 2..=3 {
                 g.write_frame_and_send(seq, &pattern(seq, g.bytes));
                 assert_eq!(g.wait_done(seq), 0);
             }
@@ -1467,6 +1488,7 @@ mod tests {
         let win = TestWin::new(usize::MAX);
         let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
         let p = present::Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+        g.queue_first_direct_frame(&pattern(1, g.bytes));
 
         let end = std::thread::scope(|s| {
             let poster = s.spawn(|| {
@@ -1474,16 +1496,10 @@ mod tests {
                 run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
             });
 
-            // Prime frame 1 under OPTION_SERIAL_POST so `s.frames == 1` and `s.direct_ahb == true` before frame 2.
-            Message::new(Kind::Options, OPTION_PRESENT_AHB | OPTION_SERIAL_POST, 0, 0, 0)
-                .send(g.x.as_fd(), &[], 0)
-                .unwrap();
-            g.write_frame_and_send(1, &pattern(1, g.bytes));
-            assert_eq!(g.wait_done(1), 0);
-            ahb.wait_posts(1);
+            // Wait for frame 1 to commit (`s.frames == 1` and `s.direct_ahb == true`) before frame 2.
+            g.finish_first_direct_frame(&ahb);
 
             // (a) Non-serial direct AHB frame: `read_loop` answers Done BEFORE blocked `unlock_and_post` finishes.
-            Message::new(Kind::Options, OPTION_PRESENT_AHB, 0, 0, 0).send(g.x.as_fd(), &[], 0).unwrap();
             ahb.st().block_post_idx = Some(1);
             let px2 = pattern(2, g.bytes);
             g.write_frame_and_send(2, &px2);
@@ -1537,7 +1553,8 @@ mod tests {
         let win = TestWin::new(0);
         let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
         ahb.st().lock_fails_at = Some(1);
-        let p = present::Present::new(win, ahb, FORMAT_BGRX, None);
+        let p = present::Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+        g.queue_first_direct_frame(&pattern(1, g.bytes));
 
         let started = sys::now_us();
         let end = std::thread::scope(|s| {
@@ -1545,8 +1562,7 @@ mod tests {
                 let mut d = Direct::new();
                 run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
             });
-            g.write_frame_and_send(1, &pattern(1, g.bytes));
-            assert_eq!(g.wait_done(1), 0);
+            g.finish_first_direct_frame(&ahb);
 
             g.write_frame_and_send(2, &pattern(2, g.bytes));
             assert_eq!(g.wait_done(2), DONE_FAILED);

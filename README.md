@@ -9,7 +9,7 @@ Run **iOS 27** side by side with One UI on a rooted **Samsung Galaxy S24 Ultra**
 [![Tracker](https://img.shields.io/badge/Status-iOSOnAnd%20Tracker-2EA44F?style=flat-square)](https://hackios.appaiproxy.com/device/s24-ultra)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-[Galaxy Z Fold4 Milestone](#galaxy-z-fold4-sm-f936b-milestone-2026-12-06) · [What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) · [Desktop GUI](#desktop-gui-optional) · [Known issues](#known-issues) · [Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
+[What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) · [Desktop GUI](#desktop-gui-optional) · [Known issues](#known-issues) · [Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
 
 ---
 
@@ -22,24 +22,6 @@ Unlike Android guests in OneOS that run directly on the host Linux kernel, iOS u
 - **Safe return to One UI:** Hold **Volume Up + Volume Down** (with a `SIGKILL` backstop) to return in place to One UI. `xnuhost` never grabs side keys exclusively, never runs realtime threads, and never writes `/sys/power`.
 
 [Architecture](docs/architecture.md) · [Runtime switches & boot-args](docs/switches.md) · [GPU stack](docs/gpu.md) · [S24 Ultra Samsung-firmware facts (panel VRR, thermal ladder, camera inventory)](docs/s24u-firmware-mining.md) · [S Pen as Apple Pencil demo](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/)
-
----
-
-## Galaxy Z Fold4 (SM-F936B) Milestone (2026-12-06)
-
-Running **iOS 27.2.1 (`24B91034`, `iPhone19,4` / `V68AP`)** on a **Samsung Galaxy Z Fold4 (`SM-F936B`, `SM8475` / Adreno 730)** on stock Android 16 (Linux `5.10.252`, no `/dev/udmabuf`, 39-bit VA). Video from **2026-12-06** shows the Home Screen, opening apps, Wi-Fi, and Control Center (UI is still slightly laggy on `kgsl-svm`; a zero-copy `kgsl-vbo` path in [`gpu3d_kgsl_vbo.rs`](runtime/xnuhost/src/gpu3d_kgsl_vbo.rs) is built and host-tested, pending phone testing):
-
-https://github.com/user-attachments/assets/f8e98ebb-fdb5-4bd8-8a6a-9f1b3f9132be
-
-| Milestone (`2026-12-06` / `2026-12-07`) | Status | Notes |
-|---|---|---|
-| **Home Screen, App Launch, Control Center & Return** | ✅ works (slightly laggy) | Boots to Home Screen, opens apps & Control Center; Vol Up + Vol Down returns cleanly to One UI |
-| **3D GPU (`Adreno 730`, `kgsl-svm`)** | 🟡 works (slightly laggy) | `metal2vulkan-rt` + Turnip over `63.00 GiB` iocoherent SVM (`gpu-anim-hold-ms=1500`); zero-copy `kgsl-vbo` host-tested, pending Boot 25 |
-| **Inner Folding Display, Touch & S Pen** | ✅ works | `1812x2176@120` panel (`2007x2412@3x`, `display-ack=send`), `sec_touchscreen`, and `sec_e-pen` (pressure, distance, tilt) |
-| **Wi-Fi, Bluetooth, Audio & Haptics** | ✅ works | `wlan0` AF_PACKET + HIDL supplicant, HIDL BT `1.0` LE adv, AAudio MMAP audio (`12 ms`, 0 underruns), sine haptics, 8-bit HEVC encode |
-| **Sensors, Battery & Host Tuning** | ✅ works | SSC/QRTR IMU + TCS3407 ALS (`sensors-hz=25`), `v95` CSSC (`+0/+0`), reversible `core_ctl` un-isolation, `walt` tuning, and `takeover-swappiness=10` |
-
-Full details & log metrics: [Galaxy Z Fold4 port notes & hardware status](docs/zfold4.md) · [Host profile](profiles/host-galaxy-zfold4-sm8475.toml)
 
 ---
 

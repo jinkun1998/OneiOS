@@ -386,6 +386,7 @@ impl<S: EventSink> Source<S> {
         }
         crate::frame_path::touch(scan_ns.max(0) as u64 / 1000); // the frame line's touch -> next flush
         crate::gpu3d_kgsl::touch_activity(self.timing.frames == 0);
+        crate::gpu3d_kgsl_svm::touch_activity(self.timing.frames == 0);
         let read = if now_ns > scan_ns { now_ns - scan_ns } else { 0 };
         let merged_now = self.sink.merged();
         if self.timing.frames == 0 {

@@ -84,10 +84,23 @@ pub trait Gpu3d: Send + Sync {
     /// a context is made (CTX_CREATE's context_init bits 8-23; byte 2 is 0) and before each SUBMIT_3D (the command
     /// header's three padding bytes). An older guest sends zeros.
     fn hint(&self, _ctx: u32, _hint: [u8; 3]) {}
+    /// Notes that guest resource `res` is currently bound as a display scanout surface.
+    fn note_scanout(&self, _res: u32) {}
     /// Set by the device before the first context.
     fn set_retire(&self, retire: Retire);
     /// Quiesces renderer power holds / clock boosts on session teardown (non-blocking).
     fn shutdown(&self) {}
+    /// Whether `CMD_SUBMIT_3D` (`hint` + `submit`) is safe to run outside `virtio_gpu::Core` so slow-lane submits
+    /// (e.g. KGSL SVM `flush_ctx` + `upload`) never block the fast lane or display flushes. Default `false` (`drm2kgsl`
+    /// keeps the original locked path).
+    fn concurrent_submit(&self) -> bool {
+        false
+    }
+    /// Monotonic counter bumped whenever the renderer writes GPU/upload data into a scanout target BO (`None` if not
+    /// tracked, e.g. `drm2kgsl` / `amdgpu`). Used by `virtio_gpu` to elide back-to-back unchanged scanout flushes.
+    fn scanout_write_gen(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A log line of the renderer: level 0 error, 1 info, 2 debug.
@@ -100,6 +113,79 @@ pub type LogFn = fn(level: u8, line: &str);
 /// that memfd the kernel does not use: guest physical `pool_pa`, `pool_size` bytes, mapped at `pool_host` here. The
 /// memfd must carry F_SEAL_SHRINK (udmabuf refuses one without). Err(why) when there is no KGSL, or neither drm2kgsl
 /// nor the KGSL SVM fallback can open. One per process.
+/// Opens the KGSL 3D backend according to `mode` and whether guest RAM is backed by `/dev/dma_heap/system`:
+/// - `Auto` + `!is_dma_heap`: tries `drm2kgsl` (`/dev/udmabuf`) first (S24 Ultra default), then zero-copy `kgsl-vbo`,
+///   then the pure-Rust `kgsl-svm` (`USE_CPU_MAP`) fallback.
+/// - `Auto` + `is_dma_heap`: skips `drm2kgsl` and opens zero-copy `kgsl-vbo` (`DmaHeap`), falling back to `kgsl-svm` if
+///   `kgsl-vbo` cannot open.
+/// - `Vbo` / `Svm`: forces the requested pure-Rust KGSL backend without fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn kgsl_open_with_mode(
+    ram_fd: RawFd,
+    ram_phys: u64,
+    ram_size: u64,
+    pool_host: *mut u8,
+    pool_pa: u64,
+    pool_size: u64,
+    is_dma_heap: bool,
+    mode: crate::config::GpuKgsl,
+    log: LogFn,
+) -> Result<Box<dyn Gpu3d>, String> {
+    let has_kgsl = std::path::Path::new("/dev/kgsl-3d0").exists();
+    match mode {
+        crate::config::GpuKgsl::Vbo => {
+            if !has_kgsl {
+                return Err("/dev/kgsl-3d0 absent".to_owned());
+            }
+            return crate::gpu3d_kgsl_vbo::open_with_mode(
+                ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, is_dma_heap, log,
+            );
+        }
+        crate::config::GpuKgsl::Svm => {
+            if !has_kgsl {
+                return Err("/dev/kgsl-3d0 absent".to_owned());
+            }
+            return crate::gpu3d_kgsl_svm::open(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, log);
+        }
+        crate::config::GpuKgsl::Auto => {}
+    }
+
+    let d2k_err = if is_dma_heap {
+        "guest RAM is dma-heap backed (skipping drm2kgsl)".to_owned()
+    } else if drm2kgsl_sys::AVAILABLE {
+        match crate::gpu3d_kgsl::open(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, log) {
+            Ok(renderer) => return Ok(renderer),
+            Err(e) => e,
+        }
+    } else {
+        "this build has no drm2kgsl (external/virglrenderer was absent: scripts/setup/get-references.sh virglrenderer)"
+            .to_owned()
+    };
+
+    if has_kgsl {
+        let vbo_err = match crate::gpu3d_kgsl_vbo::open_with_mode(
+            ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, is_dma_heap, log,
+        ) {
+            Ok(renderer) => {
+                log(1, &format!("gpu: drm2kgsl unavailable ({d2k_err}); using zero-copy KGSL VBO (BIND_RANGES) 3D renderer"));
+                return Ok(renderer);
+            }
+            Err(e) => e,
+        };
+        match crate::gpu3d_kgsl_svm::open(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, log) {
+            Ok(renderer) => {
+                log(
+                    1,
+                    &format!("gpu: drm2kgsl unavailable ({d2k_err}); kgsl-vbo unavailable ({vbo_err}); using KGSL SVM (USE_CPU_MAP) 3D renderer"),
+                );
+                return Ok(renderer);
+            }
+            Err(svm_err) => return Err(format!("{d2k_err}; kgsl-vbo: {vbo_err}; kgsl-svm fallback: {svm_err}")),
+        }
+    }
+    Err(d2k_err)
+}
+
 pub fn kgsl_open(
     ram_fd: RawFd,
     ram_phys: u64,
@@ -109,25 +195,7 @@ pub fn kgsl_open(
     pool_size: u64,
     log: LogFn,
 ) -> Result<Box<dyn Gpu3d>, String> {
-    let d2k_err = if drm2kgsl_sys::AVAILABLE {
-        match crate::gpu3d_kgsl::open(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, log) {
-            Ok(renderer) => return Ok(renderer),
-            Err(e) => e,
-        }
-    } else {
-        "this build has no drm2kgsl (external/virglrenderer was absent: scripts/setup/get-references.sh virglrenderer)"
-            .to_owned()
-    };
-    if std::path::Path::new("/dev/kgsl-3d0").exists() {
-        match crate::gpu3d_kgsl_svm::open(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, log) {
-            Ok(renderer) => {
-                log(1, &format!("gpu: drm2kgsl unavailable ({d2k_err}); using KGSL SVM (USE_CPU_MAP) 3D renderer"));
-                return Ok(renderer);
-            }
-            Err(svm_err) => return Err(format!("{d2k_err}; kgsl-svm fallback: {svm_err}")),
-        }
-    }
-    Err(d2k_err)
+    kgsl_open_with_mode(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, false, crate::config::GpuKgsl::Auto, log)
 }
 
 /// The amdgpu native context on the render node `node` (gpu3d_amdgpu.rs: the Galaxy A56's Xclipse), over the same

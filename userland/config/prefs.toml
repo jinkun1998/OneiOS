@@ -59,32 +59,69 @@ DMLastMigrationResults = { buildVersion = "@BUILD@", success = true }
 group = "watchdogs"
 user = "mobile"
 domain = "com.apple.springboard"
-source = "BKNoWatchdogs, FBLaunchWatchdogExceptions, MCForceShowCloudConfigurationUI: UniXNU seed-data-skip-setup.py. FBLaunchWatchdogScale 4: vphone-android android/create/installer/src/prefs.rs (about a minute where iOS allows 15 s; iOSPlus10 uses 3, and found 20 lets one hung launch hold the foreground 400 s). Poster exceptions added 2026-11-28 (phone v0.1.44/v0.1.46 ioslog: CollectionsPoster scene-create 10 s 0x8BADF00D)"
+source = "BKNoWatchdogs, FBLaunchWatchdogExceptions, MCForceShowCloudConfigurationUI: UniXNU seed-data-skip-setup.py. FBLaunchWatchdogScale 4: vphone-android android/create/installer/src/prefs.rs (about a minute where iOS allows 15 s; iOSPlus10 uses 3, and found 20 lets one hung launch hold the foreground 400 s). Poster exceptions added 2026-11-28 (phone v0.1.44/v0.1.46 ioslog: CollectionsPoster scene-create 10 s 0x8BADF00D) and 2026-12-06 (iOS 27.2.1 Boot 18/19: Aegir/Unity/Weather/Kaleidoscope/Pride/Emoji poster extensions timing out / snapshotting)"
 [pref.values]
 BKNoWatchdogs = true
-FBLaunchWatchdogExceptions = { "com.apple.purplebuddy" = 100.0, "com.apple.WallpaperKit.CollectionsPoster" = 100.0, "com.apple.MercuryPoster" = 100.0 }
 MCForceShowCloudConfigurationUI = false
 FBLaunchWatchdogScale = 4.0
+
+[pref.values.FBLaunchWatchdogExceptions]
+"com.apple.purplebuddy" = 100.0
+"com.apple.WallpaperKit.CollectionsPoster" = 100.0
+"com.apple.MercuryPoster" = 100.0
+"com.apple.NanoUniverse.AegirProxyApp.AegirPoster" = 100.0
+"com.apple.Posters.UnityPosterApp.RhizomePoster" = 100.0
+"com.apple.Posters.WeatherPosterApp.WeatherPoster" = 100.0
+"com.apple.Posters.KaleidoscopePosterApp.KaleidoscopePoster" = 100.0
+"com.apple.Posters.UnityPosterApp.UnityPosterExtension" = 100.0
+"com.apple.Posters.UnityPosterApp.Unity2025Poster" = 100.0
+"com.apple.Posters.UnityPosterApp.ExtragalacticPoster" = 100.0
+"com.apple.PridePoster.PridePosterExtension" = 100.0
+"com.apple.EmojiPoster.EmojiPosterExtension" = 100.0
 
 [[pref]]
 group = "watchdogs"
 user = "mobile"
 domain = "com.apple.frontboard"
-source = "iOSPlus10 scripts/ios16/root-tweaks-extra.py: the scale in FrontBoard's own domain as well; BKNoWatchdogs and poster exceptions added 2026-11-28 so FrontBoard hosts outside SpringBoard (PosterBoard) do not enforce the unscaled 10 s scene-create watchdog on wallpaper poster extensions"
+source = "iOSPlus10 scripts/ios16/root-tweaks-extra.py: the scale in FrontBoard's own domain as well; BKNoWatchdogs and poster exceptions added 2026-11-28 so FrontBoard hosts outside SpringBoard (PosterBoard) do not enforce the unscaled 10 s scene-create watchdog on wallpaper poster extensions (expanded 2026-12-06 for iOS 27.2.1 poster extensions timing out / snapshotting in Boot 18/19)"
 [pref.values]
 BKNoWatchdogs = true
-FBLaunchWatchdogExceptions = { "com.apple.WallpaperKit.CollectionsPoster" = 100.0, "com.apple.MercuryPoster" = 100.0 }
 FBLaunchWatchdogScale = 4.0
+
+[pref.values.FBLaunchWatchdogExceptions]
+"com.apple.WallpaperKit.CollectionsPoster" = 100.0
+"com.apple.MercuryPoster" = 100.0
+"com.apple.NanoUniverse.AegirProxyApp.AegirPoster" = 100.0
+"com.apple.Posters.UnityPosterApp.RhizomePoster" = 100.0
+"com.apple.Posters.WeatherPosterApp.WeatherPoster" = 100.0
+"com.apple.Posters.KaleidoscopePosterApp.KaleidoscopePoster" = 100.0
+"com.apple.Posters.UnityPosterApp.UnityPosterExtension" = 100.0
+"com.apple.Posters.UnityPosterApp.Unity2025Poster" = 100.0
+"com.apple.Posters.UnityPosterApp.ExtragalacticPoster" = 100.0
+"com.apple.PridePoster.PridePosterExtension" = 100.0
+"com.apple.EmojiPoster.EmojiPosterExtension" = 100.0
 
 [[pref]]
 group = "watchdogs"
 user = "mobile"
 domain = "com.apple.PosterBoard"
-source = "phone v0.1.44/v0.1.46 ioslog (2026-11-28): SpringBoard logged 'Ignoring <FBProcessWatchdog: ...; name: scene-create; time: 10.0s> for reason: override default is set' because com.apple.springboard sets BKNoWatchdogs, whereas PosterBoard had no preference file and killed CollectionsPoster 5x with 0x8BADF00D after 10.00 s"
+source = "phone v0.1.44/v0.1.46 ioslog (2026-11-28): SpringBoard logged 'Ignoring <FBProcessWatchdog: ...; name: scene-create; time: 10.0s> for reason: override default is set' because com.apple.springboard sets BKNoWatchdogs, whereas PosterBoard had no preference file and killed CollectionsPoster 5x with 0x8BADF00D after 10.00 s (expanded 2026-12-06 for iOS 27.2.1 poster extensions timing out / snapshotting in Boot 18/19)"
 [pref.values]
 BKNoWatchdogs = true
-FBLaunchWatchdogExceptions = { "com.apple.WallpaperKit.CollectionsPoster" = 100.0, "com.apple.MercuryPoster" = 100.0 }
 FBLaunchWatchdogScale = 4.0
+
+[pref.values.FBLaunchWatchdogExceptions]
+"com.apple.WallpaperKit.CollectionsPoster" = 100.0
+"com.apple.MercuryPoster" = 100.0
+"com.apple.NanoUniverse.AegirProxyApp.AegirPoster" = 100.0
+"com.apple.Posters.UnityPosterApp.RhizomePoster" = 100.0
+"com.apple.Posters.WeatherPosterApp.WeatherPoster" = 100.0
+"com.apple.Posters.KaleidoscopePosterApp.KaleidoscopePoster" = 100.0
+"com.apple.Posters.UnityPosterApp.UnityPosterExtension" = 100.0
+"com.apple.Posters.UnityPosterApp.Unity2025Poster" = 100.0
+"com.apple.Posters.UnityPosterApp.ExtragalacticPoster" = 100.0
+"com.apple.PridePoster.PridePosterExtension" = 100.0
+"com.apple.EmojiPoster.EmojiPosterExtension" = 100.0
 
 # ---- awake: the screen stays on while there may be no working input ---------------------------------------
 [[pref]]

@@ -187,9 +187,24 @@ pub const TABLE: &[HostDevice] = &[
         platforms: &["taro"],
         config: &[
             "panel-fallback=1812x2176@120",
+            "width=2007",
+            "height=2412",
+            "scale=3",
+            "display-ack=send",
             "return-graceful-ms=4000",
             "pen=auto",
             "encoder=auto",
+            "encoder-10bit=8bit",
+            "ram-gpu-reserve=1536M",
+            "ram-tasks=360",
+            "ram-tasks-awake=160",
+            "ram-task-cost=2M",
+            "ram-session-reserve=1536M",
+            "sensors-hz=25",
+            "gpu-anim-hold-ms=1500",
+            "cpu-core-ctl-unisolate=1",
+            "cpu-walt-tune=1",
+            "takeover-swappiness=10",
         ],
         env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
         takeover: true,
@@ -392,7 +407,7 @@ mod tests {
         let f = parse("ro.product.model=SM-S911B\nro.product.device=dm1q\nro.board.platform=kalama\nro.soc.model=SM8550\n");
         assert_eq!(line(&f), "host: galaxy-s23 (Galaxy S23 (SM-S911, SM8550)), matched by ro.product.model=SM-S911B; defaults: panel-fallback=1080x2340@120");
         let f = parse("ro.product.model=SM-F936B\nro.product.device=q4q\nro.board.platform=taro\nro.soc.model=SM8475\n");
-        assert_eq!(line(&f), "host: galaxy-zfold4 (Galaxy Z Fold4 (SM-F936, SM8475)), matched by ro.product.model=SM-F936B; defaults: panel-fallback=1812x2176@120, return-graceful-ms=4000, pen=auto, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3");
+        assert_eq!(line(&f), "host: galaxy-zfold4 (Galaxy Z Fold4 (SM-F936, SM8475)), matched by ro.product.model=SM-F936B; defaults: panel-fallback=1812x2176@120, width=2007, height=2412, scale=3, display-ack=send, return-graceful-ms=4000, pen=auto, encoder=auto, encoder-10bit=8bit, ram-gpu-reserve=1536M, ram-tasks=360, ram-tasks-awake=160, ram-task-cost=2M, ram-session-reserve=1536M, sensors-hz=25, gpu-anim-hold-ms=1500, cpu-core-ctl-unisolate=1, cpu-walt-tune=1, takeover-swappiness=10, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3");
         let f = parse("ro.product.model=Pixel 11 Pro\nro.soc.model=Tensor G5\nsoc0.soc_id=519\ndt=google,zuma,\n");
         assert_eq!(
             line(&f),

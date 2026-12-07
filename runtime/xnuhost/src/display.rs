@@ -838,6 +838,7 @@ pub fn post(
     over.answer();
     if dropped_helper {
         crate::gpu3d_kgsl::quiesce();
+        crate::gpu3d_kgsl_svm::quiesce();
     }
     // input.rs's touch-to-frame measurement, as flush() does for a copied frame. Without it a session with direct
     // frames (the default since the helper copies them) said "no guest frame after the touch-down" for every gesture
@@ -1049,6 +1050,7 @@ fn reader_main(fd: OwnedFd, gen: u64) {
     done.answer();
     if lost_current {
         crate::gpu3d_kgsl::quiesce();
+        crate::gpu3d_kgsl_svm::quiesce();
     }
 }
 
@@ -4212,6 +4214,7 @@ pub fn flush(x: u32, y: u32, w: u32, h: u32) {
     }
     if dropped_helper {
         crate::gpu3d_kgsl::quiesce();
+        crate::gpu3d_kgsl_svm::quiesce();
     }
 }
 

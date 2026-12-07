@@ -51,6 +51,255 @@ struct Placement {
 }
 
 static PLACEMENT: OnceLock<Placement> = OnceLock::new();
+static CORE_CTL_SAVED: Mutex<Vec<(std::path::PathBuf, String)>> = Mutex::new(Vec::new());
+static WALT_SAVED: Mutex<Vec<(std::path::PathBuf, String)>> = Mutex::new(Vec::new());
+static SWAPPINESS_SAVED: Mutex<Option<(std::path::PathBuf, String)>> = Mutex::new(None);
+
+fn write_sysfs_value(path: &std::path::Path, value: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(path)?;
+    file.write_all(value.as_bytes())
+}
+
+/// Raises Qualcomm `core_ctl/min_cpus` to `max_cpus` for each isolated policy cluster under `sys_root`, saving the
+/// original trimmed `min_cpus` values in `CORE_CTL_SAVED` so `restore_core_ctl` puts them back on exit.
+fn unisolate_core_ctl_under(sys_root: &str, host: &Topology) -> Vec<String> {
+    let mut policies: Vec<u32> = host
+        .cpu
+        .iter()
+        .filter(|c| c.present && c.core_ctl_isolated)
+        .map(|c| c.policy)
+        .collect();
+    policies.sort_unstable();
+    policies.dedup();
+
+    let mut changes = Vec::new();
+    for p in policies {
+        let ctl = std::path::Path::new(sys_root).join(format!("devices/system/cpu/cpu{p}/core_ctl"));
+        let min_path = ctl.join("min_cpus");
+        let Some(enable) = xh_core::fs::read_line(ctl.join("enable")) else { continue };
+        if enable.trim() != "1" {
+            continue;
+        }
+        let Some(orig_raw) = xh_core::fs::read_line(&min_path) else { continue };
+        let Some(max_raw) = xh_core::fs::read_line(ctl.join("max_cpus")) else { continue };
+        let orig_min = orig_raw.trim().to_owned();
+        let Ok(min_c) = orig_min.parse::<u32>() else { continue };
+        let Ok(max_c) = max_raw.trim().parse::<u32>() else { continue };
+        if min_c >= max_c {
+            continue;
+        }
+        match write_sysfs_value(&min_path, &format!("{max_c}\n")) {
+            Ok(()) => {
+                {
+                    let mut saved = CORE_CTL_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+                    if !saved.iter().any(|(path, _)| path == &min_path) {
+                        saved.push((min_path.clone(), orig_min));
+                    }
+                }
+                let after = xh_core::fs::read_line(&min_path)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| max_c.to_string());
+                changes.push(format!("cpu{p} min_cpus {min_c}->{after}"));
+            }
+            Err(e) => {
+                loge!(
+                    "cpu: core_ctl cpu{p} min_cpus ({} -> {}): {} (continuing without unisolating)",
+                    min_c,
+                    max_c,
+                    xh_core::sys::error_text(&e)
+                );
+            }
+        }
+    }
+    changes
+}
+
+fn restore_sysfs_saved(
+    lock: &Mutex<Vec<(std::path::PathBuf, String)>>,
+    label_prefix: &str,
+    format_item: impl Fn(&std::path::Path, &str) -> String,
+) {
+    let saved = {
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
+    };
+    if saved.is_empty() {
+        return;
+    }
+    let mut restored = Vec::new();
+    for (path, orig) in saved {
+        match write_sysfs_value(&path, &format!("{orig}\n")) {
+            Ok(()) => restored.push(format_item(&path, &orig)),
+            Err(e) => {
+                loge!("{label_prefix} restore {} -> {}: {}", path.display(), orig, xh_core::sys::error_text(&e));
+            }
+        }
+    }
+    if !restored.is_empty() {
+        logi!("{label_prefix} restored: {}", restored.join(", "));
+    }
+}
+
+/// Restores any `core_ctl/min_cpus` entries modified at startup by `unisolate_core_ctl_under`.
+pub(crate) fn restore_core_ctl() {
+    restore_sysfs_saved(&CORE_CTL_SAVED, "cpu: core_ctl", |path, orig| {
+        let cpu = path
+            .parent()
+            .and_then(|d| d.parent())
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("cpu");
+        format!("{cpu} min_cpus->{orig}")
+    });
+}
+
+/// Sets `up_rate_limit_us=0` and `down_rate_limit_us=20000` on each present cpufreq policy under `sys_root` whose
+/// `scaling_governor` is `"walt"`, saving original values in `WALT_SAVED` so `restore_walt_tunables` puts them back
+/// on exit.
+fn tune_walt_under(sys_root: &str, host: &Topology) -> Vec<String> {
+    const TARGETS: [(&str, &str, &str); 2] = [("up_rate_limit_us", "0", "up"), ("down_rate_limit_us", "20000", "down")];
+    let mut policies: Vec<u32> = host.cpu.iter().filter(|c| c.present).map(|c| c.policy).collect();
+    policies.sort_unstable();
+    policies.dedup();
+
+    let mut changes = Vec::new();
+    for p in policies {
+        let policy_dir = std::path::Path::new(sys_root).join(format!("devices/system/cpu/cpufreq/policy{p}"));
+        let Some(gov) = xh_core::fs::read_line(policy_dir.join("scaling_governor")) else { continue };
+        if gov.trim() != "walt" {
+            continue;
+        }
+        let walt_dir = policy_dir.join("walt");
+        let mut policy_changes = Vec::new();
+        for (file, target, short) in TARGETS {
+            let path = walt_dir.join(file);
+            let Some(orig_raw) = xh_core::fs::read_line(&path) else { continue };
+            let orig = orig_raw.trim().to_owned();
+            if orig == target {
+                continue;
+            }
+            match write_sysfs_value(&path, &format!("{target}\n")) {
+                Ok(()) => {
+                    {
+                        let mut saved = WALT_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+                        if !saved.iter().any(|(saved_path, _)| saved_path == &path) {
+                            saved.push((path.clone(), orig.clone()));
+                        }
+                    }
+                    let after = xh_core::fs::read_line(&path)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| target.to_string());
+                    policy_changes.push(format!("{short} {orig}->{after}"));
+                }
+                Err(e) => {
+                    loge!(
+                        "cpu: walt policy{p} {file} ({orig} -> {target}): {} (continuing without tuning)",
+                        xh_core::sys::error_text(&e)
+                    );
+                }
+            }
+        }
+        if !policy_changes.is_empty() {
+            changes.push(format!("policy{p} {}", policy_changes.join(", ")));
+        }
+    }
+    changes
+}
+
+/// Restores any WALT rate-limit tunables modified at startup by `tune_walt_under`.
+pub(crate) fn restore_walt_tunables() {
+    restore_sysfs_saved(&WALT_SAVED, "cpu: walt", |path, orig| {
+        let policy = path
+            .parent()
+            .and_then(|d| d.parent())
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("policy");
+        let short = match path.file_name().and_then(|s| s.to_str()) {
+            Some("up_rate_limit_us") => "up",
+            Some("down_rate_limit_us") => "down",
+            Some(other) => other,
+            None => "tunable",
+        };
+        format!("{policy} {short}->{orig}")
+    });
+}
+
+/// Reads `vm.swappiness` from `path`; if readable and different from `target`, writes `"{target}\n"` via
+/// `write_sysfs_value`, saves the original value in `SWAPPINESS_SAVED` for `restore_swappiness`, and returns
+/// `Some("<orig> -> <after>")`. Returns `None` when missing, unreadable, already equal to `target` (so the OneOS
+/// switch keeps ownership when it already set it), or on write error.
+fn apply_swappiness_at(path: &std::path::Path, target: u32) -> Option<String> {
+    let orig_raw = xh_core::fs::read_line(path)?;
+    let orig_trimmed = orig_raw.trim().to_owned();
+    let orig: u32 = orig_trimmed.parse().ok()?;
+    if orig == target {
+        return None;
+    }
+    match write_sysfs_value(path, &format!("{target}\n")) {
+        Ok(()) => {
+            {
+                let mut saved = SWAPPINESS_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+                if saved.is_none() {
+                    *saved = Some((path.to_path_buf(), orig_trimmed.clone()));
+                }
+            }
+            let after = xh_core::fs::read_line(path)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| target.to_string());
+            Some(format!("{orig_trimmed} -> {after}"))
+        }
+        Err(e) => {
+            loge!(
+                "memory: vm.swappiness {} ({} -> {}): {} (continuing without changing swappiness)",
+                path.display(),
+                orig_trimmed,
+                target,
+                xh_core::sys::error_text(&e)
+            );
+            None
+        }
+    }
+}
+
+/// Applies `takeover-swappiness=target` to `/proc/sys/vm/swappiness` early in startup if not already equal to
+/// `target`, saving the previous value so `restore_swappiness` puts it back on exit.
+pub(crate) fn apply_swappiness(target: u32) {
+    if let Some(msg) = apply_swappiness_at(std::path::Path::new("/proc/sys/vm/swappiness"), target) {
+        logi!("memory: vm.swappiness {msg} (takeover-swappiness={target}; restored on exit)");
+    }
+}
+
+/// Restores `/proc/sys/vm/swappiness` if modified at startup by `apply_swappiness`.
+pub(crate) fn restore_swappiness() {
+    let saved = {
+        let mut g = SWAPPINESS_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        g.take()
+    };
+    let Some((path, orig)) = saved else { return };
+    match write_sysfs_value(&path, &format!("{orig}\n")) {
+        Ok(()) => logi!("memory: vm.swappiness restored -> {orig}"),
+        Err(e) => {
+            loge!("memory: vm.swappiness restore {} -> {}: {}", path.display(), orig, xh_core::sys::error_text(&e));
+        }
+    }
+}
+
+/// Restores all host sysfs/procfs tunables modified during the session (`core_ctl`, `walt`, `vm.swappiness`).
+pub(crate) fn restore_host_tunables() {
+    restore_core_ctl();
+    restore_walt_tunables();
+    restore_swappiness();
+}
 
 /// cpu-pin (default on): vCPU `vcpu`'s one host CPU, the rank-th CPU of its plan's mask among the vCPUs of its kind (so
 /// the vCPUs of a kind take different CPUs while there are enough). The iOS thread a vCPU runs goes on the same CPU:
@@ -289,10 +538,28 @@ fn log_governors(host: &Topology) {
 /// The CPU plan: E vCPUs first, then P, each placed on its kind of host core; the cpufreq device; the uclamp hook.
 fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
     let n = config.ncpu as usize;
-    let Some((host, plan)) = Topology::read("/sys").and_then(|h| CpuPlan::make(&h, n, false).map(|p| (h, p))) else {
+    let Some((mut host, mut plan)) =
+        Topology::read("/sys").and_then(|h| CpuPlan::make(&h, n, false).map(|p| (h, p)))
+    else {
         logi!("cpu: no host topology under /sys: vCPUs are not placed");
         return false;
     };
+    if config.cpu_core_ctl_unisolate && host.core_ctl_mask() != 0 {
+        let changes = unisolate_core_ctl_under("/sys", &host);
+        if !changes.is_empty() {
+            logi!("cpu: core_ctl unisolated: {} (restored on exit)", changes.join(", "));
+        }
+        if let Some((h, p)) = Topology::read("/sys").and_then(|h| CpuPlan::make(&h, n, false).map(|p| (h, p))) {
+            host = h;
+            plan = p;
+        }
+    }
+    if config.cpu_walt_tune {
+        let changes = tune_walt_under("/sys", &host);
+        if !changes.is_empty() {
+            logi!("cpu: walt tuned: {} (restored on exit)", changes.join("; "));
+        }
+    }
     for (i, v) in plan.v.iter().enumerate().take(n) {
         machine.cpu_cluster[i] = if v.kind.letter() == 'E' { Cluster::E } else { Cluster::P };
         cpu::vcpu(i).kind.store(v.kind.letter() as u8, Relaxed);
@@ -1062,4 +1329,225 @@ fn runtime_path(runtime: &str, name: &str) -> Option<String> {
 /// Whether a bridge's request for the guest to shut down could be sent (the return's graceful path).
 pub fn request_shutdown() -> bool {
     devices::request_shutdown()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn core_ctl_unisolate_and_restore_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("xnuhost-bridges-core-ctl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for i in 0..8 {
+            let cpu = dir.join(format!("devices/system/cpu/cpu{i}"));
+            fs::create_dir_all(cpu.join("cpufreq")).unwrap();
+            fs::write(
+                cpu.join("cpu_capacity"),
+                if i < 4 {
+                    "340\n"
+                } else if i < 7 {
+                    "780\n"
+                } else {
+                    "1024\n"
+                },
+            )
+            .unwrap();
+            fs::write(
+                cpu.join("cpufreq/cpuinfo_max_freq"),
+                if i < 4 {
+                    "1804800\n"
+                } else if i < 7 {
+                    "2419200\n"
+                } else {
+                    "3187200\n"
+                },
+            )
+            .unwrap();
+            fs::write(
+                cpu.join("cpufreq/related_cpus"),
+                if i < 4 {
+                    "0 1 2 3\n"
+                } else if i < 7 {
+                    "4 5 6\n"
+                } else {
+                    "7\n"
+                },
+            )
+            .unwrap();
+        }
+        let ctl4 = dir.join("devices/system/cpu/cpu4/core_ctl");
+        let ctl7 = dir.join("devices/system/cpu/cpu7/core_ctl");
+        fs::create_dir_all(&ctl4).unwrap();
+        fs::create_dir_all(&ctl7).unwrap();
+        fs::write(ctl4.join("enable"), "1\n").unwrap();
+        fs::write(ctl4.join("min_cpus"), "2\n").unwrap();
+        fs::write(ctl4.join("max_cpus"), "3\n").unwrap();
+        fs::write(ctl7.join("enable"), "1\n").unwrap();
+        fs::write(ctl7.join("min_cpus"), "0\n").unwrap();
+        fs::write(ctl7.join("max_cpus"), "1\n").unwrap();
+
+        let root = dir.to_string_lossy().into_owned();
+        let host = Topology::read(&root).unwrap();
+        assert_eq!(host.core_ctl_mask(), 0xf0);
+
+        // Drain any leftover entries before asserting roundtrip behavior.
+        restore_core_ctl();
+
+        let changes = unisolate_core_ctl_under(&root, &host);
+        assert_eq!(changes, vec!["cpu4 min_cpus 2->3", "cpu7 min_cpus 0->1"]);
+        assert_eq!(fs::read_to_string(ctl4.join("min_cpus")).unwrap().trim(), "3");
+        assert_eq!(fs::read_to_string(ctl7.join("min_cpus")).unwrap().trim(), "1");
+
+        let refreshed = Topology::read(&root).unwrap();
+        assert_eq!(refreshed.core_ctl_mask(), 0);
+        let plan = CpuPlan::make(&refreshed, 8, false).unwrap();
+        for i in 4..8 {
+            assert_eq!(plan.pin_mask(&plan, i), 1u64 << i);
+        }
+
+        restore_core_ctl();
+        assert_eq!(fs::read_to_string(ctl4.join("min_cpus")).unwrap().trim(), "2");
+        assert_eq!(fs::read_to_string(ctl7.join("min_cpus")).unwrap().trim(), "0");
+        assert_eq!(Topology::read(&root).unwrap().core_ctl_mask(), 0xf0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walt_tune_and_restore_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("xnuhost-bridges-walt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for i in 0..8 {
+            let cpu = dir.join(format!("devices/system/cpu/cpu{i}"));
+            fs::create_dir_all(cpu.join("cpufreq")).unwrap();
+            fs::write(
+                cpu.join("cpu_capacity"),
+                if i < 4 {
+                    "277\n"
+                } else if i < 7 {
+                    "832\n"
+                } else {
+                    "1024\n"
+                },
+            )
+            .unwrap();
+            fs::write(
+                cpu.join("cpufreq/cpuinfo_max_freq"),
+                if i < 4 {
+                    "2016000\n"
+                } else if i < 7 {
+                    "2745600\n"
+                } else {
+                    "3187200\n"
+                },
+            )
+            .unwrap();
+            fs::write(
+                cpu.join("cpufreq/related_cpus"),
+                if i < 4 {
+                    "0 1 2 3\n"
+                } else if i < 7 {
+                    "4 5 6\n"
+                } else {
+                    "7\n"
+                },
+            )
+            .unwrap();
+        }
+        let pol0 = dir.join("devices/system/cpu/cpufreq/policy0");
+        let pol4 = dir.join("devices/system/cpu/cpufreq/policy4");
+        let pol7 = dir.join("devices/system/cpu/cpufreq/policy7");
+        for p in [&pol0, &pol4, &pol7] {
+            fs::create_dir_all(p.join("walt")).unwrap();
+        }
+        fs::write(pol0.join("scaling_governor"), "walt\n").unwrap();
+        fs::write(pol0.join("walt/up_rate_limit_us"), "0\n").unwrap();
+        fs::write(pol0.join("walt/down_rate_limit_us"), "0\n").unwrap();
+
+        fs::write(pol4.join("scaling_governor"), "walt\n").unwrap();
+        fs::write(pol4.join("walt/up_rate_limit_us"), "15000\n").unwrap();
+        fs::write(pol4.join("walt/down_rate_limit_us"), "0\n").unwrap();
+
+        // Non-walt governor must be skipped untouched.
+        fs::write(pol7.join("scaling_governor"), "schedutil\n").unwrap();
+        fs::write(pol7.join("walt/up_rate_limit_us"), "5000\n").unwrap();
+        fs::write(pol7.join("walt/down_rate_limit_us"), "5000\n").unwrap();
+
+        let root = dir.to_string_lossy().into_owned();
+        let host = Topology::read(&root).unwrap();
+
+        restore_walt_tunables();
+
+        let changes = tune_walt_under(&root, &host);
+        assert_eq!(changes, vec!["policy0 down 0->20000", "policy4 up 15000->0, down 0->20000"]);
+        assert_eq!(fs::read_to_string(pol0.join("walt/up_rate_limit_us")).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(pol0.join("walt/down_rate_limit_us")).unwrap().trim(), "20000");
+        assert_eq!(fs::read_to_string(pol4.join("walt/up_rate_limit_us")).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(pol4.join("walt/down_rate_limit_us")).unwrap().trim(), "20000");
+        assert_eq!(fs::read_to_string(pol7.join("walt/up_rate_limit_us")).unwrap().trim(), "5000");
+        assert_eq!(fs::read_to_string(pol7.join("walt/down_rate_limit_us")).unwrap().trim(), "5000");
+
+        // Idempotent when already tuned.
+        assert!(tune_walt_under(&root, &host).is_empty());
+
+        restore_walt_tunables();
+        assert_eq!(fs::read_to_string(pol0.join("walt/up_rate_limit_us")).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(pol0.join("walt/down_rate_limit_us")).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(pol4.join("walt/up_rate_limit_us")).unwrap().trim(), "15000");
+        assert_eq!(fs::read_to_string(pol4.join("walt/down_rate_limit_us")).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(pol7.join("walt/up_rate_limit_us")).unwrap().trim(), "5000");
+        assert_eq!(fs::read_to_string(pol7.join("walt/down_rate_limit_us")).unwrap().trim(), "5000");
+
+        // Second restore is a no-op.
+        restore_walt_tunables();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swappiness_apply_and_restore_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("xnuhost-bridges-swappiness-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("swappiness");
+
+        restore_swappiness();
+
+        // Missing file is a clean no-op.
+        assert_eq!(apply_swappiness_at(&path, 10), None);
+        assert!(SWAPPINESS_SAVED.lock().unwrap().is_none());
+
+        // Already equal to target -> no-op so OneOS switch keeps ownership.
+        fs::write(&path, "10\n").unwrap();
+        assert_eq!(apply_swappiness_at(&path, 10), None);
+        assert!(SWAPPINESS_SAVED.lock().unwrap().is_none());
+        restore_swappiness();
+        assert_eq!(fs::read_to_string(&path).unwrap().trim(), "10");
+
+        // Differs from target -> applies and saves original, then restores on exit.
+        fs::write(&path, "130\n").unwrap();
+        assert_eq!(apply_swappiness_at(&path, 10).as_deref(), Some("130 -> 10"));
+        assert_eq!(fs::read_to_string(&path).unwrap().trim(), "10");
+        assert!(SWAPPINESS_SAVED.lock().unwrap().is_some());
+
+        // Applying again when already at target is a no-op and preserves the saved original.
+        assert_eq!(apply_swappiness_at(&path, 10), None);
+
+        restore_swappiness();
+        assert_eq!(fs::read_to_string(&path).unwrap().trim(), "130");
+        assert!(SWAPPINESS_SAVED.lock().unwrap().is_none());
+
+        // Second restore is a no-op.
+        restore_swappiness();
+        assert_eq!(fs::read_to_string(&path).unwrap().trim(), "130");
+
+        // Unparseable content is a clean no-op.
+        fs::write(&path, "bad\n").unwrap();
+        assert_eq!(apply_swappiness_at(&path, 10), None);
+        assert!(SWAPPINESS_SAVED.lock().unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

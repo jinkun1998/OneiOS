@@ -142,7 +142,7 @@ struct KImport {
     id: u32,
 }
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct KRange {
     child_offset: u64,
     target_offset: u64,
@@ -173,10 +173,33 @@ const K_FREE: u32 = iow(0x46, std::mem::size_of::<KFree>());
 const K_INFO: u32 = iowr(0x47, std::mem::size_of::<KInfo>());
 const K_IMPORT: u32 = iowr(0x48, std::mem::size_of::<KImport>());
 const K_BIND: u32 = iowr(0x56, std::mem::size_of::<KRanges>());
+const K_SYNC: u32 = iow(0x37, std::mem::size_of::<KSyncCache>());
 const K_VBO: u64 = 1 << 34;
 const K_VBO_NO_MAP_ZERO: u64 = 1 << 35; // the reservation alone, without the zero page mapped over it: quick
 const K_IOCOHERENT: u64 = 1 << 31;
+const K_CACHEMODE_WB: u64 = 3 << 26;
+const K_TYPE_ADDR: u32 = 2;
+const K_TYPE_DMABUF: u32 = 3;
+const K_SYNC_TO_GPU: u32 = 1;
+const K_SYNC_FROM_GPU: u32 = 2;
+const K_SYNC_RANGE: u32 = 1 << 31;
 const ROUTE_BYTES: u64 = 1 << 20;
+
+#[repr(C)]
+#[derive(Default)]
+struct KImportUseraddr {
+    virtaddr: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KSyncCache {
+    gpuaddr: libc::c_ulong,
+    id: u32,
+    op: u32,
+    offset: usize,
+    length: usize,
+}
 
 /// UDMABUF_CREATE (linux/udmabuf.h): `_IOW('u', 0x42, struct udmabuf_create)`.
 const UDMABUF_CREATE: u32 = xh_core::ioctl::iow(b'u', 0x42, 24);
@@ -199,16 +222,57 @@ fn k_release(kgsl: BorrowedFd<'_>, id: u32) {
 
 /// A dma-buf imported into KGSL: the object's id.
 fn k_import(kgsl: BorrowedFd<'_>, dmabuf: BorrowedFd<'_>) -> io::Result<u32> {
+    k_import_flags(kgsl, dmabuf, K_IOCOHERENT)
+}
+
+fn k_import_flags(kgsl: BorrowedFd<'_>, dmabuf: BorrowedFd<'_>, flags: u64) -> io::Result<u32> {
     let fd: RawFd = dmabuf.as_raw_fd();
     let mut req = KImport {
         private: &fd as *const RawFd as u64,
         priv_len: 4,
-        flags: K_IOCOHERENT,
-        kind: 3, // KGSL_USER_MEM_TYPE_DMABUF
+        flags,
+        kind: K_TYPE_DMABUF,
         ..Default::default()
     };
     ioctl(kgsl, K_IMPORT, &mut req)?;
     Ok(req.id)
+}
+
+fn k_import_useraddr(kgsl: BorrowedFd<'_>, virtaddr: u64, flags: u64) -> io::Result<u32> {
+    let priv_data = KImportUseraddr { virtaddr };
+    let mut req = KImport {
+        private: &priv_data as *const KImportUseraddr as u64,
+        priv_len: std::mem::size_of::<KImportUseraddr>() as u64,
+        flags,
+        kind: K_TYPE_ADDR,
+        ..Default::default()
+    };
+    ioctl(kgsl, K_IMPORT, &mut req)?;
+    Ok(req.id)
+}
+
+fn k_sync(kgsl: BorrowedFd<'_>, id: u32, offset: usize, length: usize, op: u32) {
+    let mut req = KSyncCache { gpuaddr: 0, id, op, offset, length };
+    let _ = ioctl(kgsl, K_SYNC, &mut req);
+}
+
+fn mmap_closed_view(fd: RawFd, len: usize) -> io::Result<*mut u8> {
+    let path = std::ffi::CString::new(format!("/proc/self/fd/{fd}"))
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: NUL-terminated procfs path; opened descriptor closed right after `mmap`.
+    let view = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    let map_fd = if view >= 0 { view } else { fd };
+    // SAFETY: maps our valid buffer into a fresh RW `MAP_SHARED` region.
+    let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, map_fd, 0) };
+    let err = if ptr == libc::MAP_FAILED { Some(io::Error::last_os_error()) } else { None };
+    if view >= 0 {
+        // SAFETY: temporary procfs fd closed; mmap retains page references without a process fd entry.
+        unsafe { libc::close(view) };
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(ptr.cast::<u8>()),
+    }
 }
 
 /// A udmabuf of a sealed memfd's first `bytes` (the memfd is closed after: the dma-buf holds its pages).
@@ -388,6 +452,313 @@ fn in_child(run: fn(u64) -> i32, arg: u64) -> i32 {
     libc::WEXITSTATUS(status)
 }
 
+fn verify_vbo_bind_and_gpu_write(
+    kgsl: BorrowedFd<'_>,
+    vbo: u32,
+    vbo_base: u64,
+    child_id: u32,
+    cpu_ptr: *mut u8,
+    sync_non_ioc: bool,
+) -> Result<&'static str, String> {
+    if vbo == 0 {
+        return Err("no 4 GiB VBO available".to_owned());
+    }
+    let half = ROUTE_BYTES / 2;
+    let init = [
+        KRange { child_offset: half, target_offset: 0, length: half, child_id, op: 1 },
+        KRange { child_offset: 0, target_offset: half, length: half, child_id, op: 1 },
+        KRange { child_offset: 0, target_offset: 2 << 20, length: half, child_id, op: 1 },
+    ];
+    let mut bind = KRanges {
+        ranges: init.as_ptr() as u64,
+        nents: init.len() as u32,
+        size: std::mem::size_of::<KRange>() as u32,
+        id: vbo,
+        ..Default::default()
+    };
+    if let Err(e) = ioctl(kgsl, K_BIND, &mut bind) {
+        return Err(format!("BIND_RANGES (non-zero child_offset + dual-alias): {}", why(&e)));
+    }
+
+    let cleanup = [
+        KRange { child_offset: 0, target_offset: 0, length: half, child_id, op: 2 },
+        KRange { child_offset: 0, target_offset: half, length: half, child_id, op: 2 },
+        KRange { child_offset: 0, target_offset: 2 << 20, length: half, child_id, op: 2 },
+    ];
+
+    let mut ctxt = KDrawCtxtCreate { flags: 0x0000_0001 | 0x0000_0002 | 0x0000_0010, drawctxt_id: 0 };
+    if let Err(e) = ioctl(kgsl, K_DRAWCTXT_CREATE, &mut ctxt) {
+        let mut unbind = KRanges {
+            ranges: cleanup.as_ptr() as u64,
+            nents: cleanup.len() as u32,
+            size: std::mem::size_of::<KRange>() as u32,
+            id: vbo,
+            ..Default::default()
+        };
+        let _ = ioctl(kgsl, K_BIND, &mut unbind);
+        return Err(format!("DRAWCTXT_CREATE: {}", why(&e)));
+    }
+
+    let ib_off = 256u64;
+    let ib_gpu = vbo_base + half + ib_off; // child [0, half) is bound at target_offset = half
+    let dst_gpu = vbo_base; // target_offset = 0 is bound to child_offset = half
+    let words: [u32; 5] = [pkt7(0x10, 0), pkt7(0x3d, 3), dst_gpu as u32, (dst_gpu >> 32) as u32, 0x5a3c_f00d];
+    // SAFETY: `cpu_ptr` is RW-mapped across `ROUTE_BYTES` (`>= 1 MiB`), and offsets `ib_off` + `half` fit inside it.
+    unsafe {
+        let ib = cpu_ptr.add(ib_off as usize).cast::<u32>();
+        for (i, &w) in words.iter().enumerate() {
+            ib.add(i).write_volatile(w);
+        }
+        cpu_ptr.add(half as usize).cast::<u32>().write_volatile(0);
+    }
+    if sync_non_ioc {
+        k_sync(kgsl, child_id, 0, ROUTE_BYTES as usize, K_SYNC_TO_GPU | K_SYNC_RANGE);
+    }
+
+    let mut cmd_obj = KCmdObj { offset: 0, gpuaddr: ib_gpu, size: (words.len() * 4) as u64, flags: 1, id: vbo };
+    let mut gcmd = KGpuCmd {
+        flags: 0,
+        cmdlist: &mut cmd_obj as *mut KCmdObj as u64,
+        cmdsize: std::mem::size_of::<KCmdObj>() as u32,
+        numcmds: 1,
+        context_id: ctxt.drawctxt_id,
+        ..Default::default()
+    };
+    let gpu_res = ioctl(kgsl, K_GPU_COMMAND, &mut gcmd)
+        .and_then(|()| {
+            let mut w = KWaitTs { context_id: ctxt.drawctxt_id, timestamp: gcmd.timestamp, timeout: 2000 };
+            ioctl(kgsl, K_WAIT_TS, &mut w)
+        })
+        .map_err(|e| format!("GPU_COMMAND/WAIT_TS: {}", why(&e)));
+
+    let mut d = KDrawCtxtDestroy { drawctxt_id: ctxt.drawctxt_id };
+    let _ = ioctl(kgsl, K_DRAWCTXT_DESTROY, &mut d);
+
+    let result = match gpu_res {
+        Err(msg) => Err(msg),
+        Ok(()) => {
+            if sync_non_ioc {
+                k_sync(kgsl, child_id, 0, ROUTE_BYTES as usize, K_SYNC_FROM_GPU | K_SYNC_RANGE);
+            }
+            // SAFETY: `half` lies inside `[0, ROUTE_BYTES)`.
+            let got = unsafe { cpu_ptr.add(half as usize).cast::<u32>().read_volatile() };
+            if got != 0x5a3c_f00d {
+                Err(format!("CP_MEM_WRITE readback mismatch: got 0x{got:08x}, expected 0x5a3cf00d"))
+            } else {
+                let single_unbind = [KRange { child_offset: 0, target_offset: half, length: half, child_id, op: 2 }];
+                let mut sb = KRanges {
+                    ranges: single_unbind.as_ptr() as u64,
+                    nents: 1,
+                    size: std::mem::size_of::<KRange>() as u32,
+                    id: vbo,
+                    ..Default::default()
+                };
+                if let Err(e) = ioctl(kgsl, K_BIND, &mut sb) {
+                    Err(format!("single-alias UNBIND: {}", why(&e)))
+                } else {
+                    Ok("PASS bind(child_offset!=0) + dual-alias + CP_MEM_WRITE(0x5a3cf00d) + unbind")
+                }
+            }
+        }
+    };
+
+    let rest_unbind = [cleanup[0], cleanup[2]];
+    let mut rb = KRanges {
+        ranges: rest_unbind.as_ptr() as u64,
+        nents: rest_unbind.len() as u32,
+        size: std::mem::size_of::<KRange>() as u32,
+        id: vbo,
+        ..Default::default()
+    };
+    let _ = ioctl(kgsl, K_BIND, &mut rb);
+    result
+}
+
+fn zero_copy_vbo_routes(kgsl: BorrowedFd<'_>, vbo: u32, vbo_base: u64) -> bool {
+    let osrel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let mod_dis = std::fs::read_to_string("/proc/sys/kernel/modules_disabled").unwrap_or_default();
+    println!(
+        "  kernel/modules            {} (modules_disabled={})",
+        osrel.trim(),
+        if mod_dis.trim().is_empty() { "?" } else { mod_dis.trim() }
+    );
+
+    // Route 1: memfd closed-view mmap + KGSL_USER_MEM_TYPE_ADDR + VBO bind/GPU write.
+    let mut r1_ok = false;
+    let mut r1_line = String::from("  zero-copy Route 1 (ADDR)  ");
+    match xh_core::fd::sealed_memfd(c"gpuctl-useraddr", 0, ROUTE_BYTES) {
+        Err(e) => r1_line += &format!("FAIL memfd: {}", why(&e)),
+        Ok(memfd) => match mmap_closed_view(memfd.as_raw_fd(), ROUTE_BYTES as usize) {
+            Err(e) => r1_line += &format!("FAIL mmap closed view: {}", why(&e)),
+            Ok(map) => {
+                let flag_tries = [
+                    (K_IOCOHERENT | K_CACHEMODE_WB, "WB|IOC", false),
+                    (K_IOCOHERENT, "IOC", false),
+                    (K_CACHEMODE_WB, "WB+sync", true),
+                    (0u64, "WC+sync", true),
+                ];
+                let mut imported = None;
+                let mut last_err = io::Error::from_raw_os_error(libc::EINVAL);
+                for &(flags, label, sync_non_ioc) in &flag_tries {
+                    match k_import_useraddr(kgsl, map as u64, flags) {
+                        Ok(id) => {
+                            imported = Some((id, label, sync_non_ioc));
+                            break;
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+                match imported {
+                    None => r1_line += &format!("FAIL USER_MEM_TYPE_ADDR: {}", why(&last_err)),
+                    Some((cid, flabel, sync_non_ioc)) => {
+                        match verify_vbo_bind_and_gpu_write(kgsl, vbo, vbo_base, cid, map, sync_non_ioc) {
+                            Ok(msg) => {
+                                r1_ok = true;
+                                r1_line += &format!("{msg} ({flabel}, child id={cid})");
+                            }
+                            Err(msg) => r1_line += &format!("FAIL {msg} ({flabel})"),
+                        }
+                        k_release(kgsl, cid);
+                    }
+                }
+                // SAFETY: `cid` already released above before unmapping `map`.
+                unsafe { libc::munmap(map.cast(), ROUTE_BYTES as usize) };
+            }
+        },
+    }
+    println!("{r1_line}");
+
+    // Route 2: /dev/dma_heap/system RWX + cached bandwidth + KGSL import + VBO bind/GPU write + allocation ladder.
+    let mut r2_ok = false;
+    let mut r2_line = String::from("  zero-copy Route 2 (HEAP)  ");
+    match a_heap("/dev/dma_heap/system", ROUTE_BYTES) {
+        Err(e) => r2_line += &format!("FAIL /dev/dma_heap/system: {}", why(&e)),
+        Ok(buf) => {
+            // SAFETY: probes RWX `mmap` on our own dma-buf fd.
+            let rwx = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    ROUTE_BYTES as usize,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::MAP_SHARED,
+                    buf.as_raw_fd(),
+                    0,
+                )
+            };
+            let exec_desc = if rwx == libc::MAP_FAILED {
+                format!("RWX=FAIL({})", why(&io::Error::last_os_error()))
+            } else {
+                #[cfg(target_arch = "aarch64")]
+                // SAFETY: writes ARM64 `ret` instruction at offset 4096 inside our 1 MiB RWX map, cleans caches, calls it.
+                unsafe {
+                    let cp = rwx.cast::<u8>().add(4096).cast::<u32>();
+                    cp.write_volatile(0xd65f_03c0);
+                    std::arch::asm!("dc cvau, {p}", "dsb ish", "ic ivau, {p}", "dsb ish", "isb", p = in(reg) cp, options(nostack));
+                    let f: extern "C" fn() = std::mem::transmute(cp);
+                    f();
+                }
+                let t0 = Instant::now();
+                // SAFETY: sequentially fills and sums 1 MiB inside our RWX map to verify cached CPU bandwidth.
+                let sum = unsafe {
+                    let words = rwx.cast::<u64>();
+                    let n = (ROUTE_BYTES as usize) / 8;
+                    for i in 0..n {
+                        words.add(i).write_volatile(i as u64 ^ 0x55aa);
+                    }
+                    let mut acc = 0u64;
+                    for i in 0..n {
+                        acc ^= words.add(i).read_volatile();
+                    }
+                    acc
+                };
+                let us = t0.elapsed().as_micros().max(1);
+                let mb_s = (2 * (ROUTE_BYTES as u128) * 1_000_000) / (us * (1u128 << 20));
+                // SAFETY: unmaps probe RWX view.
+                unsafe { libc::munmap(rwx, ROUTE_BYTES as usize) };
+                std::hint::black_box(sum);
+                format!("RWX+exec=PASS, {mb_s} MB/s")
+            };
+
+            // SAFETY: maps ROUTE_BYTES RW from our dma-buf fd; unmapped after k_release.
+            let rw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    ROUTE_BYTES as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    buf.as_raw_fd(),
+                    0,
+                )
+            };
+            if rw == libc::MAP_FAILED {
+                r2_line += &format!("{exec_desc}; FAIL mmap(RW): {}", why(&io::Error::last_os_error()));
+            } else {
+                let flag_tries = [
+                    (K_IOCOHERENT | K_CACHEMODE_WB, "WB|IOC", false),
+                    (K_IOCOHERENT, "IOC", false),
+                    (0u64, "WC+sync", true),
+                ];
+                let mut imported = None;
+                let mut last_err = io::Error::from_raw_os_error(libc::EINVAL);
+                for &(flags, label, sync_non_ioc) in &flag_tries {
+                    match k_import_flags(kgsl, buf.as_fd(), flags) {
+                        Ok(id) => {
+                            imported = Some((id, label, sync_non_ioc));
+                            break;
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+                match imported {
+                    None => r2_line += &format!("{exec_desc}; FAIL DMABUF import: {}", why(&last_err)),
+                    Some((cid, flabel, sync_non_ioc)) => {
+                        match verify_vbo_bind_and_gpu_write(kgsl, vbo, vbo_base, cid, rw.cast(), sync_non_ioc) {
+                            Ok(msg) => {
+                                r2_ok = true;
+                                r2_line += &format!("{exec_desc}; {msg} ({flabel}, child id={cid})");
+                            }
+                            Err(msg) => r2_line += &format!("{exec_desc}; FAIL {msg} ({flabel})"),
+                        }
+                        k_release(kgsl, cid);
+                    }
+                }
+                // SAFETY: child gpuobj freed before unmap.
+                unsafe { libc::munmap(rw, ROUTE_BYTES as usize) };
+            }
+        }
+    }
+    println!("{r2_line}");
+
+    if std::path::Path::new("/dev/dma_heap/system").exists() {
+        let avail_mib = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|t| {
+                xnuhost::hostmem::parse_meminfo(&t)
+                    .into_iter()
+                    .find(|(k, _)| k == "MemAvailable")
+                    .map(|(_, v)| v >> 20)
+            })
+            .unwrap_or(0);
+        let mut ladder_parts = Vec::new();
+        for &mib in &[64u64, 256, 512, 1024, 2048, 3072, 4096] {
+            if avail_mib < mib + 1024 {
+                ladder_parts.push(format!("{mib}M:skip(avail={avail_mib}M)"));
+                break;
+            }
+            match a_heap("/dev/dma_heap/system", mib << 20) {
+                Ok(_fd) => ladder_parts.push(format!("{mib}M:PASS")),
+                Err(e) => {
+                    ladder_parts.push(format!("{mib}M:FAIL({})", why(&e)));
+                    break;
+                }
+            }
+        }
+        println!("  dma_heap alloc ladder     {}", ladder_parts.join(" "));
+    }
+
+    r1_ok || r2_ok
+}
+
 fn routes_child(_: u64) -> i32 {
     let kgsl = match open("/dev/kgsl-3d0", true) {
         Ok(fd) => fd,
@@ -397,23 +768,30 @@ fn routes_child(_: u64) -> i32 {
         }
     };
     let kgsl = kgsl.as_fd();
-    let vbo = match k_vbo(kgsl, 4 << 30, 0) {
+    let (vbo, vbo_base) = match k_vbo(kgsl, 4 << 30, 0) {
         Ok((id, base)) => {
             println!("  a 4 GiB VBO at GPU address 0x{base:x} to bind in");
-            id
+            (id, base)
         }
         Err(e) => {
             println!("  a 4 GiB VBO (KGSL_MEMFLAGS_VBO): {}: nothing can be bound at a guest's address", why(&e));
-            0
+            (0, 0)
         }
     };
     let udmabuf = route(kgsl, vbo, 0, "udmabuf of memfd pages", Memory::Udmabuf);
     route(kgsl, vbo, 1, "/dev/dma_heap/system", Memory::Heap("/dev/dma_heap/system"));
     route(kgsl, vbo, 2, "/dev/dma_heap/qcom,system", Memory::Heap("/dev/dma_heap/qcom,system"));
     route(kgsl, vbo, 3, "KGSL GPUOBJ_ALLOC + mmap", Memory::Kgsl);
+    let zc_vbo = zero_copy_vbo_routes(kgsl, vbo, vbo_base);
     svm_routes(kgsl);
     let svm_alloc = svm_alloc_routes(kgsl);
+    if vbo != 0 {
+        k_release(kgsl, vbo);
+    }
     if udmabuf {
+        0
+    } else if zc_vbo {
+        println!("  routes summary: zero-copy VBO PASS (no /dev/udmabuf)");
         0
     } else if svm_alloc {
         println!("  routes summary: udmabuf/VBO unavailable, but KGSL SVM (USE_CPU_MAP + CP_MEM_WRITE) PASS");
@@ -713,29 +1091,65 @@ fn svm_routes(kgsl: BorrowedFd<'_>) {
     }
 }
 
-/// A VBO of `size` where drm2kgsl reserves its own, then one import beside it. 0: imported; 1: the import failed; 2: no
+/// A VBO of `size` where drm2kgsl/kgsl-vbo reserves its own, then one import beside it. 0: imported; 1: the import failed; 2: no
 /// such VBO.
 fn room_child(size: u64) -> i32 {
-    // Both are tried, in this order; the error said is the udmabuf's when both fail.
-    let (kgsl, dmabuf) = match (open("/dev/kgsl-3d0", true), a_udmabuf(65536)) {
-        (Ok(kgsl), Ok(dmabuf)) => (kgsl, dmabuf),
-        (_, Err(e)) | (Err(e), Ok(_)) => {
+    let kgsl = match open("/dev/kgsl-3d0", true) {
+        Ok(k) => k,
+        Err(e) => {
             println!("  VBO of {:4} GiB: not tried: {}", size >> 30, error_text(&e));
             return 2;
         }
     };
+    enum ChildKind {
+        Dmabuf(OwnedFd, &'static str),
+        Useraddr(*mut u8, u64),
+    }
+    let child = if let Ok(buf) = a_udmabuf(65536) {
+        ChildKind::Dmabuf(buf, "udmabuf")
+    } else if let Ok(buf) = a_heap("/dev/dma_heap/system", 65536) {
+        ChildKind::Dmabuf(buf, "dma_heap/system")
+    } else if let Ok(memfd) = xh_core::fd::sealed_memfd(c"gpuctl-room", 0, 65536) {
+        match mmap_closed_view(memfd.as_raw_fd(), 65536) {
+            Ok(ptr) => ChildKind::Useraddr(ptr, 65536),
+            Err(e) => {
+                println!("  VBO of {:4} GiB: not tried: {}", size >> 30, error_text(&e));
+                return 2;
+            }
+        }
+    } else {
+        println!("  VBO of {:4} GiB: not tried: no udmabuf/dma_heap/memfd available", size >> 30);
+        return 2;
+    };
+    let label = match &child {
+        ChildKind::Dmabuf(_, l) => *l,
+        ChildKind::Useraddr(_, _) => "useraddr",
+    };
+
     let base = match k_vbo(kgsl.as_fd(), size, K_VBO_NO_MAP_ZERO) {
         Ok((_, base)) => base,
         Err(e) => {
+            if let ChildKind::Useraddr(ptr, len) = child {
+                // SAFETY: `ptr` came from `mmap_closed_view`.
+                unsafe { libc::munmap(ptr.cast(), len as usize) };
+            }
             println!("  VBO of {:4} GiB: not granted: {}", size >> 30, why(&e));
             return 2;
         }
     };
-    let id = match k_import(kgsl.as_fd(), dmabuf.as_fd()) {
+    let imported = match &child {
+        ChildKind::Dmabuf(buf, _) => k_import(kgsl.as_fd(), buf.as_fd()),
+        ChildKind::Useraddr(ptr, _) => k_import_useraddr(kgsl.as_fd(), *ptr as u64, K_IOCOHERENT),
+    };
+    let id = match imported {
         Ok(id) => id,
         Err(e) => {
+            if let ChildKind::Useraddr(ptr, len) = child {
+                // SAFETY: child import failed, safe to unmap.
+                unsafe { libc::munmap(ptr.cast(), len as usize) };
+            }
             println!(
-                "  VBO of {:4} GiB at 0x{:x}: granted; a udmabuf import beside it FAIL: {}{}",
+                "  VBO of {:4} GiB at 0x{:x}: granted; a {label} import beside it FAIL: {}{}",
                 size >> 30,
                 base,
                 why(&e),
@@ -751,11 +1165,16 @@ fn room_child(size: u64) -> i32 {
     let mut info = KInfo { id, ..Default::default() };
     let _ = ioctl(kgsl.as_fd(), K_INFO, &mut info);
     println!(
-        "  VBO of {:4} GiB at 0x{:x}: granted; a udmabuf import beside it PASS (its own GPU address 0x{:x})",
+        "  VBO of {:4} GiB at 0x{:x}: granted; a {label} import beside it PASS (its own GPU address 0x{:x})",
         size >> 30,
         base,
         info.gpuaddr
     );
+    k_release(kgsl.as_fd(), id);
+    if let ChildKind::Useraddr(ptr, len) = child {
+        // SAFETY: `k_release` already freed KGSL's child gpuobj.
+        unsafe { libc::munmap(ptr.cast(), len as usize) };
+    }
     0
 }
 

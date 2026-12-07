@@ -47,6 +47,8 @@ pub struct XsConfig {
     pub base: u64,
     pub ram_fd: i32,
     pub trap_fd: i32,
+    /// separate sparse memfd for v95 CSSC trampoline/shadow pools when guest RAM uses dma-heap (-1 when shared with ram_fd)
+    pub cssc_fd: i32,
     /// this task's service page in the trap memfd
     pub service_slot: u32,
     /// the signal xnuhost sends to force a trap
@@ -137,11 +139,17 @@ pub struct XsTrapPage {
     pub emu_stub_v95_cssc: u64,
     pub emu_stub_v95_last_pc: u64,
     pub emu_stub_v95_last_insn: u32,
-    pub emu_stub_v95_cssc_req_insn: u32,
-    pub emu_stub_v95_cssc_req_pc: u64,
+    pub emu_stub_v95_cssc_req_cnt: u32,
+    pub emu_stub_v95_cssc_streak: u32,
+    pub emu_stub_v95_cssc_cooldown: u32,
+    pub emu_stub_v95_cssc_req_pc: [u64; XS_V95_REQ_CAP],
+    pub emu_stub_v95_cssc_req_insn: [u32; XS_V95_REQ_CAP],
     pub trap: XhTrap,
     pub state: XhUserState,
 }
+pub const XS_V95_REQ_CAP: usize = 4;
+/// Stub <-> `task::run` internal trap kind to flush queued ARMv9.5 hot sites during tight CPU loops without waking XNU.
+pub const XS_TRAP_V95_PATCH: u32 = 0x100;
 pub const XS_RUN: u32 = 0;
 pub const XS_EXIT: u32 = 1;
 /// `XsTrapPage.to_host` futex values: publishing the deferred-map acknowledgement on `to_host` itself lets
@@ -174,6 +182,10 @@ pub const XS_OPS_MAX: usize = 320;
 /// A map is mmap(MAP_SHARED | MAP_FIXED | XS_MAP_POPULATE): the page tables are filled in the same call, so the
 /// toucher's retried instruction does not take a second (Linux) fault on the page it was just given.
 pub const XS_MAP_POPULATE: u32 = 0x8000;
+/// Bit 3 in `XsOp.prot` (outside `XH_PROT_READ|WRITE|EXEC = 7`): map from `XsConfig.cssc_fd` when non-negative
+/// rather than `XsConfig.ram_fd`. Included in `XsOp::queue_join`'s full `self.prot == op.prot` comparison so
+/// CSSC maps never merge with guest RAM maps.
+pub const XS_PROT_CSSC_FD: u32 = 1 << 3;
 
 impl XsOp {
     /// `xs_queue_join`: the deferred queue (task.rs, map-defer) joins `op` to `self`, the entry before it, where one
@@ -918,6 +930,12 @@ mod tests {
         last = qop(XS_OP_PROTECT, 0x600000, P, 1, 0);
         assert!(!last.queue_join(&qop(XS_OP_PROTECT, 0x600000 + P, P, 1, 0)));
         assert!(!last.queue_join(&qop(XS_OP_UNMAP, 0x600000, P, 0, 0)));
+        // XS_PROT_CSSC_FD maps never merge with normal ram_fd maps, and do merge with adjacent CSSC maps
+        let mut cssc = qop(XS_OP_MAP, 0x700000, P, XH_PROT_READ | XH_PROT_EXEC | XS_PROT_CSSC_FD, 0);
+        assert!(!cssc.queue_join(&qop(XS_OP_MAP, 0x700000 + P, P, XH_PROT_READ | XH_PROT_EXEC, P)));
+        assert_eq!(cssc.size, P);
+        assert!(cssc.queue_join(&qop(XS_OP_MAP, 0x700000 + P, P, XH_PROT_READ | XH_PROT_EXEC | XS_PROT_CSSC_FD, P)));
+        assert_eq!(cssc.size, 2 * P);
     }
 
     #[test]

@@ -31,11 +31,38 @@ impl std::fmt::Display for SetupFailed {
 
 impl std::error::Error for SetupFailed {}
 
+/// Fixed 2 MiB shared trampoline pool mapped immediately below `dyld_shared_cache` for user `v95` CSSC lowering
+/// (`unslid 0x17fe00000..0x180000000`) when the host CPU lacks `FEAT_CSSC`.
+pub const USER_CSSC_POOL_SIZE: u64 = 2 << 20;
+/// Fixed 48 MiB (12,288 lazily-backed 4 KiB pages) copy-on-patch shadow code pool in `ram_fd` right after
+/// [`USER_CSSC_POOL_SIZE`], keeping XNU's guest physical text pages untouched when lowering user `v95` CSSC sites.
+pub const USER_CSSC_SHADOW_SIZE: u64 = 48 << 20;
+/// Per-subcache `256 KiB` `v95` CSSC trampoline band pool size mapped immediately below 4 MiB-aligned split TEXT
+/// subcaches (`[T - 0x40000, T)`).
+pub const USER_CSSC_BAND_POOL_SIZE: u64 = 256 << 10;
+/// Maximum number of per-subcache `256 KiB` trampoline band pools (`48 x 256 KiB = 12 MiB` sparse memfd).
+pub const USER_CSSC_MAX_BAND_POOLS: usize = 48;
+/// Total sparse memfd region reserved right after [`USER_CSSC_SHADOW_SIZE`] for per-subcache `v95` CSSC band pools.
+pub const USER_CSSC_BAND_POOLS_SIZE: u64 = (USER_CSSC_MAX_BAND_POOLS as u64) * USER_CSSC_BAND_POOL_SIZE;
+/// Fixed sparse size of the separate `cssc_fd` memfd when guest RAM uses `/dev/dma_heap/system`.
+const USER_CSSC_SEPARATE_FD_SIZE: u64 = 68 << 20;
+
+/// How the guest's physical RAM file descriptor was allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RamBackingKind {
+    Memfd,
+    DmaHeap,
+}
+
 /// `xh_mem`, as one copy of its fields.
 #[derive(Debug, Clone, Copy)]
 pub struct Mem {
-    /// memfd of the RAM
+    /// memfd or dma-buf fd of the RAM
     pub fd: i32,
+    /// separate sparse memfd for v95 CSSC trampoline/shadow/band pools when RAM is backed by dma-heap (-1 otherwise)
+    pub cssc_fd: i32,
+    /// true when `fd` was allocated from `/dev/dma_heap/system` (already pinned, non-swappable, non-growable)
+    pub is_dma_heap: bool,
     /// where the window is mapped in xnuhost (= what the kernel sees)
     pub host: *mut u8,
     pub phys: u64,
@@ -51,10 +78,16 @@ pub struct Mem {
     pub head: u64,
     /// the window is mapped with MADV_HUGEPAGE (huge_choose said shmem THP)
     pub huge: bool,
+    /// shared RWX mapping in xnuhost of the 2 MiB pre-DSC `v95` CSSC trampoline pool (`null` when unused)
+    pub user_cssc_pool_host: *mut u8,
+    /// offset in `fd` of the 2 MiB `v95` CSSC trampoline pool (`0` when unused)
+    pub user_cssc_pool_off: u64,
 }
 
 struct MemCell {
     fd: AtomicI32,
+    cssc_fd: AtomicI32,
+    is_dma_heap: AtomicBool,
     host: AtomicU64,
     phys: AtomicU64,
     size: AtomicU64,
@@ -66,10 +99,14 @@ struct MemCell {
     fd_phys: AtomicU64,
     head: AtomicU64,
     huge: AtomicBool,
+    user_cssc_pool_host: AtomicU64,
+    user_cssc_pool_off: AtomicU64,
 }
 
 static MEM: MemCell = MemCell {
     fd: AtomicI32::new(-1),
+    cssc_fd: AtomicI32::new(-1),
+    is_dma_heap: AtomicBool::new(false),
     host: AtomicU64::new(0),
     phys: AtomicU64::new(0),
     size: AtomicU64::new(0),
@@ -81,6 +118,8 @@ static MEM: MemCell = MemCell {
     fd_phys: AtomicU64::new(0),
     head: AtomicU64::new(0),
     huge: AtomicBool::new(false),
+    user_cssc_pool_host: AtomicU64::new(0),
+    user_cssc_pool_off: AtomicU64::new(0),
 };
 
 /// The RAM and the apertures as they are now.
@@ -88,6 +127,8 @@ pub fn state() -> Mem {
     let m = &MEM;
     Mem {
         fd: m.fd.load(Relaxed),
+        cssc_fd: m.cssc_fd.load(Relaxed),
+        is_dma_heap: m.is_dma_heap.load(Relaxed),
         host: m.host.load(Relaxed) as usize as *mut u8,
         phys: m.phys.load(Relaxed),
         size: m.size.load(Relaxed),
@@ -99,6 +140,8 @@ pub fn state() -> Mem {
         fd_phys: m.fd_phys.load(Relaxed),
         head: m.head.load(Relaxed),
         huge: m.huge.load(Relaxed),
+        user_cssc_pool_host: m.user_cssc_pool_host.load(Relaxed) as usize as *mut u8,
+        user_cssc_pool_off: m.user_cssc_pool_off.load(Relaxed),
     }
 }
 
@@ -122,8 +165,121 @@ const KVA_TOP: u64 = 0x3c_0000_0000;
 /// Linux 4.17 (not in every libc crate target, Android's included).
 pub(crate) const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 
+/// Allocates `total` bytes from `/dev/dma_heap/system` without `O_CLOEXEC` (so the task factory inherits it)
+/// and verifies shared `PROT_READ | PROT_WRITE | PROT_EXEC` `mmap` works on the returned dma-buf fd.
+fn alloc_dma_heap_rwx(total: u64) -> Result<i32, String> {
+    #[repr(C)]
+    struct DmaHeapAllocationData {
+        len: u64,
+        fd: u32,
+        fd_flags: u32,
+        heap_flags: u64,
+    }
+    const DMA_HEAP_IOCTL_ALLOC: u32 = xh_core::ioctl::iowr(b'H', 0, std::mem::size_of::<DmaHeapAllocationData>());
+
+    let heap = std::fs::OpenOptions::new()
+        .read(true)
+        .open("/dev/dma_heap/system")
+        .map_err(|e| format!("/dev/dma_heap/system: {}", xh_core::sys::error_text(&e)))?;
+    let mut alloc = DmaHeapAllocationData {
+        len: total,
+        fd: 0,
+        fd_flags: libc::O_RDWR as u32,
+        heap_flags: 0,
+    };
+    // SAFETY: `DMA_HEAP_IOCTL_ALLOC` writes `alloc.fd` on success for our open heap descriptor.
+    unsafe { xh_core::ioctl::ioctl(std::os::fd::AsRawFd::as_raw_fd(&heap), DMA_HEAP_IOCTL_ALLOC, &mut alloc) }
+        .map_err(|e| format!("DMA_HEAP_IOCTL_ALLOC({} MiB): {}", total >> 20, xh_core::sys::error_text(&e)))?;
+    let fd = alloc.fd as i32;
+    // Ensure FD_CLOEXEC is cleared even if the dma-heap driver ignores `O_CLOEXEC == 0`.
+    // SAFETY: `fd` is a valid newly allocated file descriptor owned by us.
+    let _ = xh_core::fd::set_cloexec(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }, false);
+    // Verify RWX shared mmap succeeds (required for XNU text and iOS guest pages).
+    // SAFETY: maps 1 page of our new dma-buf fd and immediately unmaps it.
+    let probe = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if probe == libc::MAP_FAILED {
+        let err = xh_core::sys::strerror(errno());
+        // SAFETY: `fd` is ours to close on failure.
+        unsafe { libc::close(fd) };
+        return Err(format!("dma-heap mmap(RWX) failed: {err}"));
+    }
+    // SAFETY: `probe` was returned by the `mmap` right above.
+    unsafe { libc::munmap(probe, 4096) };
+    Ok(fd)
+}
+
+/// Creates a dedicated sparse `68 MiB` `memfd` (`xnuhost-cssc`, no `CLOEXEC`) for `v95` CSSC pools when guest RAM
+/// uses `/dev/dma_heap/system`.
+fn create_cssc_memfd() -> Result<i32, String> {
+    let cssc = xh_core::fd::memfd(c"xnuhost-cssc", libc::MFD_ALLOW_SEALING)
+        .map_err(|e| format!("cssc memfd_create: {}", xh_core::sys::error_text(&e)))?;
+    let fd = cssc.into_raw_fd();
+    // SAFETY: `fd` is our newly created memfd descriptor.
+    if unsafe { libc::ftruncate(fd, USER_CSSC_SEPARATE_FD_SIZE as libc::off_t) } != 0 {
+        let err = xh_core::sys::strerror(errno());
+        // SAFETY: `fd` is ours to close on failure.
+        unsafe { libc::close(fd) };
+        return Err(format!("cssc ftruncate: {err}"));
+    }
+    // SAFETY: `fd` stays open for the process lifetime and is inherited across fork.
+    let _ = xh_core::fd::seal_shrink(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) });
+    Ok(fd)
+}
+
 /// Creates the RAM memfd (before the task factory forks): size + HEAD_ROOM bytes.
 pub fn create(size: u64) -> Result<(), SetupFailed> {
+    create_with_backing(size, RamBackingKind::Memfd)
+}
+
+/// Creates guest RAM (and, when needed on `dma-heap` + non-CSSC hosts, a separate sparse `cssc_fd` memfd)
+/// before the task factory forks: `size + HEAD_ROOM` bytes. Falls back cleanly to `memfd` if `dma-heap` fails.
+pub fn create_with_backing(size: u64, backing: RamBackingKind) -> Result<(), SetupFailed> {
+    if backing == RamBackingKind::DmaHeap {
+        if let Some(total) = size.checked_add(HEAD_ROOM) {
+            match alloc_dma_heap_rwx(total) {
+                Ok(fd) => {
+                    let cssc_fd = if !crate::arm64_emu::v95_host_has_cssc() {
+                        match create_cssc_memfd() {
+                            Ok(cfd) => cfd,
+                            Err(why) => {
+                                loge!("memory: {why}; falling back to memfd guest RAM");
+                                // SAFETY: closing `fd` before falling back to memfd.
+                                unsafe { libc::close(fd) };
+                                -1
+                            }
+                        }
+                    } else {
+                        -2 // sentinel: CSSC not needed on this host
+                    };
+                    if cssc_fd != -1 {
+                        MEM.fd.store(fd, Relaxed);
+                        MEM.cssc_fd.store(if cssc_fd >= 0 { cssc_fd } else { -1 }, Relaxed);
+                        MEM.is_dma_heap.store(true, Relaxed);
+                        MEM.size.store(size, Relaxed);
+                        logi!(
+                            "memory: guest RAM backed by /dev/dma_heap/system ({} MiB + 2 MiB head, RWX verified{})",
+                            size >> 20,
+                            if cssc_fd >= 0 { "; separate 68 MiB cssc_fd" } else { "" }
+                        );
+                        return Ok(());
+                    }
+                }
+                Err(why) => {
+                    logi!("memory: dma-heap guest RAM unavailable ({why}); falling back to memfd");
+                }
+            }
+        }
+    }
+
     // Inherited by the task factory: no CLOEXEC. Sealable, and sealed against shrinking once it has its size: udmabuf,
     // which turns the guest's pages into the dma-bufs the GPU imports (gpu3d), takes no other memfd. HEAD_ROOM more
     // than the RAM: the window starts `head` bytes into the file (map); the rest of that room is never touched.
@@ -146,6 +302,8 @@ pub fn create(size: u64) -> Result<(), SetupFailed> {
         loge!("RAM: no shrink seal ({}): the GPU cannot import guest pages", strerror(errno()));
     }
     MEM.fd.store(fd, Relaxed);
+    MEM.cssc_fd.store(-1, Relaxed);
+    MEM.is_dma_heap.store(false, Relaxed);
     MEM.size.store(size, Relaxed);
     Ok(())
 }
@@ -154,6 +312,13 @@ pub fn create(size: u64) -> Result<(), SetupFailed> {
 /// stopping). Never shrinks: `F_SEAL_SHRINK` is set at [`create`], and Linux permits growing a shrink-sealed memfd
 /// via `ftruncate`.
 pub fn grow(new_size: u64) -> Result<(), SetupFailed> {
+    if MEM.is_dma_heap.load(Relaxed) {
+        logi!(
+            "memory: dma-heap RAM stays at {} MiB (dma-buf cannot grow via ftruncate; keeping initial size)",
+            MEM.size.load(Relaxed) >> 20
+        );
+        return Err(SetupFailed);
+    }
     if MEM.host.load(Relaxed) != 0 {
         loge!("RAM: cannot grow after mem::map");
         return Err(SetupFailed);
@@ -191,7 +356,7 @@ pub fn grow(new_size: u64) -> Result<(), SetupFailed> {
 /// the window (fix-ram-hugepages, 2026-11-15). Before, offset 0 was the window's first byte, at 0x...4000 (the
 /// kernel's link base modulo 2 MiB), so no 2 MiB host page could be mapped with one entry anywhere; now address and
 /// offset agree modulo 2 MiB and, where shmem THP is on, Linux maps the window in 2 MiB entries.
-pub fn map(low21: u64, huge: bool) -> Result<(), SetupFailed> {
+pub fn map(low21: u64, huge: bool, lock_pools: bool) -> Result<(), SetupFailed> {
     let size = MEM.size.load(Relaxed);
     let head = low21 & 0x1f_ffff;
     let length = (head + size) as usize;
@@ -237,7 +402,8 @@ pub fn map(low21: u64, huge: bool) -> Result<(), SetupFailed> {
     // `2 MiB host pages: yes` and then `xnuhost maps 0 of 5632 MiB ... with 2 MiB entries`, the prefault taking one
     // minor fault per 4 KiB (+1448977 for 5632 MiB). The flag is this process's own (and its children's): cleared
     // here, nothing global is written. huge_report says what /proc/self/status and the THP counters show.
-    if huge && crate::ramfix::thp_disabled_self() == Some(true) {
+    let is_dma_heap = MEM.is_dma_heap.load(Relaxed);
+    if !is_dma_heap && huge && crate::ramfix::thp_disabled_self() == Some(true) {
         // SAFETY: a prctl on this process's own flag.
         let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 0, 0, 0, 0) };
         logi!(
@@ -246,12 +412,131 @@ pub fn map(low21: u64, huge: bool) -> Result<(), SetupFailed> {
         );
     }
     // SAFETY: as above.
-    let huge_ok = huge && unsafe { libc::madvise(p, length, libc::MADV_HUGEPAGE) } == 0;
+    let huge_ok = !is_dma_heap && huge && unsafe { libc::madvise(p, length, libc::MADV_HUGEPAGE) } == 0;
     MEM.huge.store(huge_ok, Relaxed);
-    if huge && !huge_ok {
+    if !is_dma_heap && huge && !huge_ok {
         loge!("memory: madvise(MADV_HUGEPAGE) on the RAM: {}: 4 KiB host pages", strerror(errno()));
     }
     xh_core::hooks::install_ram(ram);
+    if !crate::arm64_emu::v95_host_has_cssc() {
+        let separate_cssc = MEM.cssc_fd.load(Relaxed);
+        let (fd, pool_off, need_truncate, label) = if separate_cssc >= 0 {
+            (separate_cssc, 0x20_0000u64, false, "cssc_fd")
+        } else {
+            (MEM.fd.load(Relaxed), (head + size + 0x1f_ffff) & !0x1f_ffff, true, "ram_fd")
+        };
+        let pool_size = USER_CSSC_POOL_SIZE;
+        let shadow_off = pool_off.checked_add(pool_size);
+        let shadow_size = USER_CSSC_SHADOW_SIZE;
+        let bands_off = shadow_off.and_then(|o| o.checked_add(shadow_size));
+        let bands_size = USER_CSSC_BAND_POOLS_SIZE;
+        let new_len = bands_off.and_then(|o| o.checked_add(bands_size)).and_then(|v| libc::off_t::try_from(v).ok());
+        match (shadow_off, bands_off, new_len) {
+            (Some(shadow_off), Some(bands_off), Some(total)) if fd >= 0 => {
+                // SAFETY: when sharing `ram_fd`, extend past `bands_off + bands_size`; `cssc_fd` is pre-sized to 68 MiB.
+                let grow_ok = !need_truncate || unsafe { libc::ftruncate(fd, total) } == 0;
+                if !grow_ok {
+                    loge!(
+                        "v95: user CSSC pool/shadow/bands ftruncate ({label} +0x{pool_off:x}) failed: {}",
+                        strerror(errno())
+                    );
+                } else {
+                    let lock_pool = |ptr: *mut libc::c_void, len: u64| {
+                        if lock_pools && crate::ramfix::lock_on_fault(ptr as *const u8, len as usize).is_ok() {
+                            ", locked on fault"
+                        } else {
+                            ""
+                        }
+                    };
+                    // SAFETY: `fd` spans past `pool_off + pool_size`; RWX shared view so `flush_icache_range` (`ic ivau`) in xnuhost never faults on Android.
+                    let pool_ptr = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            pool_size as usize,
+                            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                            libc::MAP_SHARED,
+                            fd,
+                            pool_off as libc::off_t,
+                        )
+                    };
+                    if pool_ptr == libc::MAP_FAILED {
+                        loge!(
+                            "v95: user CSSC trampoline pool mmap ({label} +0x{pool_off:x}) failed: {}",
+                            strerror(errno())
+                        );
+                    } else {
+                        // SAFETY: advice on our own valid pool mapping.
+                        unsafe { libc::madvise(pool_ptr, pool_size as usize, libc::MADV_DONTDUMP) };
+                        let locked = lock_pool(pool_ptr, pool_size);
+                        MEM.user_cssc_pool_host.store(pool_ptr as u64, Relaxed);
+                        MEM.user_cssc_pool_off.store(pool_off, Relaxed);
+                        crate::arm64_emu::init_user_cssc_pool(pool_ptr as u64, pool_size, pool_off);
+                        logi!(
+                            "v95: user CSSC trampoline pool 2 MiB ({label} +0x{pool_off:x}, unslid 0x17fe00000..0x180000000{locked})"
+                        );
+                    }
+                    // SAFETY: `fd` spans past `shadow_off + shadow_size`; RWX shared view for copy-on-patch shadow code pages (`MADV_DONTDUMP`).
+                    let shadow_ptr = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            shadow_size as usize,
+                            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                            libc::MAP_SHARED,
+                            fd,
+                            shadow_off as libc::off_t,
+                        )
+                    };
+                    if shadow_ptr == libc::MAP_FAILED {
+                        loge!(
+                            "v95: user CSSC shadow pool mmap ({label} +0x{shadow_off:x}) failed: {}",
+                            strerror(errno())
+                        );
+                    } else {
+                        // SAFETY: advice on our own valid shadow pool mapping.
+                        unsafe { libc::madvise(shadow_ptr, shadow_size as usize, libc::MADV_DONTDUMP) };
+                        let locked = lock_pool(shadow_ptr, shadow_size);
+                        crate::arm64_emu::init_user_cssc_shadow(shadow_ptr as u64, shadow_size, shadow_off);
+                        logi!(
+                            "v95: user CSSC shadow pool {} MiB ({label} +0x{shadow_off:x}, {} pages{locked})",
+                            shadow_size >> 20,
+                            shadow_size / 4096
+                        );
+                    }
+                    // SAFETY: `fd` spans past `bands_off + bands_size`; RWX shared view for per-subcache direct CSSC trampoline band pools (`MADV_DONTDUMP`).
+                    let bands_ptr = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            bands_size as usize,
+                            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                            libc::MAP_SHARED,
+                            fd,
+                            bands_off as libc::off_t,
+                        )
+                    };
+                    if bands_ptr == libc::MAP_FAILED {
+                        loge!(
+                            "v95: user CSSC subcache band pools mmap ({label} +0x{bands_off:x}) failed: {}",
+                            strerror(errno())
+                        );
+                    } else {
+                        // SAFETY: advice on our own valid band pools mapping.
+                        unsafe { libc::madvise(bands_ptr, bands_size as usize, libc::MADV_DONTDUMP) };
+                        let locked = lock_pool(bands_ptr, bands_size);
+                        crate::arm64_emu::init_user_cssc_band_pools(bands_ptr as u64, bands_size, bands_off);
+                        logi!(
+                            "v95: user CSSC subcache band pools {} MiB ({} x {} KiB, {label} +0x{bands_off:x}{locked})",
+                            bands_size >> 20,
+                            USER_CSSC_MAX_BAND_POOLS,
+                            USER_CSSC_BAND_POOL_SIZE >> 10
+                        );
+                    }
+                }
+            }
+            _ => {
+                loge!("v95: user CSSC pools skipped: invalid memfd or size overflow");
+            }
+        }
+    }
     Ok(())
 }
 

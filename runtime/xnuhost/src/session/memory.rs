@@ -26,6 +26,15 @@ fn held(fd: i32) -> Option<u64> {
         .then(|| unsafe { st.assume_init() }.st_blocks as u64 * 512)
 }
 
+/// Guest RAM held bytes: for `/dev/dma_heap/system`, pages are pinned in kernel memory (st_blocks == 0), so report `m.size`.
+fn held_mem(m: &mem::Mem) -> Option<u64> {
+    if m.is_dma_heap {
+        Some(m.size)
+    } else {
+        held(m.fd)
+    }
+}
+
 /// The RAM's bytes in the host's RAM from `from` to the end (mincore of that part; [0, from) counted as in).
 fn resident_from(m: &mem::Mem, from: u64) -> u64 {
     if from >= m.size {
@@ -77,7 +86,8 @@ fn host_look(config: &Config) -> Option<HostLook> {
     let v = config::proc_values(&config.ram_meminfo, &config::HOST_MEMORY_KEYS);
     let available = v[9]?;
     let host = config::HostMemory::from_values(&v);
-    let guest = held(mem::state().fd).unwrap_or(0).min(host.shmem);
+    let m = mem::state();
+    let guest = if m.is_dma_heap { 0 } else { held(m.fd).unwrap_or(0).min(host.shmem) };
     let kgsl = ramfix::kgsl_value(std::process::id() as i32, "kernel").unwrap_or(0);
     let users = config::host_users(&host, guest, kgsl, ramfix::zram_pool());
     Some(HostLook { users, free: host.free, available, thp: ramfix::thp_file_counts() })
@@ -85,7 +95,8 @@ fn host_look(config: &Config) -> Option<HostLook> {
 
 impl MemoryWatch {
     fn all_locked(&self, m: &mem::Mem) -> bool {
-        self.ramfix.is_some_and(|r| !r.unlocked.load(Relaxed) && r.locked.load(Relaxed) == m.size && m.size != 0)
+        m.is_dma_heap
+            || self.ramfix.is_some_and(|r| !r.unlocked.load(Relaxed) && r.locked.load(Relaxed) == m.size && m.size != 0)
     }
 
     /// The guest's RAM held fixed for the session (ramfix.rs, docs/booter.md 2.2 "Fixed RAM"): the kernel is told
@@ -102,6 +113,29 @@ impl MemoryWatch {
         if !b.is_empty() {
             logi!("memory: the host at the start (before the guest's RAM is held; MiB): {b}");
         }
+        let m = mem::state();
+        if m.is_dma_heap {
+            crate::hostcalls::update_info(|i| i.features |= XH_FEATURE_RAM_FIXED);
+            let opts = ramfix::Options {
+                lock: false,
+                lock_why: Some("dma-heap pinned".to_owned()),
+                step: 0,
+                unlock_below: 0,
+                meminfo: Some(config.ram_meminfo.clone()),
+                ..ramfix::Options::default()
+            };
+            let r: &'static Ramfix = Box::leak(Box::new(Ramfix::new(opts)));
+            r.size.store(m.size, Relaxed);
+            r.prefaulted.store(m.size, Relaxed);
+            r.locked.store(m.size, Relaxed);
+            r.done.store(true, Release);
+            self.ramfix = Some(r);
+            logi!(
+                "memory: the guest's RAM is backed by /dev/dma_heap/system (pinned, non-swappable, {} MiB; zero-copy KGSL ready)",
+                m.size >> 20
+            );
+            return;
+        }
         if config.ram_ondemand {
             self.on_demand_start(config);
             return;
@@ -115,7 +149,6 @@ impl MemoryWatch {
             logi!("memory: the guest's RAM is held for the session, not prefaulted (ram-prefault=0); free pages are not given back");
             return;
         }
-        let m = mem::state();
         let facts = ramfix::facts();
         let mut opts = ramfix::Options {
             lock: config.ram_lock,
@@ -226,7 +259,7 @@ impl MemoryWatch {
         if m.host.is_null() {
             return;
         }
-        let Some(held) = held(m.fd) else { return };
+        let Some(held) = held_mem(&m).map(|h| h.min(m.size)) else { return };
         let r = self.ramfix;
         let locked = r.map_or(0, |r| r.locked.load(Relaxed));
         let unlocked = r.is_some_and(|r| r.unlocked.load(Relaxed));
@@ -297,7 +330,7 @@ impl MemoryWatch {
                 let host = config::HostMemory::from_values(&v);
                 let m = mem::state();
                 let pid = std::process::id() as i32;
-                let guest = held(m.fd).unwrap_or(0).min(host.shmem);
+                let guest = if m.is_dma_heap { 0 } else { held(m.fd).unwrap_or(0).min(host.shmem) };
                 let kgsl = ramfix::kgsl_value(pid, "kernel").unwrap_or(0);
                 let blobs = ramfix::kgsl_value(pid, "imported_mem").unwrap_or(0);
                 let users = config::host_users(&host, guest, kgsl, ramfix::zram_pool());
@@ -395,7 +428,7 @@ impl MemoryWatch {
             config::proc_values(&config.ram_meminfo, &keys).into_iter().map(|v| v.unwrap_or(0)).collect();
         let (total, available, swap_total, swap_free, tables) = (mi[0], mi[1], mi[2], mi[3], mi[4]);
         let m = mem::state();
-        let held = held(m.fd).unwrap_or(0);
+        let held = held_mem(&m).unwrap_or(0).min(m.size);
         if total == 0 {
             return;
         }
@@ -418,7 +451,13 @@ impl MemoryWatch {
         let mut c = ramfix::sample();
         c.mlocked = mi[5];
         let from = self.ramfix.map_or(0, |r| r.unlocked_from(c.vm_locked));
-        let in_ram = if m.host.is_null() { 0 } else { resident_from(&m, from) };
+        let in_ram = if m.host.is_null() {
+            0
+        } else if m.is_dma_heap {
+            m.size
+        } else {
+            resident_from(&m, from)
+        };
         // The iOS tasks' share (2026-11-23): the page tables less xnuhost's own, per live task, and the kernel's
         // unreclaimable slab (their VMAs) and stacks (their threads), so a log shows what the trim (task.rs) gives back.
         let tasks = crate::task::live();
@@ -459,6 +498,8 @@ impl MemoryWatch {
             "held, prefault running"
         } else if r.is_some_and(|r| r.unlocked.load(Relaxed)) {
             "held, unlocked by the valve"
+        } else if m.is_dma_heap {
+            "pinned (dma-heap)"
         } else if self.all_locked(&m) {
             "held and locked"
         } else if r.is_some_and(|r| r.locked.load(Relaxed) != 0) {

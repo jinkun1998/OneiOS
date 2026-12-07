@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The system calls the display helper makes (sockets with descriptors, maps, memfds, the clock), each wrapped in a
 //! safe function. `Errno` is what the C returned as -errno; its text is strerror's, as the C logged it.
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -261,3 +262,86 @@ pub fn access(path: &Path, mode: libc::c_int) -> Result<()> {
     // SAFETY: c is a NUL-terminated path.
     check(unsafe { libc::access(c.as_ptr(), mode) }).map(|_| ())
 }
+
+// ---- scheduler uclamp ------------------------------------------------------------------------------------------
+
+const DEFAULT_PCORE_FIT_UCLAMP: u32 = 624;
+
+/// Picks a P-core fit `uclamp.min` from CPU capacities (`(p_cap * 3 / 4).clamp(384, 704)`), targeting Big/P cores
+/// while avoiding LITTLE cores and Prime misfit. On SM8475 `[277x4, 832x3, 1024x1]`, yields `624`.
+pub(crate) fn compute_pcore_fit_uclamp(capacities: &[u32]) -> u32 {
+    let Some(&max_cap) = capacities.iter().max().filter(|&&c| c > 0) else {
+        return DEFAULT_PCORE_FIT_UCLAMP;
+    };
+    let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+    for &cap in capacities {
+        if cap > 0 {
+            *counts.entry(cap).or_insert(0) += 1;
+        }
+    }
+    let min_cap = *counts.keys().next().unwrap_or(&max_cap);
+    let p_cap = counts
+        .iter()
+        .rev()
+        .find_map(|(&cap, &n)| (cap > min_cap && cap < max_cap && cap >= 512 && n >= 2).then_some(cap))
+        .unwrap_or(max_cap);
+    (p_cap.saturating_mul(3) / 4).clamp(384, 704)
+}
+
+/// Applies P-core fit `uclamp.min` to the calling thread while keeping `SCHED_OTHER` (never realtime).
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub fn boost_pcore_fit_uclamp() {
+    #[repr(C)]
+    struct Attr {
+        size: u32,
+        policy: u32,
+        flags: u64,
+        nice: i32,
+        priority: u32,
+        runtime: u64,
+        deadline: u64,
+        period: u64,
+        util_min: u32,
+        util_max: u32,
+    }
+    // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
+    const FLAGS: u64 = 0x08 | 0x10 | 0x20;
+    static FIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let fit = *FIT.get_or_init(|| {
+        let mut caps = Vec::with_capacity(8);
+        for i in 0..32 {
+            let path = format!("/sys/devices/system/cpu/cpu{i}/cpu_capacity");
+            if let Ok(bytes) = xh_core::fs::read_bytes(&path, 31) {
+                if let Ok(cap) = String::from_utf8_lossy(&bytes).trim().parse::<u32>() {
+                    if cap > 0 {
+                        caps.push(cap);
+                    }
+                }
+            }
+        }
+        compute_pcore_fit_uclamp(&caps)
+    });
+    let attr = Attr {
+        size: size_of::<Attr>() as u32,
+        policy: 0,
+        flags: FLAGS,
+        nice: 0,
+        priority: 0,
+        runtime: 0,
+        deadline: 0,
+        period: 0,
+        util_min: fit,
+        util_max: 0,
+    };
+    loop {
+        // SAFETY: `attr` is a valid `sched_attr` struct of `attr.size` bytes; pid 0 targets the calling thread.
+        let rc = unsafe { libc::syscall(libc::SYS_sched_setattr, 0i32, &attr as *const Attr, 0u32) };
+        if rc == 0 || Errno::last().0 != libc::EINTR {
+            break;
+        }
+    }
+}
+
+/// Applies P-core fit `uclamp.min` to the calling thread while keeping `SCHED_OTHER` (no-op outside Linux/Android).
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+pub fn boost_pcore_fit_uclamp() {}

@@ -99,6 +99,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 a.push(Value::String("patches/mesa/turnip-a750-sysmem-clear-coherency.patch".into()));
                 // userland/metal/turnip-a750-sysmem-prim-mode.patch: Adreno 750 dynamic FLUSH_PER_OVERLAP override on dynamic feedback / input-attachment draws.
                 a.push(Value::String("patches/mesa/turnip-a750-sysmem-prim-mode.patch".into()));
+                // userland/metal/turnip-a725-clear-sp-xs-bases.patch: Adreno 730v3 / FD725 (cmdbuf_start_a725_quirk) SP register clear at static-reg/preamble init & disabled stages.
+                a.push(Value::String("patches/mesa/turnip-a725-clear-sp-xs-bases.patch".into()));
             }
             _ => bail!("{}: no list \"patches\"", pins.display()),
         },

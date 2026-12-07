@@ -14,9 +14,10 @@
 //! timer, no polling loop. Streams stop while iOS's display is off ([`display`], from the bridge device's power
 //! message) and when the hub is closed; a killed process ends them too (its sockets close: the kernel tells the hub).
 //!
-//! Rate: the accelerometer and the gyroscope at `hz` (default 50), the magnetometer at min(hz, 25), the light on
-//! change. One motion frame to the guest per accelerometer sample. So about 125 wake-ups a second of this thread and 50
-//! frames a second to the guest while iOS's display is on; with it off one wake-up a minute (the stats line).
+//! Rate: the accelerometer and the gyroscope at `hz` (default 50; 25 on Xiaomi Mi A3 and Galaxy Z Fold4), the
+//! magnetometer at min(hz, 25), the light on change. Each accelerometer sample updates the latest vector, and
+//! [`should_emit_motion`] caps guest motion frames at `hz` (90% period threshold) when a hub sensor's discrete ODR
+//! runs faster (e.g. Fold4's `lsm6dso` at 104 Hz). With the display off, one wake-up a minute (the stats line).
 
 pub mod pb;
 pub mod qrtr;
@@ -150,6 +151,18 @@ pub fn millilux(lux: f32) -> u32 {
     } else {
         v as u32
     }
+}
+
+/// Rate-limits guest motion delivery when a hardware sensor's ODR exceeds requested `hz` (e.g. Fold4's
+/// `lsm6dso` delivering 104 Hz when 25-50 Hz was requested). Uses a 90% period threshold so jittered nominal
+/// samples at `hz` are never dropped.
+pub(crate) fn should_emit_motion(last_emit: &mut Option<Instant>, now: Instant, hz: u32) -> bool {
+    let min_gap = Duration::from_nanos(900_000_000 / u64::from(hz.max(1)));
+    if (*last_emit).is_some_and(|prev| now.saturating_duration_since(prev) < min_gap) {
+        return false;
+    }
+    *last_emit = Some(now);
+    true
 }
 
 /// Which light sensor to stream: `index` when it names one, else the first whose name and vendor do not say "rear",
@@ -584,6 +597,7 @@ impl Hub {
         let mut on = self.active.load(Relaxed);
         self.set_streams(&mut sensors, on);
         let mut m = Motion::default();
+        let mut last_motion_emit: Option<Instant> = None;
         let mut buf = vec![0u8; qrtr::MAX_PACKET];
         let period = Duration::from_secs(60);
         let mut next_stats = Instant::now() + period;
@@ -660,7 +674,14 @@ impl Hub {
                         continue;
                     }
                     let kind = s.kind;
-                    self.take(kind, &buf[..p.len], &mut m, motion.as_ref(), light.as_ref());
+                    self.take_with_limiter(
+                        kind,
+                        &buf[..p.len],
+                        &mut m,
+                        motion.as_ref(),
+                        light.as_ref(),
+                        Some(&mut last_motion_emit),
+                    );
                 }
             }
             if Instant::now() >= next_stats {
@@ -683,8 +704,22 @@ impl Hub {
         *lock(&self.sensors) = sensors;
     }
 
-    /// One datagram of a sensor's socket.
+    /// One datagram of a sensor's socket (unthrottled test wrapper).
+    #[cfg(test)]
     fn take(&self, kind: Kind, d: &[u8], m: &mut Motion, motion: Option<&MotionFn>, light: Option<&LightFn>) {
+        self.take_with_limiter(kind, d, m, motion, light, None);
+    }
+
+    /// One datagram of a sensor's socket, optionally rate-limiting guest motion frames to `self.hz`.
+    fn take_with_limiter(
+        &self,
+        kind: Kind,
+        d: &[u8],
+        m: &mut Motion,
+        motion: Option<&MotionFn>,
+        light: Option<&LightFn>,
+        mut last_motion_emit: Option<&mut Option<Instant>>,
+    ) {
         match sns::parse(d) {
             Some(Sns::Response { result, error, .. }) if result != 0 => {
                 if self.counts.refused.fetch_add(1, Relaxed) < 8 {
@@ -711,6 +746,13 @@ impl Hub {
                         Kind::Accel => {
                             m.accel = three(&v);
                             if let Some(f) = motion {
+                                let emit = match last_motion_emit.as_deref_mut() {
+                                    Some(last) => should_emit_motion(last, Instant::now(), self.hz),
+                                    None => true,
+                                };
+                                if !emit {
+                                    continue;
+                                }
                                 if f(m) {
                                     self.counts.frames.fetch_add(1, Relaxed);
                                 } else {

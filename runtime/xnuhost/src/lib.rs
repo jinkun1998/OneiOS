@@ -29,6 +29,7 @@ pub mod gpu3d_amdgpu;
 pub mod gpu3d_kgsl;
 /// The pure-Rust KGSL SVM (`USE_CPU_MAP`) renderer for 4.14/4.19 kernels without udmabuf or VBO.
 pub mod gpu3d_kgsl_svm;
+pub mod gpu3d_kgsl_vbo;
 /// The host-call vector.
 pub mod hostcalls;
 /// The host's memory in full: the breakdown lines (docs/booter.md 2.2).

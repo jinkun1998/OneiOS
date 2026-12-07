@@ -50,7 +50,7 @@ fn host_device() {
     // variables a bridge (or the audio helper, which inherits them) reads. The S24 Ultra's entry holds no environment
     // default: its bridges behave as today.
     let t = host_table();
-    assert!(t.len() == 10 && t[0].name == "galaxy-s24-ultra");
+    assert!(t.len() == 11 && t[0].name == "galaxy-s24-ultra");
     for (i, e) in t.iter().enumerate() {
         assert!(!e.name.is_empty() && !e.label.is_empty() && !e.models.is_empty());
         assert!(std::ptr::eq(host_find(e.name).unwrap(), e));
@@ -73,12 +73,18 @@ fn host_device() {
                     | "astc"
                     | "pen"
                     | "encoder"
+                    | "encoder-10bit"
                     | "ram-gpu-reserve"
                     | "ram-tasks"
                     | "ram-tasks-awake"
                     | "ram-task-cost"
                     | "ram-session-reserve"
+                    | "display-ack"
                     | "sensors-hz"
+                    | "gpu-anim-hold-ms"
+                    | "cpu-core-ctl-unisolate"
+                    | "cpu-walt-tune"
+                    | "takeover-swappiness"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");
         }
@@ -183,7 +189,31 @@ fn host_device() {
     let p = phone(&tmp, "zfold4-plat", "", "", "taro", "", "");
     assert_eq!(detect(&p, &empty), ("galaxy-zfold4", "matched by ro.board.platform=taro (the SoC's entry)".to_owned()));
     let fold4 = host_find("galaxy-zfold4").unwrap();
-    assert!(fold4.config == ["panel-fallback=1812x2176@120", "return-graceful-ms=4000", "pen=auto", "encoder=auto",]);
+    assert!(
+        fold4.config
+            == [
+                "panel-fallback=1812x2176@120",
+                "width=2007",
+                "height=2412",
+                "scale=3",
+                "display-ack=send",
+                "return-graceful-ms=4000",
+                "pen=auto",
+                "encoder=auto",
+                "encoder-10bit=8bit",
+                "ram-gpu-reserve=1536M",
+                "ram-tasks=360",
+                "ram-tasks-awake=160",
+                "ram-task-cost=2M",
+                "ram-session-reserve=1536M",
+                "sensors-hz=25",
+                "gpu-anim-hold-ms=1500",
+                "cpu-core-ctl-unisolate=1",
+                "cpu-walt-tune=1",
+                "takeover-swappiness=10",
+            ]
+    );
+    assert!(fold4.config.contains(&"ram-gpu-reserve=1536M"));
     assert!(fold4.env == ["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"] && fold4.takeover);
     let p = phone(&tmp, "s24", "SM-S921B", "e1q", "pineapple", "SM8650", "QTI");
     assert_eq!(detect(&p, &empty), ("galaxy-s24-ultra", "matched by ro.soc.model=SM8650 (the SoC's entry)".to_owned()));

@@ -17,6 +17,7 @@ public final class OneiOSDisplay {
     // ready: SESSION/ready with --session (the first post waits for it: src/xhd/mod.rs hold_first), null with --socket
     private static native int nRun(long handle, Object surface, int format, int dataspace, String ready);
     private static native void nClose(long handle);
+    private static native void nTakeoverServices();
 
     private static final int RGBX_8888 = 2, BGRA_8888 = 5, RGBA_FP16 = 22;
     private static final int FRAME_BGRX = 1, FRAME_RGBA16F = 2;        // the hello's formats (src/xhd/mod.rs)
@@ -99,6 +100,7 @@ public final class OneiOSDisplay {
         }
         if (socket == null || lib == null) return usage();
         System.load(lib);
+        if (takeover) nTakeoverServices();
         SC = Class.forName("android.view.SurfaceControl");
         TX = Class.forName("android.view.SurfaceControl$Transaction");
 
@@ -159,6 +161,7 @@ public final class OneiOSDisplay {
             place(transaction, layer, TOP);
             tx(transaction, "apply", new Class<?>[]{});
             log("layer up");
+            if (takeover) nTakeoverServices();
             result = nRun(handle, surface, format, dataspace, ready);
         } finally {
             for (Object gone : new Object[]{layer, back}) {

@@ -1504,3 +1504,371 @@ fn test_hold_answers_direct_frames() {
     drop(g);
     assert_eq!(poster.join().unwrap(), run::End::Closed);
 }
+
+#[test]
+fn test_snapshot_multistrip_direct_and_fault() {
+    const MW: u32 = 320;
+    const MH: u32 = 320; // >= PARALLEL_MIN_HEIGHT (256): exercises StripPool + row_or_copy
+    const MSTRIDE: u64 = MW as u64 * 4;
+    const MRAM: usize = 0x10_0000;
+    let ram = memfd("test-ms-ram", MRAM).unwrap();
+    let tab = memfd("test-ms-tab", SLOTS * SLOT).unwrap();
+    let (x, helper) = sys::seqpacket_pair().unwrap();
+    let mut ram_map = Map::new(ram.as_fd(), MRAM, true).unwrap();
+    let mut tab_map = Map::new(tab.as_fd(), SLOTS * SLOT, true).unwrap();
+    for (i, b) in ram_map.bytes_mut().iter_mut().enumerate() {
+        *b = (i.wrapping_mul(29) ^ (i >> 7)) as u8;
+    }
+
+    // 1. Single-segment contiguous guest RAM -> RowBytes::Direct zero-copy across all strips.
+    let segs_off = Slot::BYTES;
+    tab_map.bytes_mut()[segs_off..segs_off + Seg::BYTES]
+        .copy_from_slice(&Seg { offset: 0x1_0000, length: MSTRIDE * MH as u64 }.encode());
+    let slot0 = Slot {
+        seq: 1,
+        offset: 0,
+        stride: MSTRIDE as u32,
+        width: MW,
+        height: MH,
+        nsegs: 1,
+        x: 0,
+        y: 0,
+        w: MW,
+        h: MH,
+        format: 1,
+    };
+    tab_map.bytes_mut()[0..Slot::BYTES].copy_from_slice(&slot0.encode());
+    Message::new(Kind::Memory, MRAM as u32, 0, SLOTS as u32, SLOT as u32).send(x.as_fd(), &[ram.as_fd(), tab.as_fd()], 0).unwrap();
+    Message::new(Kind::Frame, 0, 1, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+
+    let mut d = Direct::new();
+    let mut damage = Rect::EMPTY;
+    assert!(drain_direct(helper.as_fd(), MW, MH, &mut damage, Some(&mut d)));
+    let mut s = Snapshot::new(MW, MH).unwrap();
+    let (r, err) = s.update(&d);
+    assert_eq!((r, err), (Rect::whole(MW, MH), Ok(())));
+    assert!(s.full);
+    assert_eq!(s.pixels()[..MSTRIDE as usize], ram_map.bytes()[0x1_0000..0x1_0000 + MSTRIDE as usize]);
+
+    // Unchanged frame -> Rect::EMPTY; mutating only X bytes stays unchanged.
+    for row in 0..MH as usize {
+        ram_map.bytes_mut()[0x1_0000 + row * MSTRIDE as usize + 3] ^= 0xff;
+    }
+    tab_map.bytes_mut()[0..Slot::BYTES].copy_from_slice(&Slot { seq: 2, ..slot0 }.encode());
+    Message::new(Kind::Frame, 0, 2, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+    assert!(drain_direct(helper.as_fd(), MW, MH, &mut damage, Some(&mut d)));
+    assert_eq!(s.update(&d), (Rect::EMPTY, Ok(())));
+
+    // 2. Mutate one pixel in row 270 (lower strip) -> only that tile reports dirty.
+    let mut_off = 0x1_0000 + 270 * MSTRIDE as usize + 120 * 4;
+    ram_map.bytes_mut()[mut_off] ^= 0x5a;
+    tab_map.bytes_mut()[0..Slot::BYTES].copy_from_slice(&Slot { seq: 3, ..slot0 }.encode());
+    Message::new(Kind::Frame, 0, 3, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+    assert!(drain_direct(helper.as_fd(), MW, MH, &mut damage, Some(&mut d)));
+    let (dirty, res) = s.update(&d);
+    assert_eq!(res, Ok(()));
+    let want_tx = (120 / s.tile) * s.tile;
+    assert_eq!(dirty, Rect::new(want_tx, 270, s.tile.min(MW - want_tx), 1));
+    assert_eq!(s.pixels()[270 * MSTRIDE as usize + 120 * 4], ram_map.bytes()[mut_off]);
+
+    // 3. Multi-segment split mid-row (4 non-contiguous segments covering 409,600 bytes) -> RowBytes::Copied fallback.
+    // Offset `0x2_0400` avoids the 32 KiB period of `(i >> 7) as u8` so rows 0..80 differ from `0x1_0000`.
+    let chunk = 102_400u64;
+    for (i, off) in [0x2_0400u64, 0x6_0000, 0x4_0000, 0x9_0000].into_iter().enumerate() {
+        let at = SLOT + Slot::BYTES + i * Seg::BYTES;
+        tab_map.bytes_mut()[at..at + Seg::BYTES].copy_from_slice(&Seg { offset: off, length: chunk }.encode());
+    }
+    let slot1 = Slot { seq: 4, nsegs: 4, ..slot0 };
+    tab_map.bytes_mut()[SLOT..SLOT + Slot::BYTES].copy_from_slice(&slot1.encode());
+    Message::new(Kind::Frame, 1, 4, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+    assert!(drain_direct(helper.as_fd(), MW, MH, &mut damage, Some(&mut d)));
+    assert_eq!(s.update(&d), (Rect::whole(MW, MH), Ok(())));
+    assert_eq!(s.pixels()[..MSTRIDE as usize], ram_map.bytes()[0x2_0400..0x2_0400 + MSTRIDE as usize]);
+    assert_eq!(
+        s.pixels()[160 * MSTRIDE as usize..161 * MSTRIDE as usize],
+        ram_map.bytes()[0x4_0000..0x4_0000 + MSTRIDE as usize]
+    );
+
+    // 4. Segment fault mid-frame returns Err(EINVAL) while preserving completed rows before fault.
+    let seg2_at = SLOT + Slot::BYTES + 2 * Seg::BYTES;
+    tab_map.bytes_mut()[seg2_at..seg2_at + Seg::BYTES]
+        .copy_from_slice(&Seg { offset: (MRAM - 0x100) as u64, length: chunk }.encode());
+    let slot1_bad = Slot { seq: 5, nsegs: 4, ..slot0 };
+    tab_map.bytes_mut()[SLOT..SLOT + Slot::BYTES].copy_from_slice(&slot1_bad.encode());
+    Message::new(Kind::Frame, 1, 5, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+    assert!(drain_direct(helper.as_fd(), MW, MH, &mut damage, Some(&mut d)));
+    let (_r_err, res_err) = s.update(&d);
+    assert_eq!(res_err, Err(Errno(libc::EINVAL)));
+    assert!(s.full);
+}
+
+#[test]
+fn test_copy_and_hash_matches_hash_tile() {
+    let lengths = [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 60, 75, 84, 360];
+    for &pixels in &lengths {
+        let nbytes = pixels * 4;
+        let mut src = vec![0u8; nbytes + 3];
+        for (i, b) in src[1..1 + nbytes].iter_mut().enumerate() {
+            *b = (i.wrapping_mul(17).wrapping_add(5) ^ (i >> 5)) as u8;
+        }
+        let h_ref = hash_tile(&src[1..1 + nbytes], pixels as u32);
+        assert_ne!(h_ref, 0);
+
+        let mut x_flipped = src.clone();
+        for b in x_flipped[1..1 + nbytes].iter_mut().skip(3).step_by(4) {
+            *b ^= 0xa5;
+        }
+        assert_eq!(hash_tile(&x_flipped[1..1 + nbytes], pixels as u32), h_ref);
+
+        #[cfg(target_arch = "aarch64")]
+        if snapshot::has_crc32() {
+            let mut dst = vec![0xeeu8; nbytes + 3];
+            // SAFETY: `src[1..1 + nbytes]` and `dst[1..1 + nbytes]` are valid disjoint `nbytes` buffers, and `has_crc32()` is true.
+            let h_copy = unsafe {
+                snapshot::copy_and_hash_tile_crc32(dst[1..].as_mut_ptr(), src[1..].as_ptr(), pixels)
+            };
+            assert_eq!(&dst[1..1 + nbytes], &src[1..1 + nbytes], "copied bytes mismatch for {pixels} px");
+            assert_eq!(dst[0], 0xee);
+            assert_eq!(dst[1 + nbytes], 0xee);
+            assert_eq!(h_copy, h_ref, "copy_and_hash mismatch for {pixels} px");
+
+            let mut dst_x = vec![0xeeu8; nbytes + 3];
+            // SAFETY: same as above with X-byte flipped source.
+            let h_copy_x = unsafe {
+                snapshot::copy_and_hash_tile_crc32(dst_x[1..].as_mut_ptr(), x_flipped[1..].as_ptr(), pixels)
+            };
+            assert_eq!(&dst_x[1..1 + nbytes], &x_flipped[1..1 + nbytes]);
+            assert_eq!(h_copy_x, h_ref, "X-byte insensitivity failed for {pixels} px");
+
+            if pixels > 0 {
+                let mut pix_flipped = src.clone();
+                pix_flipped[1] ^= 0x01;
+                let mut dst_p = vec![0u8; nbytes + 3];
+                // SAFETY: same as above with pixel-byte flipped source.
+                let h_copy_p = unsafe {
+                    snapshot::copy_and_hash_tile_crc32(dst_p[1..].as_mut_ptr(), pix_flipped[1..].as_ptr(), pixels)
+                };
+                assert_ne!(h_copy_p, h_ref, "pixel flip not detected for {pixels} px");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_snapshot_parallel_update_and_copy_to() {
+    const MW: u32 = 320;
+    const MH: u32 = 320; // >= PARALLEL_MIN_HEIGHT (256)
+    const MSTRIDE: u64 = MW as u64 * 4 + 16; // padded guest stride
+    const MRAM: usize = 0x10_0000;
+    let segs_spec: [(u64, u64); 5] = [
+        (0x8_0000, 65_000),
+        (0x2_0000, 100_000),
+        (0xa_0000, 80_000),
+        (0x4_0000, 90_000),
+        (0x6_0000, 79_720),
+    ];
+    let guest_at = |row: u32, col_byte: usize| -> usize {
+        let mut rem = row as u64 * MSTRIDE + col_byte as u64;
+        for &(off, len) in &segs_spec {
+            if rem < len {
+                return (off + rem) as usize;
+            }
+            rem -= len;
+        }
+        panic!("out of scattered guest segments: row={row} col={col_byte}");
+    };
+
+    let ram = memfd("test-p2-ram", MRAM).unwrap();
+    let tab = memfd("test-p2-tab", SLOTS * SLOT).unwrap();
+    let (x, helper) = sys::seqpacket_pair().unwrap();
+    let mut ram_map = Map::new(ram.as_fd(), MRAM, true).unwrap();
+    let mut tab_map = Map::new(tab.as_fd(), SLOTS * SLOT, true).unwrap();
+    for (i, b) in ram_map.bytes_mut().iter_mut().enumerate() {
+        *b = (i.wrapping_mul(31) ^ (i >> 9)) as u8;
+    }
+
+    for (i, &(offset, length)) in segs_spec.iter().enumerate() {
+        let at = Slot::BYTES + i * Seg::BYTES;
+        tab_map.bytes_mut()[at..at + Seg::BYTES].copy_from_slice(&Seg { offset, length }.encode());
+    }
+    let slot0 = Slot {
+        seq: 1,
+        offset: 0,
+        stride: MSTRIDE as u32,
+        width: MW,
+        height: MH,
+        nsegs: segs_spec.len() as u32,
+        x: 0,
+        y: 0,
+        w: MW,
+        h: MH,
+        format: 1,
+    };
+    tab_map.bytes_mut()[0..Slot::BYTES].copy_from_slice(&slot0.encode());
+    Message::new(Kind::Memory, MRAM as u32, 0, SLOTS as u32, SLOT as u32)
+        .send(x.as_fd(), &[ram.as_fd(), tab.as_fd()], 0)
+        .unwrap();
+    Message::new(Kind::Frame, 0, 1, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+
+    let mut d = Direct::new();
+    let mut damage = Rect::EMPTY;
+    assert!(drain_direct(helper.as_fd(), MW, MH, &mut damage, Some(&mut d)));
+    let mut s = Snapshot::new(MW, MH).unwrap();
+
+    // 1. Initial update across all strips and scattered segments.
+    let (r, res) = s.update(&d);
+    assert_eq!((r, res), (Rect::whole(MW, MH), Ok(())));
+    assert!(s.full);
+    for row in 0..MH {
+        for col in 0..(MW as usize * 4) {
+            assert_eq!(
+                s.pixels()[row as usize * s.stride + col],
+                ram_map.bytes()[guest_at(row, col)],
+                "initial pixel mismatch at ({row}, {col})"
+            );
+        }
+    }
+
+    // 2. Unchanged update (even with X bytes mutated across strips).
+    for row in [5u32, 95, 180, 290] {
+        ram_map.bytes_mut()[guest_at(row, 3)] ^= 0xff;
+    }
+    tab_map.bytes_mut()[0..Slot::BYTES].copy_from_slice(&Slot { seq: 2, ..slot0 }.encode());
+    Message::new(Kind::Frame, 0, 2, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+    assert!(drain_direct(helper.as_fd(), MW, MH, &mut damage, Some(&mut d)));
+    assert_eq!(s.update(&d), (Rect::EMPTY, Ok(())));
+
+    // 3. Single-pixel flip in a middle strip, then across multiple strips.
+    let off_mid = guest_at(120, 150 * 4 + 1);
+    ram_map.bytes_mut()[off_mid] ^= 0x3c;
+    tab_map.bytes_mut()[0..Slot::BYTES].copy_from_slice(&Slot { seq: 3, ..slot0 }.encode());
+    Message::new(Kind::Frame, 0, 3, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+    assert!(drain_direct(helper.as_fd(), MW, MH, &mut damage, Some(&mut d)));
+    let (dirty_mid, res_mid) = s.update(&d);
+    assert_eq!(res_mid, Ok(()));
+    let tx_mid = (150 / s.tile) * s.tile;
+    assert_eq!(dirty_mid, Rect::new(tx_mid, 120, s.tile.min(MW - tx_mid), 1));
+    assert_eq!(s.pixels()[120 * s.stride + 150 * 4 + 1], ram_map.bytes()[off_mid]);
+
+    let off_top = guest_at(12, 20 * 4);
+    let off_bot = guest_at(285, 290 * 4 + 2);
+    ram_map.bytes_mut()[off_top] ^= 0x77;
+    ram_map.bytes_mut()[off_bot] ^= 0x55;
+    tab_map.bytes_mut()[0..Slot::BYTES].copy_from_slice(&Slot { seq: 4, ..slot0 }.encode());
+    Message::new(Kind::Frame, 0, 4, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+    assert!(drain_direct(helper.as_fd(), MW, MH, &mut damage, Some(&mut d)));
+    let (dirty_two, res_two) = s.update(&d);
+    assert_eq!(res_two, Ok(()));
+    let tx_top = (20 / s.tile) * s.tile;
+    let tx_bot = (290 / s.tile) * s.tile;
+    let mut want_two = Rect::new(tx_top, 12, s.tile.min(MW - tx_top), 1);
+    want_two.union(&Rect::new(tx_bot, 285, s.tile.min(MW - tx_bot), 1));
+    assert_eq!(dirty_two, want_two);
+    assert_eq!(s.pixels()[12 * s.stride + 20 * 4], ram_map.bytes()[off_top]);
+    assert_eq!(s.pixels()[285 * s.stride + 290 * 4 + 2], ram_map.bytes()[off_bot]);
+
+    // 4. Snapshot::copy_to for BUFFER_BGRA_8888 and BUFFER_RGBX_8888 with padded strides and sub-rects.
+    let dst_stride = MW as usize * 4 + 64;
+    let sub_bgra = Rect::new(11, 17, 293, 285);
+    let mut dst_bgra = vec![0xeeu8; dst_stride * MH as usize];
+    assert_eq!(s.copy_to(&mut dst_bgra, dst_stride, BUFFER_BGRA_8888, sub_bgra), Ok(()));
+    for y in 0..MH as usize {
+        for x_px in 0..(dst_stride / 4) {
+            let at = y * dst_stride + x_px * 4;
+            let got = &dst_bgra[at..at + 4];
+            if y >= sub_bgra.y as usize
+                && y < (sub_bgra.y + sub_bgra.h) as usize
+                && x_px >= sub_bgra.x as usize
+                && x_px < (sub_bgra.x + sub_bgra.w) as usize
+            {
+                let sat = y * s.stride + x_px * 4;
+                assert_eq!(got, &s.pixels()[sat..sat + 4], "copy_to BGRA mismatch at ({x_px}, {y})");
+            } else {
+                assert_eq!(got, &[0xee, 0xee, 0xee, 0xee], "copy_to BGRA wrote outside rect at ({x_px}, {y})");
+            }
+        }
+    }
+
+    let sub_rgbx = Rect::new(7, 23, 297, 273);
+    let mut dst_rgbx = vec![0xeeu8; dst_stride * MH as usize];
+    assert_eq!(s.copy_to(&mut dst_rgbx, dst_stride, BUFFER_RGBX_8888, sub_rgbx), Ok(()));
+    for y in 0..MH as usize {
+        for x_px in 0..(dst_stride / 4) {
+            let at = y * dst_stride + x_px * 4;
+            let got = &dst_rgbx[at..at + 4];
+            if y >= sub_rgbx.y as usize
+                && y < (sub_rgbx.y + sub_rgbx.h) as usize
+                && x_px >= sub_rgbx.x as usize
+                && x_px < (sub_rgbx.x + sub_rgbx.w) as usize
+            {
+                let sat = y * s.stride + x_px * 4;
+                let sp = &s.pixels()[sat..sat + 4];
+                assert_eq!(got, &[sp[2], sp[1], sp[0], 0xff], "copy_to RGBX mismatch at ({x_px}, {y})");
+            } else {
+                assert_eq!(got, &[0xee, 0xee, 0xee, 0xee], "copy_to RGBX wrote outside rect at ({x_px}, {y})");
+            }
+        }
+    }
+    assert_eq!(s.copy_to(&mut dst_bgra, dst_stride, 99, Rect::EMPTY), Err(err(libc::EINVAL)));
+    assert_eq!(s.copy_to(&mut dst_bgra, dst_stride, BUFFER_BGRA_8888, Rect::new(3, 5, 10, 12)), Ok(()));
+
+    // 5. Fault halfway: truncated slot (3 segments cover rows 0..189) returns Err(EINVAL) while keeping completed rows.
+    let off_fault_pre = guest_at(10, 0);
+    ram_map.bytes_mut()[off_fault_pre] ^= 0x99;
+    tab_map.bytes_mut()[0..Slot::BYTES].copy_from_slice(&Slot { seq: 5, nsegs: 3, ..slot0 }.encode());
+    Message::new(Kind::Frame, 0, 5, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+    assert!(drain_direct(helper.as_fd(), MW, MH, &mut damage, Some(&mut d)));
+    let (r_err, res_err) = s.update(&d);
+    assert_eq!(res_err, Err(err(libc::EINVAL)));
+    assert!(s.full);
+    assert!(r_err.y <= 10 && r_err.y + r_err.h > 10);
+    assert_eq!(s.pixels()[10 * s.stride], ram_map.bytes()[off_fault_pre]);
+}
+
+#[test]
+fn test_swap_bgrx_neon_lengths() {
+    for px in 0..=67usize {
+        for rem in 0..=3usize {
+            let n = px * 4 + rem;
+            let src: Vec<u8> = (0..n).map(|i| (i.wrapping_mul(23).wrapping_add(7)) as u8).collect();
+
+            let mut out = vec![0xa5u8; n];
+            swap_bgrx(&mut out, &src);
+            for k in 0..px {
+                let off = k * 4;
+                assert_eq!(&out[off..off + 4], &[src[off + 2], src[off + 1], src[off], 0xff], "swap_bgrx px={px} rem={rem} k={k}");
+            }
+            assert!(out[px * 4..].iter().all(|&b| b == 0xa5), "swap_bgrx touched trailing bytes for px={px} rem={rem}");
+
+            let mut inp = src.clone();
+            if rem > 0 {
+                for b in &mut inp[px * 4..] {
+                    *b = 0xa5;
+                }
+            }
+            swap_bgrx_in_place(&mut inp);
+            for k in 0..px {
+                let off = k * 4;
+                assert_eq!(&inp[off..off + 4], &[src[off + 2], src[off + 1], src[off], 0xff], "swap_bgrx_in_place px={px} rem={rem} k={k}");
+            }
+            assert!(
+                inp[px * 4..].iter().all(|&b| b == 0xa5),
+                "swap_bgrx_in_place touched trailing bytes for px={px} rem={rem}"
+            );
+        }
+    }
+    // Mismatched slice lengths take min(to.len()/4, from.len()/4) pixels and leave trailing bytes intact.
+    let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let mut dst = [0xeeu8; 7];
+    swap_bgrx(&mut dst, &src);
+    assert_eq!(dst, [3, 2, 1, 0xff, 0xee, 0xee, 0xee]);
+}
+
+#[test]
+fn test_pcore_fit_uclamp_display() {
+    assert_eq!(sys::compute_pcore_fit_uclamp(&[277, 277, 277, 277, 832, 832, 832, 1024]), 624);
+    assert_eq!(sys::compute_pcore_fit_uclamp(&[512, 512, 512, 512, 1024, 1024, 1024, 1024]), 704);
+    assert_eq!(sys::compute_pcore_fit_uclamp(&[]), 624);
+    assert_eq!(sys::compute_pcore_fit_uclamp(&[0, 0]), 624);
+    assert_eq!(sys::compute_pcore_fit_uclamp(&[512, 512]), 384);
+}

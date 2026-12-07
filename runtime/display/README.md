@@ -83,6 +83,14 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   mismatch: an override on xnuhost's side, or a panel that stayed in a lower mode) is scaled by the compositor
   to the largest rectangle of its aspect, centred, over a black layer that fills the bars (1320x2868 on
   1440x3120: 1436x3120 at x = 2). Both layers are at the top of the built-in display's stack.
+- **Takeover CFMS stub.** With `--takeover` (`system_server` stopped), Samsung One UI 8's `surfaceflinger` queries
+  `CustomFrequencyManagerService` synchronously on its main compositor thread (`GpisRequestThread::connectCFMS()`),
+  sleeping 5,000 ms per frame while the service is missing. `OneiOSDisplay` calls `nTakeoverServices()` (`src/jni.rs`)
+  at startup and again right before `nRun` (and frame posting retries at most once every 2 s if needed), dynamically
+  opening `libbinder_ndk.so` (no new `DT_NEEDED`), checking `AServiceManager_checkService("CustomFrequencyManagerService")`
+  and `AIBinder_isAlive`, deferring while `system_server`'s live handle still exists, and registering a no-op
+  `android.os.ICustomFrequencyManager` stub once absent or dead so `composite()` stays unblocked and the stub vanishes
+  automatically when `oneios-display` exits on return to One UI.
 - **The panel.** The modes come from surfaceflinger (`DisplayControl`, the way scrcpy reads them): the active
   one, and the native one, which is the largest the panel has at its highest refresh rate. With `--takeover` (a
   session: system_server is gone) the panel is asked for the native mode in **every** takeover: the display's
@@ -134,10 +142,18 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   (the boot console, 2D resources): it is put into the snapshot too. A frame that cannot be read (a slot reused, a
   segment outside RAM, no snapshot: half-float frames or no memory for it) is answered with the failure flag and
   xnuhost copies the frames itself from then on. The guest flushes its whole surface every frame, so the helper finds
-  the damage itself: each scanline is read once into the cache, then its tiles are hashed there and copied into the snapshot
-  only when their hashes differ ("The snapshot" below). An unchanged frame is answered at once and nothing is posted. A
-  changed one: the layer's buffer is locked whole and the helper fills from the snapshot what that buffer lacks ("The
-  layer's buffers" below). Protocol: `docs/booter.md` 2.8. Every 10 s the log has `10 s: N frames from xnuhost, U
+  the damage itself (`src/xhd/snapshot.rs`, `src/xhd/direct.rs`): rows contiguous inside a single guest RAM segment are
+  borrowed zero-copy via `Walk::row_or_copy` (multi-segment rows fall back to `row_into`), tiles are prefetched
+  (`prfm pldl1strm`) and hashed with ARMv8.1 CRC32C when `AT_HWCAP & HWCAP_CRC32` is present (else the 4-lane scalar
+  mix), changed tiles on the CRC32 zero-copy path are copied and hashed from the same loaded registers via
+  `copy_and_hash_tile_crc32` (falling back to re-hashing `dst` on the scalar path so `hash` always matches `pixels`),
+  and frames with `height >= 256` fan out across up to 4 horizontal strips on a zero-allocation `StripPool` (using
+  `Walk::advance_to_row` and `Snapshot::copy_to` for parallel snapshot fills, with NEON `swap_bgrx` and `SCHED_OTHER`
+  P-core fit `uclamp.min` on reader/poster/worker threads). Galaxy Z Fold4 defaults to
+  `display-ack=send` in `runtime/bridges/hw/host_device.rs` (`sheng-vsync-grid=1`) so xnuhost answers the guest flush
+  upon hand-off without waiting synchronously for the snapshot read. An unchanged frame is answered at once and nothing
+  is posted. A changed one: the layer's buffer is locked whole and the helper fills from the snapshot what that buffer
+  lacks ("The layer's buffers" below). Protocol: `docs/booter.md` 2.8. Every 10 s the log has `10 s: N frames from xnuhost, U
   unchanged (nothing posted), P posted (M from guest RAM, C% of the rows changed, F% filled); guest pages read in one
   pass for mean ... ms, max ... ms, from ... ms after xnuhost sent the frame (mean; max ... ms); buffer wait mean ...
   ms; copy mean ... ms, max ... ms; posted mean ... ms, max ... ms after the read's answer; B buffers seen (K forgotten); this
@@ -371,6 +387,23 @@ extended sRGB: components below 0 and above 1), white at 1.0, white at 2.0. What
   surface while the helper reads it. Its display driver lands the frame in flight (waits for the flush's answer, which
   xnuhost holds until `done`) before it posts the next one (`DroidVMVirtioGpuDisplay.cpp`, `land()`), and the
   compositor needs that next swap to free the surface again.
+- **Display pipeline optimizations (Boot 24 Batch 2; offline cross-compiled/verified, not yet booted on phone).**
+  - **P-core fit `uclamp.min` (`src/sys.rs`, `src/xhd/run.rs`, `src/xhd/snapshot.rs`):** `compute_pcore_fit_uclamp`
+    picks `(p_cap * 3 / 4).clamp(384, 704)` from `/sys/devices/system/cpu/cpu0..31/cpu_capacity` (`624` on SM8475
+    `[277x4, 832x3, 1024x1]`), and `boost_pcore_fit_uclamp` applies it via `SYS_sched_setattr` (keeping `SCHED_OTHER`,
+    never realtime) at entry to `read_loop`, `post_loop`, and `strip_worker_main` (`test_pcore_fit_uclamp_display`).
+  - **Sequential segment pre-advance (`src/xhd/direct.rs`, `src/xhd/snapshot.rs`):** `Snapshot::update` precomputes
+    each strip's starting segment `(at, start)` sequentially via `Walk::advance_to_row` and starts workers with
+    `Walk::from_raw_parts_at` instead of re-walking from segment 0 per worker.
+  - **Single-pass tile copy+CRC32C, prefetch, and zero-alloc dual-purpose `StripPool` (`src/xhd/snapshot.rs`,
+    `src/xhd/run.rs`):** `update_strip` hoists `has_crc32()`, streams ahead with `prfm pldl1strm`, and copies+hashes
+    changed direct tiles from registers via `copy_and_hash_tile_crc32` without re-reading `dst`
+    (`test_copy_and_hash_matches_hash_tile`). `StripPool` replaces per-frame `Arc<StripJob>`/inner-`Mutex` allocations
+    with fixed reusable `work`/`results` vectors (`StripWork::Update`/`Copy`) guarded by `call_lock`, backing both
+    `Snapshot::update` and `Snapshot::copy_to` (`post_loop` calls `snap.copy_to` for `height >= 256`;
+    `test_snapshot_parallel_update_and_copy_to`).
+  - **NEON `swap_bgrx` / `swap_bgrx_in_place` (`src/xhd/mod.rs`):** AArch64 baseline NEON (`vqtbl1q_u8` + `vorrq_u8`)
+    unrolled 4 vectors / 1 vector with scalar tail (`test_swap_bgrx_neon_lengths`).
 - **The layer's buffers (2026-11-22): the fix of "when the UI changes it glitches and updates".** Until then the
   helper locked only the changed tiles' rectangle and left the rest to Surface's copy-back. AOSP's `Surface::lock`
   (`libs/gui/Surface.cpp`) copies back `mDirtyRegion - dirty` from the last posted buffer and keeps `mDirtyRegion`

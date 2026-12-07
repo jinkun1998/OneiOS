@@ -216,6 +216,16 @@ named!(
     GpuLevel { Deadline = "deadline", Hold = "hold", Governor = "governor" }
 );
 named!(
+    /// gpu-kgsl=: auto (drm2kgsl when /dev/udmabuf exists, else pure-Rust zero-copy KGSL VBO if supported, else
+    /// kgsl-svm), vbo (prefer pure-Rust zero-copy KGSL VBO), or svm (force kgsl-svm fallback).
+    GpuKgsl { Auto = "auto", Vbo = "vbo", Svm = "svm" }
+);
+named!(
+    /// ram-backing=: auto (memfd when /dev/udmabuf exists or USER_MEM_TYPE_ADDR + VBO passes; /dev/dma_heap/system
+    /// when VBO + DMABUF RWX passes), memfd (force shmem memfd), or dma-heap (prefer /dev/dma_heap/system).
+    RamBacking { Auto = "auto", Memfd = "memfd", DmaHeap = "dma-heap" }
+);
+named!(
     /// bluetooth=: auto (hidl when the bridges are on and the phone's HAL is registered, else virtual), virtual (no
     /// controller, transport 10), hidl (the phone's controller, transport 1, H4) or sim (a stand-in controller,
     /// bridges/bt's hci_sim, transport 1: a boot with no phone; works with the bridges off).
@@ -480,8 +490,10 @@ macro_rules! take {
 const GIVEN_KEYS: &[&str] = &[
     "gpu",
     "gpu-level",
+    "gpu-kgsl",
     "gpu-priority",
     "ram",
+    "ram-backing",
     "ram-view",
     "ram-percent",
     "ram-host-floor",
@@ -545,6 +557,8 @@ const GIVEN_KEYS: &[&str] = &[
     "spin-host",
     "spin-task",
     "cpu-pin",
+    "cpu-core-ctl-unisolate",
+    "cpu-walt-tune",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -681,6 +695,10 @@ pub struct Config {
     /// gpu-node=PATH: the amdgpu render node (gpu3d_amdgpu; "" = /dev/dri/renderD128)
     pub gpu_node: String,
     pub gpu_level: GpuLevel,
+    /// gpu-kgsl=: auto|vbo|svm (selecting KGSL renderer path without disturbing S24 Ultra drm2kgsl defaults)
+    pub gpu_kgsl: GpuKgsl,
+    /// ram-backing=: auto|memfd|dma-heap (guest RAM backing fd selection for stock-kernel zero-copy KGSL)
+    pub ram_backing: RamBacking,
     /// gpu-priority=0: KGSL queue priorities as the guest asks, not by the owner's class (1)
     pub gpu_priority: bool,
     /// guest framebuffer; 0 = the panel's native (largest) mode, 1440x3120 where it cannot be read
@@ -724,7 +742,9 @@ pub struct Config {
     /// takeover-reclaim=0|1 (1) and takeover-swappiness=N|keep (keep; N 0-200): the OneOS switch's memory steps in
     /// session-mode=takeover, after its stops and before xnuhost (docs/booter.md 2.9d, "More RAM in the takeover";
     /// oneos/interface.md 4a): the caches dropped and zram compacted; vm.swappiness for the session, put back by the
-    /// return. xnuhost only checks the words and names a value other than the default in the takeover line.
+    /// return. xnuhost also checks /proc/sys/vm/swappiness before allocating/prefaulting guest RAM when
+    /// takeover-swappiness=N is active (including device defaults such as galaxy-zfold4's 10) and applies/restores N
+    /// reversibly if it is not already equal to N (keeping the switch's ownership when it already set it).
     pub takeover_reclaim: bool,
     pub takeover_swappiness: Option<u32>,
     /// --host-info: print the host table's answer for this phone (host-info: device=... takeover=...) and exit
@@ -784,6 +804,13 @@ pub struct Config {
     pub spin_host: Option<u32>,
     pub spin_task: Option<u32>,
     pub cpu_pin: CpuPin,
+    /// cpu-core-ctl-unisolate= (0 by default): on Qualcomm SoCs with active `core_ctl` isolation (e.g. SM8475 / Fold4),
+    /// raise isolated clusters' `core_ctl/min_cpus` to `max_cpus` at startup (and restore original values on exit) so
+    /// `cpu-pin=1` can pin vCPUs 1:1 instead of falling back to cluster masks.
+    pub cpu_core_ctl_unisolate: bool,
+    /// cpu-walt-tune= (0 by default): on Qualcomm SoCs using the `walt` cpufreq governor, set `up_rate_limit_us=0`
+    /// and `down_rate_limit_us=20000` at startup (and restore original values on exit).
+    pub cpu_walt_tune: bool,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1087,6 +1114,8 @@ impl Config {
             display_format: DisplayFormat::Bgrx8,
             gpu: Gpu::Auto,
             gpu_level: GpuLevel::Deadline,
+            gpu_kgsl: GpuKgsl::Auto,
+            ram_backing: RamBacking::Auto,
             gpu_node: String::new(),
             gpu_priority: true,
             width: 0,
@@ -1136,6 +1165,8 @@ impl Config {
             spin_host: None,
             spin_task: None,
             cpu_pin: CpuPin::On,
+            cpu_core_ctl_unisolate: false,
+            cpu_walt_tune: false,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1236,6 +1267,8 @@ impl Config {
             "display-format" => self.display_format = named(DisplayFormat::parse(value))?,
             "gpu" => self.gpu = named(Gpu::parse(value))?,
             "gpu-level" => self.gpu_level = named(GpuLevel::parse(value))?,
+            "gpu-kgsl" => self.gpu_kgsl = named(GpuKgsl::parse(value))?,
+            "ram-backing" => self.ram_backing = named(RamBacking::parse(value))?,
             "gpu-node" => self.gpu_node = text(value, 128)?,
             "gpu-priority" => self.gpu_priority = number(value, 0, 1)? == 1,
             "cpus" => {
@@ -1378,6 +1411,8 @@ impl Config {
                     _ => CpuPin::Off,
                 }
             }
+            "cpu-core-ctl-unisolate" => self.cpu_core_ctl_unisolate = flag(value)?,
+            "cpu-walt-tune" => self.cpu_walt_tune = flag(value)?,
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -1739,6 +1774,8 @@ impl Config {
         take!(self, image, "perf-log", perf_log);
         take!(self, image, "spin-host", spin_host);
         take!(self, image, "gpu-level", gpu_level);
+        take!(self, image, "gpu-kgsl", gpu_kgsl);
+        take!(self, image, "ram-backing", ram_backing);
         take!(self, image, "gpu-priority", gpu_priority);
         take!(self, image, "spin-task", spin_task);
         take!(self, image, "map-defer", map_defer);
@@ -1751,6 +1788,9 @@ impl Config {
         take!(self, image, "display-post", display_post_serial);
         take!(self, image, "display-present", display_present_ahb);
         take!(self, image, "display-ack", display_ack_send);
+        if !self.given("display-ack") && !image.given("display-ack") && device.given("display-ack") {
+            self.display_ack_send = device.display_ack_send;
+        }
         take!(self, image, "decoder", decoder);
         take!(self, image, "decoder-codecs", decoder_codecs);
         take!(self, image, "astc", astc);
@@ -1759,6 +1799,9 @@ impl Config {
         take!(self, image, "gpu-kgsl-ui-rb", gpu_kgsl_ui_rb);
         take!(self, image, "gpu-off-level", gpu_off_level);
         take!(self, image, "gpu-anim-hold-ms", gpu_anim_hold_ms);
+        if !self.given("gpu-anim-hold-ms") && !image.given("gpu-anim-hold-ms") && device.given("gpu-anim-hold-ms") {
+            self.gpu_anim_hold_ms = device.gpu_anim_hold_ms;
+        }
         take!(self, image, "stop-loop", stop_loop);
         take!(self, image, "uclamp-rule", uclamp_rule);
         take!(self, image, "task-trim", task_trim);
@@ -1772,6 +1815,23 @@ impl Config {
         }
         take!(self, image, "thermal-cap-dwell-ms", thermal_cap_dwell_ms);
         take!(self, image, "cpu-pin", cpu_pin);
+        take!(self, image, "cpu-core-ctl-unisolate", cpu_core_ctl_unisolate);
+        if !self.given("cpu-core-ctl-unisolate")
+            && !image.given("cpu-core-ctl-unisolate")
+            && device.given("cpu-core-ctl-unisolate")
+        {
+            self.cpu_core_ctl_unisolate = device.cpu_core_ctl_unisolate;
+        }
+        take!(self, image, "cpu-walt-tune", cpu_walt_tune);
+        if !self.given("cpu-walt-tune") && !image.given("cpu-walt-tune") && device.given("cpu-walt-tune") {
+            self.cpu_walt_tune = device.cpu_walt_tune;
+        }
+        if !self.given("takeover-swappiness")
+            && !image.given("takeover-swappiness")
+            && device.given("takeover-swappiness")
+        {
+            self.takeover_swappiness = device.takeover_swappiness;
+        }
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
         if self.hw.has_auto() {
@@ -1833,6 +1893,9 @@ impl Config {
         }
         if !self.given("encoder") && !image.given("encoder") && device.given("encoder") {
             self.encoder = device.encoder;
+        }
+        if !self.given("encoder-10bit") && !image.given("encoder-10bit") && device.given("encoder-10bit") {
+            self.encoder_10bit = device.encoder_10bit;
         }
         // sensors-hz: the command line's, else the image set's (the take above), else the host phone's (the Xiaomi Mi A3:
         // 25, 2026-12-01). Each motion frame becomes an accelerometer, a gyroscope and a compass HID report that
@@ -1902,6 +1965,26 @@ impl Config {
                 &mut self.boot_args,
                 BOOT_ARGS_SIZE,
                 "sheng-tu-debug=nocb,noconform oneios-bb-block-mib=4 oneios-bb-reserve-ms=5000 oneios-bb-bo-cache-mb=16",
+            )
+            .is_err()
+        {
+            return Err(ConfigError::new(format!(
+                "device boot-args-add does not fit beside the guest boot args ({} bytes at most)",
+                BOOT_ARGS_SIZE - 1
+            )));
+        }
+        // Galaxy Z Fold4 (SM8475 / GKI 5.10.252, kgsl-svm without /dev/udmabuf): bound backboardd's pooled block
+        // size, reserve window, and BO cache (`oneios-bb-*`, read by RtSwitches.inc) so non-PM4-narrowable
+        // Shared/Staging host pools shrink 4x (cutting per-submit kgsl-svm upload/download scan bytes), and clamp
+        // SpringBoard's idle 10-15 Hz Clock/ambient display links to 1 Hz (`oneios-idle-dl-fps=1`, read by
+        // DisplayLinks.inc) so a still Home Screen does not render 10 fps / 18 GB/10s forever. Added after
+        // user/image boot-args and boot-args-add so any explicit override wins individually.
+        if self.host.is_some_and(|h| h.0.name == "galaxy-zfold4")
+            && self.gpu != Gpu::TwoD
+            && add_boot_args(
+                &mut self.boot_args,
+                BOOT_ARGS_SIZE,
+                "oneios-bb-block-mib=4 oneios-bb-reserve-ms=5000 oneios-bb-bo-cache-mb=16 oneios-idle-dl-fps=1",
             )
             .is_err()
         {
@@ -2307,14 +2390,20 @@ impl Config {
             | "corner-radius"
             | "artwork-subtype"
             | "thermal-cap"
+            | "cpu-core-ctl-unisolate"
+            | "cpu-walt-tune"
+            | "takeover-swappiness"
             | "pen"
             | "encoder"
+            | "encoder-10bit"
             | "ram-gpu-reserve"
             | "ram-tasks"
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
-            | "sensors-hz" => self.given(key) || image.given(key),
+            | "display-ack"
+            | "sensors-hz"
+            | "gpu-anim-hold-ms" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
                 let mut one = HwSettings::default();
@@ -2391,12 +2480,18 @@ fn device_key(key: &str) -> bool {
             | "astc"
             | "pen"
             | "encoder"
+            | "encoder-10bit"
             | "ram-gpu-reserve"
             | "ram-tasks"
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
+            | "display-ack"
             | "sensors-hz"
+            | "gpu-anim-hold-ms"
+            | "cpu-core-ctl-unisolate"
+            | "cpu-walt-tune"
+            | "takeover-swappiness"
     ) || key.starts_with("hw-backend")
 }
 
@@ -2690,6 +2785,26 @@ pub fn view_boot_args(args: &mut String, size: usize, view: u64, window: u64) ->
 /// - 24A446: the function at 0x40b1758 (0x1844b1758), entry 11 of QuartzCore's -[CADisplayMode] method list.
 /// - 24B156 (27.2.1): at 0x3f9d6f4 (0x18439d6f4), entry 11 of the same list (its 31 selectors are 24A446's), found by
 ///   the function's own bytes (one match in .01) and checked by its selector name; the original bytes are the same.
+/// - 24B91034 (27.2.1 iPhone Duo / V68): `-[CADisplayMode preferredScale]` at 0x3f27f20 (0x184327f20) in `.01`
+///   (`umax w8, w8, #2 -> #3` at `0x3f27f6c` and `mov w8, #1; cinc -> mov w8, #3; nop` at `0x3f27f7c`), plus
+///   `____SBHScreenTypeLookup_block_invoke` in `.17` (`0x4a29ef4`: `cbz w0, #196 -> nop` right after the `D77` type-32
+///   exact-size match so non-exact V68 inner resolutions such as Fold4 `2007x2412@3x` resolve to `D77` instead of
+///   falling through to bar-phone `D94`, while `D76` cover `1398x2034` still matches beforehand),
+///   `SBHScreenTypeMetrics` type-32 (`D77`) reference bounds at `0x4a2a750` in `.17` (`640.0 x 768.0 pt` strictly
+///   inside Fold4's `669 x 804 pt` inner canvas so widgets/icons never overflow),
+///   `___101+[STUIStatusBarVisualProvider_AxisAlignableSplit visualProviderSubclassForScreen:visualProviderInfo:]_block_invoke`
+///   in `.36` (`0x43f96d8`: `b.hi +0xd4 -> nop`, `0x43f96e8`: `b.hi +0xc4 -> nop` right after the `nativeDisplayWidth`
+///   match so `AxisAlignableSplit2007` skips scaled notch width/height rejection on Fold4's `2007x2412@3x` display
+///   instead of falling back to bar-phone `DynamicSplit`/`FixedSplit`), `SpringBoardHome`'s `D77` (`type 32`)
+///   native `4x6` portrait HomeScreen layout insets (`off 1880/1896` at `0x4e0e908/0x4e0e918` standard -> `(24, 156, 192, 156)`
+///   keeping `~6 pt` horizontal inter-widget spacing and `6-row <= 612 pt` clear above page dots/dock; and `0x4e0e954/0x4e0e964`
+///   zoomed top `82 -> 24`, bottom `181 -> 192` with native `138.5` side insets), `SBFolderView`, `SBHIconManager`, and
+///   `SBHomeScreenController` `_maximum...VisiblePageSlotsForOrientation:` fixes (`0x4d0b360` and `0x4c7c6d4` in `.17`,
+///   `0x557501c` in `.36`) so boot `orientation == 0` picks portrait 1 slot instead of landscape 2 slots that later
+///   snaps back to `1` and reveals the `SBTodayViewController` widget page on swipe-to-home, and `FBProcess`
+///   `_watchdog:shouldTerminateWithDeclineReason:` (`0x49d36e0` in `.17`: `mov x21, #0; nop`) so sandboxed
+///   `PosterBoard` extensions (which ignore `/var/mobile/Library/Preferences`) cleanly decline `10 s` scene-create
+///   watchdogs instead of crash-looping `0x8BADF00D`.
 pub const SCALE_FIXUPS_3X: &[(&str, &[&str])] = &[
     (
         "24A446",
@@ -2703,6 +2818,25 @@ pub const SCALE_FIXUPS_3X: &[(&str, &[&str])] = &[
         &[
             "dyld_shared_cache_arm64e.01,3f9d744,49008052,69008052", // mov w9, #2 -> mov w9, #3
             "dyld_shared_cache_arm64e.01,3f9d758,280080520895889a,680080521f2003d5", // mov w8, #1; cinc x8, x8, hi -> mov w8, #3; nop
+        ],
+    ),
+    (
+        "24B91034",
+        &[
+            "dyld_shared_cache_arm64e_x1.01,3f27f6c,0809c411,080dc411", // umax w8, w8, #2 -> umax w8, w8, #3
+            "dyld_shared_cache_arm64e_x1.01,3f27f7c,280080520895889a,680080521f2003d5", // mov w8, #1; cinc x8, x8, hi -> mov w8, #3; nop
+            "dyld_shared_cache_arm64e_x1.17,4a29ef4,20060034,1f2003d5", // SBHScreenTypeLookup type-32 D77 cbz -> nop
+            "dyld_shared_cache_arm64e_x1.17,4a2a750,c8990d90084143f90041c03d6002803d,8810e8d20911e8d2682600a91f2003d5", // SBHScreenTypeMetrics(D77) -> (640.0, 768.0) to fit Fold4 669x804pt
+            "dyld_shared_cache_arm64e_x1.36,43f96d8,a8060054,1f2003d5", // AxisAlignableSplit matcher notch width b.hi -> nop for Split2007
+            "dyld_shared_cache_arm64e_x1.36,43f96e8,28060054,1f2003d5", // AxisAlignableSplit matcher notch height b.hi -> nop for Split2007
+            "dyld_shared_cache_arm64e_x1.17,4e0e908,00000000008054400000000000306240,00000000000038400000000000806340", // D77 standard 4x6 portrait top 82 -> 24, left 145.5 -> 156 (6pt widget gap, 6-row 603<=612pt above dots)
+            "dyld_shared_cache_arm64e_x1.17,4e0e918,0000000000606b400000000000306240,00000000000068400000000000806340", // D77 standard 4x6 portrait bottom 219 -> 192, right 145.5 -> 156
+            "dyld_shared_cache_arm64e_x1.17,4e0e954,00805440,00003840", // D77 zoomed 4x6 portrait top 82 -> 24 (keep native left 138.5)
+            "dyld_shared_cache_arm64e_x1.17,4e0e964,00a06640,00006840", // D77 zoomed 4x6 portrait bottom 181 -> 192 (keep native right 138.5)
+            "dyld_shared_cache_arm64e_x1.17,4d0b360,1f0900f1,5f0c00f1", // SBFolderView _maximumNumberOfVisiblePageSlotsForOrientation: cmp x8,#2 -> cmp x2,#3 (orientation 0 -> portrait 1 slot)
+            "dyld_shared_cache_arm64e_x1.17,4c7c6d4,1f0900f1,5f0c00f1", // SBHIconManager _maximumVisiblePageSlotsForOrientation: cmp x8,#2 -> cmp x2,#3 (orientation 0 -> portrait 1 slot)
+            "dyld_shared_cache_arm64e_x1.36,557501c,1f0500f1,5f0800f1", // SBHomeScreenController _maximumNumberOfVisiblePageSlotsForOrientation: cmp x8,#1 -> cmp x2,#2 (orientation 0 -> portrait 1 slot)
+            "dyld_shared_cache_arm64e_x1.17,49d36e0,f50300aa40020037,150080d21f2003d5", // FBProcess _watchdog:shouldTerminateWithDeclineReason: decline cleanly (stops PosterBoard 145-crash 0x8BADF00D storm)
         ],
     ),
 ];
@@ -3351,17 +3485,115 @@ mod tests_xiaomi_mi_a3 {
         assert!(words(&c.boot_args).any(|w| w == "oneios-bb-reserve-ms=5000"), "{}", c.boot_args);
         fs::remove_file(image.join("xnuhost.conf")).unwrap();
 
-        // 7. Galaxy S24 Ultra boot-args are completely unchanged (none of the 4 Mi A3 boot-args added).
+        // 7. Galaxy S24 Ultra defaults are completely unchanged (none of the 4 Mi A3 or Fold4 3D boot-args added,
+        // and built-in RAM fit / sensors-hz / display-ack defaults untouched).
         for extra in
             [&["--host-device", "galaxy-s24-ultra"][..], &["--host-device", "galaxy-s24-ultra", "--gpu", "3d"][..]]
         {
             let c = finish(extra);
             assert_eq!(c.host.map(|h| h.0.name), Some("galaxy-s24-ultra"));
             assert_eq!(c.boot_args, DEFAULT_BOOT_ARGS);
+            assert_eq!(c.ram_tasks, 400);
+            assert_eq!(c.ram_tasks_awake, 150);
+            assert_eq!(c.ram_task_cost, 4 << 20);
+            assert_eq!(c.sensors_hz, 50);
+            assert_eq!(c.gpu_anim_hold_ms, 0);
+            assert!(!c.display_ack_send);
+            assert!(!c.cpu_core_ctl_unisolate);
+            assert!(!c.cpu_walt_tune);
+            assert!(c.takeover_swappiness.is_none());
             for key in mi_a3_keys {
                 assert!(!boot_arg_named(&c.boot_args, key), "unexpected {key} on s24-ultra: {}", c.boot_args);
             }
+            assert!(
+                !boot_arg_named(&c.boot_args, "oneios-idle-dl-fps"),
+                "unexpected oneios-idle-dl-fps on s24-ultra: {}",
+                c.boot_args
+            );
         }
+
+        // 8. Galaxy Z Fold4 adds kgsl-svm 3D pool bounds + 1 Hz idle link clamp when gpu=auto|3d, none for gpu=2d,
+        // defaults display-ack=send (sheng-vsync-grid=1), Fold4 RAM fit terms (including ram-gpu-reserve=1536M),
+        // gpu-anim-hold-ms=1500, cpu-core-ctl-unisolate=1, cpu-walt-tune=1, takeover-swappiness=10, and sensors-hz=25
+        // regardless of gpu=, and explicit per-key overrides win individually.
+        let fold4_defaults =
+            ["oneios-bb-block-mib=4", "oneios-bb-reserve-ms=5000", "oneios-bb-bo-cache-mb=16", "oneios-idle-dl-fps=1"];
+        let fold4_keys = ["oneios-bb-block-mib", "oneios-bb-reserve-ms", "oneios-bb-bo-cache-mb", "oneios-idle-dl-fps"];
+        for extra in [&["--host-device", "galaxy-zfold4"][..], &["--host-device", "galaxy-zfold4", "--gpu", "3d"][..]] {
+            let c = finish(extra);
+            assert_eq!(c.host.map(|h| h.0.name), Some("galaxy-zfold4"));
+            assert!(c.display_ack_send, "fold4 defaults display-ack=send: {}", c.host_line);
+            assert_eq!(c.ram_tasks, 360);
+            assert_eq!(c.ram_tasks_awake, 160);
+            assert_eq!(c.ram_task_cost, 2 << 20);
+            assert_eq!(c.ram_session_reserve, 1536 << 20);
+            assert_eq!(c.ram_gpu_reserve, 1536 << 20);
+            assert_eq!(c.sensors_hz, 25);
+            assert_eq!(c.gpu_anim_hold_ms, 1500);
+            assert!(c.cpu_core_ctl_unisolate, "fold4 defaults cpu-core-ctl-unisolate=1: {}", c.host_line);
+            assert!(c.cpu_walt_tune, "fold4 defaults cpu-walt-tune=1: {}", c.host_line);
+            assert_eq!(c.takeover_swappiness, Some(10), "fold4 defaults takeover-swappiness=10: {}", c.host_line);
+            let mut boot = c.boot_args.clone();
+            display_boot_args(&mut boot, 1024, 3, 120, DisplayFormat::Bgrx8, c.display_ack_send).unwrap();
+            assert!(words(&boot).any(|w| w == "sheng-vsync-grid=1"), "{boot}");
+            for want in fold4_defaults {
+                assert!(words(&c.boot_args).any(|w| w == want), "missing {want} in {}", c.boot_args);
+            }
+        }
+        let c = finish(&["--host-device", "galaxy-zfold4", "--gpu", "2d"]);
+        assert!(c.display_ack_send, "fold4 keeps display-ack=send with gpu=2d");
+        assert_eq!(c.ram_tasks, 360);
+        assert_eq!(c.ram_tasks_awake, 160);
+        assert_eq!(c.ram_task_cost, 2 << 20);
+        assert_eq!(c.ram_session_reserve, 1536 << 20);
+        assert_eq!(c.ram_gpu_reserve, 1536 << 20);
+        assert_eq!(c.sensors_hz, 25);
+        assert_eq!(c.gpu_anim_hold_ms, 1500);
+        assert!(c.cpu_core_ctl_unisolate, "fold4 keeps cpu-core-ctl-unisolate=1 with gpu=2d");
+        assert!(c.cpu_walt_tune, "fold4 keeps cpu-walt-tune=1 with gpu=2d");
+        assert_eq!(c.takeover_swappiness, Some(10), "fold4 keeps takeover-swappiness=10 with gpu=2d");
+        for key in fold4_keys {
+            assert!(!boot_arg_named(&c.boot_args, key), "unexpected {key} with gpu=2d: {}", c.boot_args);
+        }
+        assert!(!finish(&["--host-device", "galaxy-s24-ultra"]).display_ack_send, "s24 ultra keeps display-ack=done");
+        let c = finish(&[
+            "--host-device",
+            "galaxy-zfold4",
+            "--set",
+            "display-ack=done",
+            "--set",
+            "gpu-anim-hold-ms=0",
+            "--set",
+            "cpu-core-ctl-unisolate=0",
+            "--set",
+            "cpu-walt-tune=0",
+            "--set",
+            "takeover-swappiness=keep",
+            "--set",
+            "boot-args-add=oneios-idle-dl-fps=0 oneios-bb-block-mib=8",
+        ]);
+        assert!(!c.display_ack_send, "explicit display-ack=done overrides fold4 default");
+        assert_eq!(c.gpu_anim_hold_ms, 0, "explicit gpu-anim-hold-ms=0 overrides fold4 default");
+        assert!(!c.cpu_core_ctl_unisolate, "explicit cpu-core-ctl-unisolate=0 overrides fold4 default");
+        assert!(!c.cpu_walt_tune, "explicit cpu-walt-tune=0 overrides fold4 default");
+        assert!(c.takeover_swappiness.is_none(), "explicit takeover-swappiness=keep overrides fold4 default");
+        assert!(c.host_line.contains("cpu-walt-tune=1 not taken"), "{}", c.host_line);
+        assert!(c.host_line.contains("takeover-swappiness=10 not taken"), "{}", c.host_line);
+        let mut boot = c.boot_args.clone();
+        display_boot_args(&mut boot, 1024, 3, 120, DisplayFormat::Bgrx8, c.display_ack_send).unwrap();
+        assert!(!words(&boot).any(|w| w == "sheng-vsync-grid=1"), "{boot}");
+        assert!(words(&c.boot_args).any(|w| w == "oneios-idle-dl-fps=0"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-block-mib=8"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("oneios-idle-dl-fps=1"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("oneios-bb-block-mib=4"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-reserve-ms=5000"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-bo-cache-mb=16"), "{}", c.boot_args);
+        fs::write(image.join("xnuhost.conf"), "cpu-walt-tune=0\ntakeover-swappiness=keep\n").unwrap();
+        let c = finish(&["--host-device", "galaxy-zfold4"]);
+        assert!(!c.cpu_walt_tune && c.takeover_swappiness.is_none());
+        assert!(c.host_line.contains("cpu-walt-tune=1 not taken"), "{}", c.host_line);
+        assert!(c.host_line.contains("takeover-swappiness=10 not taken"), "{}", c.host_line);
+        fs::remove_file(image.join("xnuhost.conf")).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }

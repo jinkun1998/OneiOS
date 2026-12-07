@@ -44,6 +44,7 @@ line and test case was kept ([runtime/RUST.md](../runtime/RUST.md)); the Rust GP
 | `src/gpu3d_kgsl.rs` | The renderer: drm2kgsl, with what virglrenderer.c and crosvm's rutabaga are around it in a DroidVM; the chunk lists of resources made of several udmabufs, the stats, the log lines |
 | `src/gpu3d_kgsl/policy.rs` | The GPU's per-process policy as pure functions: each context's class, its KGSL priority, the level by frame deadline (section 2.2b); tests in `policy/tests.rs` |
 | `src/gpu3d_kgsl_svm.rs`, `src/gpu3d_kgsl_svm/{uapi.rs,fences.rs}` | Automatic pure-Rust KGSL SVM (`USE_CPU_MAP`) fallback renderer for Linux 4.14/4.19 hosts without `/dev/udmabuf` or `KGSL_MEMFLAGS_VBO` (section 2.4e) |
+| `src/gpu3d_kgsl_vbo.rs` | Pure-Rust zero-copy KGSL VBO (`KGSL_MEMFLAGS_VBO` + `IOCTL_KGSL_GPUMEM_BIND_RANGES`) renderer for stock Android kernels without `/dev/udmabuf` (section 2.4f) |
 | `drm2kgsl/` (crate `drm2kgsl-sys`) | `build.rs` builds the renderer's C from `external/virglrenderer` (below) and a small glue; `src/` is the safe Rust front (one lock over the renderer's tables) |
 | `drm2kgsl/config.h` | The `config.h` of the virglrenderer sources `build.rs` compiles (`-imacros`) |
 | `drm2kgsl/patches/*.patch` | This project's changes to `drm2kgsl_renderer.c` (section 2.1) and, from 0010, `drm_context.c`. Each patch names its one file on its `+++ b/` line; `build.rs` applies them, in name order, to a copy of that file in cargo's `OUT_DIR` and compiles the copy; `external/virglrenderer` stays at its pin |
@@ -794,6 +795,144 @@ single fault, again at `0x77A5A6000` (the nearest mapping `[0x744CE6000, 0x744CE
 At start the log line is `gpu: kgsl-svm: guards at GPU addresses read with no BO there: [0x715000000, +1024 KiB),
 [0x77a500000, +1024 KiB)`. What reads these addresses (and what then uses the zeros) is still not known.
 Host tests: `guards_cover_known_fault_addresses_yield_to_bos_and_come_back`, `a_fault_gets_a_guard_in_a_window_free_of_bos`.
+
+- **Interactive boost, L3 bus constraint, scanout bypass & whole-page download fast path (`kgsl-svm`, 2026-12-06):**
+  - Interactive CPU `uclamp.min` (`384` at `Mid`, `pcore_fit_uclamp()` at `Top`—initially `832`, replaced by hardware-derived P-core fit `uclamp` below—`0` at `Governor`, honoring `uclamp-rule`) is written
+    to `crate::cpu::GPU_VCPU_BOOST` alongside KGSL `min_pwrlevel` / `PWR_CONSTRAINT` / `L3_PWR_CONSTRAINT`, and host submitter,
+    `virtio_gpu::slow_worker` (`boost_thread_if_active()` when `kgsl-svm` is active), fence waiter (`fences.rs`), and
+    `kgsl-svm-sync-*` threads request P-core fit `uclamp.min` (`SCHED_OTHER`) so short 1–2 ms
+    host sync bursts avoid low-clock LITTLE cores without piling onto the Prime core.
+  - 3-tier `GpuFloor` (`Orig` / `Mid` `mid_idx` / `Top` `0`) writes `/sys/class/kgsl/kgsl-3d0/min_pwrlevel` via
+    `set_gpu_floor()`, requesting `0` (top GPU clock) at `Level::Top`, `mid_idx` at `Level::Mid`, and restoring
+    `orig_idx` on `Governor`, idle release, and `quiesce()`.
+  - `KgslDev::set_l3_constraint()` (`KGSL_PROP_L3_PWR_CONSTRAINT` `0x22`, `KGSL_CONSTRAINT_L3_PWRLEVEL` `3` with
+    `KGSL_CONSTRAINT_L3_MAX` `1`, cleared with `KGSL_CONSTRAINT_L3_NONE` `2`, sticky `l3_unsupported` fallback on
+    `EINVAL`/`ENOTSUP`/`ENOSYS`/`EOPNOTSUPP`) requests peak L3 bus frequency at both `Mid` and `Top` (alongside
+    `KGSL_PROP_PWR_CONSTRAINT` at `Top`), tracked per draw context (`l3_ctxt`, `last_render_ctxt`) and cleared on
+    `Governor`, idle release, `clear_ctxt_constraint()`, and `quiesce()` (host-tested, not yet booted).
+  - `touch_activity()` and `KgslSvm::hint()` (entering `Class::Front`, honoring `gpu-anim-hold-ms`, e.g. `1500` ms
+    default on `galaxy-zfold4`) share `trigger_interactive_boost()`, which also immediately re-arms `Top`
+    (`top_boost_held`, `GpuFloor::Top`, `pcore_fit_uclamp()`, `PWR_CONSTRAINT`, and `L3_PWR_CONSTRAINT` on
+    `target_ctxt.or(last_render_ctxt)`) when `Policy::level == Level::Top` after idle release (`!top_boost_held`), and
+    `finish_retired_submit()` runs `sync_pool.download` before `Policy::frame_done()` so `Policy` sees total
+    end-to-end fence time (`up + gpu + dl`) rather than GPU execution time alone.
+  - While `Policy` stays at `Level::Top` across sustained interactive frames, non-background submits renew
+    `KGSL_CONSTRAINT_PWR_MAX` and `KGSL_CONSTRAINT_L3_MAX` every 40 ms (`PWR_RENEW_INTERVAL_NS`, ahead of KGSL's ~80 ms
+    idle timer, and `Mid` updates/renews `l3_ctxt` on queue switches or interval); `mid_watchdog_main()` holds `Top`
+    until `max(last_active_ns + TOP_IDLE_RELEASE_NS, anim_hold_until_ns)` so `gpu-anim-hold-ms` survives launch
+    stalls before releasing `GpuFloor::Orig`, `GPU_VCPU_BOOST = 0`, and both KGSL constraints, and the next touch,
+    `Class::Front` hint, or active submit re-arms them automatically.
+  - `virtio_gpu`'s `CMD_SET_SCANOUT_BLOB` notifies `Gpu3d::note_scanout(res_id)`. Scanout render targets already
+    uploaded once and owned by a single writer context (`attach_count <= 1`, no other context holding the same
+    `shared_group`, and peer detach/destroy invalidating uploads) skip redundant pre-submit guest-to-SVM re-hashing
+    while continuing post-submit downloads to guest RAM.
+  - On aligned 4 KiB pages in `sync_svm_to_guest_range`, when `prev_hash != 0` and the current page hash differs
+    (`proven_dirty`), dirty bytes copy straight to guest RAM without calling `first_diff_u64` on cold guest cache lines.
+  - Host tests: `top_level_renews_pwr_constraint_after_interval`, `scanout_render_target_skips_redundant_upload_when_sole_writer`,
+    `download_whole_page_fast_path_copies_gpu_writes_and_preserves_untouched_pages`, `hint_front_arms_anim_hold_top_when_enabled`,
+    `l3_and_pwr_constraints_and_gpu_floor_follow_policy_lifecycle`, `touch_and_front_hint_rearm_top_and_watchdog_respects_anim_hold`.
+- **Priority-isolated fence waiter, P-core fit `uclamp`, concurrent submits, and scanout write generation (`kgsl-svm`, 2026-12-07):**
+  - **4-lane priority-isolated `Waiter` (`runtime/xnuhost/src/gpu3d_kgsl_svm/fences.rs`):** replaces the single worker
+    thread with `LANE_COUNT = 4` independent lanes (`WaitJob::is_render`). Lane `0` (`kgsl-svm-fence-render`) serves
+    `is_render == true` (`Class::Render` / `backboardd`) exclusively, while lanes `1..4` (`kgsl-svm-fence-1..3`) route
+    non-render contexts deterministically via `1 + (ctx_id as usize % (LANE_COUNT - 1))`. Because `Class::Render` is
+    fixed at `ctx_create`, every context hashes to a fixed lane (preserving strict FIFO per `ctx_id`), while
+    `backboardd` fence retirements never stall behind slow app GPU waits. `submit_fence()` passes
+    `is_render: c.cls == Class::Render` on both active submits and empty fences following in-flight submits.
+  - **Hardware-derived P-core fit `uclamp` (`runtime/xnuhost/src/gpu3d_kgsl_svm.rs`):** replaces hardcoded `832`
+    (`UCLAMP_TOP` / `UCLAMP_SYNC`) with `compute_pcore_fit_uclamp()` + `pcore_fit_uclamp()` (`OnceLock<u32>` reading
+    `/sys/devices/system/cpu/cpu0..31/cpu_capacity`, fallback `DEFAULT_PCORE_FIT_UCLAMP = 624`). It selects the largest
+    non-max cluster strictly above the LITTLE cluster (`cap > min_cap && cap < max_cap && cap >= 512 && n >= 2`,
+    falling back to `max_cap` on 2-cluster SoCs) and computes `(p_cap * 3 / 4).clamp(384, 704)`: `624` on SM8475
+    (`[277x4, 832x3, 1024x1]`, avoiding Prime-core misfit onto cpu7 while staying above LITTLE 277) vs `704` on
+    2-cluster SoCs (`[512x4, 1024x4]`). Used in `boost_svm_thread_uclamp()`, `plan_policy_action()` (`Action::Top`),
+    and the startup deadline log line (`uclamp 384/<fit>`).
+  - **Concurrent `CMD_SUBMIT_3D` and unchanged flush elision (`runtime/xnuhost/src/gpu3d_kgsl_svm.rs`):** `KgslSvm`
+    implements `Gpu3d::concurrent_submit() -> true` so `virtio_gpu` runs `CMD_SUBMIT_3D` outside `virtio_gpu::Core`
+    without blocking the fast lane or display flushes, and tracks `scanout_write_gen: Arc<AtomicU64>` (exposed via
+    `Gpu3d::scanout_write_gen()`), bumped with `Release` ordering when `ccmd_gem_upload`, `ccmd_gem_set_name("map")`,
+    or `finish_retired_submit()` (`DownloadBo::is_scanout`) writes/downloads a `is_scanout_target` BO so `virtio_gpu`
+    can elide back-to-back unchanged no-GPU display flushes.
+  - Host tests added (pending unified verification; not yet booted on a phone):
+    `fences::tests::render_lane_retires_without_blocking_behind_slow_app_lane`,
+    `pcore_fit_uclamp_fits_big_cluster_without_prime_misfit`,
+    `scanout_write_gen_increments_only_when_scanout_bo_submitted`.
+- **Eager VA-overlap eviction, lock-free zero-copy PM4 narrowing, lazy scanout peer check, and LPT chunk scheduling (`kgsl-svm`, 2026-12-07 Batch 2; cross-compiled/host-checked offline, pending phone boot):**
+  - **Eager active-BO overlap eviction & rate-limited logging (`runtime/xnuhost/src/gpu3d_kgsl_svm.rs`):**
+    `clear_overlapping_va()` now checks both `retired_mappings`/`draining_retired` and active `c.objects` overlaps with
+    `[iova, iova + len)`, returning early when neither overlaps, calling `flush_ctx(ctx_id)` once when busy
+    (`has_busy_work() || draining_retired`), and calling `evict_overlapping_active()` before `alloc_svm` + `mmap_svm`
+    so recycled VAs map on the first `mmap_svm` attempt without an `EEXIST` retry. `evict_overlapping_active()` also
+    removes evicted resource IDs from `sticky_amble_bos` and `sticky_amble_written`. `SyncTelemetry::evicted_active` and
+    `log_evicted_active()` rate-limit eviction logs (`n <= 5 || n % 200 == 0`), shared with `mmap_svm_with_retry()`'s
+    fallback eviction path for guard-page padded `mmapsize` or races.
+  - **Lock-free, zero-copy PM4 narrowing outside `self.st` (`runtime/xnuhost/src/gpu3d_kgsl_svm.rs`):**
+    `ccmd_gem_submit()` splits into Lock 1 (brief queue/fault validation, IB list, `snapshot_bo_spans()`), an
+    unlocked PM4 walk via `collect_pm4_referenced_bos_from_spans()`, and Lock 2 (extending `sticky_amble_bos`/
+    `sticky_amble_written` only for resource IDs still present in `c.objects` and computing `peer_ctxs`).
+    `read_bo_span_bytes()` / `read_bo_bytes()` return `Cow<'b, [u8]>` directly over SVM or single-entry guest RAM
+    (allocating only when a span crosses guest RAM entries) and decode dwords via `le::u32` without `Vec<u32>`.
+    `Pm4WalkCtx` tracks `[min_va, max_va)` via `find_bo_bounded()`, and large `set 1+` bindless heaps record VAs inline
+    in `scan_large_bindless_bo()` without an intermediate `Vec<u64>`.
+  - **Lazy `sole_scanout_writer` peer-group check & `SyncPool::download` fast path (`runtime/xnuhost/src/gpu3d_kgsl_svm.rs`):**
+    `gather_submit_bos()` (shared between the Lock 2 no-peer fast path and Lock 3 after peer flushes) scans peer
+    contexts only when the submitting context has an active candidate scanout BO with `shared_group != 0`, avoiding
+    unconditional cross-context `HashSet` scans on typical submits. `SyncPool::download()` keeps read `guards` across
+    `download_owned()` directly when `guards.iter().all(|g| **g)`, skipping `HashSet` and `Vec::partition`.
+  - **LPT chunk scheduling (`runtime/xnuhost/src/gpu3d_kgsl_svm.rs`):** `collect_lpt_chunks()` sorts multi-chunk batches
+    descending by `slice.len` before `SyncPool::upload()` and `SyncPool::download_owned()` dispatch, keeping
+    `CHUNK_BYTES = 256 KiB` unchanged while preventing short chunks from creating worker-tail stalls.
+  - Unit tests added (cross-compiled/host-checked offline; pending phone boot):
+    `overlapping_active_bo_is_evicted_before_first_mmap_without_retry`,
+    `pm4_walk_handles_contiguous_and_split_guest_entries_outside_state_lock`,
+    `sync_pool_lpt_orders_large_chunks_first_and_preserves_data`.
+
+### 2.4f Zero-copy KGSL VBO renderer without `/dev/udmabuf` (`kgsl-vbo`, 2026-12-07; host-tested only, not yet booted on Fold4)
+
+For stock Android 5.x+ Qualcomm kernels that lack `/dev/udmabuf` (such as SM8475 / Galaxy Z Fold4 on Linux 5.10)
+yet support `KGSL_MEMFLAGS_VBO` and `IOCTL_KGSL_GPUMEM_BIND_RANGES` with non-zero `child_offset`,
+`runtime/xnuhost/src/gpu3d_kgsl_vbo.rs` provides a pure-Rust zero-copy `Gpu3d` backend (`kgsl-vbo`) eliminating
+`kgsl-svm`'s per-frame CPU page-diff scans and duplicate `KGSL` buffer allocations:
+
+- **Automatic startup selection (`session.rs` `resolve_ram_backing`, `gpu3d.rs` `kgsl_open_with_mode`):**
+  - When `/dev/udmabuf` exists (e.g. Galaxy S24 Ultra) or `gpu-kgsl=svm` / `gpu=2d`, `ram-backing=auto` keeps `memfd`
+    with zero probe overhead and `kgsl_open_with_mode` opens `drm2kgsl` first as before.
+  - Otherwise (`ram-backing=auto` without `/dev/udmabuf`), ~1 ms startup probes in `gpu3d_kgsl_svm/uapi.rs` test:
+    1. **Route 1 (`ArenaBacking::UserAddrSlices`, `memfd`)**: `probe_vbo_useraddr_support()` imports a closed-view
+       `/proc/self/fd/<fd>` VMA via `KGSL_USER_MEM_TYPE_ADDR`, binds swapped 512 KiB halves + a dual alias into a VBO,
+       and verifies single-alias `UNBIND`. On success `mem.rs` keeps normal `memfd` guest RAM and `Arena` lazily maps
+       and imports 256 MiB closed-view slices on demand (`USERADDR_SLICE_BYTES`).
+    2. **Route 2A (`ArenaBacking::DmaHeap`, `/dev/dma_heap/system`)**: `probe_vbo_dma_heap_support()` allocates 1 MiB
+       from `/dev/dma_heap/system`, checks `PROT_READ | PROT_WRITE | PROT_EXEC` + ARM64 `ret` execution, imports via
+       `KGSL_USER_MEM_TYPE_DMABUF`, and verifies swapped/dual-alias `BIND_RANGES`. When Route 1 fails and Route 2A
+       passes, `mem::create_with_backing(..., DmaHeap)` backs guest RAM with one RWX dma-buf fd (pinned, non-swappable,
+       setting `XH_FEATURE_RAM_FIXED` in `session/memory.rs`) and a separate sparse 68 MiB `memfd` (`cssc_fd`) on
+       non-CSSC hosts (passed via `XsConfig.cssc_fd`, routed by `XS_PROT_CSSC_FD = 1 << 3` in `stub/src/main.rs` and
+       checked in `filter_with_cssc` inside `task.rs`).
+    3. Both `ram-backing=auto|memfd|dma-heap` and `gpu-kgsl=auto|vbo|svm` can be overridden explicitly in config/CLI.
+    - If `kgsl-vbo` fails to open under `gpu-kgsl=auto`, `kgsl_open_with_mode` falls back cleanly to `kgsl-svm`.
+- **Single VBO + slice geometry + safe unbound reads:**
+  - `Arena::new` reserves one process-wide VBO along `VBO_LADDER` (`[192, 128, 64, 16, 4]` GiB) **without**
+    `KGSL_MEMFLAGS_VBO_NO_MAP_ZERO` so unbound reads hit KGSL's zero page, immediately imports the child (or slice 0)
+    to verify IOMMU VA headroom, and partitions `[vbo_base, vbo_base + vbo_size)` into up to 32 context slices.
+- **Batched bind, rollback, deferred unbind, and IB layout:**
+  - `Arena::bind_bo` splits guest `Entry` lists across 256 MiB `UserAddrSlices` boundaries when needed and submits
+    `BIND_RANGES` in batches of `MAX_BIND_BATCH = 512`, unbinding completed batches on mid-call failure.
+  - `CmdIb` sets `id = vbo_id`, `gpuaddr = bo.iova + submit_offset`, `offset = 0`, `flags = KGSL_CMDLIST_IB` (matching
+    `drm2kgsl_renderer.c`). Active `VboMapping`s stay alive in `PendingSubmit.keep_alive` and `Context.retired_mappings`
+    until `Waiter` retires fences; overlapping retired or superseded active bindings flush before reuse.
+  - `concurrent_submit() -> true`, `scanout_write_gen() -> None` (writes land directly in guest RAM scanout pages),
+    optional `sync_cache` runs automatically when KGSL rejects `IOCOHERENT` (`!child_iocoherent && child_writeback`),
+    and `Arena::drop` frees `vbo_id` before child gpuobjs before `munmap`.
+- **Lasting diagnostic probes (`tools/gpuctl.rs` `routes`):**
+  - `room_child` now falls back from `udmabuf` to `/dev/dma_heap/system` and closed-view `useraddr` when measuring the
+    largest VBO that still leaves IOMMU import room.
+  - `routes_child` prints `/proc/sys/kernel/{osrelease,modules_disabled}`, tests both zero-copy routes end-to-end with
+    a real `CP_MEM_WRITE` (`0x5a3cf00d`) at swapped `child_offset` + dual-alias + single-alias `UNBIND`, measures
+    1 MiB `/dev/dma_heap/system` cached RW throughput + RWX ARM64 `ret` exec, and runs a guarded `64..4096 MiB`
+    `dma_heap` allocation ladder.
+- **Verification (offline host only; not yet booted on Fold4):** covered by 6 mock `FakeVboKgsl` unit tests in
+  `gpu3d_kgsl_vbo::tests`, `xnuhost-abi` + `oneios-switches` host tests, `config::tests`, and `aarch64` clippy/build.
 
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 

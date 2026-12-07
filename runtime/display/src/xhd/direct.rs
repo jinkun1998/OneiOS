@@ -224,6 +224,21 @@ impl Direct {
     }
 }
 
+/// One row's BGRX pixels: zero-copy directly from guest RAM when contiguous in one segment, else copied into `scratch`.
+pub(crate) enum RowBytes<'ram, 'buf> {
+    Direct(&'ram [u8]),
+    Copied(&'buf [u8]),
+}
+
+impl RowBytes<'_, '_> {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            RowBytes::Direct(s) => s,
+            RowBytes::Copied(s) => s,
+        }
+    }
+}
+
 /// A cursor over a slot's segments, for rows that only go forward.
 pub(crate) struct Walk<'a> {
     ram: &'a [u8],
@@ -233,9 +248,75 @@ pub(crate) struct Walk<'a> {
     start: u64,
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    pub(crate) fn raw_parts(&self) -> (&'a [u8], &'a [u8], Slot) {
+        (self.ram, self.segs, self.s)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_raw_parts(ram: &'a [u8], segs: &'a [u8], s: Slot) -> Self {
+        Self::from_raw_parts_at(ram, segs, s, 0, 0)
+    }
+
+    pub(crate) fn from_raw_parts_at(ram: &'a [u8], segs: &'a [u8], s: Slot, at: u32, start: u64) -> Self {
+        Self { ram, segs, s, at, start }
+    }
+
+    /// Advances `(at, start)` sequentially until `want < start + seg(at).length` (where `want = row * stride + offset`).
+    /// Returns `(self.s.nsegs, start)` on checked overflow or `at >= self.s.nsegs` so `row_or_copy` produces `EINVAL`.
+    pub(crate) fn advance_to_row(&self, row: u32, mut at: u32, mut start: u64) -> (u32, u64) {
+        if at >= self.s.nsegs {
+            return (self.s.nsegs, start);
+        }
+        let Some(want) = (row as u64).checked_mul(self.s.stride as u64).and_then(|v| v.checked_add(self.s.offset)) else {
+            return (self.s.nsegs, start);
+        };
+        while at < self.s.nsegs {
+            let Some(end) = start.checked_add(self.seg(at).length) else {
+                return (self.s.nsegs, start);
+            };
+            if want < end {
+                break;
+            }
+            start = end;
+            at += 1;
+        }
+        (at, start)
+    }
+
     fn seg(&self, i: u32) -> Seg {
         Seg::decode(&self.segs[i as usize * Seg::BYTES..][..Seg::BYTES])
+    }
+
+    /// Returns a zero-copy borrow of guest RAM when `len` bytes at `(row, 0)` lie within a single validated segment,
+    /// falling back to [`Walk::row_into`] into `scratch[..len]` when a row spans a segment boundary.
+    pub(crate) fn row_or_copy<'b>(&mut self, row: u32, len: usize, scratch: &'b mut [u8]) -> Result<RowBytes<'a, 'b>> {
+        let invalid = Errno(libc::EINVAL);
+        if scratch.len() < len {
+            return Err(invalid);
+        }
+        let want = (row as u64).checked_mul(self.s.stride as u64).and_then(|v| v.checked_add(self.s.offset)).ok_or(invalid)?;
+        while self.at < self.s.nsegs {
+            let end = self.start.checked_add(self.seg(self.at).length).ok_or(invalid)?;
+            if want < end {
+                break;
+            }
+            self.start = end;
+            self.at += 1;
+        }
+        if self.at < self.s.nsegs {
+            let g = self.seg(self.at);
+            let ram_size = self.ram.len() as u64;
+            if g.offset <= ram_size && g.length <= ram_size - g.offset && want >= self.start {
+                let inside = want - self.start;
+                if g.length - inside >= len as u64 {
+                    let from = (g.offset + inside) as usize;
+                    return Ok(RowBytes::Direct(&self.ram[from..from + len]));
+                }
+            }
+        }
+        self.row_into(row, 0, &mut scratch[..len])?;
+        Ok(RowBytes::Copied(&scratch[..len]))
     }
 
     /// Pixels [x, x + to.len() / 4) of a row into `to`, in order. EINVAL when the row reaches past the segments or a

@@ -366,10 +366,29 @@ static TABLE: [HostDevice; 11] = [
         takeover: false,
     },
     // Galaxy Z Fold4 (SM-F936*, q4q, SM8475 / taro; profiles/host-galaxy-zfold4-sm8475.toml). [F] live Fold4
-    // (SM-F936B, Android 16 / kernel 5.10.252) hardware checks and takeover session logs (2026-12-01 / 2026-12-02):
-    // 1812x2176@120 inner display (guest @2x in userland/config/device-iphone19,4.toml), sec_touchscreen + sec_e-pen,
+    // (SM-F936B, Android 16 / kernel 5.10.252) hardware checks and takeover session logs (2026-12-01..2026-12-06):
+    // 1812x2176@120 inner display (guest 2007x2412@3x so StatusBar AxisAlignableSplit2007 and 669x804pt aspect 1.2018
+    // match 1812x2176 aspect 1.2009 edge-to-edge without zoomed icons/labels or dock overlap), sec_touchscreen + sec_e-pen,
     // MediaCodec encoder/decoder, first passive SoC thermal trip at 110.0 C (ONEIOS_THERMAL_SOC_TRIPS=1,
-    // ONEIOS_THERMAL_SOC_SAMPLES=3), clean in-place return to One UI on VolUp+VolDown.
+    // ONEIOS_THERMAL_SOC_SAMPLES=3), clean in-place return to One UI on VolUp+VolDown. GKI 5.10.252 lacks /dev/udmabuf
+    // so KGSL SVM holds 1.04-1.74 GiB in host KGSL memory outside guest RAM: ram-gpu-reserve=1536M keeps host
+    // MemAvailable healthy so host zram swap and 10 s under-pressure task_trim do not thrash.
+    // encoder-10bit=8bit [F] (2026-12-06, Boot 14): SM8475's c2.qti.hevc.encoder wedges MediaCodec::returnBuffersToCodecOnPort
+    // in a nice -16 100% CPU loop on 128x128 P010 Main10 tile encodes, whereas NV12 8-bit encodes cleanly.
+    // RAM fit terms & sensors-hz=25 [F] (2026-12-06, Boot 19 & Boot 20): Boot 19 ran 304 live / 336 max tasks
+    // (76 awake / 90 max) at 4096 MiB guest RAM; Boot 20 with ram-session-reserve=1024M / ram-tasks=340 /
+    // ram-tasks-awake=100 gave 5632 MiB on 8793 MiB MemAvailable, where live tasks peaked at 360-391 (162 awake),
+    // page tables 590-643 MiB, and host MemAvailable dropped to 1381 MiB causing zram swap thrashing under Samsung's
+    // swappiness=130. Setting ram-tasks=360, ram-tasks-awake=160 (520 MiB task allowance), and ram-session-reserve=1536M
+    // yields ~4608 MiB locked guest RAM beside ram-gpu-reserve=1536M for 0 guest compressor while preserving host
+    // headroom above RBIN + watermarks. gpu-anim-hold-ms=1500 holds KGSL Top + 120 Hz budget across touch/app-launch
+    // transitions alongside sensors-hz=25 + host-side ODR decimation. cpu-core-ctl-unisolate=1 raises SM8475
+    // core_ctl/min_cpus to max_cpus at session start (and restores original values on exit) so cpu-pin=1 pins
+    // vCPU 4..7 1:1 onto cpu4..cpu7 instead of falling back to cluster masks. Boot 22 confirmed v95 +0/+0,
+    // core_ctl 3/3 & 1/1, and steady host MemAvailable 2.7-3.1 GiB, while host vm.swappiness stayed 130. Boot 23
+    // adds opt-in cpu-walt-tune=1 (up_rate_limit_us=0, down_rate_limit_us=20000 on walt cpufreq policies, restored
+    // on exit) and reversible takeover-swappiness=10 (applied by xnuhost before RAM allocation/prefault if not
+    // already 10, restored on exit).
     HostDevice {
         name: "galaxy-zfold4",
         label: "Galaxy Z Fold4 (SM-F936, SM8475)",
@@ -377,7 +396,27 @@ static TABLE: [HostDevice; 11] = [
         devices: &["q4q"],
         socs: &["SM8475"],
         platforms: &["taro"],
-        config: &["panel-fallback=1812x2176@120", "return-graceful-ms=4000", "pen=auto", "encoder=auto"],
+        config: &[
+            "panel-fallback=1812x2176@120",
+            "width=2007",
+            "height=2412",
+            "scale=3",
+            "display-ack=send",
+            "return-graceful-ms=4000",
+            "pen=auto",
+            "encoder=auto",
+            "encoder-10bit=8bit",
+            "ram-gpu-reserve=1536M",
+            "ram-tasks=360",
+            "ram-tasks-awake=160",
+            "ram-task-cost=2M",
+            "ram-session-reserve=1536M",
+            "sensors-hz=25",
+            "gpu-anim-hold-ms=1500",
+            "cpu-core-ctl-unisolate=1",
+            "cpu-walt-tune=1",
+            "takeover-swappiness=10",
+        ],
         env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
         takeover: true,
     },

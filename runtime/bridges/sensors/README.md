@@ -77,11 +77,16 @@ Its cost is the FMQ and `EventFlag` code (`runtime/bridges/hal` has neither yet)
    sensor is logged.
 3. Nothing streams yet.
 
-`Hub::start` (with the bridges): the accelerometer and gyroscope at `sensors-hz` (default 50; 25 from the Xiaomi Mi A3's host
-table row since 2026-12-01, `docs/hardware.md` 7i: each frame is three HID reports backboardd takes), the magnetometer at
-min(hz, 25), the light on change; one thread blocks in `poll()` on the sockets and an eventfd. Each accelerometer sample
-makes one motion frame for the guest (with the last gyroscope and magnetometer values); each light reading goes to the
-brightness bridge's listener (`Bright::als_feed`: a change of a tenth or 1 lux, or 2 s, then `OB_BRIGHT_ALS`).
+`Hub::start` (with the bridges): the accelerometer and gyroscope at `sensors-hz` (default 50; 25 on Xiaomi Mi A3 since
+2026-12-01, `docs/hardware.md` 7i, and on Galaxy Z Fold4 since 2026-12-06: each frame is three HID reports `backboardd`
+takes), the magnetometer at min(hz, 25), the light on change; one thread blocks in `poll()` on the sockets and an
+eventfd. Each accelerometer sample updates the latest `Motion.accel` vector and increments the incoming sample count,
+while `Hub::worker` (`take_with_limiter`) rate-limits guest motion delivery with `should_emit_motion` using a 90%
+period threshold (`900_000_000 / hz.max(1)` ns: 36 ms at 25 Hz, 18 ms at 50 Hz): jittered nominal samples (such as
+S24 Ultra 50 Hz at 18.5-21.5 ms spacing) are never dropped, while hardware sensors whose discrete ODR quantizes higher
+than `sensors-hz` (Fold4's `lsm6dso` has 26/52/104 Hz ODRs and delivered 103 Hz when 50 Hz was requested in Boot 19)
+skip excess deliveries (~25-26 frames/s at 25 Hz) so `backboardd` idle wakeups stay bounded. Each light reading goes
+to the brightness bridge's listener (`Bright::als_feed`: a change of a tenth or 1 lux, or 2 s, then `OB_BRIGHT_ALS`).
 
 - **Pause:** iOS's display off (the bridge device's `OB_BRIGHT_POWER`) stops every stream on the hub (`disable`), its
   display on asks for them again and re-sends the last light reading at once.
@@ -143,10 +148,12 @@ takes the hub` and `ok`; a closed one `qrtr: socket(AF_QIPCRTR): ...` or `qrtr: 
 
 ```sh
 cd runtime
-cargo test -p onebridges sensors::      # 7 tests: the protobuf coder, the requests against redfin's independently
+cargo test -p onebridges sensors::      # unit tests: the protobuf coder, the requests against redfin's independently
                                         # encoded bytes, responses, lookups, attributes, samples (unpacked, packed,
                                         # jumbo), errors, cut messages; QRTR control packets; the guest's units; the
-                                        # front light's choice; samples to the listeners, the counters, the 60 s line
+                                        # front light's choice; samples to the listeners, the counters, the 60 s line;
+                                        # host-side ODR downsampling (`should_emit_motion`: 104 Hz -> 25 Hz, jittered
+                                        # 50 Hz zero-skip, and `take_with_limiter` keeping `Motion.accel` fresh)
 cargo test -p onebridges brightness::external_light   # the hub's light through the brightness bridge
 cargo test -p xnuhost motion            # the guest's motion device: its frames, the drop when the guest is behind
 ```

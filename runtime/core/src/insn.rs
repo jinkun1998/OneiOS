@@ -339,6 +339,60 @@ pub fn page_has_pauth_lr_anchor(words: &[u32]) -> bool {
     words.iter().any(|&w| (w & 0xffff_dbff) == 0xdac1_83fe)
 }
 
+/// Returns `true` iff `w` encodes one of the five ARMv9.4/9.5 `FEAT_CSSC` integer instructions
+/// (`SMAX/UMAX/SMIN/UMIN` register or immediate, `CTZ`, `CNT`, or `ABS`).
+#[inline]
+pub const fn is_v95_cssc_insn(w: u32) -> bool {
+    (w & 0x7fe0_f000) == 0x1ac0_6000
+        || (w & 0x7ff0_0000) == 0x11c0_0000
+        || (w & 0x7fff_fc00) == 0x5ac0_1800
+        || (w & 0x7fff_fc00) == 0x5ac0_1c00
+        || (w & 0x7fff_fc00) == 0x5ac0_2000
+}
+
+/// Returns `true` when `words[..end_word]` is proven executable AArch64 code rather than a header, ASCII/rodata,
+/// or unwind table: rejects Mach-O/dyld cache headers and `end_word < 16`, and requires either a `FEAT_PAuth_LR`
+/// prologue anchor or `>= 2` function markers with `>= 85%` common AArch64 instructions.
+pub fn is_proven_v95_code_page(words: &[u32], end_word: usize) -> bool {
+    if end_word < 16 || end_word > words.len() {
+        return false;
+    }
+    let slice = &words[..end_word];
+    if is_macho_header_page(slice) {
+        return false;
+    }
+    if slice.len() >= 2
+        && slice[0] == u32::from_le_bytes(*b"dyld")
+        && (slice[1] == u32::from_le_bytes(*b"_v1 ") || slice[1] == u32::from_le_bytes(*b"_v1a"))
+    {
+        return false;
+    }
+    if page_has_pauth_lr_anchor(slice) {
+        return true;
+    }
+    let mut fn_markers = 0u32;
+    let mut common_words = 0usize;
+    for &w in slice {
+        if is_fn_marker(w) {
+            fn_markers = fn_markers.saturating_add(1);
+        }
+        if is_common_arm64_insn(w) {
+            common_words += 1;
+        }
+    }
+    fn_markers >= 2 && common_words * 100 >= end_word * 85
+}
+
+/// Returns `true` iff `words[idx]` is a `FEAT_CSSC` instruction past `code_start` surrounded by executable code
+/// (`neighbor_common_count >= 6`), guarding 11-bit CSSC immediate encodings against inline literal pools.
+#[inline]
+pub fn is_v95_cssc_code_word(words: &[u32], code_start: usize, idx: usize) -> bool {
+    idx >= code_start
+        && idx < words.len()
+        && is_v95_cssc_insn(words[idx])
+        && neighbor_common_count(words, code_start, idx) >= 6
+}
+
 #[inline]
 fn is_ascii4(w: u32) -> bool {
     let b = w.to_le_bytes();
@@ -562,13 +616,16 @@ pub fn text_fixup_v95(
                 let nbr = neighbor_common_count(orig, code_start, i);
                 let prev_lo = i.saturating_sub(4).max(code_start);
                 let prev_common = orig[prev_lo..i].iter().filter(|&&x| is_common_arm64_insn(x)).count();
-                let epil_lo = i.saturating_sub(3).max(code_start);
-                let has_epilogue_restore = orig[epil_lo..i].iter().any(|&x| {
+                let epil_short = i.saturating_sub(3).max(code_start);
+                let epil_wide = i.saturating_sub(12).max(code_start);
+                let is_lr_restore = |x: u32| {
                     (x & 0xffc0_7fff) == 0xa940_7bfd
                         || (x & 0xffc0_7fff) == 0xa8c0_7bfd
                         || (x & 0xffc0_03ff) == 0xf940_03fe
                         || (x & 0xffe0_0fff) == 0xf840_07fe
-                });
+                };
+                let has_epilogue_restore = orig[epil_short..i].iter().any(|&x| is_lr_restore(x))
+                    || (prev_common >= 3 && orig[epil_wide..i].iter().any(|&x| is_lr_restore(x)));
                 let multi_page_code = imm16 < 0x8000
                     && ((imm16 > i - code_start
                         && (((fn_markers >= 2 || mostly_code) && nbr >= 6) || (fn_markers >= 1 && nbr >= 7)))
@@ -627,6 +684,8 @@ const MH_MAGIC_64: u32 = 0xfeed_facf;
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
 /// `MH_DYLIB` (`mach_header_64.filetype`, word 3).
 pub const MH_DYLIB: u32 = 6;
+/// `MH_DYLINKER` (`mach_header_64.filetype`, word 3; `/usr/lib/dyld`).
+pub const MH_DYLINKER: u32 = 7;
 /// `MH_BUNDLE` (`mach_header_64.filetype`, word 3).
 pub const MH_BUNDLE: u32 = 8;
 /// `MH_DYLIB_IN_CACHE` (bit 31 of `mach_header_64.flags`, word 6): set on every dylib inside Apple's dyld shared cache.
@@ -1272,5 +1331,37 @@ mod tests {
         assert_eq!(cnt, 1);
         assert_eq!(saved, vec![(31, 0x5520_00df)]);
         assert_eq!(page[31], RET_INSN);
+    }
+
+    #[test]
+    fn text_fixup_v95_lowers_wide_callee_saved_epilogue_and_proves_code_pages() {
+        // Multi-callee-saved epilogue: `ldp x29, x30` appears 8 words before `retabsppc` followed by callee restores.
+        let mut page = vec![0x9100_4020u32; 64];
+        page[10] = 0xa9bf_7bfd; // stp x29, x30, [sp, #-16]! (fn marker)
+        page[22] = 0xa944_7bfd; // ldp x29, x30, [sp, #64]
+        page[23] = 0xa943_4ff4; // ldp x20, x19, [sp, #48]
+        page[24] = 0xa942_57f6; // ldp x22, x21, [sp, #32]
+        page[25] = 0x6d41_23e8; // ldp d8, d8, [sp, #16]
+        page[26] = 0x9101_43ff; // add sp, sp, #80
+        page[27] = 0xd503_201f; // nop
+        page[28] = 0xd503_201f; // nop
+        page[29] = 0x9100_03e0; // mov x0, sp
+        page[30] = 0x5520_00df; // retabsppc #6
+
+        let (cnt, saved) = text_fixup_v95(&mut page, 0, true, true);
+        assert_eq!(cnt, 1);
+        assert_eq!(saved, vec![(30, 0x5520_00df)]);
+        assert_eq!(page[30], RET_INSN);
+
+        // is_proven_v95_code_page & is_v95_cssc_code_word accept real code and reject ASCII/rodata/short tables.
+        assert!(is_proven_v95_code_page(&page, page.len()));
+        assert!(!is_proven_v95_code_page(&page, 12));
+        page[35] = 0x9ad3_6d08; // umin x8, x8, x19
+        assert!(is_v95_cssc_code_word(&page, 0, 35));
+
+        let mut rodata = vec![0x6f6c_6548u32; 64]; // "Helo" ASCII data
+        rodata[20] = 0x11c4_0908; // umax w8, w8, #2
+        assert!(!is_proven_v95_code_page(&rodata, rodata.len()));
+        assert!(!is_v95_cssc_code_word(&rodata, 0, 20));
     }
 }

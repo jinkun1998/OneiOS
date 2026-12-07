@@ -17,12 +17,10 @@
 #                               turnip-a8xx-bindless-invalidate.patch, turnip-gmem-mutable-swap.patch,
 #                               turnip-darwin-lazy-mappable-and-ro.patch,
 #                               turnip-descriptor-set-align.patch,
-#                               turnip-dynamic-feedback-gmem.patch) with the darwin virtio-gpu backend, a Mach-O dylib
-#                               (the A750 SYSMEM patches turnip-a750-sysmem-clear-coherency.patch and
-#                               turnip-a750-sysmem-prim-mode.patch, added for Batch 12 and rewritten in 180aad25,
-#                               were reverted 2026-12-03: both rewrites were corrupt (hunk line counts), the older
-#                               clear-coherency never applied to cecc0e9, and the older prim-mode regressed the
-#                               phone; TODO docs/TODO.md to re-land them as working patches)
+#                               turnip-dynamic-feedback-gmem.patch,
+#                               turnip-a750-sysmem-clear-coherency.patch,
+#                               turnip-a750-sysmem-prim-mode.patch,
+#                               turnip-a725-clear-sp-xs-bases.patch) with the darwin virtio-gpu backend, a Mach-O dylib
 #   libadreno_metal_bridge.a    metal2vulkan (external/metal2vulkan 624bab3 + NativeMetal bridge/patches + Droid-VM-UniXNU
 #                               patches/metal2vulkan + this folder's m2v-spare-command-pools.patch, m2v-idle-memory.patch and m2v-compile-deadline.patch) behind
 #                               NativeMetal's C ABI; Rust, arm64e-apple-ios, std from source
@@ -130,6 +128,7 @@ stage() {
   cp "$HERE/turnip-dynamic-feedback-gmem.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-a750-sysmem-clear-coherency.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-a750-sysmem-prim-mode.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-a725-clear-sp-xs-bases.patch" "$R/patches/mesa/"
   cp "$HERE/trace-metal-vulkan-init.patch" "$R/patches/metal2vulkan/"
   cp "$HERE/trace-metal-surfaces.patch" "$R/patches/"
   # Not a trace: spare command pools follow their recent use (docs/gpu.md, "Who keeps a blob"), applied after the trace
@@ -168,6 +167,7 @@ stage() {
   #   turnip-dynamic-feedback-gmem.patch  guard tu6_draw_common early exit with dynamic_graphics_state.dirty so A750 dynamic feedback loops always disable GMEM
   #   turnip-a750-sysmem-clear-coherency.patch  A750 has_generic_clear: SYSMEM CCU flush before subpass clear + conditional FD_CCU_CLEAN_BLIT_CACHE at SYSMEM render end
   #   turnip-a750-sysmem-prim-mode.patch  A750 has_coherent_ubwc_flag_caches: dynamic FLUSH_PER_OVERLAP override on dynamic feedback / input-attachment draws
+  #   turnip-a725-clear-sp-xs-bases.patch  FD725 (cmdbuf_start_a725_quirk): clear SP xS bases/cntl/bindless/sampler/texmem/UAV at static-reg/preamble init & disabled stages
   # The list and every patch in it are remembered (a checksum in build/mesa-patches.stamp, as the translator's in
   # m2v-patches.stamp below). Until 2026-11-29 each of ours was applied once ("not applied yet": git apply --reverse
   # --check), so a patch edited after the first stage (turnip-gmem-mutable-swap.patch) left the old one in the tree, or
@@ -181,7 +181,7 @@ stage() {
     mpatches+=("$R/$("$ONEIOS_TOOL" json get "$pins" "patches.$i")")
     i=$((i + 1))
   done
-  for p in trace-turnip-init turnip-idle-bo-cache turnip-submit-split turnip-clear-unused-sp-xs-bases turnip-a8xx-no-fs-tex-prefetch turnip-a8xx-bindless-invalidate turnip-gmem-mutable-swap turnip-darwin-lazy-mappable-and-ro turnip-descriptor-set-align turnip-dynamic-feedback-gmem turnip-a750-sysmem-clear-coherency turnip-a750-sysmem-prim-mode; do
+  for p in trace-turnip-init turnip-idle-bo-cache turnip-submit-split turnip-clear-unused-sp-xs-bases turnip-a8xx-no-fs-tex-prefetch turnip-a8xx-bindless-invalidate turnip-gmem-mutable-swap turnip-darwin-lazy-mappable-and-ro turnip-descriptor-set-align turnip-dynamic-feedback-gmem turnip-a750-sysmem-clear-coherency turnip-a750-sysmem-prim-mode turnip-a725-clear-sp-xs-bases; do
     mpatches+=("$R/patches/mesa/$p.patch")
   done
   mwant=$(cat "$pins" "${mpatches[@]}" | cksum)

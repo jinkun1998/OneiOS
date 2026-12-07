@@ -318,7 +318,7 @@ impl Session {
         // 2 MiB host pages for the RAM where this kernel allows them (fix-ram-hugepages; ramfix huge_choose): shmem THP
         // by madvise, only with the RAM held fixed (a give-back's pieces would split them).
         let mut huge = ramfix::huge_choose("", config.ram_huge && !config.ram_giveback);
-        if mem::map(kernel.base, huge.mode == Huge::Shmem).is_err()
+        if mem::map(kernel.base, huge.mode == Huge::Shmem, config.ram_lock).is_err()
             || mem::io(xm::BOARD_IO_BASE, xm::BOARD_IO_SIZE).is_err()
         {
             return Err(BootFailed);
@@ -668,7 +668,17 @@ impl Session {
             match choice {
                 // the memfd from its offset 0 (mem.rs)
                 gpu3d_amdgpu::Choice::Kgsl => {
-                    match gpu3d::kgsl_open(m.fd, m.fd_phys, m.head + m.size, pool, phys + window, pool_bytes, gpu_log) {
+                    match gpu3d::kgsl_open_with_mode(
+                        m.fd,
+                        m.fd_phys,
+                        m.head + m.size,
+                        pool,
+                        phys + window,
+                        pool_bytes,
+                        m.is_dma_heap,
+                        config.gpu_kgsl,
+                        gpu_log,
+                    ) {
                         Ok(g) => gpu = Some(g),
                         Err(why) if config.gpu == Gpu::ThreeD => {
                             loge!("gpu: no 3D: {}", why);

@@ -154,9 +154,10 @@ fn after_feed(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) {
 }
 
 /// After a drain: every coded unit, then the EOS message once the drain's end came, or after about 2 s of nothing
-/// (the codec's flush is waited for that long at most).
-fn after_drain(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) {
+/// (the codec's flush is waited for that long at most). Returns true when EOS arrived cleanly.
+fn after_drain(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) -> bool {
     let mut waited = 0;
+    let mut saw_eos = false;
     while waited < 1000 {
         let p = enc.poll(coded).unwrap_or_default();
         if p.bytes > 0 {
@@ -164,12 +165,14 @@ fn after_drain(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) {
             continue;
         }
         if p.eos {
+            saw_eos = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
         waited += 1;
     }
     send(link, EncMsg::new(ENC_MSG_EOS, id), &[]);
+    saw_eos
 }
 
 /// The open the main thread is in: its number (one per open), whether it runs, what it opens.
@@ -481,9 +484,19 @@ pub fn main() -> i32 {
                 let _ = enc.set_bitrate(m.a);
             }
             (ENC_MSG_DRAIN, Some(i)) => {
-                let enc = &mut sessions[i].1;
-                let _ = enc.drain();
-                after_drain(&link, m.session, enc.as_mut(), &mut coded);
+                let drained = {
+                    let enc = &mut sessions[i].1;
+                    let _ = enc.drain();
+                    after_drain(&link, m.session, enc.as_mut(), &mut coded)
+                };
+                if !drained {
+                    say(
+                        &link,
+                        true,
+                        &format!("session {} drain timed out after 2000 ms: closing wedged codec", m.session),
+                    );
+                    drop(sessions.swap_remove(i));
+                }
             }
             (ENC_MSG_CLOSE, Some(i)) => drop(sessions.swap_remove(i)),
             // the decoder (2026-11-24)

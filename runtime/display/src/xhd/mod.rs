@@ -186,16 +186,79 @@ pub fn copy(
     Ok(())
 }
 
+/// Swaps up to `nbytes` (a multiple of 4) BGRX bytes into RGBX with alpha 0xff using baseline AArch64 NEON,
+/// returning the number of bytes processed (`0..=nbytes`, multiple of 16).
+///
+/// # Safety
+/// `dp` and `sp` must be valid for `nbytes` bytes of writes/reads, and either `dp == sp` (in-place) or non-overlapping.
+#[cfg(target_arch = "aarch64")]
+unsafe fn swap_bgrx_neon(dp: *mut u8, sp: *const u8, nbytes: usize) -> usize {
+    use core::arch::aarch64::{vdupq_n_u32, vld1q_u8, vorrq_u8, vqtbl1q_u8, vreinterpretq_u8_u32, vst1q_u8};
+
+    const SHUF: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+    if nbytes < 16 {
+        return 0;
+    }
+    let mut i = 0usize;
+    // SAFETY: `i` stays strictly within `nbytes` validated by caller, and baseline AArch64 includes NEON.
+    unsafe {
+        let shuf = vld1q_u8(SHUF.as_ptr());
+        let alpha = vreinterpretq_u8_u32(vdupq_n_u32(0xff00_0000));
+        while i + 64 <= nbytes {
+            let v0 = vorrq_u8(vqtbl1q_u8(vld1q_u8(sp.add(i)), shuf), alpha);
+            let v1 = vorrq_u8(vqtbl1q_u8(vld1q_u8(sp.add(i + 16)), shuf), alpha);
+            let v2 = vorrq_u8(vqtbl1q_u8(vld1q_u8(sp.add(i + 32)), shuf), alpha);
+            let v3 = vorrq_u8(vqtbl1q_u8(vld1q_u8(sp.add(i + 48)), shuf), alpha);
+            vst1q_u8(dp.add(i), v0);
+            vst1q_u8(dp.add(i + 16), v1);
+            vst1q_u8(dp.add(i + 32), v2);
+            vst1q_u8(dp.add(i + 48), v3);
+            i += 64;
+        }
+        while i + 16 <= nbytes {
+            let v = vorrq_u8(vqtbl1q_u8(vld1q_u8(sp.add(i)), shuf), alpha);
+            vst1q_u8(dp.add(i), v);
+            i += 16;
+        }
+    }
+    i
+}
+
 /// B,G,R,X pixels into R,G,B,X ones, alpha 0xff.
 pub fn swap_bgrx(to: &mut [u8], from: &[u8]) {
-    for (d, s) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+    let nbytes = (to.len() / 4).min(from.len() / 4) * 4;
+    let i = {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: `to` and `from` are non-overlapping slices of at least `nbytes` bytes.
+            unsafe { swap_bgrx_neon(to.as_mut_ptr(), from.as_ptr(), nbytes) }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            0usize
+        }
+    };
+    for (d, s) in to[i..nbytes].chunks_exact_mut(4).zip(from[i..nbytes].chunks_exact(4)) {
         d.copy_from_slice(&[s[2], s[1], s[0], 0xff]);
     }
 }
 
 /// The same in place: B,G,R,X pixels become R,G,B,X, alpha 0xff.
 pub fn swap_bgrx_in_place(p: &mut [u8]) {
-    for px in p.chunks_exact_mut(4) {
+    let nbytes = (p.len() / 4) * 4;
+    let i = {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let ptr = p.as_mut_ptr();
+            // SAFETY: `ptr` is valid for `nbytes` bytes read/write for in-place vector swap.
+            unsafe { swap_bgrx_neon(ptr, ptr, nbytes) }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            0usize
+        }
+    };
+    for px in p[i..nbytes].chunks_exact_mut(4) {
         px.swap(0, 2);
         px[3] = 0xff;
     }

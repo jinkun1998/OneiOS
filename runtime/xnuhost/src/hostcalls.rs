@@ -77,7 +77,9 @@ mod calls {
             return;
         }
         // SAFETY: the kernel passes `length` bytes of its console text.
-        xh_core::log::console(unsafe { std::slice::from_raw_parts(text, length as usize) });
+        let bytes = unsafe { std::slice::from_raw_parts(text, length as usize) };
+        xh_core::log::console(bytes);
+        crate::arm64_emu::on_guest_console_text(bytes);
     }
 
     pub(crate) unsafe extern "C" fn halt(cpu: *mut XhCpu, reason: u32, code: u32) {

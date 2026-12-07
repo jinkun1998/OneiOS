@@ -638,6 +638,42 @@ fn ro_bind(paths: &[String]) -> i32 {
     }
 }
 
+fn resolve_ram_backing(config: &Config) -> mem::RamBackingKind {
+    match config.ram_backing {
+        config::RamBacking::Memfd => mem::RamBackingKind::Memfd,
+        config::RamBacking::DmaHeap => mem::RamBackingKind::DmaHeap,
+        config::RamBacking::Auto => {
+            if config.gpu == config::Gpu::TwoD
+                || config.gpu_kgsl == config::GpuKgsl::Svm
+                || std::path::Path::new("/dev/udmabuf").exists()
+                || !std::path::Path::new("/dev/kgsl-3d0").exists()
+            {
+                return mem::RamBackingKind::Memfd;
+            }
+            match crate::gpu3d_kgsl_svm::uapi::probe_vbo_useraddr_support() {
+                Ok(()) => {
+                    logi!("memory: zero-copy KGSL Route 1 (USER_MEM_TYPE_ADDR + VBO) passed (~1 ms); keeping memfd RAM");
+                    mem::RamBackingKind::Memfd
+                }
+                Err(useraddr_err) => match crate::gpu3d_kgsl_svm::uapi::probe_vbo_dma_heap_support() {
+                    Ok(()) => {
+                        logi!(
+                            "memory: zero-copy KGSL Route 1 ({useraddr_err}); Route 2A (/dev/dma_heap/system RWX + DMABUF + VBO) passed (~1 ms); selecting dma-heap RAM"
+                        );
+                        mem::RamBackingKind::DmaHeap
+                    }
+                    Err(heap_err) => {
+                        logi!(
+                            "memory: zero-copy KGSL probes unavailable ({useraddr_err}; dma-heap: {heap_err}); using memfd RAM"
+                        );
+                        mem::RamBackingKind::Memfd
+                    }
+                },
+            }
+        }
+    }
+}
+
 /// The program (main.c's main): the exit code.
 pub fn main() -> i32 {
     let argv: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -753,13 +789,21 @@ pub fn main() -> i32 {
     crate::arm64_emu::set_active(emu_active);
     xh_core::insn::TEXT_FIXUP_NON_PAC.store(emu_active, Ordering::Relaxed);
 
-    // Order matters: the RAM memfd and the task factory come first, while this process is still single-threaded and
-    // has nothing of the guest mapped.
+    // Apply reversible vm.swappiness before allocating/prefaulting guest RAM so xnuhost's heap and page tables
+    // stay protected from host swap right through prefault (no-op if the OneOS switch already set it).
+    if let Some(sw) = config.takeover_swappiness {
+        bridges::apply_swappiness(sw);
+    }
+
+    // Order matters: the RAM memfd/dma-heap and the task factory come first, while this process is still single-threaded
+    // and has nothing of the guest mapped.
     mem::map_limit();
-    if mem::create(config.ram_bytes).is_err() {
+    if mem::create_with_backing(config.ram_bytes, resolve_ram_backing(&config)).is_err() {
+        bridges::restore_host_tunables();
         return EXIT_SETUP;
     }
     if config.tasks && task::init(&config).is_err() {
+        bridges::restore_host_tunables();
         return EXIT_SETUP;
     }
 
@@ -779,7 +823,10 @@ pub fn main() -> i32 {
     if !config.session.is_empty() {
         session_file("xnuhost.pid", &format!("{}\n", std::process::id()));
     }
-    let Ok(fb) = display::init(&config) else { return EXIT_SETUP };
+    let Ok(fb) = display::init(&config) else {
+        bridges::restore_host_tunables();
+        return EXIT_SETUP;
+    };
     s.fb = fb;
     // Android may still be reclaiming stopped services when finish_with ran (e.g. Galaxy S25+ issue #100: MemAvailable
     // rose +2964 MiB in the 900 ms before display::init finished). Refresh ram=auto once here before mem::map so the
@@ -827,6 +874,7 @@ pub fn main() -> i32 {
     .is_err()
     {
         loge!("no room in the boot arguments for the display's switches");
+        bridges::restore_host_tunables();
         return EXIT_SETUP;
     }
     // 24A446's bluetoothd with the virtual machine hidden takes its chip path and dies (SIGSEGV at 0x350) in a loop
@@ -867,6 +915,7 @@ pub fn main() -> i32 {
         Err(BootFailed) => {
             task::shutdown();
             input::stop(); // the touchscreen's grab (touch-exclusive), released here too, not only by the exit
+            bridges::restore_host_tunables();
             return EXIT_SETUP;
         }
     };
@@ -875,6 +924,7 @@ pub fn main() -> i32 {
     if cpu::start(0, placed.entry_va, placed.args_va, hostcalls_vector(), block).is_err() {
         task::shutdown();
         input::stop();
+        bridges::restore_host_tunables();
         return EXIT_SETUP;
     }
     let _ = ARGV.set(argv);
@@ -998,6 +1048,8 @@ fn end_session() -> i32 {
     }
     // Drop KGSL top-level clock holds and vCPU GPU boosts immediately (non-blocking) before any slow teardown step.
     crate::gpu3d_kgsl::quiesce();
+    crate::gpu3d_kgsl_svm::quiesce();
+    bridges::restore_host_tunables();
     let ret = *xh_core::thread::lock(&RET);
     let mut request = stop_request().unwrap_or_default();
     // A return was asked: a guest-initiated restart in the window is iOS finishing its shutdown, not a reboot to re-run

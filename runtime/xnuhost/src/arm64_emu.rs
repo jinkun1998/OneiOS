@@ -93,6 +93,20 @@ static V95_STUB_CPA_BANKED: AtomicU64 = AtomicU64::new(0);
 static V95_STUB_CSSC_BANKED: AtomicU64 = AtomicU64::new(0);
 static V95_USER_CSSC_PATCHED: AtomicU64 = AtomicU64::new(0);
 static V95_USER_CSSC_SLACK_PAGES: AtomicU64 = AtomicU64::new(0);
+static V95_USER_CSSC_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static V95_USER_CSSC_RETRAP: AtomicU64 = AtomicU64::new(0);
+static V95_USER_CSSC_POOL_READY: AtomicBool = AtomicBool::new(false);
+static V95_USER_CSSC_POOL_STUBS: AtomicU64 = AtomicU64::new(0);
+static V95_USER_CSSC_RELAY_STUBS: AtomicU64 = AtomicU64::new(0);
+static V95_USER_CSSC_SHADOW_PAGES: AtomicU64 = AtomicU64::new(0);
+static V95_USER_BAND_POOLS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static V95_MAIN_DSC_SUBCACHE_PENDING: AtomicBool = AtomicBool::new(false);
+static V95_BAND_PATH_B_LOGGED: AtomicU64 = AtomicU64::new(0);
+static V95_BAND_OVERLAP_LOGGED: AtomicU64 = AtomicU64::new(0);
+static V95_CSSC_SHADOW_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
+static PROTECTED_PA_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SIGNED_HEADS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NON_PAC_ORIG_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static V95_STUB_SAMPLE_PC: AtomicU64 = AtomicU64::new(0);
 static V95_STUB_SAMPLE_INSN: AtomicU32 = AtomicU32::new(0);
 /// Adjacent RWX stub pool for in-place kernel LSE `B stub` patching (`±128 MiB` from guest RAM).
@@ -117,6 +131,9 @@ static PATCH_EXCL_HI: [AtomicU64; MAX_PATCH_EXCLUDES] = [const { AtomicU64::new(
 // and keep those pages unpatched so `cc_fips_test` passes while 99.9% of the shared cache stays 1:1 patched.
 const MAX_USER_FIPS: usize = 32;
 static USER_FIPS_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Set by [`user_fips_release`]: the userland FIPS POST has passed its integrity HMAC, nothing hashes libcorecrypto's
+/// `__TEXT` again, so its pages are lowered like every other shared-cache page.
+static USER_FIPS_RELEASED: AtomicBool = AtomicBool::new(false);
 static USER_FIPS_LO: [AtomicU64; MAX_USER_FIPS] = [const { AtomicU64::new(0) }; MAX_USER_FIPS];
 static USER_FIPS_HI: [AtomicU64; MAX_USER_FIPS] = [const { AtomicU64::new(0) }; MAX_USER_FIPS];
 
@@ -154,6 +171,21 @@ struct UserFipsState {
     /// Physical page address -> unique dyld shared cache unslid VA (from `FLAG_UNIQUE_DSC_VA` table matches), used as
     /// Method 2 fallback for DSC slide detection and cleared once `DSC_SLIDE` is found.
     pa_to_unslid: std::collections::HashMap<u64, u64>,
+    /// Physical pages kept unpatched because they lie in a userland FIPS `__TEXT` range (a subset of `protected_pas`),
+    /// lowered again by [`user_fips_release`] once the FIPS POST has hashed them.
+    fips_pas: std::collections::HashSet<u64>,
+    /// Non-DSC executable `(page_va, page_pa)` pages modified in-place (`non_pac_originals`) before their
+    /// standalone Mach-O header page was mapped in `task_handle`, so `note_signed_header_run` can restore them if
+    /// they fall inside `macho_signed_header_bytes`.
+    early_standalone_exec: std::collections::HashMap<u64, Vec<(u64, u64)>>,
+}
+
+impl UserFipsState {
+    #[inline]
+    fn sync_counts(&self) {
+        PROTECTED_PA_COUNT.store(self.protected_pas.len(), Ordering::Release);
+        NON_PAC_ORIG_COUNT.store(self.non_pac_originals.len(), Ordering::Release);
+    }
 }
 
 static USER_FIPS: std::sync::OnceLock<std::sync::Mutex<UserFipsState>> = std::sync::OnceLock::new();
@@ -299,6 +331,14 @@ fn page_fingerprint(words: &[u32]) -> u64 {
     h
 }
 
+/// Computes `page_fingerprint` directly from a read-only 4 KiB guest physical RAM page (`mem.in_ram(page_pa, 4096)`).
+#[inline]
+fn page_fingerprint_guest_ro(page_pa: u64) -> u64 {
+    // SAFETY: `page_pa` is a 4 KiB-aligned verified guest RAM page (`[0; 1024]`), never mutated by copy-on-patch.
+    let words = unsafe { std::slice::from_raw_parts(page_pa as usize as *const u32, 1024) };
+    page_fingerprint(words)
+}
+
 fn restore_fips_page_locked(st: &mut UserFipsState, pa: u64, fallback_words: Option<&[u32]>) -> bool {
     let page_pa = pa & !0xfff;
     let orig = st.non_pac_originals.remove(&page_pa);
@@ -318,11 +358,13 @@ fn restore_fips_page_locked(st: &mut UserFipsState, pa: u64, fallback_words: Opt
             false
         };
         st.protected_pas.insert(page_pa, page_fingerprint(words));
+        st.sync_counts();
         return restored;
     }
     if let Some(words) = fallback_words {
         st.protected_pas.insert(page_pa, page_fingerprint(words));
     }
+    st.sync_counts();
     false
 }
 
@@ -386,11 +428,21 @@ fn find_objc_bucket_race_edits(
 }
 
 #[inline]
+fn is_dyld_cache_header_bytes(page: &[u8]) -> bool {
+    page.len() >= 16 && page.starts_with(b"dyld_v1") && matches!(page[7], b' ' | b'a')
+}
+
+#[inline]
 fn is_dyld_cache_header(words: &[u32]) -> bool {
-    words.len() >= 4 && words[0] == u32::from_le_bytes(*b"dyld") && words[1] == u32::from_le_bytes(*b"_v1 ")
+    words.len() >= 4
+        && words[0] == u32::from_le_bytes(*b"dyld")
+        && (words[1] == u32::from_le_bytes(*b"_v1 ") || words[1] == u32::from_le_bytes(*b"_v1a"))
 }
 
 fn is_protected_user_page(aligned_pa: u64, cur_fp: u64) -> bool {
+    if PROTECTED_PA_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
     match st.protected_pas.get(&aligned_pa).copied() {
         Some(fp) if fp == cur_fp => true,
@@ -398,10 +450,49 @@ fn is_protected_user_page(aligned_pa: u64, cur_fp: u64) -> bool {
             // Physical frame was freed and recycled by XNU for a different page: drop stale protection.
             st.protected_pas.remove(&aligned_pa);
             st.non_pac_originals.remove(&aligned_pa);
+            st.fips_pas.remove(&aligned_pa);
+            st.sync_counts();
             false
         }
         None => false,
     }
+}
+
+fn is_protected_user_page_lazy_inner(aligned_pa: u64, fips_only: bool) -> bool {
+    if (fips_only && USER_FIPS_RELEASED.load(Ordering::Acquire)) || PROTECTED_PA_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let aligned_pa = aligned_pa & !0xfff;
+    let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+    if fips_only && !st.fips_pas.contains(&aligned_pa) {
+        return false;
+    }
+    match st.protected_pas.get(&aligned_pa).copied() {
+        Some(fp) => {
+            let cur_fp = page_fingerprint(&read_page_words_atomic(aligned_pa));
+            if cur_fp == fp {
+                true
+            } else {
+                st.protected_pas.remove(&aligned_pa);
+                st.non_pac_originals.remove(&aligned_pa);
+                st.fips_pas.remove(&aligned_pa);
+                st.sync_counts();
+                false
+            }
+        }
+        None => false,
+    }
+}
+
+/// Checks `protected_pas` without reading 4 KiB unless `PROTECTED_PA_COUNT > 0` and `aligned_pa` is registered.
+fn is_protected_user_page_lazy(aligned_pa: u64) -> bool {
+    is_protected_user_page_lazy_inner(aligned_pa, false)
+}
+
+/// Checks whether `aligned_pa` is actively FIPS-protected (`fips_pas` + matching `protected_pas` fingerprint) while
+/// `USER_FIPS_RELEASED` is false, allowing copy-on-patch shadow lowering on non-FIPS signed-header-run pages.
+fn is_fips_protected_user_page_lazy(aligned_pa: u64) -> bool {
+    is_protected_user_page_lazy_inner(aligned_pa, true)
 }
 
 /// Applies `xh_core::insn::text_fixup` (plus any matching `A64T` runtime patch table edits and the `objc_msgSend`
@@ -550,6 +641,7 @@ pub fn user_text_fixup(page_pa: u64, words: &mut [u32]) -> u32 {
             return 0;
         }
         st.non_pac_originals.insert(aligned_pa, saved);
+        st.sync_counts();
     }
     if table_edits_applied > 0 {
         TABLE_PAGES_LOWERED.fetch_add(1, Ordering::Relaxed);
@@ -587,7 +679,7 @@ pub fn user_text_fixup_v95(page_pa: u64, words: &mut [u32]) -> u32 {
     let min_word_idx = if let Some(code_start) = dsc_dylib_start {
         // SAFETY: `words` is a valid slice of `u32`s on little-endian.
         let hdr_bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
-        if find_macho_fips_text(hdr_bytes).is_some() {
+        if !USER_FIPS_RELEASED.load(Ordering::Acquire) && find_macho_fips_text(hdr_bytes).is_some() {
             HEADER_PAGES_KEPT.fetch_add(1, Ordering::Relaxed);
             return xh_core::insn::text_fixup_with(words, false);
         }
@@ -610,6 +702,7 @@ pub fn user_text_fixup_v95(page_pa: u64, words: &mut [u32]) -> u32 {
             return base;
         }
         st.non_pac_originals.insert(aligned_pa, v95_saved);
+        st.sync_counts();
     }
     if v95_cnt > 0 {
         V95_USER_PAGES.fetch_add(1, Ordering::Relaxed);
@@ -640,8 +733,8 @@ fn try_detect_dsc_slide(tbl: &table::PatchTable, p_va: u64, p_pa: u64, page: &[u
         return Some(DSC_SLIDE.load(Ordering::Acquire));
     }
     let max_slide = tbl.max_slide().max(0x4000_0000);
-    // Method 1: dyld shared cache header page.
-    if page.len() == 4096 && page.starts_with(b"dyld_v1  arm64e\0") {
+    // Method 1: dyld shared cache header page (`dyld_v1  arm64e\0`, `dyld_v1arm64ex1\0`, etc.).
+    if page.len() == 4096 && is_dyld_cache_header_bytes(page) {
         let map_off = u32::from_le_bytes([page[0x10], page[0x11], page[0x12], page[0x13]]) as usize;
         if map_off >= 0x40 && map_off + 8 <= 4096 {
             let unslid = u64::from_le_bytes([
@@ -732,7 +825,25 @@ fn note_signed_header_run(task_handle: u64, va: u64, pa: u64, page: &[u8], exec_
             if st.signed_heads.len() >= MAX_SIGNED_HEADS {
                 st.signed_heads.clear();
             }
-            st.signed_heads.insert((task_handle, va), va.wrapping_add(bytes));
+            let head_end = va.wrapping_add(bytes);
+            st.signed_heads.insert((task_handle, va), head_end);
+            SIGNED_HEADS_COUNT.store(st.signed_heads.len(), Ordering::Release);
+            if let Some(early) = st.early_standalone_exec.remove(&task_handle) {
+                let mut kept = Vec::new();
+                for (eva, epa) in early {
+                    if eva > va && eva < head_end {
+                        if !st.protected_pas.contains_key(&(epa & !0xfff)) {
+                            restore_fips_page_locked(&mut st, epa, None);
+                            SIGNED_RUN_PAGES.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        kept.push((eva, epa));
+                    }
+                }
+                if !kept.is_empty() {
+                    st.early_standalone_exec.insert(task_handle, kept);
+                }
+            }
         }
         // Telemetry only (`stub_pc_region`): where every standalone header's kept range is.
         if st.exec_heads.len() >= MAX_SIGNED_HEADS {
@@ -741,19 +852,140 @@ fn note_signed_header_run(task_handle: u64, va: u64, pa: u64, page: &[u8], exec_
         st.exec_heads.insert((task_handle, va), va.wrapping_add(bytes));
         return;
     }
-    if !exec_map {
+    if !exec_map
+        || (SIGNED_HEADS_COUNT.load(Ordering::Acquire) == 0 && NON_PAC_ORIG_COUNT.load(Ordering::Acquire) == 0)
+    {
         return;
     }
     let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
-    if st.signed_heads.is_empty() {
+    let in_run = !st.signed_heads.is_empty()
+        && (1..xh_core::insn::MAX_SIGNED_HEADER_PAGES).any(|k| {
+            va.checked_sub(k * 4096).and_then(|head| st.signed_heads.get(&(task_handle, head))).is_some_and(|&end| va < end)
+        });
+    let aligned_pa = pa & !0xfff;
+    if in_run {
+        if !st.protected_pas.contains_key(&aligned_pa) {
+            restore_fips_page_locked(&mut st, pa, Some(words));
+            SIGNED_RUN_PAGES.fetch_add(1, Ordering::Relaxed);
+        }
+    } else if st.non_pac_originals.contains_key(&aligned_pa) && !st.protected_pas.contains_key(&aligned_pa) {
+        let list = st.early_standalone_exec.entry(task_handle).or_default();
+        if let Some(slot) = list.iter_mut().find(|(xva, _)| *xva == va) {
+            slot.1 = pa;
+        } else if list.len() < 256 {
+            list.push((va, pa));
+        }
+    }
+}
+
+/// Whether a guest console line is the userland FIPS POST's pass of its integrity check (`fipspost_post_integrity`,
+/// the only step that hashes libcorecrypto's `__TEXT,__text`; everything after it is known-answer tests).
+pub fn is_user_fips_integrity_pass(line: &[u8]) -> bool {
+    let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
+    has(b"FIPSPOST_USER") && has(b"PASSED:") && has(b"fipspost_post_integrity")
+}
+
+/// Console hook (`hostcalls::console_write`): releases the userland FIPS protection when the integrity pass is seen.
+pub fn on_guest_console_text(text: &[u8]) {
+    if USER_FIPS_RELEASED.load(Ordering::Relaxed) || !(!is_active() && v95_user_lowering_active()) {
         return;
     }
-    let in_run = (1..xh_core::insn::MAX_SIGNED_HEADER_PAGES).any(|k| {
-        va.checked_sub(k * 4096).and_then(|head| st.signed_heads.get(&(task_handle, head))).is_some_and(|&end| va < end)
-    });
-    if in_run && !st.protected_pas.contains_key(&(pa & !0xfff)) {
-        restore_fips_page_locked(&mut st, pa, Some(words));
-        SIGNED_RUN_PAGES.fetch_add(1, Ordering::Relaxed);
+    // The console writes a line in one piece or in several: collect up to a newline (a line is at most 255 bytes).
+    static LINE: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+    let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hit = false;
+    for &c in text {
+        if c == b'\n' {
+            hit |= is_user_fips_integrity_pass(&line);
+            line.clear();
+        } else if c != b'\r' {
+            if line.len() >= 255 {
+                line.clear();
+            }
+            line.push(c);
+        }
+    }
+    // A line that ends without a newline in this write is complete as well when it is the pass line.
+    hit |= !line.is_empty() && is_user_fips_integrity_pass(&line);
+    drop(line);
+    if hit {
+        user_fips_release();
+    }
+}
+
+/// The userland FIPS POST has hashed libcorecrypto's `__TEXT,__text` and passed (`cc_fips_test` runs it once per
+/// boot): nothing reads those bytes again, so stop keeping them unpatched. The ranges are forgotten, the pages kept
+/// back so far are lowered now (their words as they are in RAM, only where the page is still the one that was
+/// protected), and later mappings are lowered like any shared-cache page. Before this the known-answer tests that
+/// followed ran 52 s on the Fold4 with every PAC and CPA instruction trapping, and the trap storm went on at 6 million
+/// a minute for the rest of the session.
+pub fn user_fips_release() {
+    if USER_FIPS_RELEASED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let n = (USER_FIPS_COUNT.swap(0, Ordering::AcqRel) as usize).min(MAX_USER_FIPS);
+    for i in 0..n {
+        USER_FIPS_LO[i].store(0, Ordering::Relaxed);
+        USER_FIPS_HI[i].store(0, Ordering::Relaxed);
+    }
+    let (mut pages, mut words_lowered) = (0u32, 0u32);
+    let mem = KernelMem::current();
+    let lower_pauth_lr = !v95_host_has_pauth_lr();
+    let lower_cpa = !v95_host_has_cpa();
+    let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+    for pa in std::mem::take(&mut st.fips_pas) {
+        let Some(&fp) = st.protected_pas.get(&pa) else { continue };
+        st.protected_pas.remove(&pa);
+        st.non_pac_originals.remove(&pa);
+        if !mem.in_ram(pa, 4096) {
+            continue;
+        }
+        let cur = read_page_words_atomic(pa);
+        if page_fingerprint(&cur) != fp || is_dyld_cache_header(&cur) {
+            continue; // recycled for another page
+        }
+        let code_start = xh_core::insn::non_exec_macho_header_end_word(&cur).unwrap_or(0);
+        let mut words = cur;
+        let (cnt, _) = xh_core::insn::text_fixup_v95(&mut words, code_start, lower_pauth_lr, lower_cpa);
+        if cnt == 0 {
+            continue;
+        }
+        for (i, (&old, &new)) in cur.iter().zip(words.iter()).enumerate() {
+            if old != new {
+                write_atomic_u32(pa, i, new);
+            }
+        }
+        flush_icache_range(pa, 4096);
+        pages += 1;
+        words_lowered += cnt;
+    }
+    st.sync_counts();
+    drop(st);
+    if let Some(cssc) = V95_USER_CSSC.get() {
+        cssc.write().unwrap_or_else(|e| e.into_inner()).fips_unslid_ranges.clear();
+    }
+    xh_core::logi!(
+        "non-pac-emu: userland FIPS integrity POST passed: libcorecrypto __TEXT released ({} range(s), {} pages lowered, {} words)",
+        n,
+        pages,
+        words_lowered
+    );
+}
+
+fn forget_task_cssc(cst: &mut V95UserCsscState, task_handle: u64) {
+    cst.task_slides.remove(&task_handle);
+    cst.pending_exec_pages.remove(&task_handle);
+    if let Some(segs) = cst.task_exec_segs.remove(&task_handle) {
+        for seg in segs {
+            for entry in seg.shadow_pages.into_values() {
+                cst.shadow_pool.free_slots.push(entry.slot_idx);
+            }
+        }
+    }
+    if let Some(tramps) = cst.task_tramp_pages.remove(&task_handle) {
+        for tp in tramps {
+            cst.shadow_pool.free_slots.push(tp.slot_idx);
+        }
     }
 }
 
@@ -766,15 +998,16 @@ pub fn forget_task(task_handle: u64) {
     let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
     if !st.signed_heads.is_empty() {
         st.signed_heads.retain(|&(t, _), _| t != task_handle);
+        SIGNED_HEADS_COUNT.store(st.signed_heads.len(), Ordering::Release);
     }
     if !st.exec_heads.is_empty() {
         st.exec_heads.retain(|&(t, _), _| t != task_handle);
     }
+    st.early_standalone_exec.remove(&task_handle);
     drop(st);
     if let Some(cssc) = V95_USER_CSSC.get() {
-        let mut cst = cssc.lock().unwrap_or_else(|e| e.into_inner());
-        cst.task_slides.remove(&task_handle);
-        cst.pending_exec_pages.remove(&task_handle);
+        let mut cst = cssc.write().unwrap_or_else(|e| e.into_inner());
+        forget_task_cssc(&mut cst, task_handle);
     }
 }
 
@@ -827,9 +1060,18 @@ pub fn note_stub_hits_at(task_handle: u64, pc: u64, hits: u64) {
 }
 
 pub fn on_user_task_map(task_handle: u64, va: u64, phys: u64, size: u64, prot: u32) {
+    let _ = on_user_task_map_ex(task_handle, va, phys, size, prot);
+}
+
+/// Inspects a task map event for userland `non-pac-emu` and `v95` CSSC copy-on-patch lowering.
+/// When an executable 4 KiB code page (`prot == XH_PROT_READ | XH_PROT_EXEC`) already has a verified copy-on-patch
+/// shadow slot matching its unmodified guest fingerprint, returns `Some(shadow_fd_off)` so the caller maps the shadow
+/// page directly without modifying XNU's guest physical page.
+pub fn on_user_task_map_ex(task_handle: u64, va: u64, phys: u64, size: u64, prot: u32) -> Option<u64> {
     let mem = KernelMem::current();
     let tbl_arc = current_patch_table();
     let exec_map = (prot & xnuhost_abi::XH_PROT_EXEC) != 0;
+    let mut shadow_off: Option<u64> = None;
     let mut off = 0u64;
     while off + 4096 <= size {
         let p_va = va.wrapping_add(off);
@@ -838,22 +1080,25 @@ pub fn on_user_task_map(task_handle: u64, va: u64, phys: u64, size: u64, prot: u
         if !mem.in_ram(p_pa, 4096) {
             continue;
         }
-        let in_dsc = tbl_arc.as_deref().is_some_and(|tbl| {
-            let slide = DSC_SLIDE.load(Ordering::Acquire);
-            if slide == u64::MAX {
-                return false;
-            }
-            let sr_lo = tbl.shared_region_start().wrapping_add(slide);
-            let sr_hi = sr_lo.saturating_add(tbl.shared_region_size());
-            p_va >= sr_lo && p_va < sr_hi
-        });
+        let in_dsc = (v95_user_lowering_active() && (SLID_DSC_LO..SLID_DSC_HI).contains(&p_va))
+            || tbl_arc.as_deref().is_some_and(|tbl| {
+                let slide = DSC_SLIDE.load(Ordering::Acquire);
+                if slide == u64::MAX {
+                    return false;
+                }
+                let sr_lo = tbl.shared_region_start().wrapping_add(slide);
+                let sr_hi = sr_lo.saturating_add(tbl.shared_region_size());
+                p_va >= sr_lo && p_va < sr_hi
+            });
         // Read-only page inspection scope (kept separate from mutable zero-slack patching below).
         {
             // SAFETY: `p_pa` is verified inside the mapped guest RAM window (4096 bytes).
             let page = unsafe { std::slice::from_raw_parts(p_pa as usize as *const u8, 4096) };
             note_signed_header_run(task_handle, p_va, p_pa, page, exec_map, in_dsc);
             // Fast check: 4-byte Mach-O 64-bit magic check (only inspect pages starting with MH_MAGIC_64).
-            if u32::from_le_bytes([page[0], page[1], page[2], page[3]]) == 0xfeed_facf {
+            if u32::from_le_bytes([page[0], page[1], page[2], page[3]]) == 0xfeed_facf
+                && !USER_FIPS_RELEASED.load(Ordering::Acquire)
+            {
                 if let Some((rel, text_size)) = find_macho_fips_text(page) {
                     let lo = p_va.wrapping_add(rel) & !0xfff;
                     let hi = p_va.wrapping_add(rel).wrapping_add(text_size).wrapping_add(0xfff) & !0xfff;
@@ -879,13 +1124,17 @@ pub fn on_user_task_map(task_handle: u64, va: u64, phys: u64, size: u64, prot: u
                                 if restore_fips_page_locked(&mut st, epa, None) {
                                     restored += 1;
                                 }
+                                st.fips_pas.insert(epa & !0xfff);
                             } else {
                                 kept.push((eva, epa));
                             }
                         }
                         st.early_mapped = kept;
-                        if p_va >= lo && p_va < hi && restore_fips_page_locked(&mut st, p_pa, None) {
-                            restored += 1;
+                        if p_va >= lo && p_va < hi {
+                            if restore_fips_page_locked(&mut st, p_pa, None) {
+                                restored += 1;
+                            }
+                            st.fips_pas.insert(p_pa & !0xfff);
                         }
                         xh_core::logi!(
                             "non-pac-emu: preserving userland FIPS __TEXT {:#x}..{:#x} ({} pages, {} restored)",
@@ -906,8 +1155,11 @@ pub fn on_user_task_map(task_handle: u64, va: u64, phys: u64, size: u64, prot: u
         if va_in_user_fips(p_va) {
             let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
             restore_fips_page_locked(&mut st, p_pa, None);
+            st.fips_pas.insert(p_pa & !0xfff);
         } else {
-            if USER_FIPS_COUNT.load(Ordering::Acquire) < MAX_USER_FIPS as u64 {
+            if !USER_FIPS_RELEASED.load(Ordering::Acquire)
+                && USER_FIPS_COUNT.load(Ordering::Acquire) < MAX_USER_FIPS as u64
+            {
                 let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
                 if st.non_pac_originals.contains_key(&(p_pa & !0xfff)) && st.early_mapped.len() < 16384 {
                     st.early_mapped.push((p_va, p_pa));
@@ -949,30 +1201,50 @@ pub fn on_user_task_map(task_handle: u64, va: u64, phys: u64, size: u64, prot: u
                 }
             }
         }
-        if v95_user_lowering_active()
+        if size == 4096
+            && v95_user_lowering_active()
             && !v95_host_has_cssc()
             && (prot & (xnuhost_abi::XH_PROT_READ | xnuhost_abi::XH_PROT_EXEC)) != 0
             && (prot & xnuhost_abi::XH_PROT_WRITE) == 0
-            && (SLID_DSC_LO..SLID_DSC_HI).contains(&p_va)
+            && (STANDALONE_EXEC_LO..SLID_DSC_HI).contains(&p_va)
         {
             // SAFETY: `p_pa` is a 4 KiB-aligned page verified inside the mapped guest RAM window.
             let page = unsafe { std::slice::from_raw_parts(p_pa as usize as *const u8, 4096) };
-            on_user_task_map_v95_cssc(task_handle, p_va, p_pa, page, exec_map);
+            // Avoid locking V95_USER_CSSC on read-only non-header data mappings (`MH_MAGIC_64`, `"dyld"`, or main DSC subcache table).
+            let inspect = exec_map
+                || matches!(read_le_u32(page, 0), Some(0xfeed_facf | 0x646c_7964))
+                || (p_va >= SLID_DSC_LO && V95_MAIN_DSC_SUBCACHE_PENDING.load(Ordering::Acquire));
+            if inspect {
+                if let Some(off_out) = on_user_task_map_v95_cssc(task_handle, p_va, p_pa, page, exec_map, prot) {
+                    shadow_off = Some(off_out);
+                }
+            }
         }
     }
+    shadow_off
 }
 
-// ---- User FEAT_CSSC shared-cache zero-slack JIT patcher (ARMv9.4+ guest on older PAC host) ----------------
+// ---- User FEAT_CSSC shared-cache & standalone zero-slack JIT patcher (ARMv9.4+ guest on older PAC host) -----
 
+const STANDALONE_TRAMP_LO: u64 = 0x0000_ffe0_0000;
+const STANDALONE_TRAMP_HI: u64 = 0x1_0000_0000;
+const STANDALONE_TRAMP_MAX_PAGES_PER_TASK: usize = 32;
+const STANDALONE_EXEC_LO: u64 = 0x1_0000_0000;
 const SLID_DSC_LO: u64 = 0x1_8000_0000;
 const SLID_DSC_HI: u64 = 0x10_0000_0000;
 const UNSLID_DSC_LO: u64 = 0x1_8000_0000;
 const UNSLID_DSC_HI: u64 = 0x3_8000_0000;
+const USER_CSSC_POOL_UNSLID_BASE: u64 = UNSLID_DSC_LO - crate::mem::USER_CSSC_POOL_SIZE;
 const MAX_DSC_SLIDE: u64 = 0x8_0000_0000;
-const V95_CSSC_DEFERRED_CAP: usize = 4096;
+const V95_CSSC_DEFERRED_CAP: usize = 16_384;
 const V95_CSSC_BRANCH_REACH: u64 = 0x07fc_0000;
-const V95_PA_TO_UNSLID_CAP: usize = 65_536;
+const V95_PA_TO_UNSLID_CAP: usize = 262_144;
 const V95_PENDING_EXEC_CAP: usize = 4096;
+const V95_RESERVE_TAIL_CAP: usize = 32_768;
+const V95_ACTIVE_SLACK_CAP: usize = 16_384;
+const V95_SLACK_MIN_FREE: u16 = 8;
+const V95_MAX_STANDALONE_SEGS_PER_TASK: usize = 64;
+const V95_PA_SHADOW_CACHE_CAP: usize = 512;
 
 static V95_CSSC_DEFER_LOGGED: AtomicU64 = AtomicU64::new(0);
 static V95_CSSC_SKIP_LOGGED: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
@@ -1022,6 +1294,13 @@ fn write_atomic_u32(page_pa: u64, word_idx: usize, val: u32) {
 }
 
 #[inline]
+fn write_pool_u32(pool_base: u64, pool_size: u64, byte_off: u64, val: u32) {
+    debug_assert!((byte_off & 3) == 0 && byte_off.saturating_add(4) <= pool_size);
+    // SAFETY: `pool_base..pool_base + pool_size` is our RWX trampoline pool mapping and `byte_off` is 4-byte aligned in bounds.
+    unsafe { (&*(pool_base.wrapping_add(byte_off) as usize as *const AtomicU32)).store(val, Ordering::Release) }
+}
+
+#[inline]
 fn read_page_words_atomic(page_pa: u64) -> [u32; 1024] {
     let mut words = [0u32; 1024];
     for (i, w) in words.iter_mut().enumerate() {
@@ -1037,8 +1316,16 @@ struct DscDylibHeaderInfo {
     slack: Vec<(u64, u16, u16)>,
 }
 
-fn parse_dyld_cache_unslid_base(page: &[u8]) -> Option<u64> {
-    if page.len() < 24 || !page.starts_with(b"dyld_v1 ") {
+struct DyldCacheHeaderInfo {
+    unslid_base: u64,
+    mapping0_size: u64,
+    mapping0_max_prot: u32,
+    subcache_off: u32,
+    subcache_cnt: u32,
+}
+
+fn parse_dyld_cache_header_info(page: &[u8]) -> Option<DyldCacheHeaderInfo> {
+    if page.len() < 24 || !is_dyld_cache_header_bytes(page) {
         return None;
     }
     let mapping_off = read_le_u32(page, 16)? as usize;
@@ -1047,10 +1334,30 @@ fn parse_dyld_cache_unslid_base(page: &[u8]) -> Option<u64> {
         return None;
     }
     let unslid_base = read_le_u64(page, mapping_off)?;
-    ((unslid_base & 0xfff) == 0 && (UNSLID_DSC_LO..UNSLID_DSC_HI).contains(&unslid_base)).then_some(unslid_base)
+    if (unslid_base & 0xfff) != 0 || !(UNSLID_DSC_LO..UNSLID_DSC_HI).contains(&unslid_base) {
+        return None;
+    }
+    let mapping0_size = read_le_u64(page, mapping_off + 8)?;
+    let mapping0_max_prot = read_le_u32(page, mapping_off + 24)?;
+    let (subcache_off, subcache_cnt) = if mapping_off >= 0x190 && page.len() >= 0x190 {
+        (read_le_u32(page, 0x188)?, read_le_u32(page, 0x18c)?)
+    } else {
+        (0, 0)
+    };
+    Some(DyldCacheHeaderInfo { unslid_base, mapping0_size, mapping0_max_prot, subcache_off, subcache_cnt })
 }
 
-fn parse_dsc_dylib_header(page: &[u8]) -> Option<DscDylibHeaderInfo> {
+struct MachoTextLayout {
+    filetype: u32,
+    flags: u32,
+    cmds_end: usize,
+    seg_vmaddr: u64,
+    seg_vmsize: u64,
+    is_fips: bool,
+    raw_sects: Vec<(u64, u64)>,
+}
+
+fn parse_macho_text_layout(page: &[u8]) -> Option<MachoTextLayout> {
     if page.len() < 4096 {
         return None;
     }
@@ -1062,13 +1369,7 @@ fn parse_dsc_dylib_header(page: &[u8]) -> Option<DscDylibHeaderInfo> {
         read_le_u32(page, 20)?,
         read_le_u32(page, 24)?,
     );
-    if magic != 0xfeed_facf
-        || cputype != 0x0100_000c
-        || filetype != xh_core::insn::MH_DYLIB
-        || (flags & 0x8000_0000) == 0
-        || ncmds == 0
-        || sizeofcmds == 0
-    {
+    if magic != 0xfeed_facf || cputype != 0x0100_000c || ncmds == 0 || sizeofcmds == 0 {
         return None;
     }
     let cmds_end = 32usize.checked_add(sizeofcmds as usize)?;
@@ -1108,10 +1409,7 @@ fn parse_dsc_dylib_header(page: &[u8]) -> Option<DscDylibHeaderInfo> {
             let is_text = page.get(at + 8..at + 24).is_some_and(|s| s.starts_with(b"__TEXT\0"));
             if is_text {
                 let (vmaddr, vmsize) = (read_le_u64(page, at + 24)?, read_le_u64(page, at + 32)?);
-                if !(4096..=256 * 1024 * 1024).contains(&vmsize)
-                    || (vmaddr & 0xfff) != 0
-                    || !(UNSLID_DSC_LO..UNSLID_DSC_HI).contains(&vmaddr)
-                {
+                if !(4096..=256 * 1024 * 1024).contains(&vmsize) || (vmaddr & 0xfff) != 0 {
                     return None;
                 }
                 text_seg = Some((vmaddr, vmsize));
@@ -1137,25 +1435,22 @@ fn parse_dsc_dylib_header(page: &[u8]) -> Option<DscDylibHeaderInfo> {
     if !has_text_section {
         return None;
     }
-    if is_fips {
-        let fips_unslid_range = find_macho_fips_text(page).map(|(rel, sz)| {
-            (
-                seg_vmaddr.wrapping_add(rel) & !0xfff,
-                seg_vmaddr.wrapping_add(rel).wrapping_add(sz).wrapping_add(0xfff) & !0xfff,
-            )
-        });
-        return Some(DscDylibHeaderInfo {
-            unslid_vmaddr: seg_vmaddr,
-            is_fips: true,
-            fips_unslid_range,
-            slack: Vec::new(),
-        });
-    }
-    let seg_end = seg_vmaddr.checked_add(seg_vmsize)?;
+    Some(MachoTextLayout { filetype, flags, cmds_end, seg_vmaddr, seg_vmsize, is_fips, raw_sects })
+}
 
+fn collect_text_slack_gaps(
+    seg_vmaddr: u64,
+    seg_vmsize: u64,
+    reserved_prefix_end: u64,
+    raw_sects: &[(u64, u64)],
+) -> Option<Vec<(u64, u16, u16)>> {
+    let seg_end = seg_vmaddr.checked_add(seg_vmsize)?;
     let mut taken: Vec<(u64, u64)> = Vec::with_capacity(raw_sects.len() + 1);
-    taken.push((seg_vmaddr, seg_vmaddr.saturating_add(cmds_end as u64).min(seg_end)));
-    for (addr, size) in raw_sects {
+    let prefix_hi = seg_vmaddr.saturating_add(reserved_prefix_end).min(seg_end);
+    if prefix_hi > seg_vmaddr {
+        taken.push((seg_vmaddr, prefix_hi));
+    }
+    for &(addr, size) in raw_sects {
         let lo = addr.max(seg_vmaddr);
         let hi = addr.saturating_add(size).min(seg_end);
         if lo < hi {
@@ -1191,7 +1486,108 @@ fn parse_dsc_dylib_header(page: &[u8]) -> Option<DscDylibHeaderInfo> {
     if seg_end > cursor {
         push_gap(cursor, seg_end);
     }
-    Some(DscDylibHeaderInfo { unslid_vmaddr: seg_vmaddr, is_fips: false, fips_unslid_range: None, slack })
+    Some(slack)
+}
+
+fn parse_dsc_dylib_header(page: &[u8]) -> Option<DscDylibHeaderInfo> {
+    let layout = parse_macho_text_layout(page)?;
+    if layout.filetype != xh_core::insn::MH_DYLIB
+        || (layout.flags & 0x8000_0000) == 0
+        || !(UNSLID_DSC_LO..UNSLID_DSC_HI).contains(&layout.seg_vmaddr)
+    {
+        return None;
+    }
+    if layout.is_fips {
+        let fips_unslid_range = find_macho_fips_text(page).map(|(rel, sz)| {
+            (
+                layout.seg_vmaddr.wrapping_add(rel) & !0xfff,
+                layout.seg_vmaddr.wrapping_add(rel).wrapping_add(sz).wrapping_add(0xfff) & !0xfff,
+            )
+        });
+        return Some(DscDylibHeaderInfo {
+            unslid_vmaddr: layout.seg_vmaddr,
+            is_fips: true,
+            fips_unslid_range,
+            slack: Vec::new(),
+        });
+    }
+    let slack =
+        collect_text_slack_gaps(layout.seg_vmaddr, layout.seg_vmsize, layout.cmds_end as u64, &layout.raw_sects)?;
+    Some(DscDylibHeaderInfo { unslid_vmaddr: layout.seg_vmaddr, is_fips: false, fips_unslid_range: None, slack })
+}
+
+/// Parses a standalone ARM64 Mach-O header page (`MH_EXECUTE`, `MH_DYLIB`, `MH_DYLINKER`, or `MH_BUNDLE`, without
+/// `MH_DYLIB_IN_CACHE`) and returns `(header_end_off, safe_off, seg_vmsize, slack_gaps)`, where `header_end_off` is
+/// `(32 + sizeofcmds)` rounded up to 4 bytes and `safe_off` is `macho_signed_header_bytes`, skipping `__fips_hmacs`
+/// images. Each gap is `(page_offset_from_seg_vmaddr, off_lo, off_hi)` strictly past `safe_off`.
+#[allow(clippy::type_complexity)]
+fn parse_standalone_exec_header(page: &[u8]) -> Option<(u64, u64, u64, Vec<(u64, u16, u16)>)> {
+    let layout = parse_macho_text_layout(page)?;
+    if (layout.flags & 0x8000_0000) != 0
+        || !matches!(
+            layout.filetype,
+            2 | xh_core::insn::MH_DYLIB | xh_core::insn::MH_DYLINKER | xh_core::insn::MH_BUNDLE
+        )
+        || layout.is_fips
+        || find_macho_fips_text(page).is_some()
+    {
+        return None;
+    }
+    let mut hdr_words = [0u32; 8];
+    for (i, w) in hdr_words.iter_mut().enumerate() {
+        *w = read_le_u32(page, i * 4)?;
+    }
+    let signed_hdr_bytes = xh_core::insn::macho_signed_header_bytes(&hdr_words)?;
+    let safe_off = (signed_hdr_bytes + 4095) & !4095;
+    let header_end_off = (32u64.saturating_add(u64::from(hdr_words[5]))).div_ceil(4).saturating_mul(4).min(safe_off);
+    let slack = collect_text_slack_gaps(layout.seg_vmaddr, layout.seg_vmsize, safe_off, &layout.raw_sects)?
+        .into_iter()
+        .map(|(page_va, off_lo, off_hi)| (page_va - layout.seg_vmaddr, off_lo, off_hi))
+        .collect();
+    Some((header_end_off, safe_off, layout.seg_vmsize, slack))
+}
+
+#[inline]
+fn is_terminal_exec_tail_insn(w: u32) -> bool {
+    w == 0xd65f_03c0 // RET
+        || w == 0xd65f_0bff // RETAA
+        || w == 0xd65f_0fff // RETAB
+        || (w & 0xffc0_001f) == 0x5500_001f // RETAASPPC / RETABSPPC #imm
+        || (w & 0xffff_fbe0) == 0xd65f_0be0 // RETAASPPCR / RETABSPPCR Xm
+        || (w & 0xffe0_001f) == 0xd420_0000 // BRK #imm
+        || w == 0xd440_0000 // HLT #0
+        || (w & 0xfc00_0000) == 0x1400_0000 // B #imm26 (not BL 0x9400_0000)
+        || (w & 0xffff_fc1f) == 0xd61f_0000 // BR Xn
+        || (w & 0xffff_fc1f) == 0xd61f_081f // BRAAZ Xn
+        || (w & 0xffff_fc1f) == 0xd61f_0c1f // BRABZ Xn
+        || (w & 0xffff_fc00) == 0xd71f_0800 // BRAA Xn, Xm
+        || (w & 0xffff_fc00) == 0xd71f_0c00 // BRAB Xn, Xm
+}
+
+/// Inspects an executable 4 KiB code page for trailing zero padding (`>= 48 B`) after a terminal ARM64 instruction
+/// (`RET`/`RETAA`/`RETAB`/`BRK #imm`/`HLT #0`/`B`/`BR*`) on a proven executable code page (`last_nz >= 16`
+/// and [`xh_core::insn::is_proven_v95_code_page`]) when no header-gap slot is near.
+/// Enforces a 16-byte safety buffer after `last_nz`, 16-byte start alignment, and >= 32 usable trailing bytes.
+pub fn find_exec_page_trailing_zero_slack(words: &[u32]) -> Option<(u16, u16)> {
+    if words.len() != 1024 || is_dyld_cache_header(words) || xh_core::insn::is_macho_header_page(words) {
+        return None;
+    }
+    let tz = words.iter().rev().take_while(|&&w| w == 0).count();
+    if tz < 12 || tz >= words.len() {
+        return None;
+    }
+    let last_nz = words.len() - 1 - tz;
+    if last_nz < 16 || !is_terminal_exec_tail_insn(words[last_nz]) {
+        return None;
+    }
+    if !xh_core::insn::is_proven_v95_code_page(words, last_nz + 1) {
+        return None;
+    }
+    let off_lo = ((last_nz + 1) * 4 + 16 + 15) & !15;
+    if 4096usize.saturating_sub(off_lo) < 32 {
+        return None;
+    }
+    Some((off_lo as u16, 4096))
 }
 
 /// Inspects page 0 (`hdr_va`) of a dyld shared-cache dylib (`MH_DYLIB_IN_CACHE`) and returns unowned zero-slack
@@ -1227,6 +1623,258 @@ enum TaskSlide {
     Inconsistent,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadowPatchOp {
+    pub va: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub band_idx: Option<u8>,
+}
+
+/// Up to 8 `(guest_va, ram_fd_off, size, band_idx)` mappings to install in the trapping task after patching a site
+/// (trampoline/band pool first, caller page last).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadowPatchOps {
+    pub ops: [ShadowPatchOp; 8],
+    pub len: usize,
+}
+
+impl ShadowPatchOps {
+    #[inline]
+    pub fn push_dedup(&mut self, va: u64, fd_off: u64) {
+        self.push_dedup_sized(va, fd_off, 4096, None);
+    }
+
+    #[inline]
+    pub fn push_dedup_sized(&mut self, va: u64, fd_off: u64, size: u64, band_idx: Option<u8>) {
+        if va == 0 {
+            return;
+        }
+        if self.ops[..self.len].iter().any(|o| o.va == va && o.offset == fd_off && o.size == size) {
+            return;
+        }
+        if self.len < self.ops.len() {
+            self.ops[self.len] = ShadowPatchOp { va, offset: fd_off, size, band_idx };
+            self.len += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct UserCsscShadowPool {
+    host_base: u64,
+    size: u64,
+    fd_off: u64,
+    next_slot: u32,
+    max_slots: u32,
+    free_slots: Vec<u32>,
+}
+
+impl UserCsscShadowPool {
+    #[inline]
+    fn slot_host_va(&self, slot_idx: u32) -> Option<u64> {
+        if self.host_base == 0 || slot_idx >= self.max_slots {
+            return None;
+        }
+        let off = u64::from(slot_idx) * 4096;
+        if off.saturating_add(4096) > self.size {
+            return None;
+        }
+        Some(self.host_base.wrapping_add(off))
+    }
+
+    #[inline]
+    fn slot_fd_off(&self, slot_idx: u32) -> u64 {
+        self.fd_off.wrapping_add(u64::from(slot_idx) * 4096)
+    }
+
+    fn alloc_slot(&mut self) -> Option<(u32, u64, u64)> {
+        if self.host_base == 0 {
+            return None;
+        }
+        let slot_idx = if let Some(recycled) = self.free_slots.pop() {
+            recycled
+        } else if self.next_slot < self.max_slots {
+            let s = self.next_slot;
+            self.next_slot += 1;
+            s
+        } else {
+            if !V95_CSSC_SHADOW_FULL_LOGGED.swap(true, Ordering::Relaxed) {
+                xh_core::loge!("v95: user CSSC shadow pool full ({} pages)", self.max_slots);
+            }
+            return None;
+        };
+        let Some(host_va) = self.slot_host_va(slot_idx) else {
+            self.free_slots.push(slot_idx);
+            return None;
+        };
+        let fd_off = self.slot_fd_off(slot_idx);
+        Some((slot_idx, host_va, fd_off))
+    }
+}
+
+/// Per-task 4 KiB CSSC trampoline page allocated in top of `__PAGEZERO` (`0x0ffe0_0000..0x1_0000_0000`).
+#[derive(Clone, Copy, Debug)]
+struct StandaloneTrampPage {
+    va: u64,
+    slot_idx: u32,
+    cursor: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShadowPageEntry {
+    slot_idx: u32,
+    orig_fp: u64,
+    has_tramp: bool,
+    has_caller: bool,
+}
+
+struct StandaloneExecSeg {
+    hdr_va: u64,
+    hdr_fp: u64,
+    code_lo: u64,
+    safe_lo: u64,
+    seg_end: u64,
+    exec_pages: std::collections::HashMap<u64, u64>,
+    candidate_slack: std::collections::HashMap<u64, Vec<(u16, u16)>>,
+    promoted_keys: std::collections::HashSet<(u64, u16)>,
+    active_slack: Vec<V95SlackSlot>,
+    reserve_tail_pages: std::collections::BTreeSet<u64>,
+    slack_prefix_fps: std::collections::HashMap<u64, Vec<(u16, u64)>>,
+    fp_mismatch_strikes: std::collections::HashSet<(u64, u16)>,
+    shadow_pages: std::collections::HashMap<u64, ShadowPageEntry>,
+    patched_pcs: std::collections::HashSet<u64>,
+    unpatchable_pcs: std::collections::HashSet<u64>,
+    deferred_sites: Vec<(u64, u32)>,
+    promoted_log: Vec<u64>,
+    retrying: bool,
+}
+
+#[derive(Default)]
+struct UserCsscPool {
+    host_base: u64,
+    size: u64,
+    fd_off: u64,
+    cursor: u64,
+    disabled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UserCsscBandPool {
+    idx: u8,
+    unslid_base: u64,
+    slice_off: u64,
+    cursor: u64,
+    disabled: bool,
+}
+
+#[derive(Default)]
+struct UserCsscBandPools {
+    host_base: u64,
+    size: u64,
+    fd_off: u64,
+    bands: Vec<UserCsscBandPool>,
+}
+
+impl UserCsscBandPools {
+    fn band_for_unslid_va(&self, unslid_va: u64) -> Option<UserCsscBandPool> {
+        self.bands
+            .iter()
+            .find(|b| {
+                !b.disabled
+                    && (b.unslid_base..b.unslid_base.saturating_add(crate::mem::USER_CSSC_BAND_POOL_SIZE))
+                        .contains(&unslid_va)
+            })
+            .copied()
+    }
+}
+
+struct MainDscSubcacheReader {
+    main_base: u64,
+    main_end: u64,
+    array_off: u32,
+    array_cnt: u32,
+    pages: std::collections::HashMap<u64, [u8; 4096]>,
+}
+
+impl MainDscSubcacheReader {
+    fn page_range(&self) -> (u64, u64) {
+        let start = u64::from(self.array_off);
+        let end = start.saturating_add(u64::from(self.array_cnt) * 56);
+        let first = self.main_base.wrapping_add(start & !0xfff);
+        let last = self.main_base.wrapping_add(end.saturating_sub(1) & !0xfff);
+        (first, last)
+    }
+
+    fn wants_page(&self, unslid_va: u64) -> bool {
+        let (first, last) = self.page_range();
+        (first..=last).contains(&unslid_va) && !self.pages.contains_key(&unslid_va)
+    }
+
+    fn feed_page(&mut self, unslid_va: u64, bytes: &[u8]) {
+        if bytes.len() == 4096 && self.wants_page(unslid_va) {
+            let mut copy = [0u8; 4096];
+            copy.copy_from_slice(bytes);
+            self.pages.insert(unslid_va, copy);
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        let (first, last) = self.page_range();
+        let mut p = first;
+        while p <= last {
+            if !self.pages.contains_key(&p) {
+                return false;
+            }
+            p = p.wrapping_add(4096);
+        }
+        true
+    }
+
+    fn extract_band_bases(&self) -> Vec<u64> {
+        let (first, last) = self.page_range();
+        let mut buf = Vec::with_capacity(((last - first) / 4096 + 1) as usize * 4096);
+        let mut p = first;
+        while p <= last {
+            let Some(pg) = self.pages.get(&p) else { return Vec::new() };
+            buf.extend_from_slice(pg);
+            p = p.wrapping_add(4096);
+        }
+        let rel_start = (u64::from(self.array_off) & 0xfff) as usize;
+        let cnt = self.array_cnt as usize;
+        let Some(arr) = buf.get(rel_start..rel_start + cnt * 56) else { return Vec::new() };
+        if cnt == 0 || arr[24] != b'.' {
+            return Vec::new();
+        }
+        let mut prev_vm_off = 0u64;
+        let mut prev_is_data = false;
+        let mut out = Vec::new();
+        for i in 0..cnt {
+            let ent = &arr[i * 56..(i + 1) * 56];
+            let Some(vm_off) = read_le_u64(ent, 16) else { break };
+            let sfx_raw = &ent[24..56];
+            let sfx_end = sfx_raw.iter().position(|&b| b == 0).unwrap_or(32);
+            let sfx = &sfx_raw[..sfx_end];
+            let is_special = sfx.ends_with(b".dylddata")
+                || sfx.ends_with(b".dyldreadonly")
+                || sfx.ends_with(b".dyldlinkedit")
+                || sfx.ends_with(b".symbols");
+            let t_va = self.main_base.saturating_add(vm_off);
+            let gap_ok = if i == 0 {
+                t_va.saturating_sub(self.main_end) >= 0x0010_0000
+            } else {
+                !prev_is_data && vm_off.saturating_sub(prev_vm_off) >= 0x0010_0000
+            };
+            if !is_special && vm_off >= 0x40_0000 && (vm_off & 0x003f_ffff) == 0 && gap_ok {
+                out.push(t_va.wrapping_sub(crate::mem::USER_CSSC_BAND_POOL_SIZE));
+            }
+            prev_vm_off = vm_off;
+            prev_is_data = sfx.ends_with(b".dyldreadonly") || sfx.ends_with(b".dylddata");
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 struct V95UserCsscState {
     task_slides: std::collections::HashMap<u64, TaskSlide>,
@@ -1240,42 +1888,1304 @@ struct V95UserCsscState {
     candidate_slack: std::collections::HashMap<u64, Vec<(u16, u16)>>,
     promoted_keys: std::collections::HashSet<(u64, u16)>,
     active_slack: Vec<V95SlackSlot>,
-    trampoline_writes: std::collections::HashMap<u64, Vec<(u16, u32)>>,
-    caller_writes: std::collections::HashMap<u64, Vec<(u16, u32, u32)>>,
+    reserve_tail_pages: std::collections::BTreeSet<u64>,
+    slack_prefix_fps: std::collections::HashMap<u64, Vec<(u16, u64)>>,
+    fp_mismatch_strikes: std::collections::HashSet<(u64, u16)>,
+    shadow_pages: std::collections::HashMap<u64, ShadowPageEntry>,
     patched_pcs: std::collections::HashSet<u64>,
     unpatchable_pcs: std::collections::HashSet<u64>,
     deferred_sites: Vec<(u64, u32)>,
+    /// Unslid pages whose slack or nearby band was promoted since the last [`V95UserCsscState::retry_deferred_near`].
+    promoted_log: Vec<u64>,
+    /// True while deferred sites are retried (a re-deferral is not a new deferral).
+    retrying: bool,
+    task_exec_segs: std::collections::HashMap<u64, Vec<StandaloneExecSeg>>,
+    task_tramp_pages: std::collections::HashMap<u64, Vec<StandaloneTrampPage>>,
+    user_pool: UserCsscPool,
+    band_pools: UserCsscBandPools,
+    blocked_band_bases: std::collections::HashSet<u64>,
+    main_dsc_subcache: Option<MainDscSubcacheReader>,
+    main_subcache_done: bool,
+    shadow_pool: UserCsscShadowPool,
+    /// Shared PA-keyed standalone shadow pages (`aligned_pa -> (slot_idx, orig_fp)`), lowered for 1-word
+    /// `PAuth_LR`/`CPA` only (never VA-dependent CSSC `B` patches) and kept globally across task exits.
+    pa_v95_shadows: std::collections::HashMap<u64, (u32, u64)>,
 }
 
-static V95_USER_CSSC: std::sync::OnceLock<std::sync::Mutex<V95UserCsscState>> = std::sync::OnceLock::new();
-
-fn v95_user_cssc_state() -> &'static std::sync::Mutex<V95UserCsscState> {
-    V95_USER_CSSC.get_or_init(|| std::sync::Mutex::new(V95UserCsscState::default()))
-}
-
-/// Computes the prefix FNV-1a fingerprint over `words[..prefix_words]`, substituting any `caller_writes`
-/// `(widx, orig, new_w)` that we ourselves patched (`words[widx] == new_w`) back to `orig` so self-hosted
-/// caller+slack pages remain reusable and replayable while recycled physical frames are still rejected.
-fn effective_prefix_fp(words: &[u32], prefix_words: usize, caller_writes: Option<&[(u16, u32, u32)]>) -> u64 {
-    let Some(writes) = caller_writes.filter(|w| !w.is_empty()) else {
-        return page_fingerprint(&words[..prefix_words]);
+/// First 32-bit word index safe to patch/lower on `page_va`, preserving Mach-O header and load commands up to
+/// `va_lo` (`code_lo`) and `32 + sizeofcmds`.
+#[inline]
+fn macho_shadow_code_start(page_va: u64, va_lo: u64, words: &[u32]) -> usize {
+    let n = words.len() as u64;
+    let seg_code_start = if page_va < va_lo { (va_lo - page_va).div_ceil(4).min(n) as usize } else { 0 };
+    let hdr_code_start = if xh_core::insn::is_macho_header_page(words) && words.len() >= 6 {
+        (32u64.saturating_add(u64::from(words[5]))).div_ceil(4).min(n) as usize
+    } else {
+        0
     };
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for (i, &w) in words[..prefix_words].iter().enumerate() {
-        let eff = writes
-            .iter()
-            .find_map(|&(widx, orig, new_w)| (usize::from(widx) == i && w == new_w).then_some(orig))
-            .unwrap_or(w);
-        h ^= u64::from(eff);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    seg_code_start.max(hdr_code_start)
+}
+
+static V95_USER_CSSC: std::sync::OnceLock<std::sync::RwLock<V95UserCsscState>> = std::sync::OnceLock::new();
+
+fn v95_user_cssc_state() -> &'static std::sync::RwLock<V95UserCsscState> {
+    V95_USER_CSSC.get_or_init(|| std::sync::RwLock::new(V95UserCsscState::default()))
+}
+
+enum SlackCheck {
+    Ok((usize, u64, [u32; 24], usize, u32)),
+    Skip,
+    Dead,
+}
+
+enum SlackRelayCheck {
+    Ok((usize, u64, [u32; 24], usize, u32, u32, u32)),
+    Skip,
+    Dead,
+}
+
+/// Shared mutable view over either the unslid DSC slack domain or a task's standalone executable `__TEXT` segment.
+struct CsscSlackMut<'a> {
+    va_lo: u64,
+    va_hi: u64,
+    safe_lo: u64,
+    fips_ranges: &'a [(u64, u64)],
+    check_global_fips: bool,
+    exec_pages: &'a mut std::collections::HashMap<u64, u64>,
+    candidate_slack: &'a mut std::collections::HashMap<u64, Vec<(u16, u16)>>,
+    promoted_keys: &'a mut std::collections::HashSet<(u64, u16)>,
+    active_slack: &'a mut Vec<V95SlackSlot>,
+    reserve_tail_pages: &'a mut std::collections::BTreeSet<u64>,
+    slack_prefix_fps: &'a mut std::collections::HashMap<u64, Vec<(u16, u64)>>,
+    fp_mismatch_strikes: &'a mut std::collections::HashSet<(u64, u16)>,
+    shadow_pool: &'a mut UserCsscShadowPool,
+    shadow_pages: &'a mut std::collections::HashMap<u64, ShadowPageEntry>,
+    patched_pcs: &'a mut std::collections::HashSet<u64>,
+    unpatchable_pcs: &'a mut std::collections::HashSet<u64>,
+    deferred_sites: &'a mut Vec<(u64, u32)>,
+    promoted_log: &'a mut Vec<u64>,
+    retrying: &'a mut bool,
+    user_pool: Option<&'a mut UserCsscPool>,
+    band_pools: Option<&'a mut UserCsscBandPools>,
+    standalone_tramp: Option<&'a mut Vec<StandaloneTrampPage>>,
+}
+
+impl<'a> CsscSlackMut<'a> {
+    #[inline]
+    fn is_excluded(&self, va: u64) -> bool {
+        (self.check_global_fips && va_in_user_fips(va)) || self.fips_ranges.iter().any(|&(lo, hi)| va >= lo && va < hi)
     }
-    h
+
+    fn ensure_shadow_page(
+        &mut self,
+        page_va: u64,
+        guest_pa: u64,
+        is_valid_pa: &impl Fn(u64) -> bool,
+        flush_icache: &impl Fn(u64, usize),
+    ) -> Option<(u32, u64, u64)> {
+        if let Some(&entry) = self.shadow_pages.get(&page_va) {
+            let host_va = self.shadow_pool.slot_host_va(entry.slot_idx)?;
+            let fd_off = self.shadow_pool.slot_fd_off(entry.slot_idx);
+            return Some((entry.slot_idx, host_va, fd_off));
+        }
+        if self.shadow_pool.host_base == 0 || !is_valid_pa(guest_pa) || self.is_excluded(page_va) {
+            return None;
+        }
+        let (slot_idx, host_va, fd_off) = self.shadow_pool.alloc_slot()?;
+        let words = read_page_words_atomic(guest_pa);
+        if is_dyld_cache_header(&words) {
+            self.shadow_pool.free_slots.push(slot_idx);
+            return None;
+        }
+        let orig_fp = page_fingerprint(&words);
+        let mut sh_words = words;
+        if self.standalone_tramp.is_some() {
+            let code_start = macho_shadow_code_start(page_va, self.va_lo, &sh_words);
+            let (cnt, _) =
+                xh_core::insn::text_fixup_v95(&mut sh_words, code_start, !v95_host_has_pauth_lr(), !v95_host_has_cpa());
+            if cnt > 0 {
+                V95_USER_PAGES.fetch_add(1, Ordering::Relaxed);
+                V95_USER_WORDS.fetch_add(u64::from(cnt), Ordering::Relaxed);
+            }
+        }
+        for (i, &w) in sh_words.iter().enumerate() {
+            write_atomic_u32(host_va, i, w);
+        }
+        flush_icache(host_va, 4096);
+        self.shadow_pages.insert(page_va, ShadowPageEntry { slot_idx, orig_fp, has_tramp: false, has_caller: false });
+        V95_USER_CSSC_SHADOW_PAGES.fetch_add(1, Ordering::Relaxed);
+        Some((slot_idx, host_va, fd_off))
+    }
+
+    fn promote_page_range(
+        &mut self,
+        page_va: u64,
+        page_pa: u64,
+        off_lo: u16,
+        off_hi: u16,
+        is_valid_pa: &impl Fn(u64) -> bool,
+        slack_counter: &AtomicU64,
+    ) -> bool {
+        if (off_lo & 3) != 0 || (off_hi & 3) != 0 || off_lo >= off_hi || usize::from(off_hi) > 4096 {
+            return false;
+        }
+        if self.promoted_keys.contains(&(page_va, off_lo)) || !is_valid_pa(page_pa) || self.is_excluded(page_va) {
+            return false;
+        }
+        let words = read_page_words_atomic(page_pa);
+        if is_dyld_cache_header(&words) {
+            return false;
+        }
+        let w_lo = usize::from(off_lo / 4);
+        let w_hi = usize::from(off_hi / 4);
+        if words[w_lo..w_hi].iter().any(|&w| w != 0) {
+            return false;
+        }
+        let prefix_fp = page_fingerprint(&words[..w_lo]);
+        self.promoted_keys.insert((page_va, off_lo));
+        if off_lo > 0 {
+            let fps = self.slack_prefix_fps.entry(page_va).or_default();
+            if !fps.iter().any(|&(off, _)| off == off_lo) {
+                fps.push((off_lo, prefix_fp));
+            }
+        }
+        self.reserve_tail_pages.remove(&page_va);
+        if self.promoted_log.len() < 4096 {
+            self.promoted_log.push(page_va);
+        }
+        let slot = V95SlackSlot { unslid_va: page_va, prefix_off: off_lo, cur_off: off_lo, end_off: off_hi, prefix_fp };
+        let pos = self.active_slack.partition_point(|s| (s.unslid_va, s.prefix_off) < (page_va, off_lo));
+        self.active_slack.insert(pos, slot);
+        slack_counter.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn register_exec_page(
+        &mut self,
+        page_va: u64,
+        page_pa: u64,
+        is_valid_pa: &impl Fn(u64) -> bool,
+        _flush_icache: &impl Fn(u64, usize),
+        slack_counter: &AtomicU64,
+        mut pa_to_unslid: Option<&mut std::collections::HashMap<u64, u64>>,
+    ) -> bool {
+        if !(self.va_lo & !0xfff..self.va_hi).contains(&page_va) {
+            return false;
+        }
+        if self.exec_pages.get(&page_va).copied() == Some(page_pa) && !self.candidate_slack.contains_key(&page_va) {
+            return false;
+        }
+        let old_pa = self.exec_pages.insert(page_va, page_pa);
+        if old_pa != Some(page_pa) && !self.fp_mismatch_strikes.is_empty() {
+            self.fp_mismatch_strikes.retain(|&(va, _)| va != page_va);
+        }
+        if let Some(ref mut p2u) = pa_to_unslid {
+            if let Some(prev) = old_pa {
+                if prev != page_pa && p2u.get(&prev) == Some(&page_va) {
+                    p2u.remove(&prev);
+                }
+            }
+            if p2u.len() < V95_PA_TO_UNSLID_CAP || p2u.contains_key(&page_pa) {
+                p2u.insert(page_pa, page_va);
+            }
+        }
+
+        let mut promoted_any = false;
+        if let Some(cands) = self.candidate_slack.remove(&page_va) {
+            let mut remaining = Vec::new();
+            for (off_lo, off_hi) in cands {
+                if self.promoted_keys.contains(&(page_va, off_lo)) {
+                    continue;
+                }
+                if self.promote_page_range(page_va, page_pa, off_lo, off_hi, is_valid_pa, slack_counter) {
+                    promoted_any = true;
+                } else {
+                    remaining.push((off_lo, off_hi));
+                }
+            }
+            if !remaining.is_empty() {
+                self.candidate_slack.insert(page_va, remaining);
+            }
+        }
+
+        if !promoted_any
+            && page_va >= self.safe_lo
+            && !self.is_excluded(page_va)
+            && is_valid_pa(page_pa)
+            && !self.slack_prefix_fps.contains_key(&page_va)
+        {
+            let active_idx = self.active_slack.partition_point(|s| s.unslid_va < page_va);
+            let has_active = self.active_slack.get(active_idx).is_some_and(|s| s.unslid_va == page_va);
+            if !has_active && read_atomic_u32(page_pa, 1023) == 0 && read_atomic_u32(page_pa, 1012) == 0 {
+                let near_lo = page_va.saturating_sub(0x0010_0000);
+                let near_hi = page_va.saturating_add(0x0010_0000);
+                let s_lo = self.active_slack.partition_point(|s| s.unslid_va < near_lo);
+                let s_hi = self.active_slack.partition_point(|s| s.unslid_va <= near_hi);
+                let has_nearby_room =
+                    self.active_slack[s_lo..s_hi].iter().any(|s| s.end_off.saturating_sub(s.cur_off) >= 128);
+                if !has_nearby_room && self.active_slack.len() < V95_ACTIVE_SLACK_CAP {
+                    let words = read_page_words_atomic(page_pa);
+                    if let Some((off_lo, off_hi)) = find_exec_page_trailing_zero_slack(&words) {
+                        if self.promote_page_range(page_va, page_pa, off_lo, off_hi, is_valid_pa, slack_counter) {
+                            promoted_any = true;
+                        }
+                    }
+                } else if self.reserve_tail_pages.len() < V95_RESERVE_TAIL_CAP {
+                    self.reserve_tail_pages.insert(page_va);
+                }
+            }
+        }
+
+        promoted_any
+    }
+
+    fn harvest_reserve_slack_near(
+        &mut self,
+        pc: u64,
+        is_valid_pa: &impl Fn(u64) -> bool,
+        slack_counter: &AtomicU64,
+    ) -> usize {
+        if self.reserve_tail_pages.is_empty() || self.active_slack.len() >= V95_ACTIVE_SLACK_CAP {
+            return 0;
+        }
+        let reach = V95_CSSC_BRANCH_REACH.saturating_sub(0x1000);
+        let lo = pc.saturating_sub(reach);
+        let hi = pc.saturating_add(reach);
+        let mut cands = Vec::with_capacity(512.min(self.reserve_tail_pages.len()));
+        {
+            let mut bwd = self.reserve_tail_pages.range(lo..=pc).rev();
+            let mut fwd = if pc < hi { Some(self.reserve_tail_pages.range(pc + 1..=hi)) } else { None };
+            while cands.len() < 512 {
+                let b = bwd.next().copied();
+                let f = fwd.as_mut().and_then(|it| it.next().copied());
+                match (b, f) {
+                    (None, None) => break,
+                    (Some(x), Some(y)) => {
+                        cands.push(x);
+                        if cands.len() < 512 {
+                            cands.push(y);
+                        }
+                    }
+                    (Some(x), None) | (None, Some(x)) => cands.push(x),
+                }
+            }
+        }
+        let mut promoted = 0usize;
+        for cand in cands {
+            if self.active_slack.len() >= V95_ACTIVE_SLACK_CAP || promoted >= 128 {
+                break;
+            }
+            self.reserve_tail_pages.remove(&cand);
+            if cand < self.safe_lo || self.is_excluded(cand) || self.slack_prefix_fps.contains_key(&cand) {
+                continue;
+            }
+            let Some(&pa) = self.exec_pages.get(&cand) else {
+                continue;
+            };
+            if !is_valid_pa(pa) {
+                continue;
+            }
+            let words = read_page_words_atomic(pa);
+            if let Some((off_lo, off_hi)) = find_exec_page_trailing_zero_slack(&words) {
+                if self.promote_page_range(cand, pa, off_lo, off_hi, is_valid_pa, slack_counter) {
+                    promoted += 1;
+                }
+            }
+        }
+        promoted
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn validate_slot_prefix(
+        &mut self,
+        idx: usize,
+        min_bytes: u16,
+        is_valid_pa: &impl Fn(u64) -> bool,
+    ) -> Result<(u64, [u32; 1024]), SlackCheck> {
+        let slot = self.active_slack[idx];
+        if self.is_excluded(slot.unslid_va) {
+            return Err(SlackCheck::Dead);
+        }
+        // Once a slack page has a copy-on-patch shadow page, validate from the immutable shadow host VA
+        // so XNU guest page eviction never kills active >128 MiB slack slots.
+        let (slot_words, slot_src_pa, has_caller_on_slot) =
+            if let Some(sh) = self.shadow_pages.get(&slot.unslid_va).copied() {
+                let Some(sh_host) = self.shadow_pool.slot_host_va(sh.slot_idx) else {
+                    return Err(SlackCheck::Dead);
+                };
+                (read_page_words_atomic(sh_host), sh_host, sh.has_caller || self.standalone_tramp.is_some())
+            } else {
+                let Some(&slot_pa) = self.exec_pages.get(&slot.unslid_va) else {
+                    return Err(SlackCheck::Dead);
+                };
+                if !is_valid_pa(slot_pa) {
+                    return Err(SlackCheck::Dead);
+                }
+                (read_page_words_atomic(slot_pa), slot_pa, false)
+            };
+        if slot.prefix_off > 0
+            && !has_caller_on_slot
+            && page_fingerprint(&slot_words[..usize::from(slot.prefix_off / 4)]) != slot.prefix_fp
+        {
+            if self.fp_mismatch_strikes.insert((slot.unslid_va, slot.prefix_off)) {
+                return Err(SlackCheck::Skip);
+            }
+            return Err(SlackCheck::Dead);
+        }
+        self.fp_mismatch_strikes.remove(&(slot.unslid_va, slot.prefix_off));
+        if slot.end_off.saturating_sub(slot.cur_off) < min_bytes {
+            return Err(SlackCheck::Skip);
+        }
+        let start_w = usize::from(slot.cur_off / 4);
+        let need_w = usize::from(min_bytes / 4);
+        if start_w + need_w > 1024 || slot_words[start_w..start_w + need_w].iter().any(|&w| w != 0) {
+            return Err(SlackCheck::Dead);
+        }
+        Ok((slot_src_pa, slot_words))
+    }
+
+    fn prune_dead_slack_slots(&mut self, dead: &mut Vec<usize>, selected_idx: Option<&mut usize>) {
+        if dead.is_empty() {
+            return;
+        }
+        dead.sort_unstable();
+        dead.dedup();
+        if let Some(sel_idx) = selected_idx {
+            let shift = dead.partition_point(|&d| d < *sel_idx);
+            *sel_idx -= shift;
+        }
+        for &d in dead.iter().rev() {
+            let removed = self.active_slack.remove(d);
+            self.fp_mismatch_strikes.remove(&(removed.unslid_va, removed.prefix_off));
+        }
+    }
+
+    fn validate_slack_idx(&mut self, idx: usize, pc: u64, insn: u32, is_valid_pa: &impl Fn(u64) -> bool) -> SlackCheck {
+        let slot = self.active_slack[idx];
+        let avail_words = usize::from(slot.end_off.saturating_sub(slot.cur_off) / 4);
+        let stub_va = slot.unslid_va.wrapping_add(u64::from(slot.cur_off));
+        let mut buf = [0u32; 24];
+        let n = xnuhost_abi::stub::emit_v95_cssc_stub_user(insn, stub_va, pc.wrapping_add(4), &mut buf);
+        if n == 0 || n > avail_words {
+            return SlackCheck::Skip;
+        }
+        let Some(b_insn) = xnuhost_abi::stub::enc_b_pc(pc, stub_va) else {
+            return SlackCheck::Skip;
+        };
+        let slot_src_pa = match self.validate_slot_prefix(idx, (n * 4) as u16, is_valid_pa) {
+            Ok((pa, _)) => pa,
+            Err(res) => return res,
+        };
+        SlackCheck::Ok((idx, slot_src_pa, buf, n, b_insn))
+    }
+
+    fn validate_relay_slack_idx(
+        &mut self,
+        idx: usize,
+        pc: u64,
+        insn: u32,
+        pool_stub_va: u64,
+        need_n: usize,
+        is_valid_pa: &impl Fn(u64) -> bool,
+    ) -> SlackRelayCheck {
+        let slot = self.active_slack[idx];
+        if slot.end_off.saturating_sub(slot.cur_off) < 8 {
+            return SlackRelayCheck::Skip;
+        }
+        let relay_in_va = slot.unslid_va.wrapping_add(u64::from(slot.cur_off));
+        let relay_out_va = relay_in_va.wrapping_add(4);
+        let ret_pc = pc.wrapping_add(4);
+        if pc.abs_diff(relay_in_va) >= V95_CSSC_BRANCH_REACH
+            || relay_in_va.abs_diff(pool_stub_va) >= V95_CSSC_BRANCH_REACH
+            || relay_out_va.abs_diff(ret_pc) >= V95_CSSC_BRANCH_REACH
+        {
+            return SlackRelayCheck::Skip;
+        }
+        let (Some(b_caller), Some(b_to_pool), Some(b_to_ret)) = (
+            xnuhost_abi::stub::enc_b_pc(pc, relay_in_va),
+            xnuhost_abi::stub::enc_b_pc(relay_in_va, pool_stub_va),
+            xnuhost_abi::stub::enc_b_pc(relay_out_va, ret_pc),
+        ) else {
+            return SlackRelayCheck::Skip;
+        };
+        let mut buf = [0u32; 24];
+        if xnuhost_abi::stub::emit_v95_cssc_stub_user(insn, pool_stub_va, relay_out_va, &mut buf) != need_n {
+            return SlackRelayCheck::Skip;
+        }
+        let slot_src_pa = match self.validate_slot_prefix(idx, 8, is_valid_pa) {
+            Ok((pa, _)) => pa,
+            Err(SlackCheck::Dead) => return SlackRelayCheck::Dead,
+            Err(_) => return SlackRelayCheck::Skip,
+        };
+        SlackRelayCheck::Ok((idx, slot_src_pa, buf, need_n, b_caller, b_to_pool, b_to_ret))
+    }
+
+    fn pick_slack_slot(
+        &mut self,
+        pc: u64,
+        insn: u32,
+        is_valid_pa: &impl Fn(u64) -> bool,
+    ) -> Option<(usize, u64, [u32; 24], usize, u32)> {
+        let mut probe = [0u32; 24];
+        let need_n = xnuhost_abi::stub::emit_v95_cssc_stub_user(insn, pc, pc.wrapping_add(4), &mut probe);
+        if need_n == 0 {
+            return None;
+        }
+        let need_bytes = (need_n * 4) as u16;
+        let range_lo = pc.saturating_sub(V95_CSSC_BRANCH_REACH + 4096);
+        let range_hi = pc.saturating_add(V95_CSSC_BRANCH_REACH);
+        let lo_idx = self.active_slack.partition_point(|s| s.unslid_va < range_lo);
+        let hi_idx = self.active_slack.partition_point(|s| s.unslid_va <= range_hi);
+
+        let mut dead: Vec<usize> = Vec::new();
+        let mut selected: Option<(usize, u64, [u32; 24], usize, u32)> = None;
+
+        'outer: for want_prefix in [false, true] {
+            let mut top4: [(u64, usize); 4] = [(u64::MAX, usize::MAX); 4];
+            for idx in lo_idx..hi_idx {
+                let slot = self.active_slack[idx];
+                if (slot.prefix_off > 0) != want_prefix {
+                    continue;
+                }
+                if self.is_excluded(slot.unslid_va)
+                    || (!self.shadow_pages.contains_key(&slot.unslid_va)
+                        && !self.exec_pages.contains_key(&slot.unslid_va))
+                {
+                    dead.push(idx);
+                    continue;
+                }
+                if slot.end_off.saturating_sub(slot.cur_off) < need_bytes {
+                    continue;
+                }
+                let stub_va = slot.unslid_va.wrapping_add(u64::from(slot.cur_off));
+                let dist = pc.abs_diff(stub_va);
+                if dist >= V95_CSSC_BRANCH_REACH {
+                    continue;
+                }
+                if dist < top4[3].0 {
+                    top4[3] = (dist, idx);
+                    let mut k = 3;
+                    while k > 0 && top4[k].0 < top4[k - 1].0 {
+                        top4.swap(k, k - 1);
+                        k -= 1;
+                    }
+                }
+            }
+            for &(dist, idx) in &top4 {
+                if dist == u64::MAX {
+                    break;
+                }
+                match self.validate_slack_idx(idx, pc, insn, is_valid_pa) {
+                    SlackCheck::Ok(hit) => {
+                        selected = Some(hit);
+                        break 'outer;
+                    }
+                    SlackCheck::Dead => dead.push(idx),
+                    SlackCheck::Skip => {}
+                }
+            }
+            for idx in lo_idx..hi_idx {
+                if top4.iter().any(|&(_, ti)| ti == idx) || dead.contains(&idx) {
+                    continue;
+                }
+                let slot = self.active_slack[idx];
+                if (slot.prefix_off > 0) != want_prefix || slot.end_off.saturating_sub(slot.cur_off) < need_bytes {
+                    continue;
+                }
+                let stub_va = slot.unslid_va.wrapping_add(u64::from(slot.cur_off));
+                if pc.abs_diff(stub_va) >= V95_CSSC_BRANCH_REACH {
+                    continue;
+                }
+                match self.validate_slack_idx(idx, pc, insn, is_valid_pa) {
+                    SlackCheck::Ok(hit) => {
+                        selected = Some(hit);
+                        break 'outer;
+                    }
+                    SlackCheck::Dead => dead.push(idx),
+                    SlackCheck::Skip => {}
+                }
+            }
+        }
+
+        let sel_idx = selected.as_mut().map(|hit| &mut hit.0);
+        self.prune_dead_slack_slots(&mut dead, sel_idx);
+        selected
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn pick_relay_slack_slot(
+        &mut self,
+        pc: u64,
+        insn: u32,
+        pool_stub_va: u64,
+        need_n: usize,
+        is_valid_pa: &impl Fn(u64) -> bool,
+    ) -> Option<(usize, u64, [u32; 24], usize, u32, u32, u32)> {
+        let reach = V95_CSSC_BRANCH_REACH;
+        let inter_lo = pc.saturating_sub(reach).max(pool_stub_va.saturating_sub(reach)).saturating_sub(4096);
+        let inter_hi = pc.saturating_add(reach).min(pool_stub_va.saturating_add(reach));
+        if inter_lo > inter_hi {
+            return None;
+        }
+        let lo_idx = self.active_slack.partition_point(|s| s.unslid_va < inter_lo);
+        let hi_idx = self.active_slack.partition_point(|s| s.unslid_va <= inter_hi);
+
+        let mut dead: Vec<usize> = Vec::new();
+        #[allow(clippy::type_complexity)]
+        let mut selected: Option<(usize, u64, [u32; 24], usize, u32, u32, u32)> = None;
+
+        'outer: for want_prefix in [false, true] {
+            for idx in lo_idx..hi_idx {
+                if dead.contains(&idx) {
+                    continue;
+                }
+                let slot = self.active_slack[idx];
+                if (slot.prefix_off > 0) != want_prefix {
+                    continue;
+                }
+                if self.is_excluded(slot.unslid_va)
+                    || (!self.shadow_pages.contains_key(&slot.unslid_va)
+                        && !self.exec_pages.contains_key(&slot.unslid_va))
+                {
+                    dead.push(idx);
+                    continue;
+                }
+                match self.validate_relay_slack_idx(idx, pc, insn, pool_stub_va, need_n, is_valid_pa) {
+                    SlackRelayCheck::Ok(hit) => {
+                        selected = Some(hit);
+                        break 'outer;
+                    }
+                    SlackRelayCheck::Dead => dead.push(idx),
+                    SlackRelayCheck::Skip => {}
+                }
+            }
+        }
+
+        let sel_idx = selected.as_mut().map(|hit| &mut hit.0);
+        self.prune_dead_slack_slots(&mut dead, sel_idx);
+        selected
+    }
+
+    #[inline]
+    fn pc_in_direct_pool_reach(&self, pc: u64) -> bool {
+        if self.standalone_tramp.is_some()
+            && self.shadow_pool.host_base != 0
+            && pc >= STANDALONE_TRAMP_HI
+            && pc.abs_diff(STANDALONE_TRAMP_HI - 4096) < V95_CSSC_BRANCH_REACH
+        {
+            return true;
+        }
+        if self.user_pool.as_ref().is_some_and(|p| {
+            p.host_base != 0
+                && !p.disabled
+                && p.size != 0
+                && p.cursor >= 96
+                && pc.abs_diff(USER_CSSC_POOL_UNSLID_BASE) < V95_CSSC_BRANCH_REACH
+        }) {
+            return true;
+        }
+        self.band_pools.as_ref().is_some_and(|bp| {
+            bp.host_base != 0
+                && bp
+                    .bands
+                    .iter()
+                    .any(|b| !b.disabled && b.cursor >= 96 && pc.abs_diff(b.unslid_base) < V95_CSSC_BRANCH_REACH)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn patch_single_site(
+        &mut self,
+        pc: u64,
+        insn: u32,
+        caller_page: u64,
+        caller_pa: u64,
+        word_idx: usize,
+        allow_defer: bool,
+        is_valid_pa: &impl Fn(u64) -> bool,
+        flush_icache: &impl Fn(u64, usize),
+        patched_counter: &AtomicU64,
+        slack_counter: &AtomicU64,
+    ) -> Option<(Option<ShadowPatchOp>, (u64, u64))> {
+        if let Some(rep) = xh_core::insn::v95_one_word(insn) {
+            let (_, caller_sh_host, caller_sh_off) =
+                self.ensure_shadow_page(caller_page, caller_pa, is_valid_pa, flush_icache)?;
+            write_atomic_u32(caller_sh_host, word_idx, rep);
+            flush_icache(caller_sh_host.wrapping_add((word_idx * 4) as u64), 4);
+            if let Some(e) = self.shadow_pages.get_mut(&caller_page) {
+                e.has_caller = true;
+            }
+            self.patched_pcs.insert(pc);
+            patched_counter.fetch_add(1, Ordering::Relaxed);
+            return Some((None, (caller_page, caller_sh_off)));
+        }
+
+        let mut unencodable = false;
+        let mut pool_candidate: Option<(u64, u64, u64, u32, [u32; 24], usize)> = None;
+        #[allow(clippy::type_complexity)]
+        let mut band_candidate: Option<(usize, u64, u64, u64, u32, [u32; 24], usize)> = None;
+        #[allow(clippy::type_complexity)]
+        let mut standalone_tramp_candidate: Option<(Option<usize>, u64, u64, u64, u16, u32, [u32; 24], usize)> = None;
+        let mut relay_info: Option<(u64, u64, u64, u64, usize)> = None;
+        let need_pool_probe = self.user_pool.as_ref().is_some_and(|p| p.host_base != 0 && !p.disabled && p.size != 0)
+            || self.band_pools.as_ref().is_some_and(|bp| bp.host_base != 0 && !bp.bands.is_empty())
+            || (self.standalone_tramp.is_some() && self.shadow_pool.host_base != 0);
+        let mut probed_need_n = 0usize;
+        if need_pool_probe {
+            let mut probe = [0u32; 24];
+            probed_need_n = xnuhost_abi::stub::emit_v95_cssc_stub_user(insn, pc, pc.wrapping_add(4), &mut probe);
+            if probed_need_n == 0 {
+                unencodable = true;
+            }
+        }
+        if !unencodable && probed_need_n != 0 {
+            let need_n = probed_need_n;
+            let need_bytes = (need_n * 4) as u64;
+            if let Some(pool) = self.user_pool.as_deref() {
+                if pool.host_base != 0 && !pool.disabled && pool.size != 0 && pool.cursor >= need_bytes {
+                    let new_cursor = pool.cursor - need_bytes;
+                    let stub_unslid_va = USER_CSSC_POOL_UNSLID_BASE.wrapping_add(new_cursor);
+                    let dist = pc.abs_diff(stub_unslid_va);
+                    if dist < V95_CSSC_BRANCH_REACH {
+                        if let Some(b_insn) = xnuhost_abi::stub::enc_b_pc(pc, stub_unslid_va) {
+                            let mut buf = [0u32; 24];
+                            if xnuhost_abi::stub::emit_v95_cssc_stub_user(
+                                insn,
+                                stub_unslid_va,
+                                pc.wrapping_add(4),
+                                &mut buf,
+                            ) == need_n
+                            {
+                                pool_candidate = Some((pool.host_base, pool.size, new_cursor, b_insn, buf, need_n));
+                            }
+                        }
+                    } else if dist < V95_CSSC_BRANCH_REACH.saturating_mul(2) {
+                        relay_info = Some((pool.host_base, pool.size, new_cursor, stub_unslid_va, need_n));
+                    }
+                }
+            }
+            if pool_candidate.is_none() {
+                if let Some(bp) = self.band_pools.as_deref() {
+                    if bp.host_base != 0 && !bp.bands.is_empty() {
+                        let mut best_dist = u64::MAX;
+                        for (bi, b) in bp.bands.iter().enumerate() {
+                            if b.disabled
+                                || b.cursor < need_bytes
+                                || b.slice_off.saturating_add(crate::mem::USER_CSSC_BAND_POOL_SIZE) > bp.size
+                            {
+                                continue;
+                            }
+                            let new_cursor = b.cursor - need_bytes;
+                            let stub_unslid_va = b.unslid_base.wrapping_add(new_cursor);
+                            let dist = pc.abs_diff(stub_unslid_va);
+                            if dist >= V95_CSSC_BRANCH_REACH || dist >= best_dist {
+                                continue;
+                            }
+                            if let Some(b_insn) = xnuhost_abi::stub::enc_b_pc(pc, stub_unslid_va) {
+                                let mut buf = [0u32; 24];
+                                if xnuhost_abi::stub::emit_v95_cssc_stub_user(
+                                    insn,
+                                    stub_unslid_va,
+                                    pc.wrapping_add(4),
+                                    &mut buf,
+                                ) == need_n
+                                {
+                                    best_dist = dist;
+                                    band_candidate = Some((bi, bp.host_base, bp.size, new_cursor, b_insn, buf, need_n));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if pool_candidate.is_none() && band_candidate.is_none() && self.shadow_pool.host_base != 0 {
+                if let (Some(tramps), Some(need_bytes16)) =
+                    (self.standalone_tramp.as_deref(), u16::try_from(need_bytes).ok().filter(|&b| b <= 4096))
+                {
+                    for (ti, tp) in tramps.iter().enumerate() {
+                        if tp.cursor < need_bytes16 {
+                            continue;
+                        }
+                        let cand_cursor = tp.cursor - need_bytes16;
+                        let stub_va = tp.va.wrapping_add(u64::from(cand_cursor));
+                        if pc.abs_diff(stub_va) >= V95_CSSC_BRANCH_REACH {
+                            continue;
+                        }
+                        let Some(b_insn) = xnuhost_abi::stub::enc_b_pc(pc, stub_va) else {
+                            continue;
+                        };
+                        let mut buf = [0u32; 24];
+                        if xnuhost_abi::stub::emit_v95_cssc_stub_user(insn, stub_va, pc.wrapping_add(4), &mut buf)
+                            != need_n
+                        {
+                            continue;
+                        }
+                        let Some(tramp_host) = self.shadow_pool.slot_host_va(tp.slot_idx) else {
+                            continue;
+                        };
+                        let tramp_off = self.shadow_pool.slot_fd_off(tp.slot_idx);
+                        standalone_tramp_candidate =
+                            Some((Some(ti), tp.va, tramp_off, tramp_host, cand_cursor, b_insn, buf, need_n));
+                        break;
+                    }
+                    if standalone_tramp_candidate.is_none() && tramps.len() < STANDALONE_TRAMP_MAX_PAGES_PER_TASK {
+                        let new_va = STANDALONE_TRAMP_HI.wrapping_sub(((tramps.len() as u64) + 1) << 12);
+                        let cand_cursor = 4096u16 - need_bytes16;
+                        let stub_va = new_va.wrapping_add(u64::from(cand_cursor));
+                        if new_va >= STANDALONE_TRAMP_LO && pc.abs_diff(stub_va) < V95_CSSC_BRANCH_REACH {
+                            if let Some(b_insn) = xnuhost_abi::stub::enc_b_pc(pc, stub_va) {
+                                let mut buf = [0u32; 24];
+                                if xnuhost_abi::stub::emit_v95_cssc_stub_user(
+                                    insn,
+                                    stub_va,
+                                    pc.wrapping_add(4),
+                                    &mut buf,
+                                ) == need_n
+                                {
+                                    standalone_tramp_candidate =
+                                        Some((None, new_va, 0, 0, cand_cursor, b_insn, buf, need_n));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if unencodable {
+            if allow_defer {
+                log_v95_cssc_skip("unencodable", pc, insn);
+                self.unpatchable_pcs.insert(pc);
+            }
+            return None;
+        }
+        if let Some((pool_host, pool_size, new_cursor, b_insn, buf, need_n)) = pool_candidate {
+            let (_, caller_sh_host, caller_sh_off) =
+                self.ensure_shadow_page(caller_page, caller_pa, is_valid_pa, flush_icache)?;
+            for (k, &w) in buf[..need_n].iter().enumerate() {
+                write_pool_u32(pool_host, pool_size, new_cursor + (k * 4) as u64, w);
+            }
+            flush_icache(pool_host.wrapping_add(new_cursor), need_n * 4);
+            if let Some(pool) = self.user_pool.as_deref_mut() {
+                pool.cursor = new_cursor;
+            }
+            V95_USER_CSSC_POOL_STUBS.fetch_add(1, Ordering::Relaxed);
+            write_atomic_u32(caller_sh_host, word_idx, b_insn);
+            flush_icache(caller_sh_host.wrapping_add((word_idx * 4) as u64), 4);
+            if let Some(e) = self.shadow_pages.get_mut(&caller_page) {
+                e.has_caller = true;
+            }
+            self.patched_pcs.insert(pc);
+            patched_counter.fetch_add(1, Ordering::Relaxed);
+            return Some((None, (caller_page, caller_sh_off)));
+        }
+        if let Some((bi, bp_host, bp_size, new_cursor, b_insn, buf, need_n)) = band_candidate {
+            let (_, caller_sh_host, caller_sh_off) =
+                self.ensure_shadow_page(caller_page, caller_pa, is_valid_pa, flush_icache)?;
+            let (band_unslid_base, band_slice_off, band_fd_off, band_idx) = {
+                let bp = self.band_pools.as_deref_mut()?;
+                let b = &mut bp.bands[bi];
+                let write_off = b.slice_off.wrapping_add(new_cursor);
+                for (k, &w) in buf[..need_n].iter().enumerate() {
+                    write_pool_u32(bp_host, bp_size, write_off + (k * 4) as u64, w);
+                }
+                flush_icache(bp_host.wrapping_add(write_off), need_n * 4);
+                b.cursor = new_cursor;
+                (b.unslid_base, b.slice_off, bp.fd_off, b.idx)
+            };
+            V95_USER_CSSC_POOL_STUBS.fetch_add(1, Ordering::Relaxed);
+            write_atomic_u32(caller_sh_host, word_idx, b_insn);
+            flush_icache(caller_sh_host.wrapping_add((word_idx * 4) as u64), 4);
+            if let Some(e) = self.shadow_pages.get_mut(&caller_page) {
+                e.has_caller = true;
+            }
+            self.patched_pcs.insert(pc);
+            patched_counter.fetch_add(1, Ordering::Relaxed);
+            return Some((
+                Some(ShadowPatchOp {
+                    va: band_unslid_base,
+                    offset: band_fd_off.wrapping_add(band_slice_off),
+                    size: crate::mem::USER_CSSC_BAND_POOL_SIZE,
+                    band_idx: Some(band_idx),
+                }),
+                (caller_page, caller_sh_off),
+            ));
+        }
+        if let Some((existing_idx, tramp_va, mut tramp_off, mut tramp_host, new_cursor, b_insn, buf, need_n)) =
+            standalone_tramp_candidate
+        {
+            let (_, caller_sh_host, caller_sh_off) =
+                self.ensure_shadow_page(caller_page, caller_pa, is_valid_pa, flush_icache)?;
+            let tp_idx = match existing_idx {
+                Some(ti) => ti,
+                None => {
+                    let (slot_idx, host_va, fd_off) = self.shadow_pool.alloc_slot()?;
+                    // SAFETY: `host_va` is a valid 4096-byte RWX slot in `shadow_pool`.
+                    unsafe { std::ptr::write_bytes(host_va as usize as *mut u8, 0, 4096) };
+                    flush_icache(host_va, 4096);
+                    tramp_host = host_va;
+                    tramp_off = fd_off;
+                    let tramps = self.standalone_tramp.as_deref_mut()?;
+                    tramps.push(StandaloneTrampPage { va: tramp_va, slot_idx, cursor: 4096 });
+                    tramps.len() - 1
+                }
+            };
+            let start_w = usize::from(new_cursor / 4);
+            for (k, &w) in buf[..need_n].iter().enumerate() {
+                write_atomic_u32(tramp_host, start_w + k, w);
+            }
+            flush_icache(tramp_host.wrapping_add(u64::from(new_cursor)), need_n * 4);
+            if let Some(tramps) = self.standalone_tramp.as_deref_mut() {
+                tramps[tp_idx].cursor = new_cursor;
+            }
+            V95_USER_CSSC_POOL_STUBS.fetch_add(1, Ordering::Relaxed);
+            write_atomic_u32(caller_sh_host, word_idx, b_insn);
+            flush_icache(caller_sh_host.wrapping_add((word_idx * 4) as u64), 4);
+            if let Some(e) = self.shadow_pages.get_mut(&caller_page) {
+                e.has_caller = true;
+            }
+            self.patched_pcs.insert(pc);
+            patched_counter.fetch_add(1, Ordering::Relaxed);
+            return Some((
+                Some(ShadowPatchOp { va: tramp_va, offset: tramp_off, size: 4096, band_idx: None }),
+                (caller_page, caller_sh_off),
+            ));
+        }
+        if let Some((pool_host, pool_size, new_cursor, pool_stub_va, need_n)) = relay_info {
+            let mut picked_relay = self.pick_relay_slack_slot(pc, insn, pool_stub_va, need_n, is_valid_pa);
+            if picked_relay.is_none() {
+                let midpoint = (pc / 2).saturating_add(pool_stub_va / 2);
+                if self.harvest_reserve_slack_near(midpoint, is_valid_pa, slack_counter) > 0 {
+                    picked_relay = self.pick_relay_slack_slot(pc, insn, pool_stub_va, need_n, is_valid_pa);
+                }
+            }
+            if let Some((slot_idx, slot_src_pa, buf, n, b_caller, b_pool, b_ret)) = picked_relay {
+                let cur_off = self.active_slack[slot_idx].cur_off;
+                let slot_va = self.active_slack[slot_idx].unslid_va;
+                let (_, slot_sh_host, slot_sh_off) =
+                    self.ensure_shadow_page(slot_va, slot_src_pa, is_valid_pa, flush_icache)?;
+                let (_, caller_sh_host, caller_sh_off) =
+                    self.ensure_shadow_page(caller_page, caller_pa, is_valid_pa, flush_icache)?;
+
+                for (k, &w) in buf[..n].iter().enumerate() {
+                    write_pool_u32(pool_host, pool_size, new_cursor + (k * 4) as u64, w);
+                }
+                flush_icache(pool_host.wrapping_add(new_cursor), n * 4);
+                if let Some(pool) = self.user_pool.as_deref_mut() {
+                    pool.cursor = new_cursor;
+                }
+                V95_USER_CSSC_POOL_STUBS.fetch_add(1, Ordering::Relaxed);
+                V95_USER_CSSC_RELAY_STUBS.fetch_add(1, Ordering::Relaxed);
+
+                let start_w = usize::from(cur_off / 4);
+                write_atomic_u32(slot_sh_host, start_w, b_pool);
+                write_atomic_u32(slot_sh_host, start_w + 1, b_ret);
+                flush_icache(slot_sh_host.wrapping_add(u64::from(cur_off)), 8);
+                if let Some(e) = self.shadow_pages.get_mut(&slot_va) {
+                    e.has_tramp = true;
+                }
+                let new_cur = cur_off.wrapping_add(8);
+                self.active_slack[slot_idx].cur_off = new_cur;
+                if self.active_slack[slot_idx].end_off.saturating_sub(new_cur) < V95_SLACK_MIN_FREE {
+                    self.active_slack.remove(slot_idx);
+                }
+
+                write_atomic_u32(caller_sh_host, word_idx, b_caller);
+                flush_icache(caller_sh_host.wrapping_add((word_idx * 4) as u64), 4);
+                if let Some(e) = self.shadow_pages.get_mut(&caller_page) {
+                    e.has_caller = true;
+                }
+                self.patched_pcs.insert(pc);
+                patched_counter.fetch_add(1, Ordering::Relaxed);
+                return Some((
+                    Some(ShadowPatchOp { va: slot_va, offset: slot_sh_off, size: 4096, band_idx: None }),
+                    (caller_page, caller_sh_off),
+                ));
+            }
+        }
+
+        let mut picked = self.pick_slack_slot(pc, insn, is_valid_pa);
+        let mut need_bytes = 0usize;
+        if picked.is_none() {
+            let mut probe = [0u32; 24];
+            let probe_n = xnuhost_abi::stub::emit_v95_cssc_stub_user(insn, pc, pc.wrapping_add(4), &mut probe);
+            if probe_n == 0 {
+                if allow_defer {
+                    log_v95_cssc_skip("unencodable", pc, insn);
+                    self.unpatchable_pcs.insert(pc);
+                }
+                return None;
+            }
+            need_bytes = probe_n * 4;
+            if self.harvest_reserve_slack_near(pc, is_valid_pa, slack_counter) > 0 {
+                picked = self.pick_slack_slot(pc, insn, is_valid_pa);
+            }
+        }
+
+        let Some((slot_idx, slot_src_pa, buf, n, b_insn)) = picked else {
+            if allow_defer
+                && self.deferred_sites.len() < V95_CSSC_DEFERRED_CAP
+                && !self.deferred_sites.iter().any(|&(p, _)| p == pc)
+            {
+                self.deferred_sites.push((pc, insn));
+                if !*self.retrying {
+                    V95_USER_CSSC_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                }
+                if !*self.retrying && V95_CSSC_DEFER_LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                    let mut active_slots = 0usize;
+                    let mut free = 0usize;
+                    let mut nearest_dist = u64::MAX;
+                    for slot in self.active_slack.iter() {
+                        let avail = usize::from(slot.end_off.saturating_sub(slot.cur_off));
+                        if avail >= need_bytes {
+                            active_slots += 1;
+                            free += avail;
+                            let stub_va = slot.unslid_va.wrapping_add(u64::from(slot.cur_off));
+                            nearest_dist = nearest_dist.min(pc.abs_diff(stub_va));
+                        }
+                    }
+                    xh_core::logi!(
+                        "v95: cssc deferred pc {pc:#x} insn {insn:#010x} (active_slots={active_slots}, \
+                         free={free} B, nearest_dist={nearest_dist:#x})"
+                    );
+                }
+            }
+            return None;
+        };
+
+        let cur_off = self.active_slack[slot_idx].cur_off;
+        let slot_va = self.active_slack[slot_idx].unslid_va;
+        let (_, slot_sh_host, slot_sh_off) =
+            self.ensure_shadow_page(slot_va, slot_src_pa, is_valid_pa, flush_icache)?;
+        let (_, caller_sh_host, caller_sh_off) =
+            self.ensure_shadow_page(caller_page, caller_pa, is_valid_pa, flush_icache)?;
+
+        let start_w = usize::from(cur_off / 4);
+        for (k, &w) in buf[..n].iter().enumerate() {
+            write_atomic_u32(slot_sh_host, start_w + k, w);
+        }
+        flush_icache(slot_sh_host.wrapping_add(u64::from(cur_off)), n * 4);
+        if let Some(e) = self.shadow_pages.get_mut(&slot_va) {
+            e.has_tramp = true;
+        }
+        let new_cur = cur_off.wrapping_add((n * 4) as u16);
+        self.active_slack[slot_idx].cur_off = new_cur;
+        if self.active_slack[slot_idx].end_off.saturating_sub(new_cur) < V95_SLACK_MIN_FREE {
+            self.active_slack.remove(slot_idx);
+        }
+
+        write_atomic_u32(caller_sh_host, word_idx, b_insn);
+        flush_icache(caller_sh_host.wrapping_add((word_idx * 4) as u64), 4);
+        if let Some(e) = self.shadow_pages.get_mut(&caller_page) {
+            e.has_caller = true;
+        }
+        self.patched_pcs.insert(pc);
+        patched_counter.fetch_add(1, Ordering::Relaxed);
+        Some((
+            Some(ShadowPatchOp { va: slot_va, offset: slot_sh_off, size: 4096, band_idx: None }),
+            (caller_page, caller_sh_off),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_patch_site(
+        &mut self,
+        va_slide: u64,
+        pc: u64,
+        insn: u32,
+        is_valid_pa: &impl Fn(u64) -> bool,
+        flush_icache: &impl Fn(u64, usize),
+        patched_counter: &AtomicU64,
+        slack_counter: &AtomicU64,
+    ) -> ShadowPatchOps {
+        let mut ops = ShadowPatchOps::default();
+        if (pc & 3) != 0 || !(self.va_lo..self.va_hi).contains(&pc) {
+            return ops;
+        }
+        if self.is_excluded(pc) {
+            log_v95_cssc_skip(if self.check_global_fips { "fips" } else { "unslid_fips" }, pc, insn);
+            return ops;
+        }
+        if self.unpatchable_pcs.contains(&pc) {
+            return ops;
+        }
+        let caller_page = pc & !0xfff;
+        let word_idx = ((pc & 0xfff) >> 2) as usize;
+        if self.patched_pcs.contains(&pc) {
+            let Some(&caller_sh) = self.shadow_pages.get(&caller_page) else {
+                return ops;
+            };
+            let Some(caller_sh_host) = self.shadow_pool.slot_host_va(caller_sh.slot_idx) else {
+                return ops;
+            };
+            let caller_sh_off = self.shadow_pool.slot_fd_off(caller_sh.slot_idx);
+            let w = read_atomic_u32(caller_sh_host, word_idx);
+            if (w & 0xfc00_0000) == 0x1400_0000 {
+                let imm26 = (((w & 0x03ff_ffff) as i32) << 6) >> 6;
+                let target_va = pc.wrapping_add_signed(i64::from(imm26) * 4);
+                let target_page = target_va & !0xfff;
+                if (STANDALONE_TRAMP_LO..STANDALONE_TRAMP_HI).contains(&target_page) {
+                    if let Some(tp) = self
+                        .standalone_tramp
+                        .as_deref()
+                        .and_then(|tramps| tramps.iter().find(|tp| tp.va == target_page))
+                    {
+                        ops.push_dedup(tp.va, self.shadow_pool.slot_fd_off(tp.slot_idx));
+                    }
+                } else if let Some(&slot_sh) = self.shadow_pages.get(&target_page) {
+                    if slot_sh.has_tramp {
+                        ops.push_dedup(
+                            target_page.wrapping_add(va_slide),
+                            self.shadow_pool.slot_fd_off(slot_sh.slot_idx),
+                        );
+                    }
+                } else if let Some(bp) = self.band_pools.as_deref() {
+                    if let Some(b) = bp.band_for_unslid_va(target_va) {
+                        ops.push_dedup_sized(
+                            b.unslid_base.wrapping_add(va_slide),
+                            bp.fd_off.wrapping_add(b.slice_off),
+                            crate::mem::USER_CSSC_BAND_POOL_SIZE,
+                            Some(b.idx),
+                        );
+                    }
+                }
+            }
+            ops.push_dedup(caller_page.wrapping_add(va_slide), caller_sh_off);
+            V95_USER_CSSC_RETRAP.fetch_add(1, Ordering::Relaxed);
+            return ops;
+        }
+        let Some(&caller_pa) = self.exec_pages.get(&caller_page) else {
+            log_v95_cssc_skip("unmapped_va", pc, insn);
+            return ops;
+        };
+        if !is_valid_pa(caller_pa) {
+            log_v95_cssc_skip("protected_pa", pc, insn);
+            return ops;
+        }
+        let caller_words = read_page_words_atomic(caller_pa);
+        if is_dyld_cache_header(&caller_words) {
+            log_v95_cssc_skip("dsc_header", pc, insn);
+            self.unpatchable_pcs.insert(pc);
+            return ops;
+        }
+        let code_start = macho_shadow_code_start(caller_page, self.va_lo, &caller_words);
+        if word_idx < code_start {
+            log_v95_cssc_skip("macho_header", pc, insn);
+            self.unpatchable_pcs.insert(pc);
+            return ops;
+        }
+        if caller_words[word_idx] != insn {
+            return ops;
+        }
+
+        let Some((first_slot, (caller_u, caller_off))) = self.patch_single_site(
+            pc,
+            insn,
+            caller_page,
+            caller_pa,
+            word_idx,
+            true,
+            is_valid_pa,
+            flush_icache,
+            patched_counter,
+            slack_counter,
+        ) else {
+            return ops;
+        };
+        if let Some(tramp) = first_slot {
+            ops.push_dedup_sized(tramp.va.wrapping_add(va_slide), tramp.offset, tramp.size, tramp.band_idx);
+        }
+
+        // Same-page CSSC sibling pass: keep 1-word lowering everywhere, and only speculate multi-word stubs on
+        // standalone segments or DSC pages within direct pool/band reach (preserving unpooled >128 MiB slack).
+        let skip_cold_multiword_siblings = (self.user_pool.is_some()
+            || self.band_pools.is_some()
+            || self.standalone_tramp.is_some())
+            && !self.pc_in_direct_pool_reach(caller_page);
+        if code_start < caller_words.len()
+            && xh_core::insn::is_proven_v95_code_page(&caller_words[code_start..], caller_words.len() - code_start)
+        {
+            for j in code_start..1024 {
+                if j == word_idx || ops.len + 1 >= ops.ops.len() {
+                    continue;
+                }
+                let sib_pc = caller_page.wrapping_add((j * 4) as u64);
+                let sib_insn = caller_words[j];
+                if (skip_cold_multiword_siblings && xh_core::insn::v95_one_word(sib_insn).is_none())
+                    || self.patched_pcs.contains(&sib_pc)
+                    || self.unpatchable_pcs.contains(&sib_pc)
+                    || self.is_excluded(sib_pc)
+                    || !xh_core::insn::is_v95_cssc_code_word(&caller_words, code_start, j)
+                {
+                    continue;
+                }
+                if read_atomic_u32(caller_pa, j) != sib_insn {
+                    continue;
+                }
+                if let Some((Some(tramp), _)) = self.patch_single_site(
+                    sib_pc,
+                    sib_insn,
+                    caller_page,
+                    caller_pa,
+                    j,
+                    false,
+                    is_valid_pa,
+                    flush_icache,
+                    patched_counter,
+                    slack_counter,
+                ) {
+                    ops.push_dedup_sized(tramp.va.wrapping_add(va_slide), tramp.offset, tramp.size, tramp.band_idx);
+                }
+            }
+        }
+        ops.push_dedup(caller_u.wrapping_add(va_slide), caller_off);
+        ops
+    }
+
+    fn retry_deferred_near(
+        &mut self,
+        is_valid_pa: &impl Fn(u64) -> bool,
+        flush_icache: &impl Fn(u64, usize),
+        patched_counter: &AtomicU64,
+        slack_counter: &AtomicU64,
+    ) {
+        let promoted = std::mem::take(self.promoted_log);
+        if promoted.is_empty() || self.deferred_sites.is_empty() {
+            return;
+        }
+        let all = std::mem::take(self.deferred_sites);
+        let (near, far): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|&(pc, _)| promoted.iter().any(|&va| pc.abs_diff(va) < V95_CSSC_BRANCH_REACH));
+        *self.deferred_sites = far;
+        *self.retrying = true;
+        for (pc, insn) in near {
+            let _ = self.try_patch_site(0, pc, insn, is_valid_pa, flush_icache, patched_counter, slack_counter);
+        }
+        *self.retrying = false;
+    }
+}
+
+impl StandaloneExecSeg {
+    #[inline]
+    fn slack_mut<'a>(
+        &'a mut self,
+        shadow_pool: &'a mut UserCsscShadowPool,
+        standalone_tramp: Option<&'a mut Vec<StandaloneTrampPage>>,
+    ) -> CsscSlackMut<'a> {
+        CsscSlackMut {
+            va_lo: self.code_lo,
+            va_hi: self.seg_end.min(SLID_DSC_LO),
+            safe_lo: self.safe_lo,
+            fips_ranges: &[],
+            check_global_fips: true,
+            exec_pages: &mut self.exec_pages,
+            candidate_slack: &mut self.candidate_slack,
+            promoted_keys: &mut self.promoted_keys,
+            active_slack: &mut self.active_slack,
+            reserve_tail_pages: &mut self.reserve_tail_pages,
+            slack_prefix_fps: &mut self.slack_prefix_fps,
+            fp_mismatch_strikes: &mut self.fp_mismatch_strikes,
+            shadow_pool,
+            shadow_pages: &mut self.shadow_pages,
+            patched_pcs: &mut self.patched_pcs,
+            unpatchable_pcs: &mut self.unpatchable_pcs,
+            deferred_sites: &mut self.deferred_sites,
+            promoted_log: &mut self.promoted_log,
+            retrying: &mut self.retrying,
+            user_pool: None,
+            band_pools: None,
+            standalone_tramp,
+        }
+    }
 }
 
 impl V95UserCsscState {
     #[inline]
-    fn is_unslid_fips(&self, unslid_va: u64) -> bool {
-        self.fips_unslid_ranges.iter().any(|&(lo, hi)| unslid_va >= lo && unslid_va < hi)
+    fn dsc_slack_mut(&mut self) -> CsscSlackMut<'_> {
+        CsscSlackMut {
+            va_lo: UNSLID_DSC_LO,
+            va_hi: UNSLID_DSC_HI,
+            safe_lo: 0,
+            fips_ranges: &self.fips_unslid_ranges,
+            check_global_fips: false,
+            exec_pages: &mut self.exec_pages,
+            candidate_slack: &mut self.candidate_slack,
+            promoted_keys: &mut self.promoted_keys,
+            active_slack: &mut self.active_slack,
+            reserve_tail_pages: &mut self.reserve_tail_pages,
+            slack_prefix_fps: &mut self.slack_prefix_fps,
+            fp_mismatch_strikes: &mut self.fp_mismatch_strikes,
+            shadow_pool: &mut self.shadow_pool,
+            shadow_pages: &mut self.shadow_pages,
+            patched_pcs: &mut self.patched_pcs,
+            unpatchable_pcs: &mut self.unpatchable_pcs,
+            deferred_sites: &mut self.deferred_sites,
+            promoted_log: &mut self.promoted_log,
+            retrying: &mut self.retrying,
+            user_pool: Some(&mut self.user_pool),
+            band_pools: Some(&mut self.band_pools),
+            standalone_tramp: None,
+        }
+    }
+
+    fn disable_band_containing(&mut self, unslid_va: u64) {
+        for b in &mut self.band_pools.bands {
+            if !b.disabled
+                && (b.unslid_base..b.unslid_base.saturating_add(crate::mem::USER_CSSC_BAND_POOL_SIZE))
+                    .contains(&unslid_va)
+            {
+                b.disabled = true;
+                self.blocked_band_bases.insert(b.unslid_base);
+                if V95_BAND_OVERLAP_LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                    xh_core::logi!(
+                        "v95: disabling subcache band pool [{:#x}, +{:#x}) after guest page map at {unslid_va:#x}",
+                        b.unslid_base,
+                        crate::mem::USER_CSSC_BAND_POOL_SIZE
+                    );
+                }
+            }
+        }
+    }
+
+    fn register_band_pool(&mut self, band_base: u64) -> bool {
+        if self.band_pools.host_base == 0
+            || (band_base & 0xfff) != 0
+            || !(UNSLID_DSC_LO..UNSLID_DSC_HI).contains(&band_base)
+            || self.blocked_band_bases.contains(&band_base)
+            || self.band_pools.bands.iter().any(|b| b.unslid_base == band_base)
+        {
+            return false;
+        }
+        let band_end = band_base.saturating_add(crate::mem::USER_CSSC_BAND_POOL_SIZE);
+        let mut pg = band_base;
+        while pg < band_end {
+            if self.exec_pages.contains_key(&pg) {
+                self.blocked_band_bases.insert(band_base);
+                return false;
+            }
+            pg = pg.wrapping_add(4096);
+        }
+        let idx_usize = self.band_pools.bands.len();
+        if idx_usize >= crate::mem::USER_CSSC_MAX_BAND_POOLS || idx_usize >= 64 {
+            return false;
+        }
+        let slice_off = (idx_usize as u64).wrapping_mul(crate::mem::USER_CSSC_BAND_POOL_SIZE);
+        if slice_off.saturating_add(crate::mem::USER_CSSC_BAND_POOL_SIZE) > self.band_pools.size {
+            return false;
+        }
+        self.band_pools.bands.push(UserCsscBandPool {
+            idx: idx_usize as u8,
+            unslid_base: band_base,
+            slice_off,
+            cursor: crate::mem::USER_CSSC_BAND_POOL_SIZE,
+            disabled: false,
+        });
+        V95_USER_BAND_POOLS_ACTIVE.store(true, Ordering::Release);
+        for edge in [band_base, band_base.wrapping_add(crate::mem::USER_CSSC_BAND_POOL_SIZE - 4)] {
+            if !self.promoted_log.contains(&edge) {
+                self.promoted_log.push(edge);
+            }
+        }
+        true
     }
 
     fn record_task_slide(&mut self, task_handle: u64, slide: u64) -> Option<u64> {
@@ -1312,96 +3222,28 @@ impl V95UserCsscState {
         is_valid_pa: &impl Fn(u64) -> bool,
         slack_counter: &AtomicU64,
     ) -> bool {
-        if (off_lo & 3) != 0 || (off_hi & 3) != 0 || off_lo >= off_hi || usize::from(off_hi) > 4096 {
-            return false;
-        }
-        if self.promoted_keys.contains(&(unslid_va, off_lo)) || !is_valid_pa(page_pa) || self.is_unslid_fips(unslid_va)
-        {
-            return false;
-        }
-        let words = read_page_words_atomic(page_pa);
-        if is_dyld_cache_header(&words) {
-            return false;
-        }
-        let w_lo = usize::from(off_lo / 4);
-        let w_hi = usize::from(off_hi / 4);
-        if words[w_lo..w_hi].iter().any(|&w| w != 0) {
-            return false;
-        }
-        let prefix_fp = page_fingerprint(&words[..w_lo]);
-        self.promoted_keys.insert((unslid_va, off_lo));
-        self.active_slack.push(V95SlackSlot {
-            unslid_va,
-            prefix_off: off_lo,
-            cur_off: off_lo,
-            end_off: off_hi,
-            prefix_fp,
-        });
-        slack_counter.fetch_add(1, Ordering::Relaxed);
-        true
+        self.dsc_slack_mut().promote_page_range(unslid_va, page_pa, off_lo, off_hi, is_valid_pa, slack_counter)
     }
 
-    fn replay_trampoline_writes(
-        &self,
-        unslid_va: u64,
-        page_pa: u64,
-        is_valid_pa: &impl Fn(u64) -> bool,
-        flush_icache: &impl Fn(u64, usize),
-    ) {
-        let Some(writes) = self.trampoline_writes.get(&unslid_va) else {
-            return;
-        };
-        if writes.is_empty() || !is_valid_pa(page_pa) || self.is_unslid_fips(unslid_va) {
-            return;
-        }
-        let words = read_page_words_atomic(page_pa);
-        if is_dyld_cache_header(&words) {
-            return;
-        }
-        let cw = self.caller_writes.get(&unslid_va).map(Vec::as_slice);
-        for slot in self.active_slack.iter().filter(|s| s.unslid_va == unslid_va && s.prefix_off > 0) {
-            let p_words = usize::from(slot.prefix_off / 4);
-            if effective_prefix_fp(&words, p_words, cw) != slot.prefix_fp {
-                return;
+    fn finish_main_dsc_subcache_reader(&mut self, reader: MainDscSubcacheReader) -> bool {
+        let bases = reader.extract_band_bases();
+        let entry_cnt = reader.array_cnt;
+        self.main_subcache_done = true;
+        V95_MAIN_DSC_SUBCACHE_PENDING.store(false, Ordering::Release);
+        let mut added = 0usize;
+        for base in bases {
+            if self.register_band_pool(base) {
+                added += 1;
             }
         }
-        if !writes.iter().all(|&(widx, _)| usize::from(widx) < 1024 && words[usize::from(widx)] == 0) {
-            return;
-        }
-        for &(widx, val) in writes {
-            write_atomic_u32(page_pa, usize::from(widx), val);
-        }
-        flush_icache(page_pa, 4096);
-    }
-
-    fn replay_caller_writes(
-        &self,
-        unslid_va: u64,
-        page_pa: u64,
-        is_valid_pa: &impl Fn(u64) -> bool,
-        flush_icache: &impl Fn(u64, usize),
-    ) {
-        let Some(writes) = self.caller_writes.get(&unslid_va) else {
-            return;
-        };
-        if writes.is_empty() || !is_valid_pa(page_pa) || self.is_unslid_fips(unslid_va) {
-            return;
-        }
-        let words = read_page_words_atomic(page_pa);
-        if is_dyld_cache_header(&words) {
-            return;
-        }
-        let mut rewrote = false;
-        for &(widx, orig, new_w) in writes {
-            let idx = usize::from(widx);
-            if idx < 1024 && words[idx] == orig {
-                write_atomic_u32(page_pa, idx, new_w);
-                rewrote = true;
-            }
-        }
-        if rewrote {
-            flush_icache(page_pa, 4096);
-        }
+        let active = self.band_pools.bands.iter().filter(|b| !b.disabled).count();
+        xh_core::logi!(
+            "v95: user CSSC registered {} subcache band pools (main DSC subCacheArray, {} entries, {} active)",
+            added,
+            entry_cnt,
+            active
+        );
+        added > 0
     }
 
     fn register_exec_page(
@@ -1412,39 +3254,51 @@ impl V95UserCsscState {
         flush_icache: &impl Fn(u64, usize),
         slack_counter: &AtomicU64,
     ) -> bool {
-        if !(UNSLID_DSC_LO..UNSLID_DSC_HI).contains(&unslid_va) {
-            return false;
+        if !self.band_pools.bands.is_empty() {
+            self.disable_band_containing(unslid_va);
         }
-        if let Some(old_pa) = self.exec_pages.insert(unslid_va, page_pa) {
-            if old_pa != page_pa && self.pa_to_unslid.get(&old_pa) == Some(&unslid_va) {
-                self.pa_to_unslid.remove(&old_pa);
-            }
-        }
-        if self.pa_to_unslid.len() < V95_PA_TO_UNSLID_CAP || self.pa_to_unslid.contains_key(&page_pa) {
-            self.pa_to_unslid.insert(page_pa, unslid_va);
-        }
+        let mut pool = CsscSlackMut {
+            va_lo: UNSLID_DSC_LO,
+            va_hi: UNSLID_DSC_HI,
+            safe_lo: 0,
+            fips_ranges: &self.fips_unslid_ranges,
+            check_global_fips: false,
+            exec_pages: &mut self.exec_pages,
+            candidate_slack: &mut self.candidate_slack,
+            promoted_keys: &mut self.promoted_keys,
+            active_slack: &mut self.active_slack,
+            reserve_tail_pages: &mut self.reserve_tail_pages,
+            slack_prefix_fps: &mut self.slack_prefix_fps,
+            fp_mismatch_strikes: &mut self.fp_mismatch_strikes,
+            shadow_pool: &mut self.shadow_pool,
+            shadow_pages: &mut self.shadow_pages,
+            patched_pcs: &mut self.patched_pcs,
+            unpatchable_pcs: &mut self.unpatchable_pcs,
+            deferred_sites: &mut self.deferred_sites,
+            promoted_log: &mut self.promoted_log,
+            retrying: &mut self.retrying,
+            user_pool: None,
+            band_pools: None,
+            standalone_tramp: None,
+        };
+        pool.register_exec_page(
+            unslid_va,
+            page_pa,
+            is_valid_pa,
+            flush_icache,
+            slack_counter,
+            Some(&mut self.pa_to_unslid),
+        )
+    }
 
-        let mut promoted_any = false;
-        if let Some(cands) = self.candidate_slack.remove(&unslid_va) {
-            let mut remaining = Vec::new();
-            for (off_lo, off_hi) in cands {
-                if self.promoted_keys.contains(&(unslid_va, off_lo)) {
-                    continue;
-                }
-                if self.promote_page_range(unslid_va, page_pa, off_lo, off_hi, is_valid_pa, slack_counter) {
-                    promoted_any = true;
-                } else {
-                    remaining.push((off_lo, off_hi));
-                }
-            }
-            if !remaining.is_empty() {
-                self.candidate_slack.insert(unslid_va, remaining);
-            }
-        }
-
-        self.replay_trampoline_writes(unslid_va, page_pa, is_valid_pa, flush_icache);
-        self.replay_caller_writes(unslid_va, page_pa, is_valid_pa, flush_icache);
-        promoted_any
+    #[allow(dead_code)]
+    fn harvest_reserve_slack_near(
+        &mut self,
+        unslid_pc: u64,
+        is_valid_pa: &impl Fn(u64) -> bool,
+        slack_counter: &AtomicU64,
+    ) -> usize {
+        self.dsc_slack_mut().harvest_reserve_slack_near(unslid_pc, is_valid_pa, slack_counter)
     }
 
     fn drain_pending_exec_pages(
@@ -1470,6 +3324,170 @@ impl V95UserCsscState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn on_standalone_page_mapped(
+        &mut self,
+        task_handle: u64,
+        page_va: u64,
+        page_pa: u64,
+        page_bytes: &[u8],
+        exec_map: bool,
+        prot: u32,
+        is_valid_pa: &impl Fn(u64) -> bool,
+        flush_icache: &impl Fn(u64, usize),
+        patched_counter: &AtomicU64,
+        slack_counter: &AtomicU64,
+    ) -> Option<(u64, u64)> {
+        if read_le_u32(page_bytes, 0) == Some(0xfeed_facf) {
+            if let Some((header_end_off, safe_off, seg_vmsize, slack_offsets)) =
+                parse_standalone_exec_header(page_bytes)
+            {
+                let mut hdr8 = [0u32; 8];
+                for (i, w) in hdr8.iter_mut().enumerate() {
+                    let val = read_le_u32(page_bytes, i * 4)?;
+                    *w = val;
+                }
+                let hdr_fp = page_fingerprint(&hdr8);
+                let code_lo = page_va.saturating_add(header_end_off);
+                let safe_lo = page_va.saturating_add(safe_off);
+                let seg_end = page_va.saturating_add(seg_vmsize);
+                let shadow_pool = &mut self.shadow_pool;
+                let segs = self.task_exec_segs.entry(task_handle).or_default();
+                let already_exists = segs.iter().any(|s| {
+                    s.hdr_va == page_va
+                        && s.hdr_fp == hdr_fp
+                        && s.code_lo == code_lo
+                        && s.safe_lo == safe_lo
+                        && s.seg_end == seg_end
+                });
+                if !already_exists {
+                    let mut kept = Vec::with_capacity(segs.len());
+                    for seg in std::mem::take(segs) {
+                        if seg.seg_end <= page_va || seg.hdr_va >= seg_end {
+                            kept.push(seg);
+                        } else {
+                            for entry in seg.shadow_pages.into_values() {
+                                shadow_pool.free_slots.push(entry.slot_idx);
+                            }
+                        }
+                    }
+                    *segs = kept;
+                    if code_lo < seg_end && segs.len() < V95_MAX_STANDALONE_SEGS_PER_TASK {
+                        let mut seg = StandaloneExecSeg {
+                            hdr_va: page_va,
+                            hdr_fp,
+                            code_lo,
+                            safe_lo,
+                            seg_end,
+                            exec_pages: std::collections::HashMap::new(),
+                            candidate_slack: std::collections::HashMap::new(),
+                            promoted_keys: std::collections::HashSet::new(),
+                            active_slack: Vec::new(),
+                            reserve_tail_pages: std::collections::BTreeSet::new(),
+                            slack_prefix_fps: std::collections::HashMap::new(),
+                            fp_mismatch_strikes: std::collections::HashSet::new(),
+                            shadow_pages: std::collections::HashMap::new(),
+                            patched_pcs: std::collections::HashSet::new(),
+                            unpatchable_pcs: std::collections::HashSet::new(),
+                            deferred_sites: Vec::new(),
+                            promoted_log: Vec::new(),
+                            retrying: false,
+                        };
+                        let seg_hi = seg_end.min(SLID_DSC_LO);
+                        for (page_off, off_lo, off_hi) in slack_offsets {
+                            let cand_va = page_va.wrapping_add(page_off);
+                            if cand_va >= safe_lo && cand_va < seg_hi {
+                                let list = seg.candidate_slack.entry(cand_va).or_default();
+                                if !list.contains(&(off_lo, off_hi)) {
+                                    list.push((off_lo, off_hi));
+                                }
+                            }
+                        }
+                        segs.push(seg);
+                    }
+                }
+                if !exec_map {
+                    return None;
+                }
+            }
+        }
+        if !exec_map {
+            return None;
+        }
+        let V95UserCsscState { shadow_pool, task_exec_segs, task_tramp_pages, pa_v95_shadows, .. } = self;
+        let seg_bounds = if let Some(segs) = task_exec_segs.get_mut(&task_handle) {
+            if let Some(seg) = segs.iter_mut().find(|s| page_va >= s.hdr_va && page_va < s.seg_end.min(SLID_DSC_LO)) {
+                let tramps = task_tramp_pages.entry(task_handle).or_default();
+                {
+                    let mut pool = seg.slack_mut(shadow_pool, Some(tramps));
+                    if pool.register_exec_page(page_va, page_pa, is_valid_pa, flush_icache, slack_counter, None) {
+                        pool.retry_deferred_near(is_valid_pa, flush_icache, patched_counter, slack_counter);
+                    }
+                }
+                if prot == (xnuhost_abi::XH_PROT_READ | xnuhost_abi::XH_PROT_EXEC) {
+                    if let Some(&entry) = seg.shadow_pages.get(&page_va) {
+                        return Some((shadow_pool.slot_fd_off(entry.slot_idx), entry.orig_fp));
+                    }
+                }
+                Some((seg.code_lo, seg.safe_lo))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if prot != (xnuhost_abi::XH_PROT_READ | xnuhost_abi::XH_PROT_EXEC)
+            || shadow_pool.host_base == 0
+            || !is_valid_pa(page_pa)
+            || is_fips_protected_user_page_lazy(page_pa)
+            || page_bytes.len() != 4096
+        {
+            return None;
+        }
+        let aligned_pa = page_pa & !0xfff;
+        let mut words = [0u32; 1024];
+        for (dst, chunk) in words.iter_mut().zip(page_bytes.chunks_exact(4)) {
+            *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        let orig_fp = page_fingerprint(&words);
+        match pa_v95_shadows.get(&aligned_pa).copied() {
+            Some((slot_idx, cached_fp)) if cached_fp == orig_fp => {
+                return Some((shadow_pool.slot_fd_off(slot_idx), orig_fp));
+            }
+            Some((old_slot, _)) => {
+                pa_v95_shadows.remove(&aligned_pa);
+                shadow_pool.free_slots.push(old_slot);
+            }
+            None => {}
+        }
+        let (seg_code_lo, seg_safe_lo) = seg_bounds?;
+        if pa_v95_shadows.len() < V95_PA_SHADOW_CACHE_CAP
+            && (page_va < seg_safe_lo
+                || is_protected_user_page_lazy(page_pa)
+                || xh_core::insn::page_has_pauth_lr_anchor(&words))
+        {
+            let code_start = macho_shadow_code_start(page_va, seg_code_lo, &words);
+            let mut sh_words = words;
+            let (cnt, _) =
+                xh_core::insn::text_fixup_v95(&mut sh_words, code_start, !v95_host_has_pauth_lr(), !v95_host_has_cpa());
+            if cnt > 0 {
+                if let Some((slot_idx, host_va, fd_off)) = shadow_pool.alloc_slot() {
+                    for (i, &w) in sh_words.iter().enumerate() {
+                        write_atomic_u32(host_va, i, w);
+                    }
+                    flush_icache(host_va, 4096);
+                    pa_v95_shadows.insert(aligned_pa, (slot_idx, orig_fp));
+                    V95_USER_PAGES.fetch_add(1, Ordering::Relaxed);
+                    V95_USER_WORDS.fetch_add(u64::from(cnt), Ordering::Relaxed);
+                    V95_USER_CSSC_SHADOW_PAGES.fetch_add(1, Ordering::Relaxed);
+                    return Some((fd_off, orig_fp));
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     fn on_task_page_mapped(
         &mut self,
         task_handle: u64,
@@ -1482,13 +3500,60 @@ impl V95UserCsscState {
         patched_counter: &AtomicU64,
         slack_counter: &AtomicU64,
     ) {
-        if !(SLID_DSC_LO..SLID_DSC_HI).contains(&page_va) || (page_va & 0xfff) != 0 {
-            return;
+        let prot =
+            if exec_map { xnuhost_abi::XH_PROT_READ | xnuhost_abi::XH_PROT_EXEC } else { xnuhost_abi::XH_PROT_READ };
+        let _ = self.on_task_page_mapped_ex(
+            task_handle,
+            page_va,
+            page_pa,
+            page_bytes,
+            exec_map,
+            prot,
+            is_valid_pa,
+            flush_icache,
+            patched_counter,
+            slack_counter,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_task_page_mapped_ex(
+        &mut self,
+        task_handle: u64,
+        page_va: u64,
+        page_pa: u64,
+        page_bytes: &[u8],
+        exec_map: bool,
+        prot: u32,
+        is_valid_pa: &impl Fn(u64) -> bool,
+        flush_icache: &impl Fn(u64, usize),
+        patched_counter: &AtomicU64,
+        slack_counter: &AtomicU64,
+    ) -> Option<(u64, u64)> {
+        if (page_va & 0xfff) != 0 {
+            return None;
+        }
+        if (STANDALONE_EXEC_LO..SLID_DSC_LO).contains(&page_va) {
+            return self.on_standalone_page_mapped(
+                task_handle,
+                page_va,
+                page_pa,
+                page_bytes,
+                exec_map,
+                prot,
+                is_valid_pa,
+                flush_icache,
+                patched_counter,
+                slack_counter,
+            );
+        }
+        if !(SLID_DSC_LO..SLID_DSC_HI).contains(&page_va) {
+            return None;
         }
         let mut promoted_any = false;
-        if page_bytes.starts_with(b"dyld_v1 ") {
-            if let Some(unslid_base) = parse_dyld_cache_unslid_base(page_bytes) {
-                if let Some(slide) = page_va.checked_sub(unslid_base) {
+        if is_dyld_cache_header_bytes(page_bytes) {
+            if let Some(info) = parse_dyld_cache_header_info(page_bytes) {
+                if let Some(slide) = page_va.checked_sub(info.unslid_base) {
                     if let Some(known_slide) = self.record_task_slide(task_handle, slide) {
                         if self.drain_pending_exec_pages(
                             task_handle,
@@ -1501,14 +3566,71 @@ impl V95UserCsscState {
                         }
                     }
                 }
-            }
-            if promoted_any && !self.deferred_sites.is_empty() {
-                let pending = std::mem::take(&mut self.deferred_sites);
-                for (unslid_pc, insn) in pending {
-                    self.try_patch_unslid_site(unslid_pc, insn, is_valid_pa, flush_icache, patched_counter);
+                if self.band_pools.host_base != 0 {
+                    if !self.main_subcache_done
+                        && self.main_dsc_subcache.is_none()
+                        && info.unslid_base == UNSLID_DSC_LO
+                        && info.subcache_cnt > 0
+                        && info.subcache_cnt <= 256
+                        && info.subcache_off >= 0x190
+                        && u64::from(info.subcache_off).saturating_add(u64::from(info.subcache_cnt) * 56)
+                            <= info.mapping0_size
+                    {
+                        let mut reader = MainDscSubcacheReader {
+                            main_base: info.unslid_base,
+                            main_end: info.unslid_base.saturating_add(info.mapping0_size),
+                            array_off: info.subcache_off,
+                            array_cnt: info.subcache_cnt,
+                            pages: std::collections::HashMap::new(),
+                        };
+                        if reader.wants_page(info.unslid_base) {
+                            reader.feed_page(info.unslid_base, page_bytes);
+                        }
+                        let (first, last) = reader.page_range();
+                        let mut p = first;
+                        while p <= last {
+                            if reader.wants_page(p) {
+                                if let Some(&pa) = self.exec_pages.get(&p) {
+                                    if is_valid_pa(pa) {
+                                        // SAFETY: `pa` is a verified 4 KiB guest RAM page.
+                                        let pg = unsafe { std::slice::from_raw_parts(pa as usize as *const u8, 4096) };
+                                        reader.feed_page(p, pg);
+                                    }
+                                }
+                            }
+                            p = p.wrapping_add(4096);
+                        }
+                        if reader.is_complete() {
+                            if self.finish_main_dsc_subcache_reader(reader) {
+                                promoted_any = true;
+                            }
+                        } else {
+                            self.main_dsc_subcache = Some(reader);
+                            V95_MAIN_DSC_SUBCACHE_PENDING.store(true, Ordering::Release);
+                        }
+                    } else if !self.main_subcache_done
+                        && self.main_dsc_subcache.is_none()
+                        && info.unslid_base >= UNSLID_DSC_LO + 0x40_0000
+                        && (info.unslid_base & 0x003f_ffff) == 0
+                        && (info.mapping0_max_prot & 4) != 0
+                    {
+                        let band_base = info.unslid_base.wrapping_sub(crate::mem::USER_CSSC_BAND_POOL_SIZE);
+                        if self.register_band_pool(band_base) {
+                            promoted_any = true;
+                            if V95_BAND_PATH_B_LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                                xh_core::logi!(
+                                    "v95: user CSSC registered split TEXT subcache band [{band_base:#x}, {:#x}) (Path B)",
+                                    info.unslid_base
+                                );
+                            }
+                        }
+                    }
                 }
             }
-            return;
+            if promoted_any {
+                self.retry_deferred_near(is_valid_pa, flush_icache, patched_counter, slack_counter);
+            }
+            return None;
         }
 
         let mut parsed_hdr: Option<DscDylibHeaderInfo> = None;
@@ -1516,25 +3638,19 @@ impl V95UserCsscState {
             if let Some(info) = parse_dsc_dylib_header(page_bytes) {
                 let mut hdr8 = [0u32; 8];
                 for (i, w) in hdr8.iter_mut().enumerate() {
-                    let Some(val) = read_le_u32(page_bytes, i * 4) else {
-                        return;
-                    };
+                    let val = read_le_u32(page_bytes, i * 4)?;
                     *w = val;
                 }
                 let hdr8_fp = page_fingerprint(&hdr8);
                 if self.hdr_fps.get(&info.unslid_vmaddr).is_some_and(|&prev| prev != hdr8_fp) {
                     self.task_slides.insert(task_handle, TaskSlide::Inconsistent);
                     self.pending_exec_pages.remove(&task_handle);
-                    return;
+                    return None;
                 }
-                let Some(slide) = page_va.checked_sub(info.unslid_vmaddr) else {
-                    return;
-                };
+                let slide = page_va.checked_sub(info.unslid_vmaddr)?;
                 self.hdr_fps.entry(info.unslid_vmaddr).or_insert(hdr8_fp);
-                if self.record_task_slide(task_handle, slide).is_none() {
-                    return;
-                }
-                if let Some(r) = info.fips_unslid_range {
+                self.record_task_slide(task_handle, slide)?;
+                if let Some(r) = info.fips_unslid_range.filter(|_| !USER_FIPS_RELEASED.load(Ordering::Acquire)) {
                     if !self.fips_unslid_ranges.contains(&r) {
                         self.fips_unslid_ranges.push(r);
                     }
@@ -1548,6 +3664,13 @@ impl V95UserCsscState {
                 for (cand_unslid, off_lo, off_hi) in info.slack {
                     if self.promoted_keys.contains(&(cand_unslid, off_lo)) {
                         continue;
+                    }
+                    if cand_unslid == info.unslid_vmaddr && is_valid_pa(page_pa) {
+                        self.exec_pages.entry(cand_unslid).or_insert(page_pa);
+                        if self.promote_page_range(cand_unslid, page_pa, off_lo, off_hi, is_valid_pa, slack_counter) {
+                            promoted_any = true;
+                            continue;
+                        }
                     }
                     if let Some(&cand_pa) = self.exec_pages.get(&cand_unslid) {
                         if self.promote_page_range(cand_unslid, cand_pa, off_lo, off_hi, is_valid_pa, slack_counter) {
@@ -1564,32 +3687,40 @@ impl V95UserCsscState {
         }
 
         if let Some(TaskSlide::Known(known_slide)) = self.task_slides.get(&task_handle).copied() {
+            if let Some(mut reader) = self.main_dsc_subcache.take() {
+                if let Some(unslid_va) = page_va.checked_sub(known_slide) {
+                    if reader.wants_page(unslid_va) {
+                        reader.feed_page(unslid_va, page_bytes);
+                    }
+                }
+                if reader.is_complete() {
+                    if self.finish_main_dsc_subcache_reader(reader) {
+                        promoted_any = true;
+                    }
+                } else {
+                    self.main_dsc_subcache = Some(reader);
+                }
+            }
             if self.drain_pending_exec_pages(task_handle, known_slide, is_valid_pa, flush_icache, slack_counter) {
                 promoted_any = true;
             }
         }
 
         if !exec_map {
-            if promoted_any && !self.deferred_sites.is_empty() {
-                let pending = std::mem::take(&mut self.deferred_sites);
-                for (unslid_pc, insn) in pending {
-                    self.try_patch_unslid_site(unslid_pc, insn, is_valid_pa, flush_icache, patched_counter);
-                }
+            if promoted_any {
+                self.retry_deferred_near(is_valid_pa, flush_icache, patched_counter, slack_counter);
             }
-            return;
+            return None;
         }
 
         let slide = match self.task_slides.get(&task_handle).copied() {
             Some(TaskSlide::Known(s)) => s,
             Some(TaskSlide::Inconsistent) => {
                 self.pending_exec_pages.remove(&task_handle);
-                if promoted_any && !self.deferred_sites.is_empty() {
-                    let pending = std::mem::take(&mut self.deferred_sites);
-                    for (unslid_pc, insn) in pending {
-                        self.try_patch_unslid_site(unslid_pc, insn, is_valid_pa, flush_icache, patched_counter);
-                    }
+                if promoted_any {
+                    self.retry_deferred_near(is_valid_pa, flush_icache, patched_counter, slack_counter);
                 }
-                return;
+                return None;
             }
             None => {
                 let learned = self
@@ -1610,96 +3741,43 @@ impl V95UserCsscState {
                     if list.len() < V95_PENDING_EXEC_CAP && !list.contains(&(page_va, page_pa)) {
                         list.push((page_va, page_pa));
                     }
-                    if promoted_any && !self.deferred_sites.is_empty() {
-                        let pending = std::mem::take(&mut self.deferred_sites);
-                        for (unslid_pc, insn) in pending {
-                            self.try_patch_unslid_site(unslid_pc, insn, is_valid_pa, flush_icache, patched_counter);
-                        }
+                    if promoted_any {
+                        self.retry_deferred_near(is_valid_pa, flush_icache, patched_counter, slack_counter);
                     }
-                    return;
+                    return None;
                 }
             }
         };
 
-        if let Some(unslid_va) = page_va.checked_sub(slide) {
-            if self.register_exec_page(unslid_va, page_pa, is_valid_pa, flush_icache, slack_counter) {
-                promoted_any = true;
-            }
+        let unslid_va = page_va.checked_sub(slide)?;
+        if self.register_exec_page(unslid_va, page_pa, is_valid_pa, flush_icache, slack_counter) {
+            promoted_any = true;
         }
 
-        if promoted_any && !self.deferred_sites.is_empty() {
-            let pending = std::mem::take(&mut self.deferred_sites);
-            for (unslid_pc, insn) in pending {
-                self.try_patch_unslid_site(unslid_pc, insn, is_valid_pa, flush_icache, patched_counter);
-            }
+        if promoted_any {
+            self.retry_deferred_near(is_valid_pa, flush_icache, patched_counter, slack_counter);
         }
-    }
-
-    fn pick_slack_slot(
-        &self,
-        unslid_pc: u64,
-        insn: u32,
-        is_valid_pa: &impl Fn(u64) -> bool,
-    ) -> Option<(usize, u64, [u32; 24], usize, u32)> {
-        let mut best: Option<(u64, usize, u64, [u32; 24], usize, u32)> = None;
-        for want_prefix in [false, true] {
-            for (idx, slot) in self.active_slack.iter().enumerate() {
-                if (slot.prefix_off > 0) != want_prefix || slot.end_off.saturating_sub(slot.cur_off) < 12 {
-                    continue;
-                }
-                let stub_unslid = slot.unslid_va.wrapping_add(u64::from(slot.cur_off));
-                let dist = unslid_pc.abs_diff(stub_unslid);
-                if dist >= V95_CSSC_BRANCH_REACH {
-                    continue;
-                }
-                let Some(&slot_pa) = self.exec_pages.get(&slot.unslid_va) else {
-                    continue;
-                };
-                if !is_valid_pa(slot_pa) || self.is_unslid_fips(slot.unslid_va) {
-                    continue;
-                }
-                let slot_words = read_page_words_atomic(slot_pa);
-                if slot.prefix_off > 0
-                    && effective_prefix_fp(
-                        &slot_words,
-                        usize::from(slot.prefix_off / 4),
-                        self.caller_writes.get(&slot.unslid_va).map(Vec::as_slice),
-                    ) != slot.prefix_fp
-                {
-                    continue;
-                }
-                if let Some(prev) = self.trampoline_writes.get(&slot.unslid_va) {
-                    if !prev
-                        .iter()
-                        .all(|&(widx, wval)| usize::from(widx) < 1024 && slot_words[usize::from(widx)] == wval)
-                    {
-                        continue;
-                    }
-                }
-                let mut buf = [0u32; 24];
-                let n =
-                    xnuhost_abi::stub::emit_v95_cssc_stub_user(insn, stub_unslid, unslid_pc.wrapping_add(4), &mut buf);
-                if n == 0 || n * 4 > usize::from(slot.end_off - slot.cur_off) {
-                    continue;
-                }
-                let Some(b_insn) = xnuhost_abi::stub::enc_b_pc(unslid_pc, stub_unslid) else {
-                    continue;
-                };
-                let start_w = usize::from(slot.cur_off / 4);
-                if slot_words[start_w..start_w + n].iter().any(|&w| w != 0) {
-                    continue;
-                }
-                if best.as_ref().is_none_or(|b| dist < b.0) {
-                    best = Some((dist, idx, slot_pa, buf, n, b_insn));
-                }
-            }
-            if let Some((_, idx, slot_pa, buf, n, b_insn)) = best {
-                return Some((idx, slot_pa, buf, n, b_insn));
+        if prot == (xnuhost_abi::XH_PROT_READ | xnuhost_abi::XH_PROT_EXEC) {
+            if let Some(&entry) = self.shadow_pages.get(&unslid_va) {
+                return Some((self.shadow_pool.slot_fd_off(entry.slot_idx), entry.orig_fp));
             }
         }
         None
     }
 
+    /// Retries only the deferred sites a newly promoted slack page can reach by a `B` (the rest cannot succeed),
+    /// instead of every deferred site per promotion (was 2.58M scans under the global lock in one boot).
+    fn retry_deferred_near(
+        &mut self,
+        is_valid_pa: &impl Fn(u64) -> bool,
+        flush_icache: &impl Fn(u64, usize),
+        patched_counter: &AtomicU64,
+        slack_counter: &AtomicU64,
+    ) {
+        self.dsc_slack_mut().retry_deferred_near(is_valid_pa, flush_icache, patched_counter, slack_counter);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_patch_task_site(
         &mut self,
         task_handle: u64,
@@ -1708,174 +3786,374 @@ impl V95UserCsscState {
         is_valid_pa: &impl Fn(u64) -> bool,
         flush_icache: &impl Fn(u64, usize),
         patched_counter: &AtomicU64,
-    ) -> bool {
-        if (pc & 3) != 0 || !(SLID_DSC_LO..SLID_DSC_HI).contains(&pc) {
-            return false;
+        slack_counter: &AtomicU64,
+    ) -> ShadowPatchOps {
+        if (pc & 3) != 0 || !(STANDALONE_EXEC_LO..SLID_DSC_HI).contains(&pc) {
+            return ShadowPatchOps::default();
         }
         if va_in_user_fips(pc) {
             log_v95_cssc_skip("fips", pc, insn);
-            return false;
+            return ShadowPatchOps::default();
+        }
+        if (STANDALONE_EXEC_LO..SLID_DSC_LO).contains(&pc) {
+            let V95UserCsscState { shadow_pool, task_exec_segs, task_tramp_pages, .. } = self;
+            let Some(segs) = task_exec_segs.get_mut(&task_handle) else {
+                return ShadowPatchOps::default();
+            };
+            let Some(seg) = segs.iter_mut().find(|s| pc >= s.code_lo && pc < s.seg_end.min(SLID_DSC_LO)) else {
+                if segs.iter().any(|s| pc >= s.hdr_va && pc < s.code_lo) {
+                    log_v95_cssc_skip("macho_header", pc, insn);
+                }
+                return ShadowPatchOps::default();
+            };
+            let tramps = task_tramp_pages.entry(task_handle).or_default();
+            return seg.slack_mut(shadow_pool, Some(tramps)).try_patch_site(
+                0,
+                pc,
+                insn,
+                is_valid_pa,
+                flush_icache,
+                patched_counter,
+                slack_counter,
+            );
         }
         let slide = match self.task_slides.get(&task_handle).copied() {
             Some(TaskSlide::Known(s)) => s,
             Some(TaskSlide::Inconsistent) => {
                 log_v95_cssc_skip("inconsistent", pc, insn);
-                return false;
+                return ShadowPatchOps::default();
             }
             None => {
                 log_v95_cssc_skip("no_slide", pc, insn);
-                return false;
+                return ShadowPatchOps::default();
             }
         };
         let Some(unslid_pc) = pc.checked_sub(slide) else {
-            return false;
+            return ShadowPatchOps::default();
         };
-        self.try_patch_unslid_site(unslid_pc, insn, is_valid_pa, flush_icache, patched_counter)
+        self.try_patch_unslid_site(slide, unslid_pc, insn, is_valid_pa, flush_icache, patched_counter, slack_counter)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_patch_unslid_site(
         &mut self,
+        va_slide: u64,
         unslid_pc: u64,
         insn: u32,
         is_valid_pa: &impl Fn(u64) -> bool,
         flush_icache: &impl Fn(u64, usize),
         patched_counter: &AtomicU64,
-    ) -> bool {
-        if (unslid_pc & 3) != 0 || !(UNSLID_DSC_LO..UNSLID_DSC_HI).contains(&unslid_pc) {
-            return false;
-        }
-        if self.is_unslid_fips(unslid_pc) {
-            log_v95_cssc_skip("unslid_fips", unslid_pc, insn);
-            return false;
-        }
-        if self.patched_pcs.contains(&unslid_pc) || self.unpatchable_pcs.contains(&unslid_pc) {
-            return false;
-        }
-        let caller_unslid = unslid_pc & !0xfff;
-        let word_idx = ((unslid_pc & 0xfff) >> 2) as usize;
-        let Some(&caller_pa) = self.exec_pages.get(&caller_unslid) else {
-            log_v95_cssc_skip("unmapped_va", unslid_pc, insn);
-            return false;
-        };
-        if !is_valid_pa(caller_pa) {
-            log_v95_cssc_skip("protected_pa", unslid_pc, insn);
-            return false;
-        }
-        let caller_words = read_page_words_atomic(caller_pa);
-        if is_dyld_cache_header(&caller_words) {
-            log_v95_cssc_skip("dsc_header", unslid_pc, insn);
-            self.unpatchable_pcs.insert(unslid_pc);
-            return false;
-        }
-        if let Some(code_start) = xh_core::insn::non_exec_macho_header_end_word(&caller_words) {
-            if word_idx < code_start {
-                log_v95_cssc_skip("macho_header", unslid_pc, insn);
-                self.unpatchable_pcs.insert(unslid_pc);
-                return false;
-            }
-        }
-        if caller_words[word_idx] != insn {
-            return false;
-        }
-
-        if let Some(rep) = xh_core::insn::v95_one_word(insn) {
-            write_atomic_u32(caller_pa, word_idx, rep);
-            flush_icache(caller_pa.wrapping_add((word_idx * 4) as u64), 4);
-            self.caller_writes.entry(caller_unslid).or_default().push((word_idx as u16, insn, rep));
-            self.patched_pcs.insert(unslid_pc);
-            patched_counter.fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-
-        let Some((slot_idx, slot_pa, buf, n, b_insn)) = self.pick_slack_slot(unslid_pc, insn, is_valid_pa) else {
-            let mut probe = [0u32; 24];
-            let probe_n =
-                xnuhost_abi::stub::emit_v95_cssc_stub_user(insn, unslid_pc, unslid_pc.wrapping_add(4), &mut probe);
-            if probe_n == 0 {
-                log_v95_cssc_skip("unencodable", unslid_pc, insn);
-                self.unpatchable_pcs.insert(unslid_pc);
-            } else if self.deferred_sites.len() < V95_CSSC_DEFERRED_CAP
-                && !self.deferred_sites.iter().any(|&(p, _)| p == unslid_pc)
-            {
-                self.deferred_sites.push((unslid_pc, insn));
-                if V95_CSSC_DEFER_LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
-                    let need_bytes = probe_n * 4;
-                    let mut active_slots = 0usize;
-                    let mut free = 0usize;
-                    let mut nearest_dist = u64::MAX;
-                    for slot in &self.active_slack {
-                        let avail = usize::from(slot.end_off.saturating_sub(slot.cur_off));
-                        if avail >= need_bytes {
-                            active_slots += 1;
-                            free += avail;
-                            let stub_unslid = slot.unslid_va.wrapping_add(u64::from(slot.cur_off));
-                            nearest_dist = nearest_dist.min(unslid_pc.abs_diff(stub_unslid));
-                        }
-                    }
-                    xh_core::logi!(
-                        "v95: cssc deferred unslid_pc {unslid_pc:#x} insn {insn:#010x} (active_slots={active_slots}, \
-                         free={free} B, nearest_dist={nearest_dist:#x})"
-                    );
-                }
-            }
-            return false;
-        };
-
-        let cur_off = self.active_slack[slot_idx].cur_off;
-        let slot_unslid = self.active_slack[slot_idx].unslid_va;
-        let start_w = usize::from(cur_off / 4);
-        let twrites = self.trampoline_writes.entry(slot_unslid).or_default();
-        for (k, &w) in buf[..n].iter().enumerate() {
-            write_atomic_u32(slot_pa, start_w + k, w);
-            twrites.push(((start_w + k) as u16, w));
-        }
-        flush_icache(slot_pa.wrapping_add(u64::from(cur_off)), n * 4);
-        self.active_slack[slot_idx].cur_off = cur_off.wrapping_add((n * 4) as u16);
-
-        write_atomic_u32(caller_pa, word_idx, b_insn);
-        flush_icache(caller_pa.wrapping_add((word_idx * 4) as u64), 4);
-        self.caller_writes.entry(caller_unslid).or_default().push((word_idx as u16, insn, b_insn));
-        self.patched_pcs.insert(unslid_pc);
-        patched_counter.fetch_add(1, Ordering::Relaxed);
-        true
+        slack_counter: &AtomicU64,
+    ) -> ShadowPatchOps {
+        self.dsc_slack_mut().try_patch_site(
+            va_slide,
+            unslid_pc,
+            insn,
+            is_valid_pa,
+            flush_icache,
+            patched_counter,
+            slack_counter,
+        )
     }
 }
 
-fn on_user_task_map_v95_cssc(task_handle: u64, page_va: u64, page_pa: u64, page_bytes: &[u8], exec_map: bool) {
+fn lookup_dsc_shadow_fast(
+    lock: &std::sync::RwLock<V95UserCsscState>,
+    task_handle: u64,
+    page_va: u64,
+    page_pa: u64,
+    page_bytes: &[u8],
+    exec_map: bool,
+    prot: u32,
+) -> Option<Option<u64>> {
+    if !exec_map
+        || !(SLID_DSC_LO..SLID_DSC_HI).contains(&page_va)
+        || V95_MAIN_DSC_SUBCACHE_PENDING.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let mut hit = None;
+    let fast_handled = {
+        let st = lock.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(TaskSlide::Known(slide)) = st.task_slides.get(&task_handle).copied() {
+            if let Some(unslid_va) = page_va.checked_sub(slide) {
+                let already_tracked = st.exec_pages.get(&unslid_va) == Some(&page_pa)
+                    && !st.candidate_slack.contains_key(&unslid_va)
+                    && (read_le_u32(page_bytes, 0) != Some(0xfeed_facf) || st.scanned_hdrs.contains(&unslid_va));
+                if already_tracked {
+                    if prot == (xnuhost_abi::XH_PROT_READ | xnuhost_abi::XH_PROT_EXEC) {
+                        hit = st
+                            .shadow_pages
+                            .get(&unslid_va)
+                            .map(|entry| (st.shadow_pool.slot_fd_off(entry.slot_idx), entry.orig_fp));
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if fast_handled {
+        Some(hit.and_then(|(fd_off, orig_fp)| (page_fingerprint_guest_ro(page_pa) == orig_fp).then_some(fd_off)))
+    } else {
+        None
+    }
+}
+
+fn on_user_task_map_v95_cssc(
+    task_handle: u64,
+    page_va: u64,
+    page_pa: u64,
+    page_bytes: &[u8],
+    exec_map: bool,
+    prot: u32,
+) -> Option<u64> {
     let mem = KernelMem::current();
-    let is_valid_pa =
-        |pa: u64| mem.in_ram(pa, 4096) && !is_protected_user_page(pa, page_fingerprint(&read_page_words_atomic(pa)));
-    let mut st = v95_user_cssc_state().lock().unwrap_or_else(|e| e.into_inner());
-    st.on_task_page_mapped(
+    if !mem.in_ram(page_pa, 4096) {
+        return None;
+    }
+    if let Some(fast) =
+        lookup_dsc_shadow_fast(v95_user_cssc_state(), task_handle, page_va, page_pa, page_bytes, exec_map, prot)
+    {
+        return fast;
+    }
+
+    let skip_prot = page_va >= SLID_DSC_LO && USER_FIPS_RELEASED.load(Ordering::Acquire);
+    let is_valid_pa = |pa: u64| mem.in_ram(pa, 4096) && (skip_prot || !is_fips_protected_user_page_lazy(pa));
+    let shadow_candidate = {
+        let mut st = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+        st.on_task_page_mapped_ex(
+            task_handle,
+            page_va,
+            page_pa,
+            page_bytes,
+            exec_map,
+            prot,
+            &is_valid_pa,
+            &flush_icache_range,
+            &V95_USER_CSSC_PATCHED,
+            &V95_USER_CSSC_SLACK_PAGES,
+        )
+    };
+    shadow_candidate.and_then(|(fd_off, orig_fp)| (page_fingerprint_guest_ro(page_pa) == orig_fp).then_some(fd_off))
+}
+
+/// Patches a hot userland `FEAT_CSSC` site inside the shared dyld cache (`[0x180000000, 0x1000000000)`) or a
+/// standalone executable binary (`[0x100000000, 0x180000000)` strictly past `32 + sizeofcmds`) into copy-on-patch
+/// shadow pages (and the shared 2 MiB pre-DSC pool or per-task `__PAGEZERO` trampolines at `[0x0ffe00000, 0x100000000)`),
+/// keeping XNU's guest physical pages untouched.
+/// Returns the slid `(guest_va, shadow_fd_off)` mappings to install in `task_handle`.
+pub fn try_patch_user_cssc_site(task_handle: u64, pc: u64, insn: u32) -> ShadowPatchOps {
+    if !v95_user_lowering_active() || v95_host_has_cssc() {
+        return ShadowPatchOps::default();
+    }
+    let mem = KernelMem::current();
+    let skip_prot = pc >= SLID_DSC_LO && USER_FIPS_RELEASED.load(Ordering::Acquire);
+    let is_valid_pa = |pa: u64| mem.in_ram(pa, 4096) && (skip_prot || !is_fips_protected_user_page_lazy(pa));
+    let mut st = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+    st.try_patch_task_site(
         task_handle,
-        page_va,
-        page_pa,
-        page_bytes,
-        exec_map,
+        pc,
+        insn,
         &is_valid_pa,
         &flush_icache_range,
         &V95_USER_CSSC_PATCHED,
         &V95_USER_CSSC_SLACK_PAGES,
-    );
+    )
 }
 
-/// Patches a hot userland `FEAT_CSSC` site inside the shared dyld cache (`[0x180000000, 0x1000000000)`) by
-/// translating `pc` with `task_handle`'s verified ASLR slide into unslid shared-cache space, emitting an ARMv8.0 leaf
-/// trampoline into an unowned `__TEXT` zero-slack gap, and atomically overwriting the CSSC instruction with a
-/// position-independent `B stub_va` (no guest VA squatting, safe across all ASLR slides). Returns `true` when patched.
-pub fn try_patch_user_cssc_site(task_handle: u64, pc: u64, insn: u32) -> bool {
-    if !v95_user_lowering_active() || v95_host_has_cssc() {
-        return false;
+/// Registers the shared 32 MiB RWX copy-on-patch shadow code pool (`8,192` 4 KiB slots) backed by `ram_fd` at `fd_off`.
+pub fn init_user_cssc_shadow(host_base: u64, size: u64, fd_off: u64) {
+    let mut st = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+    let max_slots = if host_base != 0 { (size / 4096) as u32 } else { 0 };
+    st.shadow_pool = UserCsscShadowPool { host_base, size, fd_off, next_slot: 0, max_slots, free_slots: Vec::new() };
+    st.pa_v95_shadows.clear();
+}
+
+/// Registers the shared 2 MiB RWX pre-DSC `v95` CSSC trampoline pool backed by the RAM memfd at `fd_off`.
+pub fn init_user_cssc_pool(host_base: u64, size: u64, fd_off: u64) {
+    let mut st = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+    st.user_pool = UserCsscPool { host_base, size, fd_off, cursor: size, disabled: false };
+    V95_USER_CSSC_POOL_READY.store(host_base != 0 && size == crate::mem::USER_CSSC_POOL_SIZE, Ordering::Release);
+}
+
+/// Registers the shared per-subcache direct CSSC trampoline band pool backing memory (`48 x 256 KiB`).
+pub fn init_user_cssc_band_pools(host_base: u64, size: u64, fd_off: u64) {
+    let mut st = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+    st.band_pools = UserCsscBandPools { host_base, size, fd_off, bands: Vec::new() };
+    st.blocked_band_bases.clear();
+    st.main_dsc_subcache = None;
+    st.main_subcache_done = false;
+    V95_USER_BAND_POOLS_ACTIVE.store(false, Ordering::Release);
+    V95_MAIN_DSC_SUBCACHE_PENDING.store(false, Ordering::Release);
+}
+
+#[inline]
+pub fn v95_user_band_pools_active() -> bool {
+    V95_USER_BAND_POOLS_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Disables any split-subcache CSSC band pool whose `[unslid_base, unslid_base + 256 KiB)` VA window overlaps a
+/// guest mapping `[va, va + size)` in `task_handle`.
+pub fn v95_check_guest_map_band_overlap(task_handle: u64, va: u64, size: u64) {
+    if !v95_user_band_pools_active() || size == 0 {
+        return;
     }
-    let mem = KernelMem::current();
-    let is_valid_pa = |pa: u64| {
-        mem.in_ram(pa, 4096) && {
-            let words = read_page_words_atomic(pa);
-            !is_protected_user_page(pa, page_fingerprint(&words))
+    let has_overlap = {
+        let st = v95_user_cssc_state().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&TaskSlide::Known(slide)) = st.task_slides.get(&task_handle) {
+            if let Some(unslid_lo) = va.checked_sub(slide) {
+                let unslid_hi = unslid_lo.saturating_add(size);
+                st.band_pools.bands.iter().any(|b| {
+                    let b_end = b.unslid_base.saturating_add(crate::mem::USER_CSSC_BAND_POOL_SIZE);
+                    !b.disabled && unslid_lo < b_end && b.unslid_base < unslid_hi
+                })
+            } else {
+                false
+            }
+        } else {
+            false
         }
     };
-    let mut st = v95_user_cssc_state().lock().unwrap_or_else(|e| e.into_inner());
-    st.try_patch_task_site(task_handle, pc, insn, &is_valid_pa, &flush_icache_range, &V95_USER_CSSC_PATCHED)
+    if !has_overlap {
+        return;
+    }
+    let mut st = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+    let Some(&TaskSlide::Known(slide)) = st.task_slides.get(&task_handle) else {
+        return;
+    };
+    let Some(unslid_lo) = va.checked_sub(slide) else {
+        return;
+    };
+    let unslid_hi = unslid_lo.saturating_add(size);
+    let mut disabled_bases = Vec::new();
+    for b in &mut st.band_pools.bands {
+        let b_end = b.unslid_base.saturating_add(crate::mem::USER_CSSC_BAND_POOL_SIZE);
+        if !b.disabled && unslid_lo < b_end && b.unslid_base < unslid_hi {
+            b.disabled = true;
+            disabled_bases.push(b.unslid_base);
+        }
+    }
+    for base in disabled_bases {
+        st.blocked_band_bases.insert(base);
+        if V95_BAND_OVERLAP_LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+            xh_core::logi!(
+                "v95: task {task_handle} guest map [{va:#x}, +{size:#x}) overlaps subcache band pool [{base:#x}, +{:#x}); disabling band",
+                crate::mem::USER_CSSC_BAND_POOL_SIZE
+            );
+        }
+    }
+}
+
+#[inline]
+pub fn v95_user_pool_ready() -> bool {
+    V95_USER_CSSC_POOL_READY.load(Ordering::Acquire)
+}
+
+/// Returns `(pool_va, memfd_off, pool_size)` for `task_handle` once the shared 2 MiB pool is ready and the task's
+/// dyld shared cache slide is known (all valid `slide <= MAX_DSC_SLIDE` are supported; `0x17fe00000 + slide` lies
+/// in XNU's unmapped band above `USRSTACK64 = 0x16fe00000` and strictly below the slid shared cache).
+pub fn v95_user_pool_mapping_for_task(task_handle: u64) -> Option<(u64, u64, u64)> {
+    if !v95_user_pool_ready() {
+        return None;
+    }
+    let st = v95_user_cssc_state().read().unwrap_or_else(|e| e.into_inner());
+    if st.user_pool.disabled || st.user_pool.host_base == 0 {
+        return None;
+    }
+    let Some(&TaskSlide::Known(slide)) = st.task_slides.get(&task_handle) else {
+        return None;
+    };
+    let pool_va = USER_CSSC_POOL_UNSLID_BASE.checked_add(slide)?;
+    Some((pool_va, st.user_pool.fd_off, st.user_pool.size))
+}
+
+/// Layer 2 lazy fault helper: returns `(pool_va, memfd_off, pool_size)` iff `far == pc` lies inside `task_handle`'s
+/// slid `[0x17fe00000 + slide, 0x180000000 + slide)` CSSC trampoline pool.
+pub fn v95_user_pool_fault_mapping(task_handle: u64, far: u64, pc: u64) -> Option<(u64, u64, u64)> {
+    if far != pc {
+        return None;
+    }
+    let (pool_va, fd_off, size) = v95_user_pool_mapping_for_task(task_handle)?;
+    if (pool_va..pool_va.saturating_add(size)).contains(&far) {
+        Some((pool_va, fd_off, size))
+    } else {
+        None
+    }
+}
+
+/// Returns `(slot_page_va, shadow_fd_off)` when `pc & !0xfff` is an already-populated `has_tramp` copy-on-patch
+/// shadow trampoline page in `task_handle` (DSC, standalone `__TEXT` slack, or standalone `__PAGEZERO` trampolines at
+/// `[0x0ffe00000, 0x100000000)`), used to upgrade `UDF #0` / page faults on unmapped trampoline pages.
+pub fn v95_user_shadow_trampoline_for_pc(task_handle: u64, pc: u64) -> Option<(u64, u64)> {
+    let page_va = pc & !0xfff;
+    let in_standalone_tramp = (STANDALONE_TRAMP_LO..STANDALONE_TRAMP_HI).contains(&page_va);
+    if !in_standalone_tramp && !(STANDALONE_EXEC_LO..SLID_DSC_HI).contains(&page_va) {
+        return None;
+    }
+    let st = v95_user_cssc_state().read().unwrap_or_else(|e| e.into_inner());
+    if st.shadow_pool.host_base == 0 {
+        return None;
+    }
+    if in_standalone_tramp {
+        let tramps = st.task_tramp_pages.get(&task_handle)?;
+        let tp = tramps.iter().find(|tp| tp.va == page_va)?;
+        return Some((page_va, st.shadow_pool.slot_fd_off(tp.slot_idx)));
+    }
+    if (STANDALONE_EXEC_LO..SLID_DSC_LO).contains(&page_va) {
+        let segs = st.task_exec_segs.get(&task_handle)?;
+        let entry = segs.iter().find_map(|s| s.shadow_pages.get(&page_va).filter(|e| e.has_tramp))?;
+        return Some((page_va, st.shadow_pool.slot_fd_off(entry.slot_idx)));
+    }
+    let Some(&TaskSlide::Known(slide)) = st.task_slides.get(&task_handle) else {
+        return None;
+    };
+    let unslid_page = page_va.checked_sub(slide)?;
+    let entry = st.shadow_pages.get(&unslid_page).filter(|e| e.has_tramp)?;
+    Some((page_va, st.shadow_pool.slot_fd_off(entry.slot_idx)))
+}
+
+/// Layer 2 lazy fault helper for the 2 MiB pre-DSC `user_pool`, 256 KiB per-subcache band pools, and 4 KiB
+/// copy-on-patch shadow trampoline pages (`far == pc`).
+pub fn v95_user_trampoline_fault_op(task_handle: u64, far: u64, pc: u64) -> Option<ShadowPatchOp> {
+    if far != pc {
+        return None;
+    }
+    if let Some((va, offset, size)) = v95_user_pool_fault_mapping(task_handle, far, pc) {
+        return Some(ShadowPatchOp { va, offset, size, band_idx: None });
+    }
+    if v95_user_band_pools_active() {
+        let st = v95_user_cssc_state().read().unwrap_or_else(|e| e.into_inner());
+        if st.band_pools.host_base != 0 {
+            if let Some(&TaskSlide::Known(slide)) = st.task_slides.get(&task_handle) {
+                if let Some(unslid_pc) = pc.checked_sub(slide) {
+                    if let Some(b) = st.band_pools.band_for_unslid_va(unslid_pc) {
+                        if let Some(band_va) = b.unslid_base.checked_add(slide) {
+                            return Some(ShadowPatchOp {
+                                va: band_va,
+                                offset: st.band_pools.fd_off.wrapping_add(b.slice_off),
+                                size: crate::mem::USER_CSSC_BAND_POOL_SIZE,
+                                band_idx: Some(b.idx),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (slot_va, shadow_off) = v95_user_shadow_trampoline_for_pc(task_handle, pc)?;
+    Some(ShadowPatchOp { va: slot_va, offset: shadow_off, size: 4096, band_idx: None })
+}
+
+/// Layer 2 lazy fault helper for both the 2 MiB pre-DSC `user_pool` and 4 KiB copy-on-patch shadow trampoline pages
+/// (returns `(map_va, ram_fd_off, map_size)` iff `far == pc`).
+pub fn v95_user_trampoline_fault_mapping(task_handle: u64, far: u64, pc: u64) -> Option<(u64, u64, u64)> {
+    v95_user_trampoline_fault_op(task_handle, far, pc).map(|o| (o.va, o.offset, o.size))
 }
 
 /// Registers up to 4 `[lo, hi)` host VA ranges inside guest RAM to leave unpatched (still emulated cleanly).
@@ -2277,13 +4555,23 @@ pub struct V95StubStats {
     pub cpa: u64,
     pub cssc: u64,
     pub cssc_patched: u64,
+    pub cssc_deferred: u64,
+    pub cssc_retrap: u64,
     pub sample_pc: u64,
     pub sample_insn: u32,
 }
 
 impl V95StubStats {
-    pub const ZERO: V95StubStats =
-        V95StubStats { pauth: 0, cpa: 0, cssc: 0, cssc_patched: 0, sample_pc: 0, sample_insn: 0 };
+    pub const ZERO: V95StubStats = V95StubStats {
+        pauth: 0,
+        cpa: 0,
+        cssc: 0,
+        cssc_patched: 0,
+        cssc_deferred: 0,
+        cssc_retrap: 0,
+        sample_pc: 0,
+        sample_insn: 0,
+    };
 
     #[inline]
     pub const fn total(self) -> u64 {
@@ -2300,6 +4588,9 @@ pub struct V95Stats {
     pub user_pages: u64,
     pub user_words: u64,
     pub user_cssc_slack_pages: u64,
+    pub user_cssc_pool_stubs: u64,
+    pub user_cssc_relay_stubs: u64,
+    pub user_cssc_shadow_pages: u64,
     pub stub_fast: V95StubStats,
 }
 
@@ -2311,6 +4602,9 @@ impl V95Stats {
         user_pages: 0,
         user_words: 0,
         user_cssc_slack_pages: 0,
+        user_cssc_pool_stubs: 0,
+        user_cssc_relay_stubs: 0,
+        user_cssc_shadow_pages: 0,
         stub_fast: V95StubStats::ZERO,
     };
 
@@ -2322,8 +4616,13 @@ impl V95Stats {
             || self.user_pages != 0
             || self.user_words != 0
             || self.user_cssc_slack_pages != 0
+            || self.user_cssc_pool_stubs != 0
+            || self.user_cssc_relay_stubs != 0
+            || self.user_cssc_shadow_pages != 0
             || self.stub_fast.total() != 0
             || self.stub_fast.cssc_patched != 0
+            || self.stub_fast.cssc_deferred != 0
+            || self.stub_fast.cssc_retrap != 0
     }
 }
 
@@ -2355,28 +4654,71 @@ pub fn v95_stats_with_live_stub(live: V95StubStats) -> V95Stats {
         user_pages: V95_USER_PAGES.load(Ordering::Relaxed),
         user_words: V95_USER_WORDS.load(Ordering::Relaxed),
         user_cssc_slack_pages: V95_USER_CSSC_SLACK_PAGES.load(Ordering::Relaxed),
+        user_cssc_pool_stubs: V95_USER_CSSC_POOL_STUBS.load(Ordering::Relaxed),
+        user_cssc_relay_stubs: V95_USER_CSSC_RELAY_STUBS.load(Ordering::Relaxed),
+        user_cssc_shadow_pages: V95_USER_CSSC_SHADOW_PAGES.load(Ordering::Relaxed),
         stub_fast: V95StubStats {
             pauth: V95_STUB_PAUTH_BANKED.load(Ordering::Relaxed).saturating_add(live.pauth),
             cpa: V95_STUB_CPA_BANKED.load(Ordering::Relaxed).saturating_add(live.cpa),
             cssc: V95_STUB_CSSC_BANKED.load(Ordering::Relaxed).saturating_add(live.cssc),
             cssc_patched: V95_USER_CSSC_PATCHED.load(Ordering::Relaxed),
+            cssc_deferred: V95_USER_CSSC_DEFERRED.load(Ordering::Relaxed),
+            cssc_retrap: V95_USER_CSSC_RETRAP.load(Ordering::Relaxed),
             sample_pc,
             sample_insn,
         },
     }
 }
 
-fn format_v95_stub_tail(stub: V95StubStats, slack_pages: u64, sign: &str) -> String {
+fn format_v95_stub_tail(
+    stub: V95StubStats,
+    slack_pages: u64,
+    pool_stubs: u64,
+    relay_stubs: u64,
+    shadow_pages: u64,
+    sign: &str,
+) -> String {
     let total = stub.total();
-    if total == 0 && stub.cssc_patched == 0 && slack_pages == 0 {
+    if total == 0
+        && stub.cssc_patched == 0
+        && slack_pages == 0
+        && pool_stubs == 0
+        && relay_stubs == 0
+        && shadow_pages == 0
+        && stub.cssc_deferred == 0
+        && stub.cssc_retrap == 0
+    {
         return String::new();
     }
     let mut s = format!(
         ", {sign}{total} stub-fast ({sign}{} pauth, {sign}{} cpa, {sign}{} cssc",
         stub.pauth, stub.cpa, stub.cssc
     );
-    if stub.cssc_patched != 0 || slack_pages != 0 {
-        s.push_str(&format!(", {sign}{} cssc patched ({sign}{slack_pages} slack)", stub.cssc_patched));
+    if stub.cssc_patched != 0
+        || slack_pages != 0
+        || pool_stubs != 0
+        || relay_stubs != 0
+        || shadow_pages != 0
+        || stub.cssc_deferred != 0
+        || stub.cssc_retrap != 0
+    {
+        s.push_str(&format!(", {sign}{} cssc patched ({sign}{slack_pages} slack", stub.cssc_patched));
+        if pool_stubs != 0 {
+            s.push_str(&format!(", {sign}{pool_stubs} pool"));
+        }
+        if relay_stubs != 0 {
+            s.push_str(&format!(", {sign}{relay_stubs} relay"));
+        }
+        if shadow_pages != 0 {
+            s.push_str(&format!(", {sign}{shadow_pages} shadow"));
+        }
+        if stub.cssc_deferred != 0 {
+            s.push_str(&format!(", {sign}{} deferred", stub.cssc_deferred));
+        }
+        if stub.cssc_retrap != 0 {
+            s.push_str(&format!(", {sign}{} retrap", stub.cssc_retrap));
+        }
+        s.push(')');
     }
     if stub.sample_pc != 0 {
         s.push_str(&format!("; sample pc {:#x} insn {:#010x}", stub.sample_pc, stub.sample_insn));
@@ -2398,7 +4740,14 @@ pub fn format_v95_summary() -> Option<String> {
         s.kernel_cssc_stubs,
         s.user_pages,
         s.user_words,
-        format_v95_stub_tail(s.stub_fast, s.user_cssc_slack_pages, "")
+        format_v95_stub_tail(
+            s.stub_fast,
+            s.user_cssc_slack_pages,
+            s.user_cssc_pool_stubs,
+            s.user_cssc_relay_stubs,
+            s.user_cssc_shadow_pages,
+            "",
+        )
     ))
 }
 
@@ -2410,11 +4759,16 @@ pub fn format_v95_delta(now: V95Stats, before: V95Stats, seconds: u64) -> Option
     let user_pages = now.user_pages.saturating_sub(before.user_pages);
     let user_words = now.user_words.saturating_sub(before.user_words);
     let user_cssc_slack_pages = now.user_cssc_slack_pages.saturating_sub(before.user_cssc_slack_pages);
+    let user_cssc_pool_stubs = now.user_cssc_pool_stubs.saturating_sub(before.user_cssc_pool_stubs);
+    let user_cssc_relay_stubs = now.user_cssc_relay_stubs.saturating_sub(before.user_cssc_relay_stubs);
+    let user_cssc_shadow_pages = now.user_cssc_shadow_pages.saturating_sub(before.user_cssc_shadow_pages);
     let stub = V95StubStats {
         pauth: now.stub_fast.pauth.saturating_sub(before.stub_fast.pauth),
         cpa: now.stub_fast.cpa.saturating_sub(before.stub_fast.cpa),
         cssc: now.stub_fast.cssc.saturating_sub(before.stub_fast.cssc),
         cssc_patched: now.stub_fast.cssc_patched.saturating_sub(before.stub_fast.cssc_patched),
+        cssc_deferred: now.stub_fast.cssc_deferred.saturating_sub(before.stub_fast.cssc_deferred),
+        cssc_retrap: now.stub_fast.cssc_retrap.saturating_sub(before.stub_fast.cssc_retrap),
         sample_pc: now.stub_fast.sample_pc,
         sample_insn: now.stub_fast.sample_insn,
     };
@@ -2424,15 +4778,27 @@ pub fn format_v95_delta(now: V95Stats, before: V95Stats, seconds: u64) -> Option
         && user_pages == 0
         && user_words == 0
         && user_cssc_slack_pages == 0
+        && user_cssc_pool_stubs == 0
+        && user_cssc_relay_stubs == 0
+        && user_cssc_shadow_pages == 0
         && stub.total() == 0
         && stub.cssc_patched == 0
+        && stub.cssc_deferred == 0
+        && stub.cssc_retrap == 0
     {
         return None;
     }
     Some(format!(
         "v95: {seconds} s: +{kernel_emu} kernel emulated (+{kernel_one} 1-word, +{kernel_cssc} cssc stubs), \
          +{user_pages} user pages lowered (+{user_words} words){}",
-        format_v95_stub_tail(stub, user_cssc_slack_pages, "+")
+        format_v95_stub_tail(
+            stub,
+            user_cssc_slack_pages,
+            user_cssc_pool_stubs,
+            user_cssc_relay_stubs,
+            user_cssc_shadow_pages,
+            "+"
+        )
     ))
 }
 
@@ -4458,6 +6824,246 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    static V95_TEST_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct TestShadowPool {
+        buf: Vec<u32>,
+        fd_off: u64,
+    }
+
+    impl TestShadowPool {
+        fn new(pages: usize, fd_off: u64) -> Self {
+            Self { buf: vec![0u32; pages * 1024], fd_off }
+        }
+
+        fn attach(&mut self, st: &mut V95UserCsscState) {
+            let size = (self.buf.len() * 4) as u64;
+            st.shadow_pool = UserCsscShadowPool {
+                host_base: self.buf.as_mut_ptr() as u64,
+                size,
+                fd_off: self.fd_off,
+                next_slot: 0,
+                max_slots: (size / 4096) as u32,
+                free_slots: Vec::new(),
+            };
+            st.pa_v95_shadows.clear();
+        }
+
+        fn word(&self, shadow_fd_off: u64, widx: usize) -> u32 {
+            let page_off = ((shadow_fd_off - self.fd_off) / 4) as usize;
+            self.buf[page_off + widx]
+        }
+
+        fn host_va(&mut self) -> u64 {
+            self.buf.as_mut_ptr() as u64
+        }
+
+        fn byte_size(&self) -> u64 {
+            (self.buf.len() * 4) as u64
+        }
+    }
+
+    #[test]
+    fn find_exec_page_trailing_zero_slack_validates_terminal_insns_and_bounds() {
+        let mut words = [0u32; 1024];
+        // All-zero page is rejected.
+        assert_eq!(find_exec_page_trailing_zero_slack(&words), None);
+
+        // Non-terminal instruction before trailing zeros (NOP / ADD) is rejected.
+        words[0] = 0xd503_201f; // nop
+        assert_eq!(find_exec_page_trailing_zero_slack(&words), None);
+
+        // Pages shorter than 17 words (last_nz < 16) are rejected even ending in RET.
+        let mut short_p = [0u32; 1024];
+        short_p[0] = 0xdac1_a7fe; // pacibsppc
+        short_p[1] = 0xd65f_03c0; // RET
+        assert_eq!(find_exec_page_trailing_zero_slack(&short_p), None);
+
+        // Exact terminal instructions on proven code pages (last_nz >= 16) succeed with 16B guard + 16B align.
+        for term in [
+            0xd65f_03c0u32, // RET
+            0xd65f_0bff,    // RETAA
+            0xd65f_0fff,    // RETAB
+            0xd420_0020,    // BRK #1
+            0xd420_0000,    // BRK #0
+            0xd438_8e20,    // BRK #0xc471
+            0xd440_0000,    // HLT #0
+            0x1400_0010,    // B #imm26
+            0xd61f_0200,    // BR x16
+            0xd61f_0a1f,    // BRAAZ x16
+            0xd61f_0e1f,    // BRABZ x16
+            0xd71f_0a11,    // BRAA x16, x17
+            0xd71f_0e11,    // BRAB x16, x17
+        ] {
+            let mut p = [0u32; 1024];
+            for slot in &mut p[..16] {
+                *slot = 0x9100_4020; // add x0, x1, #0x10
+            }
+            p[0] = 0xdac1_a7fe; // pacibsppc
+            p[1] = 0xa9bf_7bfd; // stp x29, x30, [sp, #-16]!
+            p[16] = term;
+            // last_nz = 16 -> end byte 68 + 16 guard = 84 -> round up to 16 = 96.
+            assert_eq!(find_exec_page_trailing_zero_slack(&p), Some((96, 4096)), "term {term:#010x}");
+        }
+
+        // Non-terminal branches (BL, B.EQ) and ASCII rodata tables ending with RET are rejected.
+        for non_term in [0x9400_0010u32, 0x5400_0020u32] {
+            let mut branch_tail = [0x9100_4020u32; 1024];
+            branch_tail[0] = 0xdac1_a7fe;
+            branch_tail[16] = non_term;
+            for w in &mut branch_tail[17..] {
+                *w = 0;
+            }
+            assert_eq!(find_exec_page_trailing_zero_slack(&branch_tail), None, "non_term {non_term:#010x}");
+        }
+
+        let mut rodata = [0u32; 1024];
+        for slot in &mut rodata[..16] {
+            *slot = 0x6f6c_6548; // "Helo" ASCII
+        }
+        rodata[16] = 0xd65f_03c0; // accidental RET
+        assert_eq!(find_exec_page_trailing_zero_slack(&rodata), None);
+
+        // Mach-O header and dyld shared cache header pages (`dyld_v1 ` and `dyld_v1a`) are rejected.
+        let mut macho = [0u32; 1024];
+        macho[0] = 0xfeed_facf;
+        macho[1] = 0x0100_000c; // CPU_TYPE_ARM64
+        macho[16] = 0xd65f_03c0;
+        assert_eq!(find_exec_page_trailing_zero_slack(&macho), None);
+
+        for submagic in [*b"_v1 ", *b"_v1a"] {
+            let mut dsc = [0u32; 1024];
+            dsc[0] = u32::from_le_bytes(*b"dyld");
+            dsc[1] = u32::from_le_bytes(submagic);
+            dsc[16] = 0xd65f_03c0;
+            assert_eq!(find_exec_page_trailing_zero_slack(&dsc), None);
+        }
+
+        // Exactly 12 trailing zero words (48 B -> 32 B usable at 4064..4096) succeeds; 11 trailing zeros (< 12) fails.
+        let mut tight = [0x9100_4020u32; 1024];
+        tight[0] = 0xdac1_a7fe;
+        tight[1011] = 0xd65f_03c0;
+        for w in &mut tight[1012..] {
+            *w = 0; // tz == 12
+        }
+        assert_eq!(find_exec_page_trailing_zero_slack(&tight), Some((4064, 4096)));
+
+        tight[1011] = 0x9100_4020;
+        tight[1012] = 0xd65f_03c0; // tz == 11
+        assert_eq!(find_exec_page_trailing_zero_slack(&tight), None);
+    }
+
+    #[test]
+    fn v95_user_cssc_patches_distant_site_via_exec_page_trailing_slack() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        let task = 31u64;
+        let slide = 0x0647_8000u64;
+        let dsc_base_unslid = 0x1_8000_0000u64;
+        let distant_tail_unslid = 0x1_ae8a_0000u64;
+        let distant_cssc_unslid = 0x1_ae8b_00d0u64;
+
+        let mut dsc_hdr = vec![0u8; 4096];
+        dsc_hdr[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        dsc_hdr[16..20].copy_from_slice(&0x48u32.to_le_bytes());
+        dsc_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        dsc_hdr[0x48..0x50].copy_from_slice(&dsc_base_unslid.to_le_bytes());
+
+        // Tail page in a distant region: proven code ending with RET followed by zero padding.
+        let mut tail_page = AlignedPage([0u32; 1024]);
+        for slot in &mut tail_page.0[..16] {
+            *slot = 0x9100_4020; // add x0, x1, #0x10
+        }
+        tail_page.0[0] = 0xdac1_a7fe; // pacibsppc
+        tail_page.0[1] = 0xa9bf_7bfd; // stp x29, x30, [sp, #-16]!
+        tail_page.0[16] = 0xd65f_03c0; // RET
+
+        // Hot page at 0x1ae8b0000 with CSSC smin w9, w10, w11 at +0xd0 (word index 52).
+        let mut hot_page = AlignedPage([0xd503_201fu32; 1024]);
+        hot_page.0[52] = 0x1acb_6549;
+
+        let dsc_pa = dsc_hdr.as_ptr() as u64;
+        let tail_pa = tail_page.0.as_ptr() as u64;
+        let hot_pa = hot_page.0.as_ptr() as u64;
+        let is_valid = |pa: u64| pa == dsc_pa || pa == tail_pa || pa == hot_pa;
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+
+        // SAFETY: `tail_pa` and `hot_pa` point to page-sized test buffers aligned for 4 KiB reads.
+        let tail_bytes: &[u8] = unsafe { std::slice::from_raw_parts(tail_pa as *const u8, 4096) };
+        // SAFETY: `hot_pa` points to a valid 4 KiB test page buffer.
+        let hot_bytes: &[u8] = unsafe { std::slice::from_raw_parts(hot_pa as *const u8, 4096) };
+
+        let mut sh = TestShadowPool::new(16, 0x2000_0000);
+        let mut st = V95UserCsscState::default();
+        sh.attach(&mut st);
+        st.on_task_page_mapped(
+            task,
+            dsc_base_unslid + slide,
+            dsc_pa,
+            &dsc_hdr,
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            distant_tail_unslid + slide,
+            tail_pa,
+            tail_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            (distant_cssc_unslid & !0xfff) + slide,
+            hot_pa,
+            hot_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(slack_cnt.load(Ordering::Relaxed), 1);
+        let ops = st.try_patch_task_site(
+            task,
+            distant_cssc_unslid + slide,
+            0x1acb_6549,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops.len, 2);
+        assert_eq!(ops.ops[0].va, distant_tail_unslid + slide);
+        assert_eq!(ops.ops[1].va, (distant_cssc_unslid & !0xfff) + slide);
+        assert_eq!(patched_cnt.load(Ordering::Relaxed), 1);
+        assert_eq!(hot_page.0[52], 0x1acb_6549, "guest physical caller RAM must stay untouched");
+        assert!(tail_page.0[17..].iter().all(|&w| w == 0), "guest physical slack RAM must stay untouched");
+        assert_eq!(sh.word(ops.ops[1].offset, 52) & 0xfc00_0000, 0x1400_0000); // B trampoline in shadow
+        assert_ne!(sh.word(ops.ops[0].offset, 96 / 4), 0); // stub words in shadow
+    }
+
+    #[test]
+    fn user_fips_integrity_pass_line_is_recognised() {
+        let ok = b"FIPSPOST_USER [7693232025950] fipspost_run_post:107: PASSED: (46 ms) - fipspost_post_integrity";
+        assert!(is_user_fips_integrity_pass(ok));
+        let hmac = b"FIPSPOST_USER [7693230882468] fipspost_run_post:107: PASSED: (37 ms) - fipspost_post_hmac";
+        assert!(!is_user_fips_integrity_pass(hmac));
+        let kext = b"FIPSPOST_KEXT [1] fipspost_run_post:107: PASSED: (4 ms) - fipspost_post_integrity";
+        assert!(!is_user_fips_integrity_pass(kext));
+        let failed = b"FIPSPOST_USER [1] fipspost_run_post:107: FAILED: fipspost_post_integrity";
+        assert!(!is_user_fips_integrity_pass(failed));
+    }
+
     /// Sparse byte-addressed mock memory with optional read-only ranges for fault testing.
     struct MockMem {
         pages: BTreeMap<u64, [u8; 4096]>,
@@ -5816,11 +8422,16 @@ mod tests {
             user_pages: 42,
             user_words: 510,
             user_cssc_slack_pages: 0,
+            user_cssc_pool_stubs: 0,
+            user_cssc_relay_stubs: 0,
+            user_cssc_shadow_pages: 0,
             stub_fast: V95StubStats {
                 pauth: 1,
                 cpa: 2,
                 cssc: 3,
                 cssc_patched: 0,
+                cssc_deferred: 0,
+                cssc_retrap: 0,
                 sample_pc: 0x1_8000_1234,
                 sample_insn: 0x9ad3_6d08,
             },
@@ -5839,6 +8450,30 @@ mod tests {
             Some(
                 "v95: 60 s: +100 kernel emulated (+95 1-word, +5 cssc stubs), +42 user pages lowered (+510 words), \
                  +6 stub-fast (+1 pauth, +2 cpa, +3 cssc, +4 cssc patched (+2 slack); sample pc 0x180001234 insn 0x9ad36d08)"
+            )
+        );
+        let cur_pool = V95Stats { user_cssc_pool_stubs: 3, ..cur_patched };
+        assert_eq!(
+            format_v95_delta(cur_pool, V95Stats::ZERO, 60).as_deref(),
+            Some(
+                "v95: 60 s: +100 kernel emulated (+95 1-word, +5 cssc stubs), +42 user pages lowered (+510 words), \
+                 +6 stub-fast (+1 pauth, +2 cpa, +3 cssc, +4 cssc patched (+2 slack, +3 pool); sample pc 0x180001234 insn 0x9ad36d08)"
+            )
+        );
+        let cur_shadow = V95Stats { user_cssc_shadow_pages: 4, ..cur_pool };
+        assert_eq!(
+            format_v95_delta(cur_shadow, V95Stats::ZERO, 60).as_deref(),
+            Some(
+                "v95: 60 s: +100 kernel emulated (+95 1-word, +5 cssc stubs), +42 user pages lowered (+510 words), \
+                 +6 stub-fast (+1 pauth, +2 cpa, +3 cssc, +4 cssc patched (+2 slack, +3 pool, +4 shadow); sample pc 0x180001234 insn 0x9ad36d08)"
+            )
+        );
+        let cur_relay = V95Stats { user_cssc_relay_stubs: 2, ..cur_shadow };
+        assert_eq!(
+            format_v95_delta(cur_relay, V95Stats::ZERO, 60).as_deref(),
+            Some(
+                "v95: 60 s: +100 kernel emulated (+95 1-word, +5 cssc stubs), +42 user pages lowered (+510 words), \
+                 +6 stub-fast (+1 pauth, +2 cpa, +3 cssc, +4 cssc patched (+2 slack, +3 pool, +2 relay, +4 shadow); sample pc 0x180001234 insn 0x9ad36d08)"
             )
         );
     }
@@ -5968,7 +8603,9 @@ mod tests {
         let patched_cnt = AtomicU64::new(0);
         let slack_cnt = AtomicU64::new(0);
 
+        let mut sh = TestShadowPool::new(16, 0x2000_0000);
         let mut st = V95UserCsscState::default();
+        sh.attach(&mut st);
         // Map page 1 before slide is known: buffered in pending_exec_pages (not yet promoted).
         // As soon as hdr_va teaches the slide, pending_exec_pages replays and promotes slack!
         // SAFETY: `page1` is a 4096-byte aligned `[u32; 1024]` array alive for this test.
@@ -5989,53 +8626,130 @@ mod tests {
         st.on_task_page_mapped(task1, hdr_va, hdr_pa, &hdr_buf, true, &is_valid, &flush_noop, &patched_cnt, &slack_cnt);
         assert!(slack_cnt.load(Ordering::Relaxed) >= 1);
 
-        // Patch umin x8, x8, x19 at code_va + 40 (word 10).
+        // Patch umin x8, x8, x19 at code_va + 40 (word 10): same page serves caller + slack, deduplicated to 1 op.
         let pc = code_va + 40;
-        assert!(st.try_patch_task_site(task1, pc, 0x9ad3_6d08, &is_valid, &flush_noop, &patched_cnt));
+        let ops1 = st.try_patch_task_site(task1, pc, 0x9ad3_6d08, &is_valid, &flush_noop, &patched_cnt, &slack_cnt);
+        assert_eq!(ops1.len, 1);
+        let sh_off = ops1.ops[0].offset;
+        assert_eq!(ops1.ops[0].va, tail_va);
         assert_eq!(patched_cnt.load(Ordering::Relaxed), 1);
 
-        // Caller word must now be an unconditional B #imm26 landing in the promoted slack slot.
-        let b_word = page1.0[10];
+        // Guest RAM stays untouched; shadow word holds unconditional B #imm26 landing in the promoted slack slot.
+        assert_eq!(page1.0[10], 0x9ad3_6d08);
+        let b_word = sh.word(sh_off, 10);
         assert_eq!(b_word & 0xfc00_0000, 0x1400_0000);
         let expected_stub_va = tail_va + 0xc10;
         assert_eq!(b_word, xnuhost_abi::stub::enc_b_pc(pc, expected_stub_va).unwrap());
 
-        // Trampoline words starting at 0xc10 (word 772) must be non-zero and end with B (pc+4).
+        // Trampoline words starting at 0xc10 (word 772) live strictly in shadow and end with B (pc+4).
         let stub_start = 0xc10 / 4;
-        assert_ne!(page1.0[stub_start], 0);
+        assert_eq!(page1.0[stub_start], 0);
+        let saved_stub_word = sh.word(sh_off, stub_start);
+        assert_ne!(saved_stub_word, 0);
 
-        // Prefix fingerprint mismatch check: mutating an unrelated word in the prefix rejects using that slack slot
-        // for a second CSSC instruction at word 20; restoring word 0 allows patching word 20 via effective_prefix_fp.
-        let saved_prefix = page1.0[0];
-        page1.0[0] = 0xaa00_03e0; // break prefix_fp on tail_va
-        assert!(!st.try_patch_task_site(task1, code_va + 80, 0x1ac2_6020, &is_valid, &flush_noop, &patched_cnt));
-        page1.0[0] = saved_prefix;
-        assert!(st.try_patch_task_site(task1, code_va + 80, 0x1ac2_6020, &is_valid, &flush_noop, &patched_cnt));
+        // Patch a second CSSC instruction on the same shadowed page (word 20): shadow validation succeeds without
+        // colliding with word 10's caller patch, and guest RAM word 20 stays untouched.
+        let ops2 =
+            st.try_patch_task_site(task1, code_va + 80, 0x1ac2_6020, &is_valid, &flush_noop, &patched_cnt, &slack_cnt);
+        assert_eq!(ops2.len, 1);
+        assert_eq!(ops2.ops[0].offset, sh_off);
         assert_eq!(patched_cnt.load(Ordering::Relaxed), 2);
-        let b_word2 = page1.0[20];
+        assert_eq!(page1.0[20], 0x1ac2_6020);
+        let b_word2 = sh.word(sh_off, 20);
         assert_eq!(b_word2 & 0xfc00_0000, 0x1400_0000);
 
-        // Simulate XNU evicting page 1 and reloading clean zeros in slack + original umin/smax words at words 10 & 20:
-        let saved_stub_word = page1.0[stub_start];
-        page1.0[10] = 0x9ad3_6d08;
-        page1.0[20] = 0x1ac2_6020;
-        page1.0[stub_start..1024].fill(0);
+        // Eviction/reload with matching orig_fp and prot=RX returns the already-patched shadow page; writable prot or
+        // mismatched guest orig_fp returns None cleanly.
+        let rx = xnuhost_abi::XH_PROT_READ | xnuhost_abi::XH_PROT_EXEC;
+        let rwx = rx | xnuhost_abi::XH_PROT_WRITE;
+        let verify_fp = |res: Option<(u64, u64)>, pa: u64| {
+            res.and_then(|(off, fp)| (page_fingerprint_guest_ro(pa) == fp).then_some(off))
+        };
         // SAFETY: `page1` is a 4096-byte aligned `[u32; 1024]` array alive for this test.
         let p1_bytes_reloaded: &[u8] = unsafe { std::slice::from_raw_parts(page1_pa as *const u8, 4096) };
-        st.on_task_page_mapped(
-            task1,
-            tail_va,
-            page1_pa,
-            p1_bytes_reloaded,
-            true,
-            &is_valid,
-            &flush_noop,
-            &patched_cnt,
-            &slack_cnt,
+        assert_eq!(
+            verify_fp(
+                st.on_task_page_mapped_ex(
+                    task1,
+                    tail_va,
+                    page1_pa,
+                    p1_bytes_reloaded,
+                    true,
+                    rx,
+                    &is_valid,
+                    &flush_noop,
+                    &patched_cnt,
+                    &slack_cnt,
+                ),
+                page1_pa,
+            ),
+            Some(sh_off)
         );
-        assert_eq!(page1.0[10], b_word, "caller patch 1 must replay on page reload");
-        assert_eq!(page1.0[20], b_word2, "caller patch 2 must replay on page reload");
-        assert_eq!(page1.0[stub_start], saved_stub_word, "trampoline words must replay on page reload");
+        assert_eq!(
+            verify_fp(
+                st.on_task_page_mapped_ex(
+                    task1,
+                    tail_va,
+                    page1_pa,
+                    p1_bytes_reloaded,
+                    true,
+                    rwx,
+                    &is_valid,
+                    &flush_noop,
+                    &patched_cnt,
+                    &slack_cnt,
+                ),
+                page1_pa,
+            ),
+            None
+        );
+        let saved_prefix = page1.0[0];
+        page1.0[0] = 0xaa00_03e0;
+        // SAFETY: `page1` is alive for this test.
+        let p1_bytes_bad: &[u8] = unsafe { std::slice::from_raw_parts(page1_pa as *const u8, 4096) };
+        assert_eq!(
+            verify_fp(
+                st.on_task_page_mapped_ex(
+                    task1,
+                    tail_va,
+                    page1_pa,
+                    p1_bytes_bad,
+                    true,
+                    rx,
+                    &is_valid,
+                    &flush_noop,
+                    &patched_cnt,
+                    &slack_cnt,
+                ),
+                page1_pa,
+            ),
+            None
+        );
+        page1.0[0] = saved_prefix;
+        assert_eq!(page1.0[0], saved_prefix);
+        // SAFETY: `page1` is alive for this test.
+        let p1_bytes_restored: &[u8] = unsafe { std::slice::from_raw_parts(page1_pa as *const u8, 4096) };
+        assert_eq!(
+            verify_fp(
+                st.on_task_page_mapped_ex(
+                    task1,
+                    tail_va,
+                    page1_pa,
+                    p1_bytes_restored,
+                    true,
+                    rx,
+                    &is_valid,
+                    &flush_noop,
+                    &patched_cnt,
+                    &slack_cnt,
+                ),
+                page1_pa,
+            ),
+            Some(sh_off)
+        );
+        assert_eq!(sh.word(sh_off, 10), b_word);
+        assert_eq!(sh.word(sh_off, 20), b_word2);
+        assert_eq!(sh.word(sh_off, stub_start), saved_stub_word);
     }
 
     #[test]
@@ -6058,7 +8772,7 @@ mod tests {
         dsc_hdr[16..20].copy_from_slice(&0x48u32.to_le_bytes()); // mappingOffset
         dsc_hdr[20..24].copy_from_slice(&1u32.to_le_bytes()); // mappingCount
         dsc_hdr[0x48..0x50].copy_from_slice(&dsc_base_unslid.to_le_bytes());
-        assert_eq!(parse_dyld_cache_unslid_base(&dsc_hdr), Some(dsc_base_unslid));
+        assert_eq!(parse_dyld_cache_header_info(&dsc_hdr).map(|i| i.unslid_base), Some(dsc_base_unslid));
 
         let hdr1_buf =
             build_test_dsc_dylib_hdr(dylib_unslid, 0x2000, dylib_unslid + 0xc0, 0x1b40, 0x8000_0000, 6, false);
@@ -6090,9 +8804,9 @@ mod tests {
         let patched_cnt = AtomicU64::new(0);
         let slack_cnt = AtomicU64::new(0);
 
+        let mut sh = TestShadowPool::new(16, 0x2000_0000);
         let mut st = V95UserCsscState::default();
-
-        // Task 1 maps dyld_v1 cache header read-only (exec_map = false) -> slide1 learned, not in exec_pages.
+        sh.attach(&mut st);
         st.on_task_page_mapped(
             task1,
             dsc_base_unslid + slide1,
@@ -6180,13 +8894,26 @@ mod tests {
             &slack_cnt,
         );
 
-        // Patching from Task 2 (slide2) produces the exact same B displacement for all 3 slides.
+        // Patching from Task 2 (slide2) writes into shadow while guest RAM stays untouched, producing the exact same
+        // B displacement for all 3 slides.
         let pc_unslid = dylib_unslid + 0x1000 + 40;
         let stub_unslid = dylib_unslid + 0x1000 + 0xc10;
-        assert!(st.try_patch_task_site(task2, pc_unslid + slide2, 0x9ad3_6d08, &is_valid, &flush_noop, &patched_cnt));
+        let ops2 = st.try_patch_task_site(
+            task2,
+            pc_unslid + slide2,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops2.len, 1);
+        let p1_sh_off = ops2.ops[0].offset;
+        assert_eq!(ops2.ops[0].va, dylib_unslid + 0x1000 + slide2);
         assert_eq!(patched_cnt.load(Ordering::Relaxed), 1);
+        assert_eq!(page1.0[10], 0x9ad3_6d08);
 
-        let b_word = page1.0[10];
+        let b_word = sh.word(p1_sh_off, 10);
         let b1 = xnuhost_abi::stub::enc_b_pc(pc_unslid + slide1, stub_unslid + slide1).unwrap();
         let b2 = xnuhost_abi::stub::enc_b_pc(pc_unslid + slide2, stub_unslid + slide2).unwrap();
         let b3 = xnuhost_abi::stub::enc_b_pc(pc_unslid + slide3, stub_unslid + slide3).unwrap();
@@ -6194,9 +8921,35 @@ mod tests {
         assert_eq!(b_word, b2);
         assert_eq!(b_word, b3);
 
-        // Task 1 and Task 3 see the site already patched and do not double-patch.
-        assert!(!st.try_patch_task_site(task1, pc_unslid + slide1, 0x9ad3_6d08, &is_valid, &flush_noop, &patched_cnt));
-        assert!(!st.try_patch_task_site(task3, pc_unslid + slide3, 0x9ad3_6d08, &is_valid, &flush_noop, &patched_cnt));
+        // Task 1 and Task 3 trapping on the already-patched site reuse the shared shadow slot without double-patching.
+        let ops1 = st.try_patch_task_site(
+            task1,
+            pc_unslid + slide1,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops1.len, 1);
+        assert_eq!(
+            ops1.ops[0],
+            ShadowPatchOp { va: dylib_unslid + 0x1000 + slide1, offset: p1_sh_off, size: 4096, band_idx: None }
+        );
+        let ops3 = st.try_patch_task_site(
+            task3,
+            pc_unslid + slide3,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops3.len, 1);
+        assert_eq!(
+            ops3.ops[0],
+            ShadowPatchOp { va: dylib_unslid + 0x1000 + slide3, offset: p1_sh_off, size: 4096, band_idx: None }
+        );
         assert_eq!(patched_cnt.load(Ordering::Relaxed), 1);
 
         // FIPS protection discovered on Task 1 protects Task 2 (even without Task 2 mapping the FIPS header) & Task 3.
@@ -6225,14 +8978,16 @@ mod tests {
             &slack_cnt,
         );
         let fips_pc_unslid = fips_unslid + 0x1000 + 16;
-        assert!(!st.try_patch_task_site(
+        let fips_ops = st.try_patch_task_site(
             task2,
             fips_pc_unslid + slide2,
             0x9ad3_6d08,
             &is_valid,
             &flush_noop,
-            &patched_cnt
-        ));
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(fips_ops.len, 0);
         assert_eq!(fips_code.0[4], 0x9ad3_6d08);
 
         // Inconsistent slide task becomes TaskSlide::Inconsistent and cannot patch or overwrite exec_pages.
@@ -6277,12 +9032,12 @@ mod tests {
         // Verify forget_task drops recycled task handle state cleanly from V95_USER_CSSC.
         let scratch_handle = u64::MAX - 1;
         {
-            let mut g = v95_user_cssc_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
             g.task_slides.insert(scratch_handle, TaskSlide::Known(0x0400_0000));
         }
         forget_task(scratch_handle);
         assert!(!v95_user_cssc_state()
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .task_slides
             .contains_key(&scratch_handle));
@@ -6315,7 +9070,9 @@ mod tests {
         let patched_cnt = AtomicU64::new(0);
         let slack_cnt = AtomicU64::new(0);
 
+        let mut sh = TestShadowPool::new(16, 0x2000_0000);
         let mut st = V95UserCsscState::default();
+        sh.attach(&mut st);
         // Task 1 establishes slide1 and maps the code page RX, populating pa_to_unslid[code_pa] -> code_unslid.
         st.on_task_page_mapped(
             task1,
@@ -6357,26 +9114,2690 @@ mod tests {
         );
         assert_eq!(st.task_slides.get(&task2), Some(&TaskSlide::Known(slide2)));
 
-        // Both PAuth_LR (retabsppc) and CPA (addpt) patch in-place with zero slack consumed.
-        assert!(st.try_patch_task_site(
+        // Both PAuth_LR (retabsppc) and CPA (addpt) patch into shadow with zero slack consumed and guest RAM untouched.
+        let ops_pauth = st.try_patch_task_site(
             task2,
             code_unslid + slide2 + 41 * 4,
             0x5520_0e3f,
             &is_valid,
             &flush_noop,
-            &patched_cnt
-        ));
-        assert!(st.try_patch_task_site(
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops_pauth.len, 1);
+        let ops_cpa = st.try_patch_task_site(
             task2,
             code_unslid + slide2 + 42 * 4,
             0x9a0a_2109,
             &is_valid,
             &flush_noop,
-            &patched_cnt
-        ));
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops_cpa.len, 1);
+        assert_eq!(ops_cpa.ops[0], ops_pauth.ops[0]);
         assert_eq!(patched_cnt.load(Ordering::Relaxed), 2);
         assert_eq!(slack_cnt.load(Ordering::Relaxed), 0);
-        assert_eq!(code_page.0[41], 0xd65f_03c0); // RET
-        assert_eq!(code_page.0[42], 0x8b0a_0109); // ADD x9, x8, x10
+        assert_eq!(code_page.0[41], 0x5520_0e3f);
+        assert_eq!(code_page.0[42], 0x9a0a_2109);
+        assert_eq!(sh.word(ops_pauth.ops[0].offset, 41), 0xd65f_03c0); // RET in shadow
+        assert_eq!(sh.word(ops_pauth.ops[0].offset, 42), 0x8b0a_0109); // ADD x9, x8, x10 in shadow
+    }
+
+    #[test]
+    fn v95_user_cssc_handles_dyld_v1arm64ex1_sibling_patching_and_retrap_replay() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        let task = 41u64;
+        let slide = 0x0647_8000u64;
+        let subcache_unslid = 0x2_0400_0000u64;
+        let tail_unslid = 0x2_0401_0000u64;
+        let code_unslid = 0x2_0402_0000u64;
+
+        let mut dsc_hdr = vec![0u8; 4096];
+        dsc_hdr[0..16].copy_from_slice(b"dyld_v1arm64ex1\0");
+        dsc_hdr[16..20].copy_from_slice(&0x48u32.to_le_bytes());
+        dsc_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        dsc_hdr[0x48..0x50].copy_from_slice(&subcache_unslid.to_le_bytes());
+        assert_eq!(parse_dyld_cache_header_info(&dsc_hdr).map(|i| i.unslid_base), Some(subcache_unslid));
+
+        // Proven code tail page for trampoline allocation.
+        let mut tail_page = AlignedPage([0u32; 1024]);
+        for slot in &mut tail_page.0[..16] {
+            *slot = 0x9100_4020;
+        }
+        tail_page.0[0] = 0xdac1_a7fe; // pacibsppc
+        tail_page.0[1] = 0xa9bf_7bfd; // stp x29, x30, [sp, #-16]!
+        tail_page.0[16] = 0xd65f_03c0; // RET
+
+        // Proven code page holding two CSSC instructions (primary site + 1-word CSSC sibling).
+        let mut code_page = AlignedPage([0x9100_4020u32; 1024]);
+        code_page.0[0] = 0xdac1_a7fe; // pacibsppc
+        code_page.0[1] = 0xa9bf_7bfd; // stp x29, x30, [sp, #-16]!
+        code_page.0[20] = 0xdac0_1909; // ctz x9, x8
+        code_page.0[80] = 0x1ac8_653f; // smin wzr, w9, w8 (1-word CSSC NOP sibling)
+
+        let dsc_pa = dsc_hdr.as_ptr() as u64;
+        let tail_pa = tail_page.0.as_ptr() as u64;
+        let code_pa = code_page.0.as_ptr() as u64;
+        let is_valid = |pa: u64| pa == dsc_pa || pa == tail_pa || pa == code_pa;
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+
+        // SAFETY: `tail_pa` and `code_pa` point to valid 4 KiB test page buffers.
+        let tail_bytes: &[u8] = unsafe { std::slice::from_raw_parts(tail_pa as *const u8, 4096) };
+        // SAFETY: `code_pa` points to a valid 4 KiB test page buffer.
+        let code_bytes: &[u8] = unsafe { std::slice::from_raw_parts(code_pa as *const u8, 4096) };
+
+        let mut sh = TestShadowPool::new(16, 0x2000_0000);
+        let mut st = V95UserCsscState::default();
+        sh.attach(&mut st);
+        st.on_task_page_mapped(
+            task,
+            subcache_unslid + slide,
+            dsc_pa,
+            &dsc_hdr,
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(st.task_slides.get(&task), Some(&TaskSlide::Known(slide)));
+
+        st.on_task_page_mapped(
+            task,
+            tail_unslid + slide,
+            tail_pa,
+            tail_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            code_unslid + slide,
+            code_pa,
+            code_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(slack_cnt.load(Ordering::Relaxed), 1);
+
+        // Patching word 20 proactively patches sibling CSSC word 80 on the caller shadow page; guest RAM stays clean.
+        let ops = st.try_patch_task_site(
+            task,
+            code_unslid + slide + 20 * 4,
+            0xdac0_1909,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops.len, 2);
+        assert_eq!(ops.ops[0].va, tail_unslid + slide);
+        assert_eq!(ops.ops[1].va, code_unslid + slide);
+        let tail_sh_off = ops.ops[0].offset;
+        let code_sh_off = ops.ops[1].offset;
+        assert_eq!(patched_cnt.load(Ordering::Relaxed), 2);
+        assert_eq!(code_page.0[20], 0xdac0_1909);
+        assert_eq!(code_page.0[80], 0x1ac8_653f);
+        assert!(tail_page.0[17..].iter().all(|&w| w == 0));
+        let b20 = sh.word(code_sh_off, 20);
+        let b80 = sh.word(code_sh_off, 80);
+        assert_eq!(b20 & 0xfc00_0000, 0x1400_0000);
+        assert_eq!(b80, 0xd503_201f);
+        assert_ne!(sh.word(tail_sh_off, 96 / 4), 0);
+
+        // Second-task / retrap lookup for patched pc emits [slot, caller] shadow ops without re-patching.
+        let retrap_ops = st.try_patch_task_site(
+            task,
+            code_unslid + slide + 20 * 4,
+            0xdac0_1909,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(retrap_ops.len, 2);
+        assert_eq!(
+            retrap_ops.ops[0],
+            ShadowPatchOp { va: tail_unslid + slide, offset: tail_sh_off, size: 4096, band_idx: None }
+        );
+        assert_eq!(
+            retrap_ops.ops[1],
+            ShadowPatchOp { va: code_unslid + slide, offset: code_sh_off, size: 4096, band_idx: None }
+        );
+        assert_eq!(patched_cnt.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn v95_user_cssc_harvests_reserve_tail_pages_and_prunes_exhausted_slots() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        let task = 51u64;
+        let slide = 0x0500_0000u64;
+        let dsc_base_unslid = 0x1_8000_0000u64;
+        let tail1_unslid = 0x1_9000_0000u64;
+        let code2_unslid = 0x1_9000_8000u64;
+        let tail2_unslid = 0x1_9001_0000u64;
+        let tail3_unslid = 0x1_9002_0000u64;
+        let full_unslid = 0x1_9003_0000u64;
+        let code_unslid = 0x1_9004_0000u64;
+
+        let mut dsc_hdr = vec![0u8; 4096];
+        dsc_hdr[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        dsc_hdr[16..20].copy_from_slice(&0x48u32.to_le_bytes());
+        dsc_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        dsc_hdr[0x48..0x50].copy_from_slice(&dsc_base_unslid.to_le_bytes());
+
+        // tail1 has exactly 128 bytes of usable trailing slack (3968..4096) after RET at word 987.
+        let mut tail1 = AlignedPage([0u32; 1024]);
+        tail1.0[..987].fill(0x9100_4020);
+        tail1.0[0] = 0xdac1_a7fe; // pacibsppc
+        tail1.0[987] = 0xd65f_03c0; // RET
+
+        // tail2 and tail3 have large trailing slack after BRK #0xc471 and B #imm26.
+        let mut tail2 = AlignedPage([0u32; 1024]);
+        tail2.0[..16].fill(0x9100_4020);
+        tail2.0[0] = 0xdac1_a7fe;
+        tail2.0[16] = 0xd438_8e20; // BRK #0xc471
+
+        let mut tail3 = AlignedPage([0u32; 1024]);
+        tail3.0[..16].fill(0x9100_4020);
+        tail3.0[0] = 0xdac1_a7fe;
+        tail3.0[16] = 0x1400_0010; // B #imm26
+
+        // Full code page fails the 2-read fast filter (words[1023] != 0) and is never added to reserve_tail_pages.
+        let full_page = AlignedPage([0xd503_201fu32; 1024]);
+
+        let mut code_page = AlignedPage([0xd503_201fu32; 1024]);
+        code_page.0[10] = 0x9ad3_6d08; // umin x8, x8, x19 (36 B stub)
+        code_page.0[20] = 0x5ac0_2020; // abs w0, w1 (40 B stub)
+        code_page.0[30] = 0x1acb_6549; // smin w9, w10, w11 (36 B stub)
+        code_page.0[40] = 0x5ac0_1820; // ctz w0, w1 (12 B stub -> 124 B used, leaves 4 B < V95_SLACK_MIN_FREE)
+        code_page.0[50] = 0xdac0_1820; // ctz x0, x1 (harvests reserve pages)
+        code_page.0[60] = 0x9ad3_6d08; // umin x8, x8, x19 (verifies shadowed slack survives guest corruption)
+
+        let mut code2_page = AlignedPage([0xd503_201fu32; 1024]);
+        code2_page.0[10] = 0x5ac0_1820; // ctz w0, w1 (closer to tail2; tests unshadowed dead slot pruning)
+
+        let dsc_pa = dsc_hdr.as_ptr() as u64;
+        let tail1_pa = tail1.0.as_ptr() as u64;
+        let tail2_pa = tail2.0.as_ptr() as u64;
+        let tail3_pa = tail3.0.as_ptr() as u64;
+        let full_pa = full_page.0.as_ptr() as u64;
+        let code_pa = code_page.0.as_ptr() as u64;
+        let code2_pa = code2_page.0.as_ptr() as u64;
+        let is_valid = |pa: u64| [dsc_pa, tail1_pa, tail2_pa, tail3_pa, full_pa, code_pa, code2_pa].contains(&pa);
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+
+        // SAFETY: each `AlignedPage` is a 4096-byte `[u32; 1024]` array alive for the duration of this test.
+        let tail1_bytes: &[u8] = unsafe { std::slice::from_raw_parts(tail1_pa as *const u8, 4096) };
+        // SAFETY: see above (`tail2`).
+        let tail2_bytes: &[u8] = unsafe { std::slice::from_raw_parts(tail2_pa as *const u8, 4096) };
+        // SAFETY: see above (`tail3`).
+        let tail3_bytes: &[u8] = unsafe { std::slice::from_raw_parts(tail3_pa as *const u8, 4096) };
+        // SAFETY: see above (`full_page`).
+        let full_bytes: &[u8] = unsafe { std::slice::from_raw_parts(full_pa as *const u8, 4096) };
+        // SAFETY: see above (`code_page`).
+        let code_bytes: &[u8] = unsafe { std::slice::from_raw_parts(code_pa as *const u8, 4096) };
+        // SAFETY: see above (`code2_page`).
+        let code2_bytes: &[u8] = unsafe { std::slice::from_raw_parts(code2_pa as *const u8, 4096) };
+
+        let mut sh = TestShadowPool::new(16, 0x2000_0000);
+        let mut st = V95UserCsscState::default();
+        sh.attach(&mut st);
+        st.on_task_page_mapped(
+            task,
+            dsc_base_unslid + slide,
+            dsc_pa,
+            &dsc_hdr,
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            tail1_unslid + slide,
+            tail1_pa,
+            tail1_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(slack_cnt.load(Ordering::Relaxed), 1);
+        assert_eq!(st.active_slack.len(), 1);
+        assert!(st.reserve_tail_pages.is_empty());
+
+        // tail2 and tail3 see >= 128 B nearby on tail1, so they defer into reserve_tail_pages without full 4 KiB read.
+        for (u_va, pa, bytes) in [
+            (tail2_unslid, tail2_pa, tail2_bytes),
+            (tail3_unslid, tail3_pa, tail3_bytes),
+            (full_unslid, full_pa, full_bytes),
+            (code_unslid, code_pa, code_bytes),
+        ] {
+            st.on_task_page_mapped(
+                task,
+                u_va + slide,
+                pa,
+                bytes,
+                true,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            );
+        }
+        assert_eq!(slack_cnt.load(Ordering::Relaxed), 1);
+        assert!(st.reserve_tail_pages.contains(&tail2_unslid));
+        assert!(st.reserve_tail_pages.contains(&tail3_unslid));
+        assert!(!st.reserve_tail_pages.contains(&full_unslid));
+
+        // Exhaust tail1's 128 B slot across 4 patches into shadow (124 B used -> 4 B left < V95_SLACK_MIN_FREE).
+        let mut tail1_sh_off = 0u64;
+        let mut code_sh_off = 0u64;
+        for (widx, insn) in [(10u64, 0x9ad3_6d08u32), (20, 0x5ac0_2020), (30, 0x1acb_6549), (40, 0x5ac0_1820)] {
+            let ops = st.try_patch_task_site(
+                task,
+                code_unslid + slide + widx * 4,
+                insn,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            );
+            assert_eq!(ops.len, 2);
+            tail1_sh_off = ops.ops[0].offset;
+            code_sh_off = ops.ops[1].offset;
+        }
+        assert_eq!(patched_cnt.load(Ordering::Relaxed), 4);
+        assert!(st.active_slack.is_empty(), "exhausted slot must be pruned from active_slack");
+        assert!(st.slack_prefix_fps.contains_key(&tail1_unslid));
+        assert_eq!(code_page.0[10], 0x9ad3_6d08);
+        assert_eq!(tail1.0[3968 / 4], 0);
+        let b10 = sh.word(code_sh_off, 10);
+        assert_eq!(b10 & 0xfc00_0000, 0x1400_0000);
+        assert_ne!(sh.word(tail1_sh_off, 3968 / 4), 0);
+
+        // Even after tail1 was pruned from active_slack, clean guest reloads still resolve tail1 & code shadow pages.
+        let rx = xnuhost_abi::XH_PROT_READ | xnuhost_abi::XH_PROT_EXEC;
+        assert_eq!(
+            st.on_task_page_mapped_ex(
+                task,
+                tail1_unslid + slide,
+                tail1_pa,
+                tail1_bytes,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            )
+            .map(|(off, _)| off),
+            Some(tail1_sh_off)
+        );
+        assert_eq!(
+            st.on_task_page_mapped_ex(
+                task,
+                code_unslid + slide,
+                code_pa,
+                code_bytes,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            )
+            .map(|(off, _)| off),
+            Some(code_sh_off)
+        );
+
+        // Next patch finds active_slack empty, harvests reserve_tail_pages on demand, and patches word 50 into shadow.
+        let ops50 = st.try_patch_task_site(
+            task,
+            code_unslid + slide + 50 * 4,
+            0xdac0_1820,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops50.len, 2);
+        assert_eq!(slack_cnt.load(Ordering::Relaxed), 3);
+        assert!(st.reserve_tail_pages.is_empty());
+        assert_eq!(sh.word(code_sh_off, 50) & 0xfc00_0000, 0x1400_0000);
+        let first_harvested = ops50.ops[0].va;
+        assert_eq!(first_harvested, tail3_unslid + slide);
+
+        // Once `tail3` (closer to `code`) is shadowed, corrupting its guest RAM copy must NOT kill the
+        // shadow-backed active slot (`validate_slack_idx` validates against shadow_host_va).
+        let surv_w = (st.active_slack.iter().find(|s| s.unslid_va == tail3_unslid).unwrap().cur_off / 4) as usize;
+        // SAFETY: page is alive on stack; simulates XNU eviction/zeroing of guest slack page after shadowing.
+        unsafe { std::ptr::write_volatile(tail3.0.as_mut_ptr().add(surv_w), 0xdead_beef) };
+        assert!(st.active_slack.iter().any(|s| s.unslid_va == tail3_unslid));
+        let ops60 = st.try_patch_task_site(
+            task,
+            code_unslid + slide + 60 * 4,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops60.len, 2);
+        assert_eq!(ops60.ops[0].va, tail3_unslid + slide);
+        assert_eq!(sh.word(code_sh_off, 60) & 0xfc00_0000, 0x1400_0000);
+
+        // Now corrupt unshadowed `tail2`'s next free word and patch `code2` (closest to `tail2`):
+        // pick_slack_slot visits `tail2` first, prunes it as dead, and falls back to shadowed `tail3`.
+        st.on_task_page_mapped(
+            task,
+            code2_unslid + slide,
+            code2_pa,
+            code2_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        let victim_cur_w = (st.active_slack.iter().find(|s| s.unslid_va == tail2_unslid).unwrap().cur_off / 4) as usize;
+        // SAFETY: page is alive on stack for duration of test and `victim_cur_w < 1024`.
+        unsafe { std::ptr::write_volatile(tail2.0.as_mut_ptr().add(victim_cur_w), 0xdead_beef) };
+        let ops_c2 = st.try_patch_task_site(
+            task,
+            code2_unslid + slide + 10 * 4,
+            0x5ac0_1820,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops_c2.len, 2);
+        assert_eq!(ops_c2.ops[0].va, tail3_unslid + slide);
+        assert!(st.active_slack.iter().all(|s| s.unslid_va != tail2_unslid));
+        assert!(st.active_slack.iter().any(|s| s.unslid_va == tail3_unslid));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_test_standalone_exec_hdr(
+        seg_vmaddr: u64,
+        seg_vmsize: u64,
+        sizeofcmds: u32,
+        sect_addr: u64,
+        sect_size: u64,
+        flags: u32,
+        filetype: u32,
+        with_fips: bool,
+    ) -> [u8; 4096] {
+        let mut page = [0u8; 4096];
+        let nsects = if with_fips { 2usize } else { 1usize };
+        let text_cmdsize = 72u32 + (nsects as u32) * 80;
+        let min_cmds = 72u32 + text_cmdsize;
+        let ncmds = if sizeofcmds > min_cmds { 3u32 } else { 2u32 };
+
+        page[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        page[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        page[8..12].copy_from_slice(&0x8000_0002u32.to_le_bytes());
+        page[12..16].copy_from_slice(&filetype.to_le_bytes());
+        page[16..20].copy_from_slice(&ncmds.to_le_bytes());
+        page[20..24].copy_from_slice(&sizeofcmds.max(min_cmds).to_le_bytes());
+        page[24..28].copy_from_slice(&flags.to_le_bytes());
+
+        // LC_SEGMENT_64 __PAGEZERO
+        let pz = 32usize;
+        page[pz..pz + 4].copy_from_slice(&0x19u32.to_le_bytes());
+        page[pz + 4..pz + 8].copy_from_slice(&72u32.to_le_bytes());
+        page[pz + 8..pz + 18].copy_from_slice(b"__PAGEZERO");
+        page[pz + 32..pz + 40].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+
+        // LC_SEGMENT_64 __TEXT
+        let seg = pz + 72;
+        page[seg..seg + 4].copy_from_slice(&0x19u32.to_le_bytes());
+        page[seg + 4..seg + 8].copy_from_slice(&text_cmdsize.to_le_bytes());
+        page[seg + 8..seg + 14].copy_from_slice(b"__TEXT");
+        page[seg + 24..seg + 32].copy_from_slice(&seg_vmaddr.to_le_bytes());
+        page[seg + 32..seg + 40].copy_from_slice(&seg_vmsize.to_le_bytes());
+        page[seg + 64..seg + 68].copy_from_slice(&(nsects as u32).to_le_bytes());
+
+        let s0 = seg + 72;
+        page[s0..s0 + 6].copy_from_slice(b"__text");
+        page[s0 + 16..s0 + 22].copy_from_slice(b"__TEXT");
+        page[s0 + 32..s0 + 40].copy_from_slice(&sect_addr.to_le_bytes());
+        page[s0 + 40..s0 + 48].copy_from_slice(&sect_size.to_le_bytes());
+
+        if with_fips {
+            let s1 = s0 + 80;
+            page[s1..s1 + 12].copy_from_slice(b"__fips_hmacs");
+            page[s1 + 16..s1 + 22].copy_from_slice(b"__TEXT");
+            page[s1 + 32..s1 + 40].copy_from_slice(&(sect_addr + sect_size).to_le_bytes());
+            page[s1 + 40..s1 + 48].copy_from_slice(&32u64.to_le_bytes());
+        }
+        if ncmds == 3 {
+            let cmd2 = 32usize + min_cmds as usize;
+            page[cmd2..cmd2 + 4].copy_from_slice(&0x0cu32.to_le_bytes()); // LC_LOAD_DYLIB
+            page[cmd2 + 4..cmd2 + 8].copy_from_slice(&(sizeofcmds - min_cmds).to_le_bytes());
+        }
+        page
+    }
+
+    #[test]
+    fn v95_user_cssc_patches_standalone_exec_past_signed_header_only() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        struct StandaloneTestReset {
+            pauth_lr: bool,
+            cpa: bool,
+            cssc: bool,
+            guest_seen: bool,
+            shadow_before: u64,
+            pool_stubs_before: u64,
+            user_pages_before: u64,
+            user_words_before: u64,
+            scratch: u64,
+        }
+        impl Drop for StandaloneTestReset {
+            fn drop(&mut self) {
+                set_v95_host_features(self.pauth_lr, self.cpa, self.cssc);
+                V95_GUEST_SEEN.store(self.guest_seen, Ordering::Release);
+                V95_USER_CSSC_SHADOW_PAGES.store(self.shadow_before, Ordering::Relaxed);
+                V95_USER_CSSC_POOL_STUBS.store(self.pool_stubs_before, Ordering::Relaxed);
+                V95_USER_PAGES.store(self.user_pages_before, Ordering::Relaxed);
+                V95_USER_WORDS.store(self.user_words_before, Ordering::Relaxed);
+                let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+                forget_task_cssc(&mut g, self.scratch);
+                g.pa_v95_shadows.clear();
+                g.shadow_pool = UserCsscShadowPool::default();
+            }
+        }
+
+        let _global_guard = V95_TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = u64::MAX - 2;
+        let _reset = StandaloneTestReset {
+            pauth_lr: v95_host_has_pauth_lr(),
+            cpa: v95_host_has_cpa(),
+            cssc: v95_host_has_cssc(),
+            guest_seen: v95_guest_seen(),
+            shadow_before: V95_USER_CSSC_SHADOW_PAGES.load(Ordering::Relaxed),
+            pool_stubs_before: V95_USER_CSSC_POOL_STUBS.load(Ordering::Relaxed),
+            user_pages_before: V95_USER_PAGES.load(Ordering::Relaxed),
+            user_words_before: V95_USER_WORDS.load(Ordering::Relaxed),
+            scratch,
+        };
+        set_v95_host_features(false, false, false);
+
+        let seg_vmaddr = 0x1_0000_0000u64;
+        let hdr_va = 0x1_0400_0000u64;
+        // sizeofcmds = 4416 -> header_end_off = 0x1160 (word 88 on page 1), safe_off = 0x2000.
+        let hdr = build_test_standalone_exec_hdr(seg_vmaddr, 0x4000, 4416, seg_vmaddr + 0x1190, 0x2070, 0, 2, false);
+        assert_eq!(parse_standalone_exec_header(&hdr), Some((0x1160, 0x2000, 0x4000, vec![(0x3000, 0x210, 0x1000)])));
+
+        // Reject MH_DYLIB_IN_CACHE and __fips_hmacs images.
+        let dsc_flag_hdr = build_test_standalone_exec_hdr(
+            seg_vmaddr,
+            0x4000,
+            4416,
+            seg_vmaddr + 0x1190,
+            0x2070,
+            0x8000_0000,
+            6,
+            false,
+        );
+        assert_eq!(parse_standalone_exec_header(&dsc_flag_hdr), None);
+        let fips_hdr =
+            build_test_standalone_exec_hdr(seg_vmaddr, 0x4000, 4416, seg_vmaddr + 0x1190, 0x2070, 0, 2, true);
+        assert_eq!(parse_standalone_exec_header(&fips_hdr), None);
+
+        let task = 61u64;
+        // Page 1 (< safe_off = 0x2000): words 0..88 hold remaining load commands (must never be patched),
+        // while words >= 88 hold __text PAuth_LR + CSSC words that MUST be shadow-patched without touching guest RAM.
+        let mut page1 = AlignedPage([0u32; 1024]);
+        page1.0[..980].fill(0x9100_4020);
+        page1.0[8] = 0x9ad3_6d08; // inside 0..32+sizeofcmds (word 8 < 88)
+        page1.0[10] = 0xdac1_a7fe; // pacibsppc inside 0..32+sizeofcmds (must stay verbatim in shadow)
+        page1.0[90] = 0xdac1_a7fe; // pacibsppc past 32+sizeofcmds -> NOP in shadow
+        page1.0[95] = 0x9ad3_6d08; // umin x8, x8, x19 -> B __PAGEZERO tramp in shadow
+        page1.0[98] = 0x5520_011f; // retabsppc #8 (distance 8 from word 90) -> RET in shadow
+        page1.0[980] = 0xd65f_03c0;
+
+        // Page 2 (0x2000 >= safe_off) is proven code with a 1-word CSSC (Rd == xzr) and two trampoline CSSC words.
+        let mut page2 = AlignedPage([0x9100_4020u32; 1024]);
+        page2.0[0] = 0xdac1_a7fe;
+        page2.0[1] = 0xa9bf_7bfd;
+        page2.0[10] = 0x9ad3_6d1f; // umin xzr, x8, x19 -> NOP
+        page2.0[20] = 0x9ad3_6d08; // umin x8, x8, x19 -> B stub
+        page2.0[40] = 0x1ac2_6020; // smax w0, w1, w2 -> sibling B stub
+
+        // Page 3 (0x3000) holds __text prefix (0..0x200) and candidate slack (0x210..0x1000).
+        let mut page3 = AlignedPage([0u32; 1024]);
+        page3.0[..128].fill(0x9100_4020);
+
+        // Small 1-page header binary (sizeofcmds = 512 -> header_end_off = 0x220 = word 136, safe_off = 0x1000)
+        // to test page 0 past 32+sizeofcmds shadow patching (bulk PAuth_LR/CPA + CSSC via __PAGEZERO tramp).
+        let hdr_small_raw =
+            build_test_standalone_exec_hdr(seg_vmaddr, 0x2000, 512, seg_vmaddr + 0x220, 0x1000, 0, 2, false);
+        let mut hdr_small = AlignedPage([0u32; 1024]);
+        for (i, chunk) in hdr_small_raw.chunks_exact(4).enumerate() {
+            hdr_small.0[i] = u32::from_le_bytes(chunk.try_into().unwrap());
+        }
+        hdr_small.0[70] = 0xdac1_a7fe; // inside load-command padding (< 0x220)
+        hdr_small.0[72] = 0x9ad3_6d08; // inside load-command padding (< 0x220)
+        hdr_small.0[136..].fill(0x9100_4020);
+        hdr_small.0[140] = 0xdac1_a7fe; // pacibsppc past 32+sizeofcmds -> NOP in shadow
+        hdr_small.0[144] = 0x9a08_2f1a; // addpt x26, x24, x8, lsl #3 -> ADD in shadow
+        hdr_small.0[145] = 0x9ad3_6d08; // umin x8, x8, x19 -> B __PAGEZERO tramp
+        hdr_small.0[148] = 0x5520_011f; // retabsppc #8 (distance 8 from 140) -> RET in shadow
+        let hdr_small_orig = hdr_small.0;
+        let hdr_small_va = 0x1_0500_0000u64;
+
+        let hdr_pa = hdr.as_ptr() as u64;
+        let p1_pa = page1.0.as_ptr() as u64;
+        let p2_pa = page2.0.as_ptr() as u64;
+        let p3_pa = page3.0.as_ptr() as u64;
+        let hdr_small_pa = hdr_small.0.as_ptr() as u64;
+        let is_valid = |pa: u64| [hdr_pa, p1_pa, p2_pa, p3_pa, hdr_small_pa].contains(&pa);
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+
+        // SAFETY: `page1`, `page2`, `page3`, `hdr_small` are 4096-byte `[u32; 1024]` arrays alive across this test.
+        let p1_bytes: &[u8] = unsafe { std::slice::from_raw_parts(p1_pa as *const u8, 4096) };
+        // SAFETY: see above (`page2`).
+        let p2_bytes: &[u8] = unsafe { std::slice::from_raw_parts(p2_pa as *const u8, 4096) };
+        // SAFETY: see above (`page3`).
+        let p3_bytes: &[u8] = unsafe { std::slice::from_raw_parts(p3_pa as *const u8, 4096) };
+        // SAFETY: see above (`hdr_small`).
+        let hdr_small_bytes: &[u8] = unsafe { std::slice::from_raw_parts(hdr_small_pa as *const u8, 4096) };
+
+        let mut sh = TestShadowPool::new(16, 0x2000_0000);
+        let mut st = V95UserCsscState::default();
+        sh.attach(&mut st);
+        st.on_task_page_mapped(task, hdr_va, hdr_pa, &hdr, false, &is_valid, &flush_noop, &patched_cnt, &slack_cnt);
+        st.on_task_page_mapped(
+            task,
+            hdr_va + 0x1000,
+            p1_pa,
+            p1_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            hdr_va + 0x2000,
+            p2_pa,
+            p2_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            hdr_va + 0x3000,
+            p3_pa,
+            p3_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        // Only page 3 (>= safe_lo) promoted slack; page 1 (< safe_lo) must never promote trailing-zero slack.
+        assert_eq!(slack_cnt.load(Ordering::Relaxed), 1);
+
+        // Bytes inside 0..32+sizeofcmds on page 0 and page 1 (< code_lo) must never be shadow-patched.
+        assert_eq!(
+            st.try_patch_task_site(
+                task,
+                hdr_va + 0x900,
+                0x9ad3_6d08,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            )
+            .len,
+            0
+        );
+        assert_eq!(
+            st.try_patch_task_site(
+                task,
+                hdr_va + 0x1000 + 8 * 4,
+                0x9ad3_6d08,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            )
+            .len,
+            0
+        );
+        assert_eq!(page1.0[8], 0x9ad3_6d08);
+
+        // Page 1 past 32+sizeofcmds (< safe_lo) IS shadow-patched via __PAGEZERO trampoline + bulk text_fixup_v95,
+        // leaving guest RAM 100% untouched and preserving 0..32+sizeofcmds in the shadow page too.
+        let p1_ops = st.try_patch_task_site(
+            task,
+            hdr_va + 0x1000 + 95 * 4,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(p1_ops.len, 2);
+        assert!((STANDALONE_TRAMP_LO..STANDALONE_TRAMP_HI).contains(&p1_ops.ops[0].va));
+        assert_eq!(p1_ops.ops[0].va, 0x0000_ffff_f000);
+        assert_eq!(p1_ops.ops[1].va, hdr_va + 0x1000);
+        let tramp_off = p1_ops.ops[0].offset;
+        let p1_sh_off = p1_ops.ops[1].offset;
+        let p1_cursor = st.task_tramp_pages.get(&task).unwrap()[0].cursor;
+        assert_eq!(page1.0[8], 0x9ad3_6d08);
+        assert_eq!(page1.0[10], 0xdac1_a7fe);
+        assert_eq!(page1.0[90], 0xdac1_a7fe);
+        assert_eq!(page1.0[95], 0x9ad3_6d08);
+        assert_eq!(page1.0[98], 0x5520_011f);
+        assert_eq!(sh.word(p1_sh_off, 8), 0x9ad3_6d08);
+        assert_eq!(sh.word(p1_sh_off, 10), 0xdac1_a7fe);
+        assert_eq!(sh.word(p1_sh_off, 90), 0xd503_201f); // bulk PAuth_LR NOP
+        assert_eq!(sh.word(p1_sh_off, 98), 0xd65f_03c0); // bulk PAuth_LR RET
+        assert_eq!(
+            sh.word(p1_sh_off, 95),
+            xnuhost_abi::stub::enc_b_pc(hdr_va + 0x1000 + 95 * 4, 0x0000_ffff_f000 + u64::from(p1_cursor)).unwrap()
+        );
+        assert_ne!(sh.word(tramp_off, (p1_cursor / 4) as usize), 0);
+
+        // Page 2 (>= safe_lo) patches 1-word CSSC and trampoline CSSC + sibling into shadow, reusing the same
+        // __PAGEZERO trampoline page while keeping guest RAM untouched.
+        let p2_ops = st.try_patch_task_site(
+            task,
+            hdr_va + 0x2000 + 20 * 4,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(p2_ops.len, 2);
+        assert_eq!(p2_ops.ops[0].va, 0x0000_ffff_f000);
+        assert_eq!(p2_ops.ops[0].offset, tramp_off);
+        assert_eq!(p2_ops.ops[1].va, hdr_va + 0x2000);
+        let p2_sh_off = p2_ops.ops[1].offset;
+        assert_eq!(page2.0[10], 0x9ad3_6d1f);
+        assert_eq!(page2.0[20], 0x9ad3_6d08);
+        assert_eq!(sh.word(p2_sh_off, 10), 0xd503_201f);
+        assert_eq!(sh.word(p2_sh_off, 20) & 0xfc00_0000, 0x1400_0000);
+        assert_eq!(sh.word(p2_sh_off, 40) & 0xfc00_0000, 0x1400_0000);
+
+        // Page 0 past 32+sizeofcmds on a 1-page header binary mapped RX IS shadow-patched while bytes 0..0x220
+        // and guest RAM stay untouched.
+        let rx = xnuhost_abi::XH_PROT_READ | xnuhost_abi::XH_PROT_EXEC;
+        let (p0_pa_sh_off, p0_pa_fp) = st
+            .on_task_page_mapped_ex(
+                task,
+                hdr_small_va,
+                hdr_small_pa,
+                hdr_small_bytes,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            )
+            .expect("RX page 0 past 32+sizeofcmds populates shared PA shadow");
+        assert_eq!(p0_pa_fp, page_fingerprint(&hdr_small_orig));
+        assert_eq!(hdr_small.0, hdr_small_orig, "guest RAM header page must remain 100% untouched");
+        assert_eq!(sh.word(p0_pa_sh_off, 70), 0xdac1_a7fe);
+        assert_eq!(sh.word(p0_pa_sh_off, 72), 0x9ad3_6d08);
+        assert_eq!(sh.word(p0_pa_sh_off, 140), 0xd503_201f); // bulk PAuth_LR NOP
+        assert_eq!(sh.word(p0_pa_sh_off, 144), 0x8b08_0f1a); // bulk CPA ADD
+        assert_eq!(sh.word(p0_pa_sh_off, 145), 0x9ad3_6d08); // CSSC untouched in shared PA shadow
+        assert_eq!(sh.word(p0_pa_sh_off, 148), 0xd65f_03c0); // bulk PAuth_LR RET
+        assert_eq!(
+            st.try_patch_task_site(
+                task,
+                hdr_small_va + 72 * 4,
+                0x9ad3_6d08,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            )
+            .len,
+            0
+        );
+        let p0_ops = st.try_patch_task_site(
+            task,
+            hdr_small_va + 145 * 4,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(p0_ops.len, 2);
+        assert_eq!(p0_ops.ops[0].va, 0x0000_ffff_f000);
+        assert_eq!(p0_ops.ops[1].va, hdr_small_va);
+        let p0_sh_off = p0_ops.ops[1].offset;
+        assert_ne!(p0_sh_off, p0_pa_sh_off);
+        assert_eq!(sh.word(p0_pa_sh_off, 145), 0x9ad3_6d08);
+        assert_eq!(hdr_small.0, hdr_small_orig, "guest RAM header page must remain 100% untouched");
+        assert_eq!(sh.word(p0_sh_off, 70), 0xdac1_a7fe);
+        assert_eq!(sh.word(p0_sh_off, 72), 0x9ad3_6d08);
+        assert_eq!(sh.word(p0_sh_off, 140), 0xd503_201f); // bulk PAuth_LR NOP
+        assert_eq!(sh.word(p0_sh_off, 144), 0x8b08_0f1a); // bulk CPA ADD
+        assert_eq!(sh.word(p0_sh_off, 145) & 0xfc00_0000, 0x1400_0000); // B __PAGEZERO tramp
+        assert_eq!(sh.word(p0_sh_off, 148), 0xd65f_03c0); // bulk PAuth_LR RET
+        assert_eq!(
+            st.on_task_page_mapped_ex(
+                task,
+                hdr_small_va,
+                hdr_small_pa,
+                hdr_small_bytes,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            )
+            .map(|(off, _)| off),
+            Some(p0_sh_off)
+        );
+
+        // Standalone binary above __PAGEZERO B-branch reach (> 0x1_0800_0000) still falls back to __TEXT slack.
+        let high_va = 0x1_1000_0000u64;
+        st.on_task_page_mapped(task, high_va, hdr_pa, &hdr, false, &is_valid, &flush_noop, &patched_cnt, &slack_cnt);
+        st.on_task_page_mapped(
+            task,
+            high_va + 0x2000,
+            p2_pa,
+            p2_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            high_va + 0x3000,
+            p3_pa,
+            p3_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        let high_ops = st.try_patch_task_site(
+            task,
+            high_va + 0x2000 + 20 * 4,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(high_ops.len, 2);
+        assert_eq!(high_ops.ops[0].va, high_va + 0x3000);
+        assert_eq!(high_ops.ops[1].va, high_va + 0x2000);
+        assert_eq!(page3.0[0x210 / 4], 0);
+        assert_ne!(sh.word(high_ops.ops[0].offset, 0x210 / 4), 0);
+
+        // Verify forget_task drops standalone segments + task_tramp_pages, recycles all shadow_pool slots into
+        // free_slots, and standalone __PAGEZERO trampoline pages resolve through v95_user_shadow_trampoline_for_pc.
+        let mut g_sh = TestShadowPool::new(8, 0x3000_0000);
+        let (s_ops, tramp_stub_va) = {
+            let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+            g_sh.attach(&mut g);
+            g.on_task_page_mapped(
+                scratch,
+                hdr_va,
+                hdr_pa,
+                &hdr,
+                false,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            );
+            g.on_task_page_mapped(
+                scratch,
+                hdr_va + 0x2000,
+                p2_pa,
+                p2_bytes,
+                true,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            );
+            let s_ops = g.try_patch_task_site(
+                scratch,
+                hdr_va + 0x2000 + 20 * 4,
+                0x9ad3_6d08,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            );
+            assert_eq!(s_ops.len, 2);
+            assert_eq!(s_ops.ops[0].va, 0x0000_ffff_f000);
+            assert_eq!(s_ops.ops[1].va, hdr_va + 0x2000);
+            assert_eq!(g.shadow_pool.free_slots.len(), 0);
+            assert!(g.task_exec_segs.contains_key(&scratch));
+            let tp_cur = g.task_tramp_pages.get(&scratch).unwrap()[0].cursor;
+            (s_ops, 0x0000_ffff_f000 + u64::from(tp_cur))
+        };
+        assert_eq!(
+            v95_user_shadow_trampoline_for_pc(scratch, tramp_stub_va),
+            Some((0x0000_ffff_f000, s_ops.ops[0].offset))
+        );
+        assert_eq!(
+            v95_user_trampoline_fault_mapping(scratch, tramp_stub_va, tramp_stub_va),
+            Some((0x0000_ffff_f000, s_ops.ops[0].offset, 4096))
+        );
+        // Caller-only page (`hdr_va + 0x2000`, `has_tramp == false`) must not resolve as trampoline.
+        assert_eq!(v95_user_shadow_trampoline_for_pc(scratch, hdr_va + 0x2050), None);
+        forget_task(scratch);
+        {
+            let g = v95_user_cssc_state().read().unwrap_or_else(|e| e.into_inner());
+            assert!(!g.task_exec_segs.contains_key(&scratch));
+            assert!(!g.task_tramp_pages.contains_key(&scratch));
+            assert_eq!(g.shadow_pool.free_slots.len(), 2);
+        }
+        assert_eq!(v95_user_shadow_trampoline_for_pc(scratch, tramp_stub_va), None);
+    }
+
+    #[test]
+    fn v95_standalone_pagezero_cssc_trampoline_patches_dense_binary_and_recycles_on_forget() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        struct DenseReset {
+            stubs_before: u64,
+            shadow_before: u64,
+            task: u64,
+        }
+        impl Drop for DenseReset {
+            fn drop(&mut self) {
+                V95_USER_CSSC_POOL_STUBS.store(self.stubs_before, Ordering::Relaxed);
+                V95_USER_CSSC_SHADOW_PAGES.store(self.shadow_before, Ordering::Relaxed);
+                let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+                forget_task_cssc(&mut g, self.task);
+                g.pa_v95_shadows.clear();
+                g.shadow_pool = UserCsscShadowPool::default();
+            }
+        }
+
+        let _global_guard = V95_TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let task = u64::MAX - 20;
+        let _reset = DenseReset {
+            stubs_before: V95_USER_CSSC_POOL_STUBS.load(Ordering::Relaxed),
+            shadow_before: V95_USER_CSSC_SHADOW_PAGES.load(Ordering::Relaxed),
+            task,
+        };
+
+        let seg_vmaddr = 0x1_0000_0000u64;
+        let hdr_va = 0x1_0200_0000u64;
+        // Zero slack in __TEXT (page 0 is header/cmds, page 1 is completely packed with code).
+        let hdr = build_test_standalone_exec_hdr(seg_vmaddr, 0x2000, 4064, seg_vmaddr + 0x1000, 0x1000, 0, 2, false);
+        let mut dense_p1 = AlignedPage([0x9100_4020u32; 1024]);
+        dense_p1.0[0] = 0xdac1_a7fe;
+        dense_p1.0[12] = 0x9ad3_6d08; // umin x8, x8, x19
+        dense_p1.0[1023] = 0xd65f_03c0; // RET (zero trailing slack)
+
+        let hdr_pa = hdr.as_ptr() as u64;
+        let p1_pa = dense_p1.0.as_ptr() as u64;
+        let is_valid = |pa: u64| pa == hdr_pa || pa == p1_pa;
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+        // SAFETY: `dense_p1` is a 4096-byte `[u32; 1024]` array alive for this test.
+        let p1_bytes: &[u8] = unsafe { std::slice::from_raw_parts(p1_pa as *const u8, 4096) };
+
+        let mut sh = TestShadowPool::new(8, 0x3800_0000);
+        let (ops, stub_va) = {
+            let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+            sh.attach(&mut g);
+            g.on_task_page_mapped(task, hdr_va, hdr_pa, &hdr, false, &is_valid, &flush_noop, &patched_cnt, &slack_cnt);
+            g.on_task_page_mapped(
+                task,
+                hdr_va + 0x1000,
+                p1_pa,
+                p1_bytes,
+                true,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            );
+            assert_eq!(slack_cnt.load(Ordering::Relaxed), 0);
+
+            let ops = g.try_patch_task_site(
+                task,
+                hdr_va + 0x1000 + 12 * 4,
+                0x9ad3_6d08,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            );
+            assert_eq!(ops.len, 2);
+            assert_eq!(ops.ops[0].va, 0x0000_ffff_f000);
+            assert_eq!(ops.ops[1].va, hdr_va + 0x1000);
+            let tp = g.task_tramp_pages.get(&task).unwrap()[0];
+            assert_eq!(tp.va, 0x0000_ffff_f000);
+            assert!(tp.cursor < 4096);
+            let stub_va = tp.va + u64::from(tp.cursor);
+            assert_eq!(dense_p1.0[12], 0x9ad3_6d08, "guest RAM must stay untouched");
+            assert_eq!(
+                sh.word(ops.ops[1].offset, 12),
+                xnuhost_abi::stub::enc_b_pc(hdr_va + 0x1000 + 12 * 4, stub_va).unwrap()
+            );
+            assert_ne!(sh.word(ops.ops[0].offset, (tp.cursor / 4) as usize), 0);
+
+            // Retrap replays [0x0000_ffff_f000, caller_page] without allocating another stub.
+            let retrap = g.try_patch_task_site(
+                task,
+                hdr_va + 0x1000 + 12 * 4,
+                0x9ad3_6d08,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            );
+            assert_eq!(retrap.len, 2);
+            assert_eq!(retrap.ops[0], ops.ops[0]);
+            assert_eq!(retrap.ops[1], ops.ops[1]);
+            assert_eq!(g.task_tramp_pages.get(&task).unwrap()[0].cursor, tp.cursor);
+            (ops, stub_va)
+        };
+
+        assert_eq!(v95_user_shadow_trampoline_for_pc(task, stub_va), Some((0x0000_ffff_f000, ops.ops[0].offset)));
+        assert_eq!(v95_user_trampoline_fault_op(task, stub_va, stub_va), Some(ops.ops[0]));
+        forget_task(task);
+        assert_eq!(v95_user_shadow_trampoline_for_pc(task, stub_va), None);
+        let g = v95_user_cssc_state().read().unwrap_or_else(|e| e.into_inner());
+        assert!(!g.task_tramp_pages.contains_key(&task));
+        assert_eq!(g.shadow_pool.free_slots.len(), 2);
+    }
+
+    #[test]
+    fn v95_is_fips_protected_user_page_lazy_allows_signed_header_shadow_and_blocks_fips_until_release() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        struct FipsLazyReset {
+            pauth_lr: bool,
+            cpa: bool,
+            cssc: bool,
+            guest_seen: bool,
+            fips_released: bool,
+            shadow_before: u64,
+            pool_stubs_before: u64,
+            user_pages_before: u64,
+            user_words_before: u64,
+            task: u64,
+            pa_signed: u64,
+            pa_fips: u64,
+            unslid_fips: u64,
+        }
+        impl Drop for FipsLazyReset {
+            fn drop(&mut self) {
+                set_v95_host_features(self.pauth_lr, self.cpa, self.cssc);
+                V95_GUEST_SEEN.store(self.guest_seen, Ordering::Release);
+                USER_FIPS_RELEASED.store(self.fips_released, Ordering::Release);
+                V95_USER_CSSC_SHADOW_PAGES.store(self.shadow_before, Ordering::Relaxed);
+                V95_USER_CSSC_POOL_STUBS.store(self.pool_stubs_before, Ordering::Relaxed);
+                V95_USER_PAGES.store(self.user_pages_before, Ordering::Relaxed);
+                V95_USER_WORDS.store(self.user_words_before, Ordering::Relaxed);
+                {
+                    let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+                    st.protected_pas.remove(&self.pa_signed);
+                    st.protected_pas.remove(&self.pa_fips);
+                    st.fips_pas.remove(&self.pa_signed);
+                    st.fips_pas.remove(&self.pa_fips);
+                    st.non_pac_originals.remove(&self.pa_signed);
+                    st.non_pac_originals.remove(&self.pa_fips);
+                    st.sync_counts();
+                }
+                let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+                forget_task_cssc(&mut g, self.task);
+                g.pa_v95_shadows.clear();
+                g.exec_pages.remove(&self.unslid_fips);
+                g.shadow_pages.remove(&self.unslid_fips);
+                g.pa_to_unslid.remove(&self.pa_fips);
+                g.patched_pcs.retain(|&pc| (pc & !0xfff) != self.unslid_fips);
+                g.user_pool = UserCsscPool::default();
+                g.shadow_pool = UserCsscShadowPool::default();
+            }
+        }
+
+        let _machine_guard = crate::cpu::tests::machine();
+        let _global_guard = V95_TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let task = u64::MAX - 21;
+        let slide = 0x0500_0000u64;
+        let dsc_base_unslid = 0x1_8000_0000u64;
+        let unslid_fips = 0x1_8000_4000u64;
+
+        let mut pages = [AlignedPage([0x9100_4020u32; 1024]), AlignedPage([0x9100_4020u32; 1024])];
+        pages[0].0[90] = 0xdac1_a7fe; // pacibsppc
+        pages[0].0[95] = 0x9ad3_6d08; // umin x8, x8, x19
+        pages[0].0[98] = 0x5520_011f; // retabsppc #8
+        pages[1].0[10] = 0xdac1_a7fe; // pacibsppc
+        pages[1].0[18] = 0x5520_011f; // retabsppc #8
+        pages[1].0[20] = 0x9ad3_6d08; // umin x8, x8, x19
+
+        let pa_signed = pages[0].0.as_ptr() as u64;
+        let pa_fips = pages[1].0.as_ptr() as u64;
+        let _reset = FipsLazyReset {
+            pauth_lr: v95_host_has_pauth_lr(),
+            cpa: v95_host_has_cpa(),
+            cssc: v95_host_has_cssc(),
+            guest_seen: v95_guest_seen(),
+            fips_released: USER_FIPS_RELEASED.load(Ordering::Acquire),
+            shadow_before: V95_USER_CSSC_SHADOW_PAGES.load(Ordering::Relaxed),
+            pool_stubs_before: V95_USER_CSSC_POOL_STUBS.load(Ordering::Relaxed),
+            user_pages_before: V95_USER_PAGES.load(Ordering::Relaxed),
+            user_words_before: V95_USER_WORDS.load(Ordering::Relaxed),
+            task,
+            pa_signed,
+            pa_fips,
+            unslid_fips,
+        };
+
+        let _win = crate::mem::tests::window(pages.as_mut_ptr() as *mut u8, pa_signed, 8192);
+        set_v95_host_features(false, false, false);
+        V95_GUEST_SEEN.store(true, Ordering::Release);
+        USER_FIPS_RELEASED.store(false, Ordering::Release);
+
+        let orig_signed = pages[0].0;
+        let orig_fips = pages[1].0;
+        {
+            let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.protected_pas.insert(pa_signed, page_fingerprint(&orig_signed));
+            st.protected_pas.insert(pa_fips, page_fingerprint(&orig_fips));
+            st.fips_pas.insert(pa_fips);
+            st.sync_counts();
+        }
+
+        // In-place user_text_fixup_v95 still skips signed-header-run page (protected_pas), while
+        // is_fips_protected_user_page_lazy allows copy-on-patch shadow patching on it.
+        assert!(is_protected_user_page_lazy(pa_signed));
+        assert!(!is_fips_protected_user_page_lazy(pa_signed));
+        assert!(is_fips_protected_user_page_lazy(pa_fips));
+        assert_eq!(user_text_fixup_v95(pa_signed, &mut pages[0].0), 0);
+        assert_eq!(pages[0].0, orig_signed);
+
+        let seg_vmaddr = 0x1_0000_0000u64;
+        let hdr_va = 0x1_0600_0000u64;
+        let hdr = build_test_standalone_exec_hdr(seg_vmaddr, 0x3000, 4416, seg_vmaddr + 0x1190, 0x1e00, 0, 2, false);
+        let mut dsc_hdr = vec![0u8; 4096];
+        dsc_hdr[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        dsc_hdr[16..20].copy_from_slice(&0x48u32.to_le_bytes());
+        dsc_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        dsc_hdr[0x48..0x50].copy_from_slice(&dsc_base_unslid.to_le_bytes());
+
+        let mut pool_buf = vec![0u32; (crate::mem::USER_CSSC_POOL_SIZE / 4) as usize];
+        let mut sh = TestShadowPool::new(8, 0x3c00_0000);
+        {
+            let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+            sh.attach(&mut g);
+            g.user_pool = UserCsscPool {
+                host_base: pool_buf.as_mut_ptr() as u64,
+                size: crate::mem::USER_CSSC_POOL_SIZE,
+                fd_off: 0x4300_0000,
+                cursor: crate::mem::USER_CSSC_POOL_SIZE,
+                disabled: false,
+            };
+        }
+
+        let rx = xnuhost_abi::XH_PROT_READ | xnuhost_abi::XH_PROT_EXEC;
+        // SAFETY: `pages` is a live 8192-byte window containing `pa_signed` and `pa_fips`.
+        let signed_bytes: &[u8] = unsafe { std::slice::from_raw_parts(pa_signed as *const u8, 4096) };
+        // SAFETY: see above (`pages[1]`).
+        let fips_bytes: &[u8] = unsafe { std::slice::from_raw_parts(pa_fips as *const u8, 4096) };
+        assert_eq!(on_user_task_map_v95_cssc(task, hdr_va, pa_signed, &hdr, false, xnuhost_abi::XH_PROT_READ), None);
+        let signed_pa_sh_off = on_user_task_map_v95_cssc(task, hdr_va + 0x1000, pa_signed, signed_bytes, true, rx)
+            .expect("non-FIPS signed-header-run page populates shared PA shadow on RX map");
+        assert_eq!(pages[0].0, orig_signed);
+        assert_eq!(sh.word(signed_pa_sh_off, 90), 0xd503_201f);
+        assert_eq!(sh.word(signed_pa_sh_off, 95), 0x9ad3_6d08);
+        assert_eq!(sh.word(signed_pa_sh_off, 98), 0xd65f_03c0);
+        assert_eq!(
+            on_user_task_map_v95_cssc(task, dsc_base_unslid + slide, pa_fips, &dsc_hdr, false, xnuhost_abi::XH_PROT_READ),
+            None
+        );
+        assert_eq!(on_user_task_map_v95_cssc(task, unslid_fips + slide, pa_fips, fips_bytes, true, rx), None);
+
+        // Signed-header-run page (not in fips_pas) shadow-patches cleanly while guest RAM stays untouched.
+        let signed_ops = try_patch_user_cssc_site(task, hdr_va + 0x1000 + 95 * 4, 0x9ad3_6d08);
+        assert_eq!(signed_ops.len, 2);
+        assert_ne!(signed_ops.ops[1].offset, signed_pa_sh_off);
+        assert_eq!(sh.word(signed_pa_sh_off, 95), 0x9ad3_6d08);
+        assert_eq!(pages[0].0, orig_signed);
+        assert_eq!(sh.word(signed_ops.ops[1].offset, 90), 0xd503_201f);
+        assert_eq!(sh.word(signed_ops.ops[1].offset, 98), 0xd65f_03c0);
+
+        // FIPS page (in fips_pas, pre-release) is blocked from shadow patching until user_fips_release().
+        assert_eq!(try_patch_user_cssc_site(task, unslid_fips + slide + 20 * 4, 0x9ad3_6d08).len, 0);
+        user_fips_release();
+        assert!(!is_fips_protected_user_page_lazy(pa_fips));
+        assert_ne!(pages[1].0[10], orig_fips[10], "user_fips_release lowers FIPS guest RAM");
+        let fips_ops = try_patch_user_cssc_site(task, unslid_fips + slide + 20 * 4, 0x9ad3_6d08);
+        assert_eq!(fips_ops.len, 1);
+
+        // Also verify recycled-frame eviction in is_fips_protected_user_page_lazy when fingerprint mismatches.
+        USER_FIPS_RELEASED.store(false, Ordering::Release);
+        {
+            let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.protected_pas.insert(pa_fips, 0xdead_beef_cafe_babe);
+            st.fips_pas.insert(pa_fips);
+            st.sync_counts();
+        }
+        assert!(!is_fips_protected_user_page_lazy(pa_fips));
+        let st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!st.protected_pas.contains_key(&pa_fips));
+        assert!(!st.fips_pas.contains(&pa_fips));
+    }
+
+    #[test]
+    fn out_of_order_signed_header_restore_undoes_early_non_pac_edits() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        struct OutOfOrderReset {
+            pauth_lr: bool,
+            cpa: bool,
+            cssc: bool,
+            guest_seen: bool,
+            user_pages_before: u64,
+            user_words_before: u64,
+            signed_run_before: u64,
+            task: u64,
+            pa1: u64,
+        }
+        impl Drop for OutOfOrderReset {
+            fn drop(&mut self) {
+                set_v95_host_features(self.pauth_lr, self.cpa, self.cssc);
+                V95_GUEST_SEEN.store(self.guest_seen, Ordering::Release);
+                V95_USER_PAGES.store(self.user_pages_before, Ordering::Relaxed);
+                V95_USER_WORDS.store(self.user_words_before, Ordering::Relaxed);
+                SIGNED_RUN_PAGES.store(self.signed_run_before, Ordering::Relaxed);
+                let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+                st.signed_heads.retain(|&(t, _), _| t != self.task);
+                st.exec_heads.retain(|&(t, _), _| t != self.task);
+                st.early_standalone_exec.remove(&self.task);
+                st.protected_pas.remove(&self.pa1);
+                st.non_pac_originals.remove(&self.pa1);
+                SIGNED_HEADS_COUNT.store(st.signed_heads.len(), Ordering::Release);
+                st.sync_counts();
+            }
+        }
+
+        let _machine_guard = crate::cpu::tests::machine();
+        let _global_guard = V95_TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let task = u64::MAX - 22;
+        let hdr_va = 0x1_0700_0000u64;
+        let hdr_raw = build_test_standalone_exec_hdr(0x1_0000_0000, 0x3000, 4416, 0x1_0000_1190, 0x1e00, 0, 2, false);
+        let mut pages = [AlignedPage([0u32; 1024]), AlignedPage([0x9100_4020u32; 1024])];
+        for (i, chunk) in hdr_raw.chunks_exact(4).enumerate() {
+            pages[0].0[i] = u32::from_le_bytes(chunk.try_into().unwrap());
+        }
+        pages[1].0[90] = 0xdac1_a7fe; // pacibsppc
+        pages[1].0[94] = 0x9a08_2f1a; // addpt x26, x24, x8, lsl #3
+        pages[1].0[98] = 0x5520_011f; // retabsppc #8
+
+        let orig_p1 = pages[1].0;
+        let pa0 = pages[0].0.as_ptr() as u64;
+        let pa1 = pages[1].0.as_ptr() as u64;
+        let _reset = OutOfOrderReset {
+            pauth_lr: v95_host_has_pauth_lr(),
+            cpa: v95_host_has_cpa(),
+            cssc: v95_host_has_cssc(),
+            guest_seen: v95_guest_seen(),
+            user_pages_before: V95_USER_PAGES.load(Ordering::Relaxed),
+            user_words_before: V95_USER_WORDS.load(Ordering::Relaxed),
+            signed_run_before: SIGNED_RUN_PAGES.load(Ordering::Relaxed),
+            task,
+            pa1,
+        };
+
+        let _win = crate::mem::tests::window(pages.as_mut_ptr() as *mut u8, pa0, 8192);
+        set_v95_host_features(false, false, false);
+
+        // 1. Page 1 is lowered in-place before page 0 is mapped.
+        assert_eq!(user_text_fixup_v95(pa1, &mut pages[1].0), 3);
+        assert_ne!(pages[1].0, orig_p1);
+        assert!(user_fips_state().lock().unwrap().non_pac_originals.contains_key(&pa1));
+
+        // 2. Page 1 is mapped exec before page 0 header -> recorded in early_standalone_exec.
+        // SAFETY: `pages` is a live 8192-byte window covering `pa0` and `pa1`.
+        let p0_bytes: &[u8] = unsafe { std::slice::from_raw_parts(pa0 as *const u8, 4096) };
+        // SAFETY: see above (`pages[1]`).
+        let p1_bytes: &[u8] = unsafe { std::slice::from_raw_parts(pa1 as *const u8, 4096) };
+        note_signed_header_run(task, hdr_va + 4096, pa1, p1_bytes, true, false);
+        {
+            let st = user_fips_state().lock().unwrap();
+            assert!(!st.protected_pas.contains_key(&pa1));
+            assert_eq!(st.early_standalone_exec.get(&task).map(Vec::as_slice), Some([(hdr_va + 4096, pa1)].as_slice()));
+        }
+
+        // 3. Mapping page 0 later restores page 1 in guest RAM to Apple's exact original words and protects pa1.
+        note_signed_header_run(task, hdr_va, pa0, p0_bytes, false, false);
+        assert_eq!(pages[1].0, orig_p1, "page 1 in guest RAM must be restored to original words");
+        {
+            let st = user_fips_state().lock().unwrap();
+            assert!(!st.non_pac_originals.contains_key(&pa1));
+            assert!(!st.early_standalone_exec.contains_key(&task));
+            assert_eq!(st.protected_pas.get(&pa1), Some(&page_fingerprint(&orig_p1)));
+        }
+        assert_eq!(user_text_fixup_v95(pa1, &mut pages[1].0), 0);
+        assert_eq!(pages[1].0, orig_p1);
+    }
+
+    #[test]
+    fn v95_user_cssc_pool_patches_dense_first_128mib_without_slack_and_replays_after_eviction() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        struct GlobalPoolReset {
+            stubs_before: u64,
+            shadow_before: u64,
+            tasks: [u64; 4],
+            unslid_keys: [u64; 2],
+        }
+        impl Drop for GlobalPoolReset {
+            fn drop(&mut self) {
+                V95_USER_CSSC_POOL_READY.store(false, Ordering::Release);
+                V95_USER_BAND_POOLS_ACTIVE.store(false, Ordering::Release);
+                V95_MAIN_DSC_SUBCACHE_PENDING.store(false, Ordering::Release);
+                V95_USER_CSSC_POOL_STUBS.store(self.stubs_before, Ordering::Relaxed);
+                V95_USER_CSSC_SHADOW_PAGES.store(self.shadow_before, Ordering::Relaxed);
+                let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+                g.user_pool = UserCsscPool::default();
+                g.band_pools = UserCsscBandPools::default();
+                g.blocked_band_bases.clear();
+                g.main_dsc_subcache = None;
+                g.main_subcache_done = false;
+                g.pa_v95_shadows.clear();
+                g.shadow_pool = UserCsscShadowPool::default();
+                for t in self.tasks {
+                    g.task_slides.remove(&t);
+                    g.pending_exec_pages.remove(&t);
+                    g.task_exec_segs.remove(&t);
+                }
+                for u in self.unslid_keys {
+                    g.shadow_pages.remove(&u);
+                }
+            }
+        }
+
+        let _global_guard = V95_TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let task = u64::MAX - 10;
+        let small_tasks = [u64::MAX - 11, u64::MAX - 12, u64::MAX - 13];
+        let mut sh = TestShadowPool::new(16, 0x5000_0000);
+        let tramp_unslid = 0x1_8000_c000u64;
+        let caller_unslid = 0x1_8000_4000u64;
+        let _reset = GlobalPoolReset {
+            stubs_before: V95_USER_CSSC_POOL_STUBS.load(Ordering::Relaxed),
+            shadow_before: V95_USER_CSSC_SHADOW_PAGES.load(Ordering::Relaxed),
+            tasks: [task, small_tasks[0], small_tasks[1], small_tasks[2]],
+            unslid_keys: [tramp_unslid, caller_unslid],
+        };
+
+        let mut pool_buf = vec![0u32; (crate::mem::USER_CSSC_POOL_SIZE / 4) as usize];
+        let pool_pa = pool_buf.as_mut_ptr() as u64;
+        let fd_off = 0x4000_0000u64;
+        let slide = 0x106c_0000u64;
+        let dsc_base_unslid = 0x1_8000_0000u64;
+        let dense1_unslid = 0x1_8000_4000u64;
+        let dense2_unslid = 0x1_8000_8000u64;
+        let far_unslid = 0x1_9000_0000u64;
+
+        let mut dsc_hdr = vec![0u8; 4096];
+        dsc_hdr[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        dsc_hdr[16..20].copy_from_slice(&0x48u32.to_le_bytes());
+        dsc_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        dsc_hdr[0x48..0x50].copy_from_slice(&dsc_base_unslid.to_le_bytes());
+
+        // Zero trailing slack (`words[1023] == RET != 0`) inside dense first 128 MiB of DSC.
+        let mut dense1 = AlignedPage([0xd503_201f; 1024]);
+        dense1.0[10] = 0x9ad3_6d08; // umin x8, x8, x19
+        dense1.0[1023] = 0xd65f_03c0;
+
+        let mut dense2 = AlignedPage([0xd503_201f; 1024]);
+        dense2.0[20] = 0x5ac0_1820; // ctz w0, w1
+        dense2.0[1023] = 0xd65f_03c0;
+
+        let mut far_page = AlignedPage([0xd503_201f; 1024]);
+        far_page.0[10] = 0x9ad3_6d08;
+        far_page.0[1023] = 0xd65f_03c0;
+
+        let dsc_pa = dsc_hdr.as_ptr() as u64;
+        let dense1_pa = dense1.0.as_ptr() as u64;
+        let dense2_pa = dense2.0.as_ptr() as u64;
+        let far_pa = far_page.0.as_ptr() as u64;
+        let is_valid = |pa: u64| [dsc_pa, dense1_pa, dense2_pa, far_pa].contains(&pa);
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+
+        // SAFETY: each `AlignedPage` is a 4096-byte `[u32; 1024]` array alive for the duration of this test.
+        let dense1_bytes: &[u8] = unsafe { std::slice::from_raw_parts(dense1_pa as *const u8, 4096) };
+        // SAFETY: see above (`dense2`).
+        let dense2_bytes: &[u8] = unsafe { std::slice::from_raw_parts(dense2_pa as *const u8, 4096) };
+        // SAFETY: see above (`far_page`).
+        let far_bytes: &[u8] = unsafe { std::slice::from_raw_parts(far_pa as *const u8, 4096) };
+
+        let mut st = V95UserCsscState::default();
+        sh.attach(&mut st);
+        st.user_pool = UserCsscPool {
+            host_base: pool_pa,
+            size: crate::mem::USER_CSSC_POOL_SIZE,
+            fd_off,
+            cursor: crate::mem::USER_CSSC_POOL_SIZE,
+            disabled: false,
+        };
+        st.on_task_page_mapped(
+            task,
+            dsc_base_unslid + slide,
+            dsc_pa,
+            &dsc_hdr,
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        for (unslid, pa, bytes) in [
+            (dense1_unslid, dense1_pa, dense1_bytes),
+            (dense2_unslid, dense2_pa, dense2_bytes),
+            (far_unslid, far_pa, far_bytes),
+        ] {
+            st.on_task_page_mapped(
+                task,
+                unslid + slide,
+                pa,
+                bytes,
+                true,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            );
+        }
+        assert_eq!(slack_cnt.load(Ordering::Relaxed), 0);
+        assert!(st.active_slack.is_empty());
+
+        // Distant page (> +/-128 MiB from pool) must leave pool.cursor untouched and fall through.
+        assert_eq!(
+            st.try_patch_task_site(
+                task,
+                far_unslid + slide + 10 * 4,
+                0x9ad3_6d08,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            )
+            .len,
+            0
+        );
+        assert_eq!(st.user_pool.cursor, crate::mem::USER_CSSC_POOL_SIZE);
+
+        // Dense first-128-MiB sites allocate top-down from user_pool and patch into caller shadow (guest RAM untouched).
+        let ops1 = st.try_patch_task_site(
+            task,
+            dense1_unslid + slide + 10 * 4,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops1.len, 1);
+        assert_eq!(ops1.ops[0].va, dense1_unslid + slide);
+        let d1_sh_off = ops1.ops[0].offset;
+        let cursor1 = st.user_pool.cursor;
+        assert!(cursor1 < crate::mem::USER_CSSC_POOL_SIZE);
+        let stub1_va = USER_CSSC_POOL_UNSLID_BASE + cursor1;
+        let expected_b1 = xnuhost_abi::stub::enc_b_pc(dense1_unslid + 10 * 4, stub1_va).unwrap();
+        assert_eq!(dense1.0[10], 0x9ad3_6d08);
+        assert_eq!(sh.word(d1_sh_off, 10), expected_b1);
+        assert_ne!(pool_buf[(cursor1 >> 2) as usize], 0);
+
+        let ops2 = st.try_patch_task_site(
+            task,
+            dense2_unslid + slide + 20 * 4,
+            0x5ac0_1820,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops2.len, 1);
+        assert_eq!(ops2.ops[0].va, dense2_unslid + slide);
+        assert!(st.user_pool.cursor < cursor1);
+        let cursor2 = st.user_pool.cursor;
+        assert_eq!(patched_cnt.load(Ordering::Relaxed), 2);
+        assert_eq!(slack_cnt.load(Ordering::Relaxed), 0);
+        assert_eq!(dense2.0[20], 0x5ac0_1820);
+
+        // Already-patched site / second task re-trap returns caller shadow op without consuming pool bytes.
+        let ops1_replay = st.try_patch_task_site(
+            task,
+            dense1_unslid + slide + 10 * 4,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops1_replay.len, 1);
+        assert_eq!(
+            ops1_replay.ops[0],
+            ShadowPatchOp { va: dense1_unslid + slide, offset: d1_sh_off, size: 4096, band_idx: None }
+        );
+        assert_eq!(st.user_pool.cursor, cursor2);
+        assert_eq!(patched_cnt.load(Ordering::Relaxed), 2);
+
+        // Verify global mapping, Layer 2 fault, & UDF #0 shadow trampoline helpers across all valid DSC slides.
+        init_user_cssc_pool(pool_pa, crate::mem::USER_CSSC_POOL_SIZE, fd_off);
+        init_user_cssc_shadow(sh.host_va(), sh.byte_size(), sh.fd_off);
+        assert!(v95_user_pool_ready());
+        {
+            let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(g.record_task_slide(task, slide), Some(slide));
+            g.shadow_pages
+                .insert(tramp_unslid, ShadowPageEntry { slot_idx: 2, orig_fp: 1, has_tramp: true, has_caller: false });
+            g.shadow_pages
+                .insert(caller_unslid, ShadowPageEntry { slot_idx: 3, orig_fp: 2, has_tramp: false, has_caller: true });
+        }
+        let pool_va = USER_CSSC_POOL_UNSLID_BASE + slide;
+        assert_eq!(v95_user_pool_mapping_for_task(task), Some((pool_va, fd_off, crate::mem::USER_CSSC_POOL_SIZE)));
+        assert_eq!(
+            v95_user_trampoline_fault_mapping(task, pool_va + 0x1000, pool_va + 0x1000),
+            Some((pool_va, fd_off, crate::mem::USER_CSSC_POOL_SIZE))
+        );
+        assert_eq!(v95_user_trampoline_fault_mapping(task, pool_va + 0x1000, pool_va + 0x1004), None);
+        assert_eq!(
+            v95_user_trampoline_fault_mapping(task, tramp_unslid + slide + 0xf00, tramp_unslid + slide + 0xf00),
+            Some((tramp_unslid + slide, sh.fd_off + 2 * 4096, 4096))
+        );
+        assert_eq!(
+            v95_user_shadow_trampoline_for_pc(task, tramp_unslid + slide + 0xf00),
+            Some((tramp_unslid + slide, sh.fd_off + 2 * 4096))
+        );
+        // Caller-only shadow page (`has_tramp == false`) must NOT be treated as a trampoline target.
+        assert_eq!(v95_user_shadow_trampoline_for_pc(task, caller_unslid + slide + 0x40), None);
+        assert_eq!(
+            v95_user_trampoline_fault_mapping(task, caller_unslid + slide + 0x40, caller_unslid + slide + 0x40),
+            None
+        );
+
+        for (&small_task, small_slide) in small_tasks.iter().zip([0x0u64, 0x2_4000, 0x10_0000]) {
+            {
+                let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+                assert_eq!(g.record_task_slide(small_task, small_slide), Some(small_slide));
+            }
+            let expected_va = USER_CSSC_POOL_UNSLID_BASE + small_slide;
+            assert!(v95_user_pool_ready());
+            assert_eq!(
+                v95_user_pool_mapping_for_task(small_task),
+                Some((expected_va, fd_off, crate::mem::USER_CSSC_POOL_SIZE))
+            );
+            assert_eq!(
+                v95_user_trampoline_fault_mapping(small_task, expected_va + 0x1000, expected_va + 0x1000),
+                Some((expected_va, fd_off, crate::mem::USER_CSSC_POOL_SIZE))
+            );
+            assert_eq!(v95_user_trampoline_fault_mapping(small_task, expected_va + 0x1000, expected_va + 0x1004), None);
+            assert_eq!(
+                v95_user_trampoline_fault_mapping(small_task, expected_va.wrapping_sub(4), expected_va.wrapping_sub(4)),
+                None
+            );
+            assert_eq!(
+                v95_user_trampoline_fault_mapping(
+                    small_task,
+                    expected_va + crate::mem::USER_CSSC_POOL_SIZE,
+                    expected_va + crate::mem::USER_CSSC_POOL_SIZE,
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn v95_user_cssc_promotes_dsc_page0_header_slack_on_prot_read() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        let task = 71u64;
+        let slide = 0x0600_0000u64;
+        let dylib_unslid = 0x1_b600_0000u64;
+        let code_unslid = dylib_unslid + 0x1000;
+        let hdr_raw =
+            build_test_dsc_dylib_hdr(dylib_unslid, 0x2000, dylib_unslid + 0x200, 0x1e00, 0x8000_0000, 6, false);
+        let mut hdr_page = AlignedPage([0u32; 1024]);
+        for (i, chunk) in hdr_raw.chunks_exact(4).enumerate() {
+            hdr_page.0[i] = u32::from_le_bytes(chunk.try_into().unwrap());
+        }
+        let mut code_page = AlignedPage([0xd503_201fu32; 1024]);
+        code_page.0[20] = 0x9ad3_6d08; // umin x8, x8, x19
+
+        let hdr_pa = hdr_page.0.as_ptr() as u64;
+        let code_pa = code_page.0.as_ptr() as u64;
+        // SAFETY: both `AlignedPage` values are 4096-byte aligned and alive for this test.
+        let hdr_bytes: &[u8] = unsafe { std::slice::from_raw_parts(hdr_pa as *const u8, 4096) };
+        // SAFETY: see above (`code_page`).
+        let code_bytes: &[u8] = unsafe { std::slice::from_raw_parts(code_pa as *const u8, 4096) };
+        let is_valid = |pa: u64| pa == hdr_pa || pa == code_pa;
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+
+        let mut sh = TestShadowPool::new(8, 0x6000_0000);
+        let mut st = V95UserCsscState::default();
+        sh.attach(&mut st);
+
+        // Mapping only `page 0` with PROT_READ (`exec_map = false`) must immediately promote page-0 header gap
+        // [0xd0..0x200) without waiting for page 0 to be mapped executable.
+        st.on_task_page_mapped(
+            task,
+            dylib_unslid + slide,
+            hdr_pa,
+            hdr_bytes,
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(slack_cnt.load(Ordering::Relaxed), 1);
+        assert_eq!(st.active_slack.len(), 1);
+        assert_eq!(st.active_slack[0].unslid_va, dylib_unslid);
+        assert_eq!((st.active_slack[0].prefix_off, st.active_slack[0].end_off), (0xd0, 0x200));
+
+        st.on_task_page_mapped(
+            task,
+            code_unslid + slide,
+            code_pa,
+            code_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        let ops = st.try_patch_task_site(
+            task,
+            code_unslid + slide + 20 * 4,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops.len, 2);
+        assert_eq!(ops.ops[0].va, dylib_unslid + slide);
+        assert_eq!(ops.ops[1].va, code_unslid + slide);
+        assert_eq!(patched_cnt.load(Ordering::Relaxed), 1);
+        assert_eq!(hdr_page.0[0xd0 / 4], 0, "guest page 0 must stay untouched");
+        assert_eq!(code_page.0[20], 0x9ad3_6d08);
+        assert_ne!(sh.word(ops.ops[0].offset, 0xd0 / 4), 0);
+        assert_eq!(sh.word(ops.ops[1].offset, 20) & 0xfc00_0000, 0x1400_0000);
+    }
+
+    #[test]
+    fn v95_user_cssc_relays_128_to_256mib_via_8byte_slack_to_pool() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        let _global_guard = V95_TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let relay_before = V95_USER_CSSC_RELAY_STUBS.load(Ordering::Relaxed);
+        let task = 72u64;
+        let slide = 0x0500_0000u64;
+        let dsc_base_unslid = 0x1_8000_0000u64;
+        let relay_unslid = 0x1_8400_0000u64; // +64 MiB from pool end
+        let code_unslid = 0x1_8a03_c000u64; // ~+160 MiB from pool (>128 MiB direct, <256 MiB relay)
+
+        let mut dsc_hdr = vec![0u8; 4096];
+        dsc_hdr[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        dsc_hdr[16..20].copy_from_slice(&0x48u32.to_le_bytes());
+        dsc_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        dsc_hdr[0x48..0x50].copy_from_slice(&dsc_base_unslid.to_le_bytes());
+
+        let mut relay_page = AlignedPage([0u32; 1024]);
+        relay_page.0[..987].fill(0x9100_4020);
+        relay_page.0[0] = 0xdac1_a7fe;
+        relay_page.0[987] = 0xd65f_03c0; // trailing slack [3968..4096)
+
+        let mut code_page = AlignedPage([0xd503_201fu32; 1024]);
+        code_page.0[10] = 0x9ad3_6d08; // umin x8, x8, x19
+
+        let dsc_pa = dsc_hdr.as_ptr() as u64;
+        let relay_pa = relay_page.0.as_ptr() as u64;
+        let code_pa = code_page.0.as_ptr() as u64;
+        // SAFETY: `AlignedPage` values stay alive across this test.
+        let relay_bytes: &[u8] = unsafe { std::slice::from_raw_parts(relay_pa as *const u8, 4096) };
+        // SAFETY: see above (`code_page`).
+        let code_bytes: &[u8] = unsafe { std::slice::from_raw_parts(code_pa as *const u8, 4096) };
+        let is_valid = |pa: u64| pa == dsc_pa || pa == relay_pa || pa == code_pa;
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+
+        let mut pool_buf = vec![0u32; (crate::mem::USER_CSSC_POOL_SIZE / 4) as usize];
+        let pool_pa = pool_buf.as_mut_ptr() as u64;
+        let mut sh = TestShadowPool::new(8, 0x6200_0000);
+        let mut st = V95UserCsscState::default();
+        sh.attach(&mut st);
+        st.user_pool = UserCsscPool {
+            host_base: pool_pa,
+            size: crate::mem::USER_CSSC_POOL_SIZE,
+            fd_off: 0x4100_0000,
+            cursor: crate::mem::USER_CSSC_POOL_SIZE,
+            disabled: false,
+        };
+
+        st.on_task_page_mapped(
+            task,
+            dsc_base_unslid + slide,
+            dsc_pa,
+            &dsc_hdr,
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            relay_unslid + slide,
+            relay_pa,
+            relay_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            code_unslid + slide,
+            code_pa,
+            code_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(st.active_slack.len(), 1);
+        assert_eq!(st.active_slack[0].cur_off, 3968);
+
+        let unslid_pc = code_unslid + 10 * 4;
+        let ops = st.try_patch_task_site(
+            task,
+            unslid_pc + slide,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops.len, 2);
+        assert_eq!(ops.ops[0].va, relay_unslid + slide);
+        assert_eq!(ops.ops[1].va, code_unslid + slide);
+        assert_eq!(patched_cnt.load(Ordering::Relaxed), 1);
+        assert_eq!(V95_USER_CSSC_RELAY_STUBS.load(Ordering::Relaxed) - relay_before, 1);
+        // Only 8 bytes of slack consumed for the B->pool / B->ret relay pair!
+        assert_eq!(st.active_slack[0].cur_off, 3976);
+
+        let relay_in_va = relay_unslid + 3968;
+        let relay_out_va = relay_in_va + 4;
+        let pool_stub_va = USER_CSSC_POOL_UNSLID_BASE + st.user_pool.cursor;
+        assert_eq!(sh.word(ops.ops[1].offset, 10), xnuhost_abi::stub::enc_b_pc(unslid_pc, relay_in_va).unwrap());
+        assert_eq!(
+            sh.word(ops.ops[0].offset, 3968 / 4),
+            xnuhost_abi::stub::enc_b_pc(relay_in_va, pool_stub_va).unwrap()
+        );
+        assert_eq!(
+            sh.word(ops.ops[0].offset, 3972 / 4),
+            xnuhost_abi::stub::enc_b_pc(relay_out_va, unslid_pc + 4).unwrap()
+        );
+        assert_eq!(code_page.0[10], 0x9ad3_6d08);
+        assert_eq!(relay_page.0[3968 / 4], 0);
+        assert_eq!(relay_page.0[3972 / 4], 0);
+    }
+
+    #[test]
+    fn v95_user_cssc_skips_cold_multiword_siblings_outside_pool_reach() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        let task = 73u64;
+        let slide = 0x0500_0000u64;
+        let dsc_base_unslid = 0x1_8000_0000u64;
+        let slack_unslid = 0x1_b600_0000u64; // >500 MiB away from pre-DSC pool
+        let code_unslid = 0x1_b601_0000u64;
+
+        let mut dsc_hdr = vec![0u8; 4096];
+        dsc_hdr[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        dsc_hdr[16..20].copy_from_slice(&0x48u32.to_le_bytes());
+        dsc_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        dsc_hdr[0x48..0x50].copy_from_slice(&dsc_base_unslid.to_le_bytes());
+
+        let mut slack_page = AlignedPage([0u32; 1024]);
+        slack_page.0[..987].fill(0x9100_4020);
+        slack_page.0[0] = 0xdac1_a7fe;
+        slack_page.0[987] = 0xd65f_03c0;
+
+        let mut code_page = AlignedPage([0x9100_4020u32; 1024]);
+        code_page.0[0] = 0xdac1_a7fe; // pacibsppc (proves code page)
+        code_page.0[20] = 0x9ad3_6d08; // hot umin (multi-word CSSC)
+        code_page.0[24] = 0x1acb_6549; // cold smin (multi-word sibling — must NOT be speculated)
+        code_page.0[28] = 0x9ad3_6d1f; // cold umin xzr (1-word CSSC NOP sibling — cheap to lower)
+
+        let dsc_pa = dsc_hdr.as_ptr() as u64;
+        let slack_pa = slack_page.0.as_ptr() as u64;
+        let code_pa = code_page.0.as_ptr() as u64;
+        // SAFETY: `AlignedPage` values stay alive for this test.
+        let slack_bytes: &[u8] = unsafe { std::slice::from_raw_parts(slack_pa as *const u8, 4096) };
+        // SAFETY: see above (`code_page`).
+        let code_bytes: &[u8] = unsafe { std::slice::from_raw_parts(code_pa as *const u8, 4096) };
+        let is_valid = |pa: u64| pa == dsc_pa || pa == slack_pa || pa == code_pa;
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+
+        let mut pool_buf = vec![0u32; 4096];
+        let mut sh = TestShadowPool::new(8, 0x6400_0000);
+        let mut st = V95UserCsscState::default();
+        sh.attach(&mut st);
+        st.user_pool = UserCsscPool {
+            host_base: pool_buf.as_mut_ptr() as u64,
+            size: crate::mem::USER_CSSC_POOL_SIZE,
+            fd_off: 0x4200_0000,
+            cursor: crate::mem::USER_CSSC_POOL_SIZE,
+            disabled: false,
+        };
+
+        st.on_task_page_mapped(
+            task,
+            dsc_base_unslid + slide,
+            dsc_pa,
+            &dsc_hdr,
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            slack_unslid + slide,
+            slack_pa,
+            slack_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            code_unslid + slide,
+            code_pa,
+            code_bytes,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+
+        let ops = st.try_patch_task_site(
+            task,
+            code_unslid + slide + 20 * 4,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops.len, 2);
+        // Only word 20 (hot) and word 28 (1-word CSSC NOP sibling) + word 0 (pacibsppc 1-word) are lowered;
+        // cold multi-word sibling at word 24 stays untouched and consumes zero slack!
+        let caller_off = ops.ops[1].offset;
+        assert_eq!(sh.word(caller_off, 20) & 0xfc00_0000, 0x1400_0000);
+        assert_eq!(sh.word(caller_off, 24), 0x1acb_6549);
+        assert_eq!(sh.word(caller_off, 28), 0xd503_201f);
+        assert_eq!(st.active_slack[0].cur_off, 3968 + 36);
+    }
+
+    #[test]
+    fn v95_user_cssc_rwlock_fast_path_returns_shadow_and_rejects_recycled_page() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        let task = 74u64;
+        let slide = 0x0400_0000u64;
+        let unslid_page = 0x1_8800_0000u64;
+        let page_va = unslid_page + slide;
+        let rx = xnuhost_abi::XH_PROT_READ | xnuhost_abi::XH_PROT_EXEC;
+        let rwx = rx | xnuhost_abi::XH_PROT_WRITE;
+
+        let mut page = AlignedPage([0xd503_201fu32; 1024]);
+        let page_pa = page.0.as_ptr() as u64;
+        // SAFETY: `page` is 4096-byte aligned and alive for this test.
+        let page_bytes: &[u8] = unsafe { std::slice::from_raw_parts(page_pa as *const u8, 4096) };
+        let orig_fp = page_fingerprint(&page.0);
+
+        let sh = TestShadowPool::new(4, 0x6600_0000);
+        let mut st = V95UserCsscState {
+            shadow_pool: UserCsscShadowPool {
+                host_base: sh.buf.as_ptr() as u64,
+                size: sh.byte_size(),
+                fd_off: sh.fd_off,
+                next_slot: 2,
+                max_slots: 4,
+                free_slots: Vec::new(),
+            },
+            ..Default::default()
+        };
+        st.task_slides.insert(task, TaskSlide::Known(slide));
+        st.exec_pages.insert(unslid_page, page_pa);
+        st.shadow_pages
+            .insert(unslid_page, ShadowPageEntry { slot_idx: 1, orig_fp, has_tramp: false, has_caller: true });
+
+        let lock = std::sync::RwLock::new(st);
+        let expected_off = sh.fd_off + 4096;
+
+        // 1. Concurrent read path hits immediately on RX execute map with matching frame fingerprint.
+        assert_eq!(
+            lookup_dsc_shadow_fast(&lock, task, page_va, page_pa, page_bytes, true, rx),
+            Some(Some(expected_off))
+        );
+        // 2. Non-exec maps return None (defer to slow path).
+        assert_eq!(
+            lookup_dsc_shadow_fast(&lock, task, page_va, page_pa, page_bytes, false, xnuhost_abi::XH_PROT_READ),
+            None
+        );
+        // 3. Writable RWX maps stay fast-handled cleanly with None (no shadow aliasing).
+        assert_eq!(lookup_dsc_shadow_fast(&lock, task, page_va, page_pa, page_bytes, true, rwx), Some(None));
+        // 4. Physical frame mismatch (COW / different PA) returns None so slow path refreshes `exec_pages`.
+        assert_eq!(lookup_dsc_shadow_fast(&lock, task, page_va, page_pa + 4096, page_bytes, true, rx), None);
+        // 5. Mutated guest RAM contents (recycled physical frame) fails off-lock orig_fp verification cleanly.
+        // SAFETY: `page` stays pinned on the stack across the read; volatile store prevents dead-store elimination.
+        unsafe { std::ptr::write_volatile(&mut page.0[0], page.0[0] ^ 1) };
+        // SAFETY: `page.0` is an initialized 4 KiB buffer alive for the scope of `bad_bytes`.
+        let bad_bytes: &[u8] = unsafe { std::slice::from_raw_parts(std::ptr::addr_of!(page.0) as *const u8, 4096) };
+        assert_eq!(lookup_dsc_shadow_fast(&lock, task, page_va, page_pa, bad_bytes, true, rx), Some(None));
+    }
+
+    #[test]
+    fn v95_user_cssc_main_dsc_subcache_array_path_a_excludes_special_and_blocks_path_b_for_adjacent_ro() {
+        let task = 75u64;
+        let slide = 0x0500_0000u64;
+        let dsc_base_unslid = 0x1_8000_0000u64;
+        let array_off = 0x1fc8u32; // spans +0x1000 and +0x2000
+
+        let mut dsc_hdr = vec![0u8; 4096];
+        dsc_hdr[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        dsc_hdr[16..20].copy_from_slice(&0x190u32.to_le_bytes());
+        dsc_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        dsc_hdr[0x188..0x18c].copy_from_slice(&array_off.to_le_bytes());
+        dsc_hdr[0x18c..0x190].copy_from_slice(&6u32.to_le_bytes());
+        dsc_hdr[0x190..0x198].copy_from_slice(&dsc_base_unslid.to_le_bytes());
+        dsc_hdr[0x198..0x1a0].copy_from_slice(&0x000c_0000u64.to_le_bytes());
+        dsc_hdr[0x1a8..0x1ac].copy_from_slice(&5u32.to_le_bytes());
+
+        let mut arr_pages = vec![0u8; 8192];
+        let entries: &[(u64, &[u8])] = &[
+            (0x0400_0000, b".01"),          // TEXT -> included
+            (0x0800_0000, b".02.dylddata"), // data -> excluded
+            (0x0c00_0000, b".03"),          // immediately after .dylddata -> excluded by !prev_is_data
+            (0x0c40_0000, b".04"), // TEXT after TEXT (0x40_0000 gap? wait < 0x10_0000 -> wait 0x40_0000 >= 0x10_0000!)
+            (0x1400_0000, b".55.dyldreadonly"),
+            (0x1440_0000, b".56"), // TEXT immediately after .dyldreadonly -> excluded by !prev_is_data
+        ];
+        let rel = (array_off & 0xfff) as usize;
+        for (i, &(vm_off, sfx)) in entries.iter().enumerate() {
+            let off = rel + i * 56;
+            arr_pages[off + 16..off + 24].copy_from_slice(&vm_off.to_le_bytes());
+            arr_pages[off + 24..off + 24 + sfx.len()].copy_from_slice(sfx);
+        }
+
+        // Split TEXT header for `.56` (`maxProt=5`, 4 MiB aligned) to ensure Path B does NOT override Path A.
+        let mut sub56_hdr = vec![0u8; 4096];
+        sub56_hdr[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        sub56_hdr[16..20].copy_from_slice(&0x48u32.to_le_bytes());
+        sub56_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        sub56_hdr[0x48..0x50].copy_from_slice(&(dsc_base_unslid + 0x1440_0000).to_le_bytes());
+        sub56_hdr[0x50..0x58].copy_from_slice(&0x0100_0000u64.to_le_bytes());
+        sub56_hdr[0x60..0x64].copy_from_slice(&5u32.to_le_bytes());
+
+        let bands_buf = vec![0u32; (crate::mem::USER_CSSC_BAND_POOLS_SIZE / 4) as usize];
+        let mut sh = TestShadowPool::new(8, 0x7000_0000);
+        let mut st = V95UserCsscState::default();
+        sh.attach(&mut st);
+        st.band_pools = UserCsscBandPools {
+            host_base: bands_buf.as_ptr() as u64,
+            size: crate::mem::USER_CSSC_BAND_POOLS_SIZE,
+            fd_off: 0x5100_0000,
+            bands: Vec::new(),
+        };
+
+        let dsc_pa = dsc_hdr.as_ptr() as u64;
+        let p1_pa = arr_pages[0..4096].as_ptr() as u64;
+        let p2_pa = arr_pages[4096..8192].as_ptr() as u64;
+        let s56_pa = sub56_hdr.as_ptr() as u64;
+        let is_valid = |_: u64| true;
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+
+        st.on_task_page_mapped(
+            task,
+            dsc_base_unslid + slide,
+            dsc_pa,
+            &dsc_hdr,
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert!(st.main_dsc_subcache.is_some());
+        assert!(!st.main_subcache_done);
+
+        // Non-exec maps deliver pages +0x1000 and +0x2000 covering the split array.
+        st.on_task_page_mapped(
+            task,
+            dsc_base_unslid + 0x1000 + slide,
+            p1_pa,
+            &arr_pages[0..4096],
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert!(st.main_dsc_subcache.is_some());
+
+        st.on_task_page_mapped(
+            task,
+            dsc_base_unslid + 0x2000 + slide,
+            p2_pa,
+            &arr_pages[4096..8192],
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert!(st.main_subcache_done);
+        assert!(st.main_dsc_subcache.is_none());
+        let registered: Vec<u64> = st.band_pools.bands.iter().map(|b| b.unslid_base).collect();
+        assert_eq!(
+            registered,
+            vec![
+                dsc_base_unslid + 0x0400_0000 - crate::mem::USER_CSSC_BAND_POOL_SIZE,
+                dsc_base_unslid + 0x0c40_0000 - crate::mem::USER_CSSC_BAND_POOL_SIZE,
+            ]
+        );
+
+        // Split header `.56` mapped afterward must NOT be added via Path B because Path A completed.
+        st.on_task_page_mapped(
+            task,
+            dsc_base_unslid + 0x1440_0000 + slide,
+            s56_pa,
+            &sub56_hdr,
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(st.band_pools.bands.len(), 2);
+    }
+
+    #[test]
+    fn v95_user_cssc_split_subcache_path_b_fallback_registers_band_without_subcache_array() {
+        let task = 76u64;
+        let slide = 0x0400_0000u64;
+        let dsc_base_unslid = 0x1_8000_0000u64;
+
+        let mut dsc_hdr = vec![0u8; 4096];
+        dsc_hdr[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        dsc_hdr[16..20].copy_from_slice(&0x48u32.to_le_bytes()); // < 0x190 => no subCacheArray
+        dsc_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        dsc_hdr[0x48..0x50].copy_from_slice(&dsc_base_unslid.to_le_bytes());
+        dsc_hdr[0x50..0x58].copy_from_slice(&0x000c_0000u64.to_le_bytes());
+        dsc_hdr[0x60..0x64].copy_from_slice(&5u32.to_le_bytes());
+
+        let mut split_text_hdr = vec![0u8; 4096];
+        split_text_hdr[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        split_text_hdr[16..20].copy_from_slice(&0x48u32.to_le_bytes());
+        split_text_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        split_text_hdr[0x48..0x50].copy_from_slice(&0x1_c040_0000u64.to_le_bytes());
+        split_text_hdr[0x50..0x58].copy_from_slice(&0x0100_0000u64.to_le_bytes());
+        split_text_hdr[0x60..0x64].copy_from_slice(&5u32.to_le_bytes()); // X bit set
+
+        let mut split_ro_hdr = vec![0u8; 4096];
+        split_ro_hdr[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        split_ro_hdr[16..20].copy_from_slice(&0x48u32.to_le_bytes());
+        split_ro_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        split_ro_hdr[0x48..0x50].copy_from_slice(&0x1_c800_0000u64.to_le_bytes());
+        split_ro_hdr[0x50..0x58].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+        split_ro_hdr[0x60..0x64].copy_from_slice(&1u32.to_le_bytes()); // RO only, no X bit
+
+        let bands_buf = vec![0u32; (crate::mem::USER_CSSC_BAND_POOLS_SIZE / 4) as usize];
+        let mut st = V95UserCsscState {
+            band_pools: UserCsscBandPools {
+                host_base: bands_buf.as_ptr() as u64,
+                size: crate::mem::USER_CSSC_BAND_POOLS_SIZE,
+                fd_off: 0x5200_0000,
+                bands: Vec::new(),
+            },
+            ..Default::default()
+        };
+
+        let is_valid = |_: u64| true;
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+
+        st.on_task_page_mapped(
+            task,
+            dsc_base_unslid + slide,
+            dsc_hdr.as_ptr() as u64,
+            &dsc_hdr,
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            0x1_c040_0000 + slide,
+            split_text_hdr.as_ptr() as u64,
+            &split_text_hdr,
+            true,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        st.on_task_page_mapped(
+            task,
+            0x1_c800_0000 + slide,
+            split_ro_hdr.as_ptr() as u64,
+            &split_ro_hdr,
+            false,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(st.band_pools.bands.len(), 1);
+        assert_eq!(st.band_pools.bands[0].unslid_base, 0x1_c040_0000 - crate::mem::USER_CSSC_BAND_POOL_SIZE);
+    }
+
+    #[test]
+    fn v95_user_cssc_band_pools_patch_boot9_subcache_pcs_and_resolve_faults() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        struct BandReset;
+        impl Drop for BandReset {
+            fn drop(&mut self) {
+                init_user_cssc_band_pools(0, 0, 0);
+                let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+                g.pa_v95_shadows.clear();
+                g.shadow_pool = UserCsscShadowPool::default();
+                g.exec_pages.clear();
+                g.shadow_pages.clear();
+                g.patched_pcs.clear();
+                g.task_slides.clear();
+            }
+        }
+
+        let _global_guard = V95_TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = BandReset;
+
+        let task1 = 77u64;
+        let task2 = 78u64;
+        let slide1 = 0x0500_0000u64;
+        let slide2 = 0x0900_0000u64;
+
+        let mut bands_buf = vec![0u32; (crate::mem::USER_CSSC_BAND_POOLS_SIZE / 4) as usize];
+        let bands_fd_off = 0x5300_0000u64;
+        let mut sh = TestShadowPool::new(16, 0x5400_0000);
+        init_user_cssc_band_pools(bands_buf.as_mut_ptr() as u64, crate::mem::USER_CSSC_BAND_POOLS_SIZE, bands_fd_off);
+        init_user_cssc_shadow(sh.host_va(), sh.byte_size(), sh.fd_off);
+
+        // 3 subcaches covering Boot 9's observed unslid PCs across .03, .07, .28.
+        let sub_bases = [0x1_8800_0000u64, 0x1_9800_0000u64, 0x2_0000_0000u64];
+        let pcs = [0x1_8b31_0ffcu64, 0x1_99e9_6fccu64, 0x2_0337_be28u64];
+        let mut pages = [
+            AlignedPage([0xd503_201fu32; 1024]),
+            AlignedPage([0xd503_201fu32; 1024]),
+            AlignedPage([0xd503_201fu32; 1024]),
+        ];
+        for (i, &pc) in pcs.iter().enumerate() {
+            pages[i].0[((pc & 0xfff) >> 2) as usize] = 0x9ad3_6d08; // umin x8, x8, x19
+        }
+        let page_pas = [pages[0].0.as_ptr() as u64, pages[1].0.as_ptr() as u64, pages[2].0.as_ptr() as u64];
+        let is_valid = |pa: u64| page_pas.contains(&pa);
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+
+        {
+            let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(g.record_task_slide(task1, slide1), Some(slide1));
+            assert_eq!(g.record_task_slide(task2, slide2), Some(slide2));
+            for sub in sub_bases {
+                assert!(g.register_band_pool(sub - crate::mem::USER_CSSC_BAND_POOL_SIZE));
+            }
+            for (i, &pc) in pcs.iter().enumerate() {
+                // SAFETY: `pages[i]` is 4 KiB-aligned and live.
+                let bytes = unsafe { std::slice::from_raw_parts(page_pas[i] as *const u8, 4096) };
+                g.on_task_page_mapped(
+                    task1,
+                    (pc & !0xfff) + slide1,
+                    page_pas[i],
+                    bytes,
+                    true,
+                    &is_valid,
+                    &flush_noop,
+                    &patched_cnt,
+                    &slack_cnt,
+                );
+            }
+            for (i, &pc) in pcs.iter().enumerate() {
+                let ops = g.try_patch_task_site(
+                    task1,
+                    pc + slide1,
+                    0x9ad3_6d08,
+                    &is_valid,
+                    &flush_noop,
+                    &patched_cnt,
+                    &slack_cnt,
+                );
+                assert_eq!(ops.len, 2);
+                let expected_band_base = sub_bases[i] - crate::mem::USER_CSSC_BAND_POOL_SIZE;
+                assert_eq!(ops.ops[0].va, expected_band_base + slide1);
+                assert_eq!(ops.ops[0].size, crate::mem::USER_CSSC_BAND_POOL_SIZE);
+                assert_eq!(ops.ops[0].band_idx, Some(i as u8));
+                assert_eq!(ops.ops[1].va, (pc & !0xfff) + slide1);
+                assert_eq!(ops.ops[1].size, 4096);
+                assert_eq!(ops.ops[1].band_idx, None);
+
+                let retrap = g.try_patch_task_site(
+                    task1,
+                    pc + slide1,
+                    0x9ad3_6d08,
+                    &is_valid,
+                    &flush_noop,
+                    &patched_cnt,
+                    &slack_cnt,
+                );
+                assert_eq!(retrap.len, 2);
+                assert_eq!(retrap.ops[0], ops.ops[0]);
+                assert_eq!(retrap.ops[1], ops.ops[1]);
+
+                let fault_pc = expected_band_base + slide2 + crate::mem::USER_CSSC_BAND_POOL_SIZE - 4;
+                drop(g);
+                assert_eq!(
+                    v95_user_trampoline_fault_op(task2, fault_pc, fault_pc),
+                    Some(ShadowPatchOp {
+                        va: expected_band_base + slide2,
+                        offset: bands_fd_off + (i as u64) * crate::mem::USER_CSSC_BAND_POOL_SIZE,
+                        size: crate::mem::USER_CSSC_BAND_POOL_SIZE,
+                        band_idx: Some(i as u8),
+                    })
+                );
+                g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    #[test]
+    fn v95_user_cssc_band_overlap_disables_band() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        struct OverlapReset;
+        impl Drop for OverlapReset {
+            fn drop(&mut self) {
+                init_user_cssc_band_pools(0, 0, 0);
+                let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+                g.pa_v95_shadows.clear();
+                g.shadow_pool = UserCsscShadowPool::default();
+                g.exec_pages.clear();
+                g.shadow_pages.clear();
+                g.patched_pcs.clear();
+                g.task_slides.clear();
+            }
+        }
+
+        let _global_guard = V95_TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = OverlapReset;
+
+        let task = 79u64;
+        let slide = 0x0600_0000u64;
+        let sub_base = 0x1_8800_0000u64;
+        let band_base = sub_base - crate::mem::USER_CSSC_BAND_POOL_SIZE;
+        let bands_buf = vec![0u32; (crate::mem::USER_CSSC_BAND_POOLS_SIZE / 4) as usize];
+        let code_page = AlignedPage([0xd503_201fu32; 1024]);
+        let code_pa = code_page.0.as_ptr() as u64;
+        let is_valid = |pa: u64| pa == code_pa;
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+
+        init_user_cssc_band_pools(bands_buf.as_ptr() as u64, crate::mem::USER_CSSC_BAND_POOLS_SIZE, 0x5500_0000);
+        {
+            let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(g.record_task_slide(task, slide), Some(slide));
+            assert!(g.register_band_pool(band_base));
+        }
+        v95_check_guest_map_band_overlap(task, (band_base + 0x1000) + slide, 0x2000);
+        {
+            let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+            assert!(g.band_pools.bands[0].disabled);
+            assert!(g.blocked_band_bases.contains(&band_base));
+
+            // Second band at 0x1_9800_0000 is disabled if an exec page maps inside it later.
+            let sub2 = 0x1_9800_0000u64;
+            let band2 = sub2 - crate::mem::USER_CSSC_BAND_POOL_SIZE;
+            assert!(g.register_band_pool(band2));
+            assert!(!g.band_pools.bands[1].disabled);
+            g.register_exec_page(band2 + 0x2000, code_pa, &is_valid, &flush_noop, &slack_cnt);
+            assert!(g.band_pools.bands[1].disabled);
+            assert!(g.blocked_band_bases.contains(&band2));
+            let _ = patched_cnt;
+        }
+    }
+
+    #[test]
+    fn v95_terminal_exec_tail_recognizes_retaasppc_and_retabsppc() {
+        assert!(is_terminal_exec_tail_insn(0x5500_001f)); // RETAASPPC #0
+        assert!(is_terminal_exec_tail_insn(0x5520_041f)); // RETABSPPC #imm
+        assert!(is_terminal_exec_tail_insn(0xd65f_0be0)); // RETAASPPCR x0
+        assert!(is_terminal_exec_tail_insn(0xd65f_0fff)); // RETABSPPCR x31
+        assert!(!is_terminal_exec_tail_insn(0x9400_0001)); // BL (not terminal)
+    }
+
+    #[test]
+    fn v95_standalone_dylinker_pa_shadow_cache_lowers_and_reuses_across_tasks() {
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        struct DylinkerTestReset {
+            pauth_lr: bool,
+            cpa: bool,
+            cssc: bool,
+            guest_seen: bool,
+            shadow_before: u64,
+            pool_stubs_before: u64,
+            user_pages_before: u64,
+            user_words_before: u64,
+            tasks: [u64; 2],
+        }
+        impl Drop for DylinkerTestReset {
+            fn drop(&mut self) {
+                set_v95_host_features(self.pauth_lr, self.cpa, self.cssc);
+                V95_GUEST_SEEN.store(self.guest_seen, Ordering::Release);
+                V95_USER_CSSC_SHADOW_PAGES.store(self.shadow_before, Ordering::Relaxed);
+                V95_USER_CSSC_POOL_STUBS.store(self.pool_stubs_before, Ordering::Relaxed);
+                V95_USER_PAGES.store(self.user_pages_before, Ordering::Relaxed);
+                V95_USER_WORDS.store(self.user_words_before, Ordering::Relaxed);
+                let mut g = v95_user_cssc_state().write().unwrap_or_else(|e| e.into_inner());
+                for t in self.tasks {
+                    forget_task_cssc(&mut g, t);
+                }
+                g.pa_v95_shadows.clear();
+                g.shadow_pool = UserCsscShadowPool::default();
+            }
+        }
+
+        let _global_guard = V95_TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (task1, task2) = (u64::MAX - 31, u64::MAX - 32);
+        let _reset = DylinkerTestReset {
+            pauth_lr: v95_host_has_pauth_lr(),
+            cpa: v95_host_has_cpa(),
+            cssc: v95_host_has_cssc(),
+            guest_seen: v95_guest_seen(),
+            shadow_before: V95_USER_CSSC_SHADOW_PAGES.load(Ordering::Relaxed),
+            pool_stubs_before: V95_USER_CSSC_POOL_STUBS.load(Ordering::Relaxed),
+            user_pages_before: V95_USER_PAGES.load(Ordering::Relaxed),
+            user_words_before: V95_USER_WORDS.load(Ordering::Relaxed),
+            tasks: [task1, task2],
+        };
+        set_v95_host_features(false, false, false);
+
+        // 1. MH_DYLINKER (filetype = 7) header registers standalone segment (sizeofcmds = 4416 -> code_lo +0x1160, safe_lo +0x2000).
+        let hdr = build_test_standalone_exec_hdr(0, 0x3000, 4416, 0x1190, 0x1e70, 0, xh_core::insn::MH_DYLINKER, false);
+        assert_eq!(parse_standalone_exec_header(&hdr), Some((0x1160, 0x2000, 0x3000, Vec::new())));
+
+        // Page 1 (< safe_lo): words < 88 are load-command padding (untouched); words >= 88 hold PAuth_LR + CPA + CSSC.
+        let mut page1 = AlignedPage([0u32; 1024]);
+        page1.0[..980].fill(0x9100_4020);
+        page1.0[10] = 0xdac1_a7fe; // inside 0..32+sizeofcmds -> must stay verbatim
+        page1.0[90] = 0xdac1_a7fe; // pacibsppc -> NOP in PA shadow
+        page1.0[94] = 0x9a08_2f1a; // addpt x26, x24, x8, lsl #3 -> ADD in PA shadow
+        page1.0[95] = 0x9ad3_6d08; // umin x8, x8, x19 -> CSSC (untouched in shared PA shadow)
+        page1.0[98] = 0x5520_011f; // retabsppc #8 -> RET in PA shadow
+        page1.0[980] = 0xd65f_03c0;
+        let orig_p1 = page1.0;
+        let orig_p1_fp = page_fingerprint(&orig_p1);
+
+        // Page 2 (>= safe_lo): proven PAuth_LR + CPA + CSSC code page.
+        let mut page2 = AlignedPage([0x9100_4020u32; 1024]);
+        page2.0[0] = 0xdac1_a7fe; // pacibsppc -> NOP
+        page2.0[4] = 0x9a08_2f1a; // addpt -> ADD
+        page2.0[5] = 0x9ad3_6d08; // umin -> CSSC
+        page2.0[8] = 0x5520_011f; // retabsppc #8 -> RET
+        let orig_p2 = page2.0;
+        let orig_p2_fp = page_fingerprint(&orig_p2);
+
+        let hdr_pa = hdr.as_ptr() as u64;
+        let p1_pa = page1.0.as_ptr() as u64;
+        let p2_pa = page2.0.as_ptr() as u64;
+        let is_valid = |pa: u64| [hdr_pa, p1_pa, p2_pa].contains(&pa);
+        let flush_noop = |_: u64, _: usize| {};
+        let patched_cnt = AtomicU64::new(0);
+        let slack_cnt = AtomicU64::new(0);
+        let rx = xnuhost_abi::XH_PROT_READ | xnuhost_abi::XH_PROT_EXEC;
+
+        // SAFETY: `page1` stays live and unaliased across this read slice.
+        let p1_bytes: &[u8] = unsafe { std::slice::from_raw_parts(p1_pa as *const u8, 4096) };
+        // SAFETY: `page2` stays live and unaliased across this read slice.
+        let p2_bytes: &[u8] = unsafe { std::slice::from_raw_parts(p2_pa as *const u8, 4096) };
+
+        let mut sh = TestShadowPool::new(16, 0x2800_0000);
+        let mut st = V95UserCsscState::default();
+        sh.attach(&mut st);
+
+        let va1 = 0x1_0400_0000u64;
+        let va2 = 0x1_0600_0000u64;
+
+        assert_eq!(
+            st.on_task_page_mapped_ex(
+                task1,
+                va1,
+                hdr_pa,
+                &hdr,
+                false,
+                xnuhost_abi::XH_PROT_READ,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            ),
+            None
+        );
+        let seg1 = &st.task_exec_segs.get(&task1).expect("MH_DYLINKER must register seg")[0];
+        assert_eq!((seg1.code_lo, seg1.safe_lo, seg1.seg_end), (va1 + 0x1160, va1 + 0x2000, va1 + 0x3000));
+
+        // 2. First task RX map lowers PAuth_LR + CPA in PA shadow while guest RAM stays untouched.
+        let (p1_pa_off, p1_fp_out) = st
+            .on_task_page_mapped_ex(
+                task1,
+                va1 + 0x1000,
+                p1_pa,
+                p1_bytes,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            )
+            .expect("page1 RX map creates PA shadow");
+        assert_eq!(p1_fp_out, orig_p1_fp);
+        assert_eq!(page1.0, orig_p1);
+        assert_eq!(sh.word(p1_pa_off, 10), 0xdac1_a7fe);
+        assert_eq!(sh.word(p1_pa_off, 90), 0xd503_201f);
+        assert_eq!(sh.word(p1_pa_off, 94), 0x8b08_0f1a);
+        assert_eq!(sh.word(p1_pa_off, 95), 0x9ad3_6d08);
+        assert_eq!(sh.word(p1_pa_off, 98), 0xd65f_03c0);
+
+        let (p2_pa_off, p2_fp_out) = st
+            .on_task_page_mapped_ex(
+                task1,
+                va1 + 0x2000,
+                p2_pa,
+                p2_bytes,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            )
+            .expect("page2 RX map creates PA shadow via PAuth_LR anchor");
+        assert_eq!(p2_fp_out, orig_p2_fp);
+        assert_eq!(page2.0, orig_p2);
+        assert_eq!(sh.word(p2_pa_off, 0), 0xd503_201f);
+        assert_eq!(sh.word(p2_pa_off, 4), 0x8b08_0f1a);
+        assert_eq!(sh.word(p2_pa_off, 5), 0x9ad3_6d08);
+        assert_eq!(sh.word(p2_pa_off, 8), 0xd65f_03c0);
+        assert_eq!(st.pa_v95_shadows.len(), 2);
+        assert_eq!(st.shadow_pool.next_slot, 2);
+
+        // 3. Second task mapping same page_pa at a different ASLR VA returns exact same fd_off with zero new slots.
+        assert_eq!(
+            st.on_task_page_mapped_ex(
+                task2,
+                va2,
+                hdr_pa,
+                &hdr,
+                false,
+                xnuhost_abi::XH_PROT_READ,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            ),
+            None
+        );
+        assert_eq!(
+            st.on_task_page_mapped_ex(
+                task2,
+                va2 + 0x1000,
+                p1_pa,
+                p1_bytes,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            ),
+            Some((p1_pa_off, orig_p1_fp))
+        );
+        assert_eq!(
+            st.on_task_page_mapped_ex(
+                task2,
+                va2 + 0x2000,
+                p2_pa,
+                p2_bytes,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            ),
+            Some((p2_pa_off, orig_p2_fp))
+        );
+        assert_eq!(st.shadow_pool.next_slot, 2);
+        assert!(st.shadow_pool.free_slots.is_empty());
+
+        // 5. Patching a CSSC site in task 1 creates a per-task shadow page without mutating the shared PA shadow slot.
+        let ops1 = st.try_patch_task_site(
+            task1,
+            va1 + 0x1000 + 95 * 4,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops1.len, 2);
+        let task1_p1_sh_off = ops1.ops[1].offset;
+        assert_ne!(task1_p1_sh_off, p1_pa_off);
+        assert_eq!(sh.word(task1_p1_sh_off, 95) & 0xfc00_0000, 0x1400_0000);
+        assert_eq!(sh.word(p1_pa_off, 95), 0x9ad3_6d08);
+        assert_eq!(page1.0, orig_p1);
+        assert_eq!(
+            st.on_task_page_mapped_ex(
+                task1,
+                va1 + 0x1000,
+                p1_pa,
+                p1_bytes,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            ),
+            Some((task1_p1_sh_off, orig_p1_fp))
+        );
+        assert_eq!(
+            st.on_task_page_mapped_ex(
+                task2,
+                va2 + 0x1000,
+                p1_pa,
+                p1_bytes,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            ),
+            Some((p1_pa_off, orig_p1_fp))
+        );
+
+        // Also verify standalone >= safe_lo CSSC shadow lowers PAuth_LR + CPA in its per-task shadow slot.
+        let ops2 = st.try_patch_task_site(
+            task1,
+            va1 + 0x2000 + 5 * 4,
+            0x9ad3_6d08,
+            &is_valid,
+            &flush_noop,
+            &patched_cnt,
+            &slack_cnt,
+        );
+        assert_eq!(ops2.len, 2);
+        let task1_p2_sh_off = ops2.ops[1].offset;
+        assert_ne!(task1_p2_sh_off, p2_pa_off);
+        assert_eq!(sh.word(task1_p2_sh_off, 0), 0xd503_201f);
+        assert_eq!(sh.word(task1_p2_sh_off, 4), 0x8b08_0f1a);
+        assert_eq!(sh.word(task1_p2_sh_off, 5) & 0xfc00_0000, 0x1400_0000);
+        assert_eq!(sh.word(task1_p2_sh_off, 8), 0xd65f_03c0);
+        assert_eq!(sh.word(p2_pa_off, 5), 0x9ad3_6d08);
+
+        // Forgetting task 1 frees only task 1's per-task slots, leaving shared PA shadow entries intact for task 2.
+        forget_task_cssc(&mut st, task1);
+        assert_eq!(st.shadow_pool.free_slots.len(), 3);
+        assert_eq!(st.pa_v95_shadows.len(), 2);
+        assert_eq!(
+            st.on_task_page_mapped_ex(
+                task2,
+                va2 + 0x1000,
+                p1_pa,
+                p1_bytes,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            ),
+            Some((p1_pa_off, orig_p1_fp))
+        );
+
+        // 4. Modifying guest PA bytes invalidates stale cache entry.
+        page2.0[1] = 0x9100_0420;
+        let new_fp = page_fingerprint(&page2.0);
+        assert_ne!(new_fp, orig_p2_fp);
+        // SAFETY: `page2` is aligned, initialized, and no other slice borrows it.
+        let p2_bytes_reloaded: &[u8] = unsafe { std::slice::from_raw_parts(p2_pa as *const u8, 4096) };
+        let (reloaded_off, reloaded_fp) = st
+            .on_task_page_mapped_ex(
+                task2,
+                va2 + 0x2000,
+                p2_pa,
+                p2_bytes_reloaded,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            )
+            .expect("stale PA shadow is invalidated and re-populated for modified PAuth_LR page");
+        assert_eq!(reloaded_fp, new_fp);
+        assert_eq!(sh.word(reloaded_off, 1), 0x9100_0420);
+        assert_eq!(sh.word(reloaded_off, 0), 0xd503_201f);
+
+        // Mutating page2 to plain non-v95 code removes the stale PA cache entry and frees its slot cleanly.
+        page2.0.fill(0xd503_201f);
+        let free_before = st.shadow_pool.free_slots.len();
+        // SAFETY: see above (`page2`).
+        let p2_bytes_plain: &[u8] = unsafe { std::slice::from_raw_parts(p2_pa as *const u8, 4096) };
+        assert_eq!(
+            st.on_task_page_mapped_ex(
+                task2,
+                va2 + 0x2000,
+                p2_pa,
+                p2_bytes_plain,
+                true,
+                rx,
+                &is_valid,
+                &flush_noop,
+                &patched_cnt,
+                &slack_cnt,
+            ),
+            None
+        );
+        assert!(!st.pa_v95_shadows.contains_key(&(p2_pa & !0xfff)));
+        assert_eq!(st.shadow_pool.free_slots.len(), free_before + 1);
     }
 }

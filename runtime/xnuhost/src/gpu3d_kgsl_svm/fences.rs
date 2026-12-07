@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Background fence retirement for the KGSL SVM renderer.
 //!
-//! One dedicated non-realtime worker thread (`kgsl-svm-fence`) drains a FIFO queue of [`WaitJob`]s driven by a
-//! [`Mutex`] + [`Condvar`] (no `sleep`, no polling). For each job, the worker blocks in
+//! Four priority-isolated non-realtime worker threads (`kgsl-svm-fence-render` for `is_render == true` and
+//! `kgsl-svm-fence-1..3` for non-render contexts routed by `ctx_id`) drain per-lane FIFO queues of [`WaitJob`]s driven
+//! by a [`Mutex`] + [`Condvar`] (no `sleep`, no polling). For each job, the worker blocks in
 //! `dev.wait_timestamp(drawctxt_id, kgsl_ts, 5000)` when `drawctxt_id != 0`, runs `job.on_done` (shadow readback and
 //! cache sync) strictly BEFORE invoking the virtio `retire` callback, records timing statistics in [`Figures`], and
 //! wakes any [`Waiter::flush_context`] or [`Waiter::flush_all`] waiters.
@@ -25,6 +26,23 @@ use super::uapi::KgslDev;
 const WAIT_TIMEOUT_MS: u32 = 5000;
 /// Waits of 5 s each before a timestamp counts as not retired (60 s in all).
 pub const WAIT_ATTEMPTS: u32 = 12;
+const LANE_COUNT: usize = 4;
+
+fn lane_index(ctx_id: u32, is_render: bool) -> usize {
+    if is_render {
+        0
+    } else {
+        1 + (ctx_id as usize % (LANE_COUNT - 1))
+    }
+}
+
+fn lane_name(idx: usize) -> String {
+    if idx == 0 {
+        "kgsl-svm-fence-render".to_owned()
+    } else {
+        format!("kgsl-svm-fence-{idx}")
+    }
+}
 
 /// Waits for `kgsl_ts` on `drawctxt_id`, retrying `ETIMEDOUT` up to [`WAIT_ATTEMPTS`] times. `Ok` only when KGSL says
 /// the timestamp retired; any other answer (every wait timed out, `EDEADLK` of an invalidated context, `ENOENT`, ...)
@@ -59,6 +77,7 @@ pub struct WaitJob {
     pub virtio_fence: u64,
     pub drawctxt_id: u32,
     pub kgsl_ts: u32,
+    pub is_render: bool,
     /// Runs after the wait: `true` when KGSL said the timestamp retired (or there was nothing to wait for).
     pub on_done: Box<dyn FnOnce(bool) + Send>,
 }
@@ -69,13 +88,13 @@ struct QueuedJob {
 }
 
 #[derive(Default)]
-struct State {
+struct LaneState {
     queue: VecDeque<QueuedJob>,
     in_flight_ctx: Option<u32>,
     stop: bool,
 }
 
-impl State {
+impl LaneState {
     fn has_context(&self, ctx_id: u32) -> bool {
         self.in_flight_ctx == Some(ctx_id) || self.queue.iter().any(|q| q.job.ctx_id == ctx_id)
     }
@@ -85,13 +104,13 @@ impl State {
     }
 }
 
-struct Shared {
+struct Lane {
     dev: Arc<dyn KgslDev>,
-    state: Mutex<State>,
+    state: Mutex<LaneState>,
     work_cv: Condvar,
     done_cv: Condvar,
-    retire: Mutex<Option<Retire>>,
-    figures: Figures,
+    retire: Arc<Mutex<Option<Retire>>>,
+    figures: Arc<Figures>,
 }
 
 fn now_us() -> u64 {
@@ -102,87 +121,112 @@ fn wait_cv<'a, T>(cv: &Condvar, guard: std::sync::MutexGuard<'a, T>) -> std::syn
     cv.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Single-threaded FIFO fence waiter: runs until dropped.
+/// Multi-lane priority-isolated FIFO fence waiter: lane 0 for render (`backboardd`), lanes `1..LANE_COUNT` for apps.
 pub struct Waiter {
-    shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    lanes: Vec<Arc<Lane>>,
+    retire: Arc<Mutex<Option<Retire>>>,
+    figures: Arc<Figures>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl Waiter {
-    /// Spawns the `kgsl-svm-fence` background worker thread (non-realtime, inherits xnuhost's policy).
+    /// Spawns the `kgsl-svm-fence-render` and `kgsl-svm-fence-1..3` worker threads (non-realtime).
     pub fn new(dev: Arc<dyn KgslDev>) -> Result<Self, String> {
-        let shared = Arc::new(Shared {
-            dev,
-            state: Mutex::new(State::default()),
-            work_cv: Condvar::new(),
-            done_cv: Condvar::new(),
-            retire: Mutex::new(None),
-            figures: Figures::default(),
-        });
-        let s = shared.clone();
-        let thread = xh_core::thread::spawn("kgsl-svm-fence", move || run(&s))
-            .map_err(|e| format!("kgsl-svm-fence thread: {}", xh_core::sys::error_text(&e)))?;
-        Ok(Self { shared, thread: Some(thread) })
+        let retire = Arc::new(Mutex::new(None));
+        let figures = Arc::new(Figures::default());
+        let mut lanes = Vec::with_capacity(LANE_COUNT);
+        for _ in 0..LANE_COUNT {
+            lanes.push(Arc::new(Lane {
+                dev: dev.clone(),
+                state: Mutex::new(LaneState::default()),
+                work_cv: Condvar::new(),
+                done_cv: Condvar::new(),
+                retire: retire.clone(),
+                figures: figures.clone(),
+            }));
+        }
+        let mut waiter = Self { lanes, retire, figures, threads: Vec::with_capacity(LANE_COUNT) };
+        for (idx, lane) in waiter.lanes.iter().enumerate() {
+            let name = lane_name(idx);
+            let l = lane.clone();
+            let thread = xh_core::thread::spawn(&name, move || run(l))
+                .map_err(|e| format!("{name} thread: {}", xh_core::sys::error_text(&e)))?;
+            waiter.threads.push(thread);
+        }
+        Ok(waiter)
     }
 
     /// Installs the virtio-gpu retirement callback.
     pub fn set_retire(&self, retire: Retire) {
-        *lock(&self.shared.retire) = Some(retire);
+        *lock(&self.retire) = Some(retire);
     }
 
-    /// Enqueues `job` in FIFO order and wakes the worker thread.
+    /// Enqueues `job` in FIFO order on its context's lane and wakes that lane's worker thread.
     pub fn enqueue(&self, job: WaitJob) {
-        let mut g = lock(&self.shared.state);
+        let lane = &self.lanes[lane_index(job.ctx_id, job.is_render)];
+        let mut g = lock(&lane.state);
         g.queue.push_back(QueuedJob { job, enqueued_us: now_us() });
         drop(g);
-        self.shared.work_cv.notify_one();
+        lane.work_cv.notify_one();
     }
 
     /// Blocks until every queued and in-flight job belonging to `ctx_id` has finished both `on_done` and `retire`.
     pub fn flush_context(&self, ctx_id: u32) {
-        let mut g = lock(&self.shared.state);
-        while g.has_context(ctx_id) {
-            g = wait_cv(&self.shared.done_cv, g);
+        for lane in &self.lanes {
+            let mut g = lock(&lane.state);
+            while g.has_context(ctx_id) {
+                g = wait_cv(&lane.done_cv, g);
+            }
         }
     }
 
     /// Blocks until every queued and in-flight job across all contexts has finished both `on_done` and `retire`.
     pub fn flush_all(&self) {
-        let mut g = lock(&self.shared.state);
-        while g.has_any() {
-            g = wait_cv(&self.shared.done_cv, g);
+        for lane in &self.lanes {
+            let mut g = lock(&lane.state);
+            while g.has_any() {
+                g = wait_cv(&lane.done_cv, g);
+            }
         }
     }
 
     /// Timing counters for periodic diagnostics.
     pub fn figures(&self) -> &Figures {
-        &self.shared.figures
+        &self.figures
     }
 
-    /// Number of jobs currently queued or executing on the worker thread.
+    /// Number of jobs currently queued or executing across all worker lanes.
     pub fn pending(&self) -> usize {
-        let g = lock(&self.shared.state);
-        g.queue.len() + usize::from(g.in_flight_ctx.is_some())
+        self.lanes
+            .iter()
+            .map(|lane| {
+                let g = lock(&lane.state);
+                g.queue.len() + usize::from(g.in_flight_ctx.is_some())
+            })
+            .sum()
     }
 }
 
 impl Drop for Waiter {
     fn drop(&mut self) {
-        {
-            let mut g = lock(&self.shared.state);
-            g.stop = true;
+        for lane in &self.lanes {
+            {
+                let mut g = lock(&lane.state);
+                g.stop = true;
+            }
+            lane.work_cv.notify_all();
         }
-        self.shared.work_cv.notify_all();
-        if let Some(t) = self.thread.take() {
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
 }
 
-fn run(s: &Shared) {
+fn run(lane: Arc<Lane>) {
+    super::boost_svm_thread_uclamp();
     loop {
         let item = {
-            let mut g = lock(&s.state);
+            let mut g = lock(&lane.state);
             loop {
                 if g.stop {
                     return;
@@ -191,39 +235,39 @@ fn run(s: &Shared) {
                     g.in_flight_ctx = Some(item.job.ctx_id);
                     break item;
                 }
-                g = wait_cv(&s.work_cv, g);
+                g = wait_cv(&lane.work_cv, g);
             }
         };
 
-        let WaitJob { ctx_id, ring_idx, virtio_fence, drawctxt_id, kgsl_ts, on_done } = item.job;
+        let WaitJob { ctx_id, ring_idx, virtio_fence, drawctxt_id, kgsl_ts, is_render: _, on_done } = item.job;
         let mut retired = true;
         if drawctxt_id != 0 {
             let t_gpu = now_us();
-            if wait_retired(s.dev.as_ref(), drawctxt_id, kgsl_ts).is_err() {
+            if wait_retired(lane.dev.as_ref(), drawctxt_id, kgsl_ts).is_err() {
                 retired = false;
-                s.figures.not_retired.fetch_add(1, Ordering::Relaxed);
+                lane.figures.not_retired.fetch_add(1, Ordering::Relaxed);
             }
-            s.figures.gpu_us.fetch_add(now_us().saturating_sub(t_gpu), Ordering::Relaxed);
+            lane.figures.gpu_us.fetch_add(now_us().saturating_sub(t_gpu), Ordering::Relaxed);
         }
 
         // Shadow readback / cache sync MUST complete before the guest observes the retired fence.
         on_done(retired);
 
         let took_us = now_us().saturating_sub(item.enqueued_us);
-        s.figures.retired.fetch_add(1, Ordering::Relaxed);
-        s.figures.sum_us.fetch_add(took_us, Ordering::Relaxed);
-        s.figures.max_us.fetch_max(took_us, Ordering::Relaxed);
+        lane.figures.retired.fetch_add(1, Ordering::Relaxed);
+        lane.figures.sum_us.fetch_add(took_us, Ordering::Relaxed);
+        lane.figures.max_us.fetch_max(took_us, Ordering::Relaxed);
 
-        let retire = lock(&s.retire).clone();
+        let retire = lock(&lane.retire).clone();
         if let Some(retire) = retire {
             retire(ctx_id, ring_idx, virtio_fence);
         }
 
         {
-            let mut g = lock(&s.state);
+            let mut g = lock(&lane.state);
             g.in_flight_ctx = None;
         }
-        s.done_cv.notify_all();
+        lane.done_cv.notify_all();
     }
 }
 
@@ -233,9 +277,11 @@ mod tests {
 
     use super::super::uapi::{AllocResult, CmdIb, ProbeInfo};
     use super::*;
+    type WaitGate = (Arc<(Mutex<bool>, Condvar)>, Option<u32>);
+
     struct FakeKgsl {
         waits: Mutex<Vec<(u32, u32, u32)>>,
-        gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        gate: Option<WaitGate>,
         /// Errnos the next waits return, in order (0 = retired); empty: every wait retires.
         script: Mutex<VecDeque<i32>>,
     }
@@ -246,7 +292,15 @@ mod tests {
         }
 
         fn gated(gate: Arc<(Mutex<bool>, Condvar)>) -> Self {
-            Self { waits: Mutex::new(Vec::new()), gate: Some(gate), script: Mutex::new(VecDeque::new()) }
+            Self { waits: Mutex::new(Vec::new()), gate: Some((gate, None)), script: Mutex::new(VecDeque::new()) }
+        }
+
+        fn gated_for(gate: Arc<(Mutex<bool>, Condvar)>, drawctxt_id: u32) -> Self {
+            Self {
+                waits: Mutex::new(Vec::new()),
+                gate: Some((gate, Some(drawctxt_id))),
+                script: Mutex::new(VecDeque::new()),
+            }
         }
 
         fn scripted(errnos: &[i32]) -> Self {
@@ -278,14 +332,19 @@ mod tests {
             Err(Errno(libc::ENOTSUP))
         }
         fn drawctxt_destroy(&self, _drawctxt_id: u32) {}
+        fn set_l3_constraint(&self, _drawctxt_id: u32, _on: bool) -> Result<(), Errno> {
+            Ok(())
+        }
         fn gpu_command(&self, _drawctxt_id: u32, _timestamp: u32, _cmds: &[CmdIb]) -> Result<(), Errno> {
             Ok(())
         }
         fn wait_timestamp(&self, drawctxt_id: u32, timestamp: u32, timeout_ms: u32) -> Result<(), Errno> {
-            if let Some(gate) = &self.gate {
-                let mut g = lock(&gate.0);
-                while !*g {
-                    g = wait_cv(&gate.1, g);
+            if let Some((gate, target)) = &self.gate {
+                if target.is_none_or(|id| id == drawctxt_id) {
+                    let mut g = lock(&gate.0);
+                    while !*g {
+                        g = wait_cv(&gate.1, g);
+                    }
                 }
             }
             lock(&self.waits).push((drawctxt_id, timestamp, timeout_ms));
@@ -318,6 +377,7 @@ mod tests {
                 virtio_fence: i,
                 drawctxt_id: if i == 2 { 0 } else { 7 },
                 kgsl_ts: i as u32,
+                is_render: false,
                 on_done: Box::new(move |_| {
                     lock(&ev_done).push(format!("done:{i}"));
                 }),
@@ -354,6 +414,7 @@ mod tests {
             virtio_fence: 1,
             drawctxt_id: 1,
             kgsl_ts: 1,
+            is_render: false,
             on_done: Box::new(move |_| c1.store(true, Ordering::SeqCst)),
         });
         let c2 = ctx2_done.clone();
@@ -363,6 +424,7 @@ mod tests {
             virtio_fence: 2,
             drawctxt_id: 2,
             kgsl_ts: 2,
+            is_render: false,
             on_done: Box::new(move |_| c2.store(true, Ordering::SeqCst)),
         });
 
@@ -425,11 +487,83 @@ mod tests {
                 virtio_fence: fence,
                 drawctxt_id: 4,
                 kgsl_ts: ts,
+                is_render: false,
                 on_done: Box::new(move |retired| lock(&s).push((fence, retired))),
             });
         }
         waiter.flush_all();
         assert_eq!(*lock(&seen), vec![(1, false), (2, true)]);
         assert_eq!(waiter.figures().not_retired.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn render_lane_retires_without_blocking_behind_slow_app_lane() {
+        assert_eq!(lane_index(1, true), 0);
+        assert!(lane_index(2, false) >= 1 && lane_index(2, false) < LANE_COUNT);
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let dev = Arc::new(FakeKgsl::gated_for(gate.clone(), 200));
+        let waiter = Waiter::new(dev).expect("spawn waiter");
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let ev_retire = events.clone();
+        waiter.set_retire(Arc::new(move |ctx, ring, fence| {
+            lock(&ev_retire).push(format!("retire:{ctx}:{ring}:{fence}"));
+        }));
+
+        // Enqueue two slow app jobs on ctx_id = 2 (gated on drawctxt_id = 200).
+        for fence in 1..=2u64 {
+            let ev_done = events.clone();
+            waiter.enqueue(WaitJob {
+                ctx_id: 2,
+                ring_idx: 1,
+                virtio_fence: fence,
+                drawctxt_id: 200,
+                kgsl_ts: fence as u32,
+                is_render: false,
+                on_done: Box::new(move |_| lock(&ev_done).push(format!("done:2:{fence}"))),
+            });
+        }
+
+        // Enqueue two render jobs on ctx_id = 1 (dedicated lane 0, drawctxt_id = 100).
+        for fence in 10..=11u64 {
+            let ev_done = events.clone();
+            waiter.enqueue(WaitJob {
+                ctx_id: 1,
+                ring_idx: 1,
+                virtio_fence: fence,
+                drawctxt_id: 100,
+                kgsl_ts: (fence - 9) as u32,
+                is_render: true,
+                on_done: Box::new(move |_| lock(&ev_done).push(format!("done:1:{fence}"))),
+            });
+        }
+
+        // Render lane must finish immediately without waiting for the gated app lane.
+        waiter.flush_context(1);
+        assert_eq!(
+            *lock(&events),
+            vec!["done:1:10", "retire:1:1:10", "done:1:11", "retire:1:1:11"]
+        );
+        assert_eq!(waiter.pending(), 2);
+
+        // Release slow app lane and verify its two jobs also retire in strict FIFO order.
+        *lock(&gate.0) = true;
+        gate.1.notify_all();
+        waiter.flush_context(2);
+        assert_eq!(waiter.pending(), 0);
+        assert_eq!(
+            *lock(&events),
+            vec![
+                "done:1:10",
+                "retire:1:1:10",
+                "done:1:11",
+                "retire:1:1:11",
+                "done:2:1",
+                "retire:2:1:1",
+                "done:2:2",
+                "retire:2:1:2",
+            ]
+        );
     }
 }

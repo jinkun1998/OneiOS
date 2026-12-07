@@ -20,7 +20,7 @@
 mod fp16;
 
 use core::arch::{asm, global_asm};
-use core::ptr::{addr_of, addr_of_mut, read_volatile};
+use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 use xnuhost_abi::*;
 
@@ -349,6 +349,36 @@ unsafe fn guarded_ldr_u64(fp: *mut u64, addr: u64) -> (u64, u64) {
         );
     }
     (fault, val)
+}
+
+#[inline(always)]
+unsafe fn read_u32_guarded(fp: *mut u64, addr: u64) -> Option<u32> {
+    if addr & 3 != 0 {
+        return None;
+    }
+    let fault: u64;
+    let val: u64;
+    // SAFETY: arms `fp` (`emu_fault_pc`) before reading `addr`; a nested SIGSEGV/SIGBUS redirects PC to `9:` with x0=1.
+    unsafe {
+        asm!(
+            "adr x9, 9f",
+            "str x9, [x1]",
+            "ldr w2, [x2]",
+            "mov x0, #0",
+            "9:",
+            "str xzr, [x1]",
+            in("x1") fp,
+            inout("x2") addr => val,
+            out("x0") fault,
+            out("x9") _,
+            options(nostack, preserves_flags),
+        );
+    }
+    if fault != 0 {
+        None
+    } else {
+        Some(val as u32)
+    }
 }
 
 macro_rules! guarded_ldar_op {
@@ -881,17 +911,26 @@ unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, ins
     STUB_EMU_NONE
 }
 
-#[inline]
-unsafe fn inval_icache(start: u64, len: usize) {
-    let mut a = start & !63u64;
-    let end = start.wrapping_add(len as u64);
-    while a < end {
-        // SAFETY: `start..start+len` is mapped executable in this process.
-        unsafe { asm!("ic ivau, {}", in(reg) a, options(nostack, preserves_flags)) };
-        a = a.wrapping_add(64);
+#[inline(always)]
+unsafe fn inval_icache_word_guarded(fp: *mut u64, addr: u64) {
+    // SAFETY: arms `fp` (`emu_fault_pc`) around `ic ivau`; a nested SIGSEGV/SIGBUS jumps to `9:` with x0=1.
+    unsafe {
+        asm!(
+            "adr x9, 9f",
+            "str x9, [x1]",
+            "ic ivau, x2",
+            "dsb ish",
+            "isb",
+            "mov x0, #0",
+            "9:",
+            "str xzr, [x1]",
+            in("x1") fp,
+            in("x2") addr,
+            out("x0") _,
+            out("x9") _,
+            options(nostack, preserves_flags),
+        );
     }
-    // SAFETY: I-cache completion + context synchronization.
-    unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
 }
 
 unsafe fn run_vm_op(config: *mut XsConfig, op: *mut XsOp) -> i64 {
@@ -899,13 +938,18 @@ unsafe fn run_vm_op(config: *mut XsConfig, op: *mut XsOp) -> i64 {
     unsafe {
         match (*op).op {
             XS_OP_MAP => {
+                let fd = if ((*op).prot & XS_PROT_CSSC_FD) != 0 && (*config).cssc_fd >= 0 {
+                    (*config).cssc_fd
+                } else {
+                    (*config).ram_fd
+                };
                 let r = sys!(
                     NR_MMAP,
                     (*op).va,
                     (*op).size,
                     (*op).prot & 7,
                     MAP_SHARED | MAP_FIXED | XS_MAP_POPULATE as usize,
-                    (*config).ram_fd,
+                    fd,
                     (*op).offset
                 );
                 if r > 0 {
@@ -935,8 +979,8 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
     // SAFETY: tp is the thread's trap page (its area's first page, shared with xnuhost), uc the kernel's frame.
     unsafe {
         let mc = addr_of_mut!((*uc).mc);
-        // Nested SIGSEGV/SIGBUS recovery for `emulate_in_stub` guarded memory accesses: jump to the landing pad
-        // with x0 = 1 so the outer SIGILL handler falls through to xnuhost (`XH_TRAP_ILLEGAL` -> `XH_TRAP_FAULT`).
+        // Nested SIGSEGV/SIGBUS recovery for `emulate_in_stub` and guarded PC/icache accesses: jump to the landing
+        // pad with x0 = 1 so the caller recovers cleanly instead of killing the process with raw SIGSEGV.
         if (signo == SIGSEGV || signo == SIGBUS) && (*tp).emu_fault_pc != 0 {
             (*mc).pc = (*tp).emu_fault_pc;
             (*mc).regs[0] = 1;
@@ -957,7 +1001,7 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
             if num != den
                 && den != 0
                 && (x16 == -3 || x16 == -4)
-                && read_volatile((*mc).pc.wrapping_sub(4) as *const u32) == 0xd400_1001
+                && read_u32_guarded(addr_of_mut!((*tp).emu_fault_pc), (*mc).pc.wrapping_sub(4)) == Some(0xd400_1001)
             {
                 let c = counter();
                 (*mc).regs[0] = (c / den).wrapping_mul(num).wrapping_add((c % den).wrapping_mul(num) / den);
@@ -969,7 +1013,9 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
         // `non_pac_emu == 0`.
         if signo == SIGILL && (*tp).booted != 0 && (*config).non_pac_emu != 0 {
             let orig_pc = (*mc).pc;
-            let insn = read_volatile(orig_pc as *const u32);
+            let Some(insn) = read_u32_guarded(addr_of_mut!((*tp).emu_fault_pc), orig_pc) else {
+                return;
+            };
             let kind = emulate_in_stub(mc, addr_of_mut!((*tp).emu_fault_pc), (*config).base, insn);
             if kind != STUB_EMU_NONE {
                 match kind {
@@ -986,10 +1032,15 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
         }
         // Emulate unsupported ARMv9.4/9.5 instructions (FEAT_PAuth_LR, FEAT_CPA, FEAT_CSSC) in-process before
         // touching FP/SIMD state or waking xnuhost.
+        let mut v95_patch_flush = false;
+        let mut v95_flush_pc = 0u64;
+        let mut v95_flush_insn = 0u32;
         if signo == SIGILL && (*tp).booted != 0 {
             let pc = (*mc).pc;
             if pc & 3 == 0 {
-                let insn = read_volatile(pc as *const u32);
+                let Some(insn) = read_u32_guarded(addr_of_mut!((*tp).emu_fault_pc), pc) else {
+                    return;
+                };
                 let kind = emulate_v95_kind(&mut (*mc).regs, &mut (*mc).sp, &mut (*mc).pc, insn);
                 if kind != V95_NONE {
                     match kind {
@@ -998,23 +1049,61 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
                         V95_CSSC => (*tp).emu_stub_v95_cssc = (*tp).emu_stub_v95_cssc.wrapping_add(1),
                         _ => {}
                     }
-                    if (*config).v95_cssc_patch != 0 {
-                        (*tp).emu_stub_v95_cssc_req_insn = insn;
-                        (*tp).emu_stub_v95_cssc_req_pc = pc;
-                    }
                     (*tp).emu_stub_v95_last_pc = pc;
                     (*tp).emu_stub_v95_last_insn = insn;
-                    return;
-                }
-                let patched_v8 = (insn & 0xfc00_0000) == 0x1400_0000 // B #imm26 (CSSC trampoline)
-                    || insn == 0xd503_201f // NOP (PAuth_LR / CSSC XZR)
-                    || insn == 0xd65f_03c0 // RET (RET*SPPC)
-                    || (insn & 0xbfe0_e000) == 0x8b00_0000 // ADD/SUB (shifted reg)
-                    || ((insn & 0xbfe0_e000) == 0x8b20_6000 && ((insn >> 10) & 7) <= 4) // ADD/SUB (UXTX #0..4)
-                    || (insn & 0xffe0_0000) == 0x9b00_0000; // MADD/MSUB
-                if (*config).v95_cssc_patch != 0 && patched_v8 {
-                    inval_icache(pc, 4);
-                    return;
+                    if (*config).v95_cssc_patch != 0 && (0x1_0000_0000..0x10_0000_0000).contains(&pc) {
+                        let req_pcs = addr_of_mut!((*tp).emu_stub_v95_cssc_req_pc) as *mut u64;
+                        let req_insns = addr_of_mut!((*tp).emu_stub_v95_cssc_req_insn) as *mut u32;
+                        let cnt = (*tp).emu_stub_v95_cssc_req_cnt as usize;
+                        let capped = if cnt > XS_V95_REQ_CAP { XS_V95_REQ_CAP } else { cnt };
+                        let mut dup = false;
+                        let mut j = 0usize;
+                        while j < capped {
+                            if *req_pcs.add(j) == pc {
+                                dup = true;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if !dup {
+                            if capped < XS_V95_REQ_CAP {
+                                *req_pcs.add(capped) = pc;
+                                *req_insns.add(capped) = insn;
+                                (*tp).emu_stub_v95_cssc_req_cnt = (capped + 1) as u32;
+                            } else if kind == V95_CSSC {
+                                *req_pcs.add(XS_V95_REQ_CAP - 1) = pc;
+                                *req_insns.add(XS_V95_REQ_CAP - 1) = insn;
+                            }
+                        }
+                        if (*tp).emu_stub_v95_cssc_cooldown != 0 {
+                            (*tp).emu_stub_v95_cssc_cooldown -= 1;
+                        } else {
+                            let streak = (*tp).emu_stub_v95_cssc_streak.wrapping_add(1);
+                            if streak >= 16 {
+                                (*tp).emu_stub_v95_cssc_streak = 0;
+                                (*tp).emu_stub_v95_cssc_cooldown = 4096;
+                                v95_patch_flush = true;
+                                v95_flush_pc = pc;
+                                v95_flush_insn = insn;
+                            } else {
+                                (*tp).emu_stub_v95_cssc_streak = streak;
+                            }
+                        }
+                    }
+                    if !v95_patch_flush {
+                        return;
+                    }
+                } else {
+                    let patched_v8 = (insn & 0xfc00_0000) == 0x1400_0000 // B #imm26 (CSSC trampoline)
+                        || insn == 0xd503_201f // NOP (PAuth_LR / CSSC XZR)
+                        || insn == 0xd65f_03c0 // RET (RET*SPPC)
+                        || (insn & 0xbfe0_e000) == 0x8b00_0000 // ADD/SUB (shifted reg)
+                        || ((insn & 0xbfe0_e000) == 0x8b20_6000 && ((insn >> 10) & 7) <= 4) // ADD/SUB (UXTX #0..4)
+                        || (insn & 0xffe0_0000) == 0x9b00_0000; // MADD/MSUB
+                    if (*config).v95_cssc_patch != 0 && patched_v8 {
+                        inval_icache_word_guarded(addr_of_mut!((*tp).emu_fault_pc), pc);
+                        return;
+                    }
                 }
             }
         }
@@ -1046,32 +1135,54 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
         (*trap).exit_status = 0;
 
         let pc = (*st).pc;
-        let insn_at = |at: u64| read_volatile(at as *const u32);
+        let insn_at = |at: u64| read_u32_guarded(addr_of_mut!((*tp).emu_fault_pc), at);
         if (*tp).booted == 0 {
             (*tp).booted = 1;
             (*trap).kind = XH_TRAP_BOOT;
         } else if signo == SIGSYS {
             (*trap).kind = XH_TRAP_SYSCALL;
             (*trap).far = pc.wrapping_sub(4);
-            (*trap).insn = insn_at(pc.wrapping_sub(4));
-            if (*trap).insn & 0xffe0_001f == 0xd400_0001 {
-                (*trap).svc = ((*trap).insn >> 5) & 0xffff;
+            if let Some(w) = insn_at(pc.wrapping_sub(4)) {
+                (*trap).insn = w;
+                if w & 0xffe0_001f == 0xd400_0001 {
+                    (*trap).svc = (w >> 5) & 0xffff;
+                }
+            } else {
+                // Concurrent unmap of the svc page: default to standard Darwin `svc #0x80`.
+                (*trap).insn = 0xd400_1001;
+                (*trap).svc = 0x80;
             }
         } else if signo == SIGSEGV || signo == SIGBUS {
             (*trap).kind = XH_TRAP_FAULT;
             (*trap).far = (*info).addr;
             (*trap).access = fault_access((*trap).esr, (*info).addr, pc); // a cache maintenance fault (ISS.CM) is a read
+        } else if v95_patch_flush {
+            (*trap).kind = XS_TRAP_V95_PATCH;
+            (*trap).far = v95_flush_pc;
+            (*trap).insn = v95_flush_insn;
         } else if signo == SIGILL {
-            (*trap).kind = XH_TRAP_ILLEGAL;
-            (*trap).far = pc;
-            (*trap).insn = insn_at(pc);
+            if let Some(w) = insn_at(pc) {
+                (*trap).kind = XH_TRAP_ILLEGAL;
+                (*trap).far = pc;
+                (*trap).insn = w;
+            } else {
+                (*trap).kind = XH_TRAP_FAULT;
+                (*trap).far = pc;
+                (*trap).access = XH_PROT_EXEC;
+            }
         } else if signo == SIGTRAP {
-            (*trap).kind = XH_TRAP_BRK;
-            (*trap).far = pc;
             // Linux's SIGTRAP carries no syndrome of its own: its esr_context is the task's last fault's (cpu.rs says
             // why), which the kernel would report as that fault. The instruction gives the kernel the brk's immediate.
             (*trap).esr = 0;
-            (*trap).insn = insn_at(pc);
+            if let Some(w) = insn_at(pc) {
+                (*trap).kind = XH_TRAP_BRK;
+                (*trap).far = pc;
+                (*trap).insn = w;
+            } else {
+                (*trap).kind = XH_TRAP_FAULT;
+                (*trap).far = pc;
+                (*trap).access = XH_PROT_EXEC;
+            }
         } else if signo == SIGFPE {
             (*trap).kind = XH_TRAP_FPE;
             (*trap).far = pc;
@@ -1287,9 +1398,9 @@ extern "C" fn xs_main() -> ! {
         restorer: xs_restorer as *const () as usize,
         mask: !0, // no nesting: a second signal waits for sigreturn
     };
-    let sigill_action = Action {
-        // Allow synchronous SIGSEGV/SIGBUS inside `emulate_in_stub` to nest into `xs_handler`'s `emu_fault_pc`
-        // landing pad; all other signals remain masked until sigreturn.
+    let nested_fault_action = Action {
+        // Allow synchronous SIGSEGV/SIGBUS inside `emulate_in_stub` and guarded PC/icache helpers to nest into
+        // `xs_handler`'s `emu_fault_pc` landing pad; all other signals remain masked until sigreturn.
         mask: !(1u64 << ((SIGSEGV - 1) as u32)) & !(1u64 << ((SIGBUS - 1) as u32)),
         ..action
     };
@@ -1297,7 +1408,8 @@ extern "C" fn xs_main() -> ! {
         if r < 0 {
             break;
         }
-        let act = if signal == SIGILL { &sigill_action } else { &action };
+        let act =
+            if signal == SIGILL || signal == SIGSYS || signal == SIGTRAP { &nested_fault_action } else { &action };
         r = sys!(NR_RT_SIGACTION, signal, act as *const Action, 0, 8);
     }
     if r >= 0 && uid >= 0 {

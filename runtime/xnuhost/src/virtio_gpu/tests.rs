@@ -4,8 +4,8 @@
 //! /dev/udmabuf; the two lanes.
 use std::os::fd::{AsFd, AsRawFd};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use xh_core::mmio::MmioDevice;
 use xh_core::pixels::{half_from_float, half_to_srgb8};
@@ -410,12 +410,29 @@ static BLOB_HELD: AtomicI32 = AtomicI32::new(0);
 static BLOB_IN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
+struct SlowSubmitState {
+    block_ctx: u32,
+    entered: bool,
+    release: bool,
+}
+
+#[derive(Default)]
+struct SlowSubmitGate {
+    mu: Mutex<SlowSubmitState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
 struct Fake {
     st: Mutex<FakeGpu>,
     retire: Mutex<Option<gpu3d::Retire>>,
     /// Per-instance blob hold bitmask (for `blob_id == 0x5205 | 0x5206`), isolated across parallel tests.
     hold: AtomicI32,
     in_blob: AtomicU64,
+    concurrent_submit: bool,
+    scanout_gen_enabled: AtomicBool,
+    scanout_gen: AtomicU64,
+    submit_gate: Option<Arc<SlowSubmitGate>>,
 }
 
 impl Fake {
@@ -468,6 +485,16 @@ impl Gpu3d for Arc<Fake> {
         }
     }
     fn submit(&self, ctx: u32, commands: &[u8]) -> Result<(), Errno> {
+        if let Some(gate) = &self.submit_gate {
+            let mut g = gate.mu.lock().unwrap();
+            if ctx == g.block_ctx {
+                g.entered = true;
+                gate.cv.notify_all();
+                while !g.release {
+                    g = gate.cv.wait(g).unwrap();
+                }
+            }
+        }
         if commands.len() >= 4 && commands[..4] == [0xad, 0xde, 0, 0] {
             return Err(Errno(libc::EINVAL));
         }
@@ -550,6 +577,12 @@ impl Gpu3d for Arc<Fake> {
     }
     fn shutdown(&self) {
         self.st().shutdowns += 1;
+    }
+    fn concurrent_submit(&self) -> bool {
+        self.concurrent_submit
+    }
+    fn scanout_write_gen(&self) -> Option<u64> {
+        self.scanout_gen_enabled.load(Ordering::Acquire).then(|| self.scanout_gen.load(Ordering::Acquire))
     }
 }
 
@@ -1987,4 +2020,217 @@ fn fast_lane_wakes_on_target_resource_without_waiting_for_unrelated_slow_blobs()
     assert_eq!(g.ram.u32(bad_resp), RESP_ERR_INVALID_RESOURCE_ID);
     assert_eq!(g.returned(), 2);
     shutdown(&dev);
+}
+
+fn setup_3d_guest(spi: u32, fake: Arc<Fake>, direct: bool) -> Guest {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    board.st().direct = direct;
+    board.display(8, 4, 32, BGRX8);
+    let dev = create_with(0, spi, 8, 4, Some(Box::new(fake)), board.clone()).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+    Guest { ram, d, board, dev }
+}
+
+fn create_guest_scanout_blob(g: &mut Guest, res: u32, ram_off: usize) {
+    g.ram.fill(ram_off, 0x22, 0x1000);
+    g.clear();
+    for (i, v) in [(0, CMD_RESOURCE_CREATE_BLOB), (6, res), (7, gpu3d::BLOB_GUEST), (8, 8), (9, 1), (12, 0x1000)] {
+        g.cmd(i, v);
+    }
+    g.extra_u64s(&[g.pa(ram_off), 0x1000]);
+    assert_eq!(g.g(14, 16, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+}
+
+fn set_scanout_blob(g: &mut Guest, res: u32) {
+    g.clear();
+    for (i, v) in
+        [(0, CMD_SET_SCANOUT_BLOB), (8, 8), (9, 4), (10, 0), (11, res), (12, 8), (13, 4), (14, FMT_BGRX), (16, 32)]
+    {
+        g.cmd(i, v);
+    }
+    assert_eq!(g.g(24, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+}
+
+/// Concurrent `CMD_SUBMIT_3D` outside `self.core`: when a slow-lane context's `submit()` is blocked inside the renderer,
+/// fast-lane `CMD_RESOURCE_FLUSH` and `CMD_SUBMIT_3D` on `worker` still complete immediately without waiting for it.
+#[test]
+fn concurrent_submit_does_not_block_fast_lane_flush() {
+    let gate = Arc::new(SlowSubmitGate {
+        mu: Mutex::new(SlowSubmitState { block_ctx: 1, entered: false, release: false }),
+        cv: Condvar::new(),
+    });
+    let fake = Arc::new(Fake { concurrent_submit: true, submit_gate: Some(gate.clone()), ..Default::default() });
+    let mut g = setup_3d_guest(46, fake.clone(), false);
+
+    for (ctx, name) in [(1u32, b"test".as_slice()), (2u32, b"xnu:backboardd".as_slice())] {
+        g.clear();
+        for (i, v) in [(0, CMD_CTX_CREATE), (4, ctx), (6, name.len() as u32), (7, 6)] {
+            g.cmd(i, v);
+        }
+        g.cmd_bytes(8, name);
+        assert_eq!(g.g(24, 0, 24), 1);
+        assert_eq!(g.resp(0), RESP_OK_NODATA);
+    }
+    create_guest_scanout_blob(&mut g, 20, 0x40000);
+    set_scanout_blob(&mut g, 20);
+
+    let (req0, resp0) = (0x33000usize, 0x34000usize);
+    let (req1, resp1) = (0x33400usize, 0x34100usize);
+    let (req2, resp2) = (0x33800usize, 0x34200usize);
+    for (req, resp) in [(req0, resp0), (req1, resp1), (req2, resp2)] {
+        g.ram.fill(req, 0, 64);
+        g.ram.fill(resp, 0xee, 32);
+    }
+
+    // Slow CMD_SUBMIT_3D on ctx 1 (head 0): enters Fake::submit and blocks on `gate`.
+    for (i, v) in [(0, CMD_SUBMIT_3D), (4, 1), (6, 4), (8, 0x1234_5678)] {
+        g.ram.set_u32(req0 + i * 4, v);
+    }
+    g.d.send_at(0, 0, &[(g.pa(req0), 9 * 4, false), (g.pa(resp0), 24, true)], false);
+    g.d.kick(0);
+
+    {
+        let mut st = gate.mu.lock().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !st.entered {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "slow submit did not enter Fake::submit");
+            let (guard, _) = gate.cv.wait_timeout(st, remaining).unwrap();
+            st = guard;
+        }
+    }
+
+    // While slow `submit()` is still blocked, send fast-lane CMD_RESOURCE_FLUSH (head 2) and fast CMD_SUBMIT_3D (head 4).
+    for (i, v) in [(0, CMD_RESOURCE_FLUSH), (6, 0), (7, 0), (8, 8), (9, 4), (10, 20)] {
+        g.ram.set_u32(req1 + i * 4, v);
+    }
+    for (i, v) in [(0, CMD_SUBMIT_3D), (4, 2), (6, 4), (8, 0xabcd_ef01)] {
+        g.ram.set_u32(req2 + i * 4, v);
+    }
+    g.d.send_at(0, 2, &[(g.pa(req1), 12 * 4, false), (g.pa(resp1), 24, true)], false);
+    g.d.send_at(0, 4, &[(g.pa(req2), 9 * 4, false), (g.pa(resp2), 24, true)], false);
+    g.d.kick(0);
+
+    let mut reaped_heads = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !(reaped_heads.contains(&2) && reaped_heads.contains(&4)) && std::time::Instant::now() < deadline {
+        if let Some((h, _)) = g.d.reap(0) {
+            reaped_heads.push(h);
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert!(reaped_heads.contains(&2), "fast-lane flush must complete while slow submit blocks: {reaped_heads:?}");
+    assert!(reaped_heads.contains(&4), "fast-lane submit must complete while slow submit blocks: {reaped_heads:?}");
+    assert!(!reaped_heads.contains(&0), "slow submit must still be blocked: {reaped_heads:?}");
+    assert_eq!(g.ram.u32(resp1), RESP_OK_NODATA);
+    assert_eq!(g.ram.u32(resp2), RESP_OK_NODATA);
+    assert_eq!(g.board.st().flushes, 1);
+    assert_eq!(fake.st().submits, 1);
+    assert!(!gate.mu.lock().unwrap().release);
+
+    // Release slow `submit()` and confirm clean completion.
+    {
+        let mut st = gate.mu.lock().unwrap();
+        st.release = true;
+        gate.cv.notify_all();
+    }
+    idle(&g.dev);
+    while let Some((h, _)) = g.d.reap(0) {
+        reaped_heads.push(h);
+    }
+    assert!(reaped_heads.contains(&0), "slow submit must complete after release: {reaped_heads:?}");
+    assert_eq!(g.ram.u32(resp0), RESP_OK_NODATA);
+    assert_eq!(fake.st().submits, 2);
+    shutdown(&g.dev);
+}
+
+/// Unchanged no-GPU direct scanout flushes are elided within 250 ms while `scanout_write_gen` stays at the same non-zero
+/// generation and the scanout blob/rect stays contained, but never when `scanout_write_gen` is `None` or `0`, when the
+/// generation bumps, when `SET_SCANOUT_BLOB` switches blobs, or after the 250 ms refresh window elapses.
+#[test]
+fn unchanged_scanout_flush_elided_until_gpu_gen_changes_or_timeout() {
+    assert!(rect_contained(Rect { x: 1, y: 1, w: 4, h: 2 }, Rect { x: 0, y: 0, w: 8, h: 4 }));
+    assert!(rect_contained(Rect { x: 0, y: 0, w: 8, h: 4 }, Rect { x: 0, y: 0, w: 8, h: 4 }));
+    assert!(!rect_contained(Rect { x: 5, y: 0, w: 4, h: 4 }, Rect { x: 0, y: 0, w: 8, h: 4 }));
+    assert!(!rect_contained(Rect { x: u32::MAX, y: 0, w: 1, h: 1 }, Rect { x: 0, y: 0, w: 8, h: 4 }));
+
+    let fake = Arc::new(Fake::default());
+    fake.scanout_gen_enabled.store(true, Ordering::Release);
+    let mut g = setup_3d_guest(47, fake.clone(), true);
+
+    create_guest_scanout_blob(&mut g, 20, 0x40000);
+    create_guest_scanout_blob(&mut g, 21, 0x42000);
+    set_scanout_blob(&mut g, 20);
+
+    let flush = |g: &mut Guest, res: u32, x: u32, y: u32, w: u32, h: u32| -> u32 {
+        g.clear();
+        for (i, v) in [(0, CMD_RESOURCE_FLUSH), (6, x), (7, y), (8, w), (9, h), (10, res)] {
+            g.cmd(i, v);
+        }
+        g.g(12, 0, 24)
+    };
+    let retire_post = |g: &mut Guest| {
+        let (done, seq) = {
+            let s = g.board.st();
+            (s.post_done.clone().unwrap(), s.post_seq)
+        };
+        done(seq);
+        assert_eq!(g.returned(), 1);
+        assert_eq!(g.resp(0), RESP_OK_NODATA);
+    };
+
+    // gen = 0: never elided (2 flushes -> 2 posts).
+    assert_eq!(flush(&mut g, 20, 0, 0, 8, 4), 0);
+    assert_eq!(g.board.st().posts, 1);
+    retire_post(&mut g);
+    assert_eq!(flush(&mut g, 20, 0, 0, 8, 4), 0);
+    assert_eq!(g.board.st().posts, 2);
+    retire_post(&mut g);
+
+    // gen = 1: first flush posts; immediate smaller/same flushes within 250 ms are elided (still 3 total posts).
+    fake.scanout_gen.store(1, Ordering::Release);
+    assert_eq!(flush(&mut g, 20, 0, 0, 8, 4), 0);
+    assert_eq!(g.board.st().posts, 3);
+    retire_post(&mut g);
+    assert_eq!(flush(&mut g, 20, 1, 1, 4, 2), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+    assert_eq!(g.board.st().posts, 3);
+    assert_eq!(flush(&mut g, 20, 0, 0, 8, 4), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+    assert_eq!(g.board.st().posts, 3);
+
+    // gen bumped to 2: next flush posts immediately (4 total posts).
+    fake.scanout_gen.store(2, Ordering::Release);
+    assert_eq!(flush(&mut g, 20, 0, 0, 8, 4), 0);
+    assert_eq!(g.board.st().posts, 4);
+    retire_post(&mut g);
+
+    // SET_SCANOUT_BLOB switching to blob 21 with gen = 2: posts immediately (5 total posts).
+    set_scanout_blob(&mut g, 21);
+    assert_eq!(flush(&mut g, 21, 0, 0, 8, 4), 0);
+    assert_eq!(g.board.st().posts, 5);
+    retire_post(&mut g);
+
+    // 250 ms timeout elapsed with gen = 2: next flush posts (6 total posts).
+    std::thread::sleep(std::time::Duration::from_millis(260));
+    assert_eq!(flush(&mut g, 21, 0, 0, 8, 4), 0);
+    assert_eq!(g.board.st().posts, 6);
+    retire_post(&mut g);
+
+    // scanout_write_gen() == None: never elided (2 immediate flushes -> 8 total posts).
+    fake.scanout_gen_enabled.store(false, Ordering::Release);
+    assert_eq!(flush(&mut g, 21, 0, 0, 8, 4), 0);
+    assert_eq!(g.board.st().posts, 7);
+    retire_post(&mut g);
+    assert_eq!(flush(&mut g, 21, 0, 0, 8, 4), 0);
+    assert_eq!(g.board.st().posts, 8);
+    retire_post(&mut g);
+
+    shutdown(&g.dev);
 }

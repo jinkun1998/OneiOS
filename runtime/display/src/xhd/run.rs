@@ -323,6 +323,7 @@ fn read_loop(
     wake: BorrowedFd<'_>,
     stopping: &(dyn Fn() -> bool + Sync),
 ) -> End {
+    sys::boost_pcore_fit_uclamp();
     let ready_name = ready.map_or(String::new(), |p| p.display().to_string());
     let whole = Rect::whole(f.width, f.height);
     let mut pending = whole; // xnuhost's own damage (the memfd's flushes), not in the snapshot yet
@@ -503,6 +504,7 @@ fn read_loop(
 
 /// The poster: a buffer of the layer for each change, filled from the snapshot (or the memfd), posted.
 fn post_loop(f: &Frame, layer: &dyn Layer, mut format: i32, mut dataspace: i32, pipe: &Pipe) -> End {
+    sys::boost_pcore_fit_uclamp();
     let whole = Rect::whole(f.width, f.height);
     let mut buffers = Buffers::new(f.width, f.height);
     let mut frames = 0u64;
@@ -578,7 +580,7 @@ fn post_loop(f: &Frame, layer: &dyn Layer, mut format: i32, mut dataspace: i32, 
             // SAFETY: the locked buffer is stride x height pixels of `bytes` each, ours until unlock_and_post.
             let dst = unsafe { std::slice::from_raw_parts_mut(buffer.bits, dst_stride * buffer.height as usize) };
             let _ = match s.snapshot.as_ref() {
-                Some(snap) => super::copy(dst, dst_stride, layout, snap.pixels(), snap.stride, FORMAT_BGRX, fill),
+                Some(snap) => snap.copy_to(dst, dst_stride, layout, fill),
                 None => super::copy(dst, dst_stride, layout, f.pixels(), f.stride as usize, f.format, fill),
             };
             filled = fill.h as i64;

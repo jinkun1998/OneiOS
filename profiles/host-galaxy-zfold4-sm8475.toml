@@ -33,6 +33,30 @@ root = "KernelSU"
 # Snapdragon 8+ Gen 1 (SM8475 / CAPE): 4x Cortex-A510 (part 0xd46, cap 277, 300..2016 MHz) +
 # 3x Cortex-A710 (part 0xd47, cap 832, 633.6..2745.6 MHz) + 1x Cortex-X2 (part 0xd48, cap 1024, 787.2..3187.2 MHz).
 nvcpu_default = 8
+# Boot 22: un-isolate Qualcomm core_ctl (cpu4 min_cpus 2->3 / 3/3, cpu7 min_cpus 0->1 / 1/1, restored on exit) so cpu-pin=1 places P+Prime vCPUs 1:1; v95 +0/+0
+cpu-core-ctl-unisolate = 1
+# Boot 23: tune WALT cpufreq rate limits (up_rate_limit_us=0, down_rate_limit_us=20000 on scaling_governor=walt policies, restored on exit)
+cpu-walt-tune = 1
+
+[memory]
+# [F] 12 GB RAM Fold4 (SM-F936B) Boot 19 & Boot 20 & Boot 21 & Boot 22 measurements (2026-12-06): Boot 19 ran 304 live / 336 max tasks
+#     (76 awake / 90 max) at 4096 MiB guest RAM; Boot 20 with ram-tasks=340 / ram-tasks-awake=100 /
+#     ram-session-reserve=1024M gave 5632 MiB on 8793 MiB MemAvailable, where live tasks peaked at 360-391 (162 awake),
+#     page tables reached 590-643 MiB, and host MemAvailable fell to 1381 MiB under swappiness=130. Setting
+#     ram-tasks=360, ram-tasks-awake=160 (520 MiB task allowance), and ram-session-reserve=1536M initially gave
+#     4864 MiB at 8720 MiB MemAvailable, until Boot 21's display-connect refresh (8818 MiB) bumped it back to 5120 MiB
+#     with KGSL holding 1.24-1.30 GiB (peak 1.91 GiB). Raising ram-gpu-reserve to 1536M kept Boot 22 steady at
+#     2.7-3.1 GiB host MemAvailable, while host vm.swappiness remained 130. Boot 23 adds takeover-swappiness=10
+#     (applied by xnuhost before RAM allocation/prefault when /proc/sys/vm/swappiness != 10, restored on exit).
+ram = "auto"
+ram-gpu-reserve = "1536M"
+ram-tasks = 360
+ram-tasks-awake = 160
+ram-task-cost = "2M"
+ram-session-reserve = "1536M"
+takeover-swappiness = 10
+# Boot 21: hold KGSL Level::Top + 120 Hz budget across touch/app-launch animations (kgsl-svm hint Class::Front + touch)
+gpu-anim-hold-ms = 1500
 
 [gpu]
 chip_name = "Adreno 730 (Adreno730v3)"
@@ -62,6 +86,9 @@ volume_down = "pmic_resin (event2)"
 
 [sensors]
 ssc = "QRTR service 400 v1 (node 9 port 0x12): lsm6dso accel/gyro/mag + TCS3407 Light ALS"
+# [F] Boot 19 (2026-12-06): lsm6dso discrete ODRs (26/52/104 Hz) quantize sensors-hz=50 up to 103 Hz on the wire.
+# host_device.rs defaults galaxy-zfold4 to sensors-hz=25, paired with host-side ODR downsampling (should_emit_motion).
+sensors_hz = 25
 thermal = "21 zones; lrp case thermistor; first passive trip 110.0 C (ONEIOS_THERMAL_SOC_TRIPS=1)"
 hals = "Android 12 vendor on Android 16 system: HIDL IBluetoothHci@1.0 (-qti) + ISehBluetooth@2.0, HIDL ISupplicant, HIDL ICameraProvider"
 

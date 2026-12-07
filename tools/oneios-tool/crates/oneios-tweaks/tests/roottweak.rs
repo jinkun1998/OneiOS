@@ -606,22 +606,28 @@ fn sealed_preferences_are_seeded_with_owners_and_the_build() {
     assert!(matches!(sb.get("FBLaunchWatchdogScale"), Some(P::Real(f)) if *f == 4.0));
     assert!(matches!(sb.get("BKNoWatchdogs"), Some(P::Bool(true))));
     assert!(matches!(sb.get("SBMinimumLockscreenIdleTime"), Some(P::Int(2147483647))));
-    assert!(plist::py_eq(
-        sb.get("FBLaunchWatchdogExceptions").unwrap(),
-        &d(vec![
-            ("com.apple.MercuryPoster", P::Real(100.0)),
-            ("com.apple.WallpaperKit.CollectionsPoster", P::Real(100.0)),
-            ("com.apple.purplebuddy", P::Real(100.0)),
-        ]),
-    ));
+    let poster_exceptions = [
+        "com.apple.EmojiPoster.EmojiPosterExtension",
+        "com.apple.MercuryPoster",
+        "com.apple.NanoUniverse.AegirProxyApp.AegirPoster",
+        "com.apple.Posters.KaleidoscopePosterApp.KaleidoscopePoster",
+        "com.apple.Posters.UnityPosterApp.ExtragalacticPoster",
+        "com.apple.Posters.UnityPosterApp.RhizomePoster",
+        "com.apple.Posters.UnityPosterApp.Unity2025Poster",
+        "com.apple.Posters.UnityPosterApp.UnityPosterExtension",
+        "com.apple.Posters.WeatherPosterApp.WeatherPoster",
+        "com.apple.PridePoster.PridePosterExtension",
+        "com.apple.WallpaperKit.CollectionsPoster",
+    ];
+    let mut sb_exceptions: Vec<(&str, P)> = poster_exceptions.iter().map(|&k| (k, P::Real(100.0))).collect();
+    sb_exceptions.push(("com.apple.purplebuddy", P::Real(100.0)));
+    assert!(plist::py_eq(sb.get("FBLaunchWatchdogExceptions").unwrap(), &d(sb_exceptions)));
+    let expected_posters = d(poster_exceptions.iter().map(|&k| (k, P::Real(100.0))).collect());
     for domain in ["com.apple.frontboard.plist", "com.apple.PosterBoard.plist"] {
         let p = read_plist(&c.data, &format!("{prefs}{domain}"));
         assert!(matches!(p.get("BKNoWatchdogs"), Some(P::Bool(true))), "{domain}");
         assert!(matches!(p.get("FBLaunchWatchdogScale"), Some(P::Real(f)) if *f == 4.0), "{domain}");
-        assert!(
-            matches!(p.get("FBLaunchWatchdogExceptions").and_then(|e| e.get("com.apple.WallpaperKit.CollectionsPoster")), Some(P::Real(f)) if *f == 100.0),
-            "{domain}"
-        );
+        assert!(plist::py_eq(p.get("FBLaunchWatchdogExceptions").unwrap(), &expected_posters), "{domain}");
     }
     for path in [format!("{prefs}com.apple.backboardd.plist"), format!("{prefs}.GlobalPreferences.plist"), "root/Library/Preferences/com.apple.backboardd.plist".into(), "preferences/.GlobalPreferences.plist".into()] {
         assert!(matches!(read_plist(&c.data, &path).get("CAEnableDeepFramebuffer"), Some(P::Bool(false))), "{path}");

@@ -15,7 +15,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use xh_core::thread::lock;
 
 use xh_core::bytes::le;
@@ -168,6 +168,14 @@ impl Rect {
         let ch = if self.y < h { self.h.min(h - self.y) } else { 0 };
         (cw, ch)
     }
+}
+
+/// True when `inner` lies completely inside `outer` (checked against u32 addition overflow).
+fn rect_contained(inner: Rect, outer: Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x.checked_add(inner.w).is_some_and(|ix| outer.x.checked_add(outer.w).is_some_and(|ox| ix <= ox))
+        && inner.y.checked_add(inner.h).is_some_and(|iy| outer.y.checked_add(outer.h).is_some_and(|oy| iy <= oy))
 }
 
 /// Guest memory `[pa, pa + len)` as bytes, when it is all RAM.
@@ -364,7 +372,7 @@ struct Ctx {
 }
 
 /// The scanout when it is a blob.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Scan {
     width: u32,
     height: u32,
@@ -876,6 +884,12 @@ struct Core {
     scan: Scan,
     post: Option<Post>,
     display_seq: u64,
+    last_posted_blob: u32,
+    last_posted_rect: Rect,
+    last_posted_gen: u64,
+    last_posted_ns: u64,
+    elided_flushes: u64,
+    elided_since_ns: u64,
     flush_note: FlushNote,
     /// a command's bytes (whole words: drm2kgsl reads the stream as words in place) and its response, kept
     req: Vec<u32>,
@@ -926,6 +940,9 @@ pub struct Gpu {
     height: u32,
     b: Option<Box<dyn Gpu3d>>,
     board: Arc<dyn Board>,
+    /// Read-locked by concurrent `CMD_SUBMIT_3D`; write-locked before `core` on teardown.
+    /// Strict lock order: `submit_gate -> core -> lanes`.
+    submit_gate: RwLock<()>,
     core: Mutex<Core>,
     lanes: Mutex<Lanes>,
     idle: Condvar,
@@ -1143,9 +1160,35 @@ impl Gpu {
         hgt: u32,
     ) -> u32 {
         let start_ns = time::monotonic_ns();
-        crate::frame_path::flush(start_ns / 1000);
         let clipped = Rect { x: rect.x, y: rect.y, w, h: hgt };
-        if self.b.is_some() && (c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA) && self.board.direct() {
+        let direct_bgr =
+            self.b.is_some() && (c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA) && self.board.direct();
+        let scanout_gen = self.b.as_deref().and_then(|b| b.scanout_write_gen()).filter(|&g| g > 0);
+        if let Some(gen) = scanout_gen.filter(|_| direct_bgr) {
+            if id == c.last_posted_blob
+                && gen == c.last_posted_gen
+                && rect_contained(clipped, c.last_posted_rect)
+                && start_ns.saturating_sub(c.last_posted_ns) < 250_000_000
+            {
+                c.elided_flushes += 1;
+                if c.elided_since_ns == 0 {
+                    c.elided_since_ns = start_ns;
+                } else if start_ns.saturating_sub(c.elided_since_ns) >= 10_000_000_000 {
+                    logi!("display: 10 s: {} unchanged no-GPU scanout flushes elided", c.elided_flushes);
+                    c.elided_flushes = 0;
+                    c.elided_since_ns = start_ns;
+                }
+                return RESP_OK_NODATA;
+            }
+            c.last_posted_blob = id;
+            c.last_posted_rect = clipped;
+            c.last_posted_gen = gen;
+            c.last_posted_ns = start_ns;
+        } else {
+            c.last_posted_blob = 0;
+        }
+        crate::frame_path::flush(start_ns / 1000);
+        if direct_bgr {
             c.display_seq += 1;
             c.post = Some(Post { blob: id, rect: clipped, seq: c.display_seq });
             self.frame_shown(c, entries, true);
@@ -1367,25 +1410,7 @@ impl Gpu {
                 self.retire(h.ctx, None, 0); // its rings are gone: nothing would retire these
                 RESP_OK_NODATA
             }
-            CMD_SUBMIT_3D => {
-                if left < 8 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
-                }
-                if c.ctx_find(h.ctx).is_none() {
-                    return Some(RESP_ERR_INVALID_CONTEXT_ID);
-                }
-                let size = a(0) as usize;
-                if size == 0 || size > left - 8 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
-                }
-                let b = b?;
-                b.hint(h.ctx, h.pad); // the submitting task's role, QoS and frame deadline
-                if b.submit(h.ctx, &body[8..8 + size]).is_err() {
-                    RESP_ERR_UNSPEC
-                } else {
-                    RESP_OK_NODATA
-                }
-            }
+            CMD_SUBMIT_3D => Self::run_submit_3d(b, h, body, c.ctx_find(h.ctx).is_some()),
             CMD_RESOURCE_CREATE_BLOB => return Some(self.create_blob(c, h, body)),
             CMD_RESOURCE_MAP_BLOB => {
                 if left < 16 || resp_max < HDR + 8 {
@@ -1445,6 +1470,9 @@ impl Gpu {
                     c.scanout_resource = 0;
                     c.scan.width = 0;
                 }
+                if c.last_posted_blob == id {
+                    c.last_posted_blob = 0;
+                }
                 if let Some(b) = b {
                     b.unref(id);
                 }
@@ -1465,6 +1493,7 @@ impl Gpu {
                 if v(1) == 0 {
                     c.scanout_resource = 0;
                     c.scan.width = 0;
+                    c.last_posted_blob = 0;
                     return Some(RESP_OK_NODATA);
                 }
                 let Some(bl) = c.blob(v(1)).filter(|bl| !bl.entries.is_empty()) else {
@@ -1498,8 +1527,15 @@ impl Gpu {
                         pixels::name(self.display_format())
                     );
                 }
+                let new_scan = Scan { width: w, height: hh, format, stride, offset };
+                if v(1) != c.last_posted_blob || new_scan != c.scan {
+                    c.last_posted_blob = 0;
+                }
                 c.scanout_resource = v(1);
-                c.scan = Scan { width: w, height: hh, format, stride, offset };
+                c.scan = new_scan;
+                if let Some(b) = b {
+                    b.note_scanout(v(1));
+                }
                 RESP_OK_NODATA
             }
             _ => return None,
@@ -1651,9 +1687,13 @@ impl Gpu {
                 if left < 4 {
                     return RESP_ERR_INVALID_PARAMETER;
                 }
-                let Some(i) = c.find(a(0)) else { return RESP_ERR_INVALID_RESOURCE_ID };
-                if c.scanout_resource == a(0) {
+                let id = a(0);
+                let Some(i) = c.find(id) else { return RESP_ERR_INVALID_RESOURCE_ID };
+                if c.scanout_resource == id {
                     c.scanout_resource = 0;
+                }
+                if c.last_posted_blob == id {
+                    c.last_posted_blob = 0;
                 }
                 c.res.swap_remove(i);
                 RESP_OK_NODATA
@@ -1689,6 +1729,7 @@ impl Gpu {
                 }
                 if id == 0 {
                     c.scanout_resource = 0; // scanout disabled
+                    c.last_posted_blob = 0;
                     return RESP_OK_NODATA;
                 }
                 let Some(i) = c.find(id) else { return RESP_ERR_INVALID_RESOURCE_ID };
@@ -1697,6 +1738,7 @@ impl Gpu {
                 }
                 c.scanout_resource = id;
                 c.scan.width = 0;
+                c.last_posted_blob = 0;
                 RESP_OK_NODATA
             }
             CMD_TRANSFER_TO_HOST_2D => {
@@ -1827,6 +1869,12 @@ impl Gpu {
         c.res.clear();
         c.scanout_resource = 0;
         c.scan.width = 0;
+        c.last_posted_blob = 0;
+        c.last_posted_rect = Rect::default();
+        c.last_posted_gen = 0;
+        c.last_posted_ns = 0;
+        c.elided_flushes = 0;
+        c.elided_since_ns = 0;
         let Some(blobs) = c.blobs.as_mut() else { return };
         // Destroy contexts first so KGSL draw contexts detach and drain any in-flight GPU work before guest blobs are
         // unbound/freed on a device reset.
@@ -1866,9 +1914,76 @@ impl Gpu {
         l.slow_done != l.slow_queued
     }
 
+    fn run_submit_3d(b: Option<&dyn Gpu3d>, h: &Hdr, body: &[u8], ctx_ok: bool) -> u32 {
+        if body.len() < 8 {
+            return RESP_ERR_INVALID_PARAMETER;
+        }
+        if !ctx_ok {
+            return RESP_ERR_INVALID_CONTEXT_ID;
+        }
+        let size = le::u32(body, 0) as usize;
+        if size == 0 || size > body.len() - 8 {
+            return RESP_ERR_INVALID_PARAMETER;
+        }
+        let Some(b) = b else {
+            return RESP_ERR_UNSPEC;
+        };
+        b.hint(h.ctx, h.pad); // the submitting task's role, QoS and frame deadline
+        if b.submit(h.ctx, &body[8..8 + size]).is_err() {
+            RESP_ERR_UNSPEC
+        } else {
+            RESP_OK_NODATA
+        }
+    }
+
+    fn finish_cmd(&self, p: Pending, hold: bool, status: u32) -> u32 {
+        if !hold {
+            self.push_pending(&p);
+            return status;
+        }
+        self.hold(p);
+        // May retire it before it returns. A refused fence is retired here.
+        let b = self.b.as_deref().expect("a 3D device");
+        if b.submit_fence(p.ctx, p.ring, p.fence).is_err() {
+            self.retire(p.ctx, Some(p.ring), p.fence);
+        }
+        status
+    }
+
+    /// Executes `CMD_SUBMIT_3D` outside `self.core` so slow-lane submits never block the fast lane or display flushes.
+    fn work_concurrent_submit(&self, b: &dyn Gpu3d, head: u16, iov: &[Viov], gen: u64) -> Option<u32> {
+        let _gate = self.submit_gate.read().unwrap_or_else(|e| e.into_inner());
+        let (req_size, resp_max) = (virtio::readable_len(iov), virtio::writable_len(iov));
+        if !(HDR..=1 << 20).contains(&req_size) || resp_max < HDR {
+            self.push_pending(&Pending { head, written: 0, ctx: 0, ring: 0, fence: 0, gen });
+            return Some(0);
+        }
+        let mut req = vec![0u32; req_size.div_ceil(4)];
+        let req_bytes = &mut words_as_bytes(&mut req)[..req_size];
+        virtio::read_chain(iov, 0, req_bytes);
+        let input = Hdr::decode(req_bytes);
+        let body = &req_bytes[HDR..];
+        let ctx_ok = lock(&self.core).ctx_find(input.ctx).is_some();
+        let status = Self::run_submit_3d(Some(b), &input, body, ctx_ok);
+        let mut resp = [0u8; HDR];
+        self.answer(&input, status).encode(&mut resp);
+        virtio::write_chain(iov, 0, &resp);
+        let hold = status < RESP_ERR_UNSPEC
+            && input.flags & FLAG_FENCE != 0
+            && input.flags & FLAG_RING_IDX != 0
+            && ctx_ok;
+        let p = Pending { head, written: HDR as u32, ctx: input.ctx, ring: input.ring as u32, fence: input.fence, gen };
+        Some(self.finish_cmd(p, hold, status))
+    }
+
     /// Serves a chain and answers it (now, or when its fence retires). With `may_wait`, a command that names a
     /// resource the slow lane may still be making is not answered: None, and the caller runs it again later.
     fn work(&self, head: u16, iov: &[Viov], gen: u64, may_wait: bool) -> Option<u32> {
+        if let Some(b) =
+            self.b.as_deref().filter(|b| b.concurrent_submit() && peek_hdr(iov).is_some_and(|h| h.kind == CMD_SUBMIT_3D))
+        {
+            return self.work_concurrent_submit(b, head, iov, gen);
+        }
         let mut c = lock(&self.core);
         let (written, input, status) = self.serve(&mut c, iov);
         // A command of the fast lane that names a resource the slow lane has not made yet (an app's IOSurface the render
@@ -1907,6 +2022,7 @@ impl Gpu {
             );
             if !posted {
                 self.flush_copy(&mut c, &entries, &r);
+                c.last_posted_blob = 0;
             }
             c.blobs.as_mut().unwrap().get_mut(&post.blob).unwrap().entries = entries;
             if !posted {
@@ -1914,17 +2030,7 @@ impl Gpu {
             }
             return Some(status);
         }
-        if !hold {
-            self.push_pending(&p);
-            return Some(status);
-        }
-        self.hold(p);
-        // May retire it before it returns. A refused fence is retired here.
-        let b = self.b.as_deref().expect("a 3D device");
-        if b.submit_fence(input.ctx, input.ring as u32, input.fence).is_err() {
-            self.retire(input.ctx, Some(input.ring as u32), input.fence);
-        }
-        Some(status)
+        Some(self.finish_cmd(p, hold, status))
     }
 
     /// The fast lane's claim on `core`: from its first command to the ring's end, dropped while it waits for the slow
@@ -2035,6 +2141,7 @@ fn created_resource_id(iov: &[Viov]) -> Option<u32> {
 }
 
 fn slow_worker(dev: Arc<Virtio<Gpu>>) {
+    crate::gpu3d_kgsl_svm::boost_thread_if_active();
     let g = dev.device();
     loop {
         let job = {
@@ -2088,6 +2195,7 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
 }
 
 fn worker(dev: Arc<Virtio<Gpu>>) {
+    crate::gpu3d_kgsl_svm::boost_thread_if_active();
     let g = dev.device();
     let wake = g.wake.as_ref().expect("the 3D device's eventfd").as_raw_fd();
     let mut iov = vec![Viov::EMPTY; WORKER_IOV];
@@ -2111,6 +2219,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
         };
         g.fast_want(true);
         if reset {
+            let _gate = g.submit_gate.write().unwrap_or_else(|e| e.into_inner());
             let mut c = lock(&g.core);
             g.teardown(&mut c);
         }
@@ -2182,9 +2291,11 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
         g.idle.notify_all();
     }
     if g.stopping.load(Ordering::Acquire) {
+        let _gate = g.submit_gate.write().unwrap_or_else(|e| e.into_inner());
         let mut c = lock(&g.core);
         g.teardown(&mut c);
         drop(c);
+        drop(_gate);
         g.slow_cv.notify_all();
         g.idle.notify_all();
     }
@@ -2206,6 +2317,7 @@ impl virtio::Device for Gpu {
 
     fn reset(&self, _dev: &Virtio<Self>) {
         if self.b.is_none() {
+            let _gate = self.submit_gate.write().unwrap_or_else(|e| e.into_inner());
             let mut c = lock(&self.core);
             self.teardown(&mut c);
             return;
@@ -2283,6 +2395,12 @@ pub fn create_in(
         scan: Scan::default(),
         post: None,
         display_seq: 0,
+        last_posted_blob: 0,
+        last_posted_rect: Rect::default(),
+        last_posted_gen: 0,
+        last_posted_ns: 0,
+        elided_flushes: 0,
+        elided_since_ns: 0,
         flush_note: FlushNote::default(),
         req: Vec::new(),
         resp: Vec::new(),
@@ -2293,6 +2411,7 @@ pub fn create_in(
         height,
         b,
         board,
+        submit_gate: RwLock::new(()),
         core: Mutex::new(core),
         lanes: Mutex::new(Lanes::default()),
         idle: Condvar::new(),
@@ -2355,8 +2474,10 @@ pub fn shutdown(dev: &GpuDev) {
     g.slow_cv.notify_all();
     g.idle.notify_all();
     g.wake(false);
-    if let Ok(mut c) = g.core.try_lock() {
-        g.teardown(&mut c);
+    if let Ok(_gate) = g.submit_gate.try_write() {
+        if let Ok(mut c) = g.core.try_lock() {
+            g.teardown(&mut c);
+        }
     }
 }
 

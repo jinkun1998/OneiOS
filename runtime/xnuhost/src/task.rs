@@ -48,6 +48,19 @@ enum To {
 /// `svc #0x80` with XNU's number in x16; Linux would read x8 and run something else, so nothing issued from outside
 /// the stub may reach Linux. Returns the instruction count, 0 when the text crosses a 4 GiB line.
 pub fn filter(f: &mut [XsFilterInsn; XS_FILTER_MAX], text_lo: u64, text_hi: u64, ram_fd: i32, trap_fd: i32) -> u32 {
+    filter_with_cssc(f, text_lo, text_hi, ram_fd, trap_fd, -1)
+}
+
+/// Same as [`filter`], also allowing `cssc_fd >= 0` (used for separate sparse `v95` CSSC pools when guest RAM uses
+/// `/dev/dma_heap/system`).
+pub fn filter_with_cssc(
+    f: &mut [XsFilterInsn; XS_FILTER_MAX],
+    text_lo: u64,
+    text_hi: u64,
+    ram_fd: i32,
+    trap_fd: i32,
+    cssc_fd: i32,
+) -> u32 {
     const ALLOWED: [u32; 11] = [
         98,  // futex
         93,  // exit
@@ -78,6 +91,9 @@ pub fn filter(f: &mut [XsFilterInsn; XS_FILTER_MAX], text_lo: u64, text_hi: u64,
     insn(BPF_LD_W_ABS, To::Next, To::Next, 16 + 4 * 8);
     insn(BPF_JEQ_K, To::Allow, To::Next, ram_fd as u32);
     insn(BPF_JEQ_K, To::Allow, To::Next, trap_fd as u32);
+    if cssc_fd >= 0 {
+        insn(BPF_JEQ_K, To::Allow, To::Next, cssc_fd as u32);
+    }
     insn(BPF_JEQ_K, To::Allow, To::Trap, 0xffff_ffff); // or anonymous memory
     let list = prog.len();
     prog.push((BPF_LD_W_ABS, To::Next, To::Next, 0));
@@ -375,6 +391,12 @@ pub fn refresh_after_ack(event: u32, reload: impl FnOnce() -> u32) -> u32 {
     }
 }
 
+/// Returns `true` when half-open address ranges `[a, a + a_size)` and `[b, b + b_size)` share at least one byte.
+#[inline]
+pub const fn ranges_overlap(a: u64, a_size: u64, b: u64, b_size: u64) -> bool {
+    a_size != 0 && b_size != 0 && a < b.saturating_add(b_size) && b < a.saturating_add(a_size)
+}
+
 pub use machine::*;
 
 #[cfg(all(xh_machine, not(test)))]
@@ -461,7 +483,14 @@ mod machine {
         last_trim: AtomicU64,
         trim_streak: AtomicU32,
         trimmed: AtomicBool,
+        /// User VA at which the shared 2 MiB `v95` CSSC trampoline pool is currently mapped in this task (`0` = unmapped,
+        /// `CSSC_POOL_BLOCKED` = skipped because a guest mapping overlaps the pool VA range).
+        cssc_pool_va: AtomicU64,
+        /// Bitmask of per-subcache 256 KiB CSSC band pools currently mapped in this task (bit `band_idx < 64`).
+        cssc_band_mapped: AtomicU64,
     }
+
+    const CSSC_POOL_BLOCKED: u64 = u64::MAX;
 
     impl Task {
         const fn new() -> Task {
@@ -482,6 +511,8 @@ mod machine {
                 last_trim: AtomicU64::new(0),
                 trim_streak: AtomicU32::new(0),
                 trimmed: AtomicBool::new(false),
+                cssc_pool_va: AtomicU64::new(0),
+                cssc_band_mapped: AtomicU64::new(0),
             }
         }
         fn dead(&self) -> bool {
@@ -782,14 +813,16 @@ mod machine {
             pauth: word64!(tp, emu_stub_v95_pauth).load(Relaxed),
             cpa: word64!(tp, emu_stub_v95_cpa).load(Relaxed),
             cssc: word64!(tp, emu_stub_v95_cssc).load(Relaxed),
-            cssc_patched: 0,
             sample_pc: word64!(tp, emu_stub_v95_last_pc).load(Relaxed),
             sample_insn: word!(tp, emu_stub_v95_last_insn).load(Relaxed),
+            ..crate::arm64_emu::V95StubStats::ZERO
         }
     }
 
     /// Each thread slot's in-stub trap count at the last 60 s line (per-minute counts for the `by last pc` split).
     static STUB_SEEN: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
+    /// Same for the v9.5 stub counters (the 60 s `v95:` sample shows this minute's hottest thread).
+    static V95_STUB_SEEN: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 
     /// Banks a thread's in-stub `SIGILL` fast-path counters before its trap slot is released.
     /// Zero work on hardware-PAC hosts when no v9.5 instructions were seen.
@@ -802,6 +835,9 @@ mod machine {
         }
         if crate::arm64_emu::v95_guest_seen() {
             crate::arm64_emu::bank_v95_stub_stats(read_thread_v95_stub_stats(slot));
+            if let Some(seen) = V95_STUB_SEEN.get(slot as usize) {
+                seen.store(0, Relaxed);
+            }
         }
     }
 
@@ -824,8 +860,10 @@ mod machine {
             total.cpa = total.cpa.saturating_add(st.cpa);
             total.cssc = total.cssc.saturating_add(st.cssc);
             total.cssc_patched = total.cssc_patched.saturating_add(st.cssc_patched);
-            if hits >= best_hits && st.sample_pc != 0 {
-                best_hits = hits;
+            let seen = V95_STUB_SEEN[s].swap(hits, Relaxed);
+            let since = if hits >= seen { hits - seen } else { hits };
+            if since >= best_hits && st.sample_pc != 0 {
+                best_hits = since;
                 total.sample_pc = st.sample_pc;
                 total.sample_insn = st.sample_insn;
             }
@@ -991,6 +1029,12 @@ mod machine {
             return Err(crate::mem::SetupFailed);
         };
         TRAP.store(trap, Release);
+        if c.ram_lock
+            && !crate::arm64_emu::v95_host_has_cssc()
+            && crate::ramfix::lock_on_fault(trap as *const u8, MAX_SLOTS * XS_SLOT_SIZE as usize).is_ok()
+        {
+            logi!("tasks: trap memfd locked on fault (mlock2)");
+        }
 
         // The stub region: high in the address space, below the host's own mappings where it can be.
         let candidates = [0x7e_0000_0000u64, 0x7d_0000_0000, 0x7c_0000_0000, 0x70_0000_0000, 0x60_0000_0000];
@@ -1033,6 +1077,7 @@ mod machine {
         cfg.base = base;
         cfg.ram_fd = m.fd;
         cfg.trap_fd = trap_fd;
+        cfg.cssc_fd = m.cssc_fd;
         cfg.kick_signal = kick_signal() as u32;
         cfg.uid = c.task_uid.map_or(-1, |u| u as i32);
         let (tb_num, tb_den) = cpu::timebase_scale();
@@ -1077,7 +1122,11 @@ mod machine {
         if probe > 0 && unsafe { libc::waitpid(probe, &mut status, 0) } == probe {
             seccomp = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
         }
-        cfg.filter_length = if seccomp { filter(&mut cfg.filter, base, base + text as u64, m.fd, trap_fd) } else { 0 };
+        cfg.filter_length = if seccomp {
+            filter_with_cssc(&mut cfg.filter, base, base + text as u64, m.fd, trap_fd, m.cssc_fd)
+        } else {
+            0
+        };
         if seccomp && cfg.filter_length == 0 {
             loge!("tasks: filter construction failed");
             return Err(crate::mem::SetupFailed);
@@ -1338,6 +1387,11 @@ mod machine {
             return;
         }
         t.last_trim.store(cpu::counter().max(1), Relaxed);
+        let pva = t.cssc_pool_va.load(Acquire);
+        if pva != 0 && pva != CSSC_POOL_BLOCKED {
+            let _ = t.cssc_pool_va.compare_exchange(pva, 0, SeqCst, Acquire);
+        }
+        t.cssc_band_mapped.store(0, SeqCst);
         let began = Instant::now();
         let rc = order_as(t, &[XsOp { op: XS_OP_UNMAP, va: 0, size: BASE.load(Relaxed), ..ZERO_OP }], false);
         let ns = began.elapsed().as_nanos() as u64;
@@ -1652,6 +1706,8 @@ mod machine {
         t.last_trim.store(0, Relaxed);
         t.trim_streak.store(0, Relaxed);
         t.trimmed.store(false, Relaxed);
+        t.cssc_pool_va.store(0, Relaxed);
+        t.cssc_band_mapped.store(0, Relaxed);
         tb.areas[ti] = [0; AREA_BYTES];
         tb.reply_ready = false;
         if !send(SOCK.load(Relaxed), &Message { kind: M_SPAWN, pid: 0, slot, status: 0 }) {
@@ -1770,13 +1826,90 @@ mod machine {
         last.queue_join(op).then_some(before)
     }
 
+    #[inline]
+    fn cssc_fd_flag() -> u32 {
+        if mem::state().cssc_fd >= 0 { xnuhost_abi::XS_PROT_CSSC_FD } else { 0 }
+    }
+
+    fn ensure_user_cssc_pool_mapped(t: &Task, pool_va: u64, pool_off: u64, pool_size: u64) {
+        let cur = t.cssc_pool_va.load(Acquire);
+        if cur == pool_va || cur == CSSC_POOL_BLOCKED || !user_range(pool_va, pool_size) {
+            return;
+        }
+        let pool_op = XsOp {
+            op: XS_OP_MAP,
+            prot: XH_PROT_READ | XH_PROT_EXEC | cssc_fd_flag(),
+            va: pool_va,
+            size: pool_size,
+            offset: pool_off,
+            result: 0,
+        };
+        if MAP_DEFER.load(Relaxed) && t.running.load(SeqCst) == 0 {
+            let mut q = t.qlock();
+            let cur = t.cssc_pool_va.load(Acquire);
+            if t.dead() || cur == pool_va || cur == CSSC_POOL_BLOCKED {
+                return;
+            }
+            let n = t.npending.load(Relaxed) as usize;
+            if t.running.load(SeqCst) == 0 && n < PENDING_MAX {
+                q.pending[n] = pool_op;
+                t.npending.store(n as u32 + 1, SeqCst);
+                if t.running.load(SeqCst) == 0 {
+                    t.cssc_pool_va.store(pool_va, Release);
+                    return;
+                }
+                t.npending.store(n as u32, SeqCst);
+            }
+            drop(q);
+        }
+        let cur = t.cssc_pool_va.load(Acquire);
+        if !t.dead() && cur != pool_va && cur != CSSC_POOL_BLOCKED && order(t, &[pool_op]) == 0 {
+            let _ = t.cssc_pool_va.compare_exchange(cur, pool_va, AcqRel, Acquire);
+        }
+    }
+
     pub fn map(handle: u64, va: u64, size: u64, prot: u32, phys: u64) -> i64 {
         let Some(t) = task_of(handle) else { return neg(libc::ESRCH) };
         let Some(offset) = ram_offset(phys, size).filter(|_| user_range(va, size)) else { return neg(libc::EINVAL) };
-        if crate::arm64_emu::is_active() || crate::arm64_emu::v95_user_lowering_active() {
-            crate::arm64_emu::on_user_task_map(handle, va, phys, size, prot);
+        let shadow_off = if crate::arm64_emu::is_active() || crate::arm64_emu::v95_user_lowering_active() {
+            crate::arm64_emu::on_user_task_map_ex(handle, va, phys, size, prot)
+        } else {
+            None
+        };
+        let pva = t.cssc_pool_va.load(Acquire);
+        if pva != 0 && pva != CSSC_POOL_BLOCKED {
+            if ranges_overlap(va, size, pva, crate::mem::USER_CSSC_POOL_SIZE)
+                && t.cssc_pool_va.swap(CSSC_POOL_BLOCKED, AcqRel) != CSSC_POOL_BLOCKED
+            {
+                logi!(
+                    "v95: task {handle} guest map [{va:#x}, +{size:#x}) overlaps CSSC pool [{pva:#x}, +{:#x}); skipping pool for task",
+                    crate::mem::USER_CSSC_POOL_SIZE
+                );
+            }
+        } else if pva == 0 && crate::arm64_emu::v95_user_pool_ready() && va.saturating_add(size) > 0x1_7fe0_0000 {
+            if let Some((pool_va, pool_off, pool_size)) = crate::arm64_emu::v95_user_pool_mapping_for_task(handle) {
+                if ranges_overlap(va, size, pool_va, pool_size) {
+                    if t.cssc_pool_va.swap(CSSC_POOL_BLOCKED, AcqRel) != CSSC_POOL_BLOCKED {
+                        logi!(
+                            "v95: task {handle} guest map [{va:#x}, +{size:#x}) overlaps CSSC pool [{pool_va:#x}, +{pool_size:#x}); skipping pool for task"
+                        );
+                    }
+                } else {
+                    ensure_user_cssc_pool_mapped(t, pool_va, pool_off, pool_size);
+                }
+            }
         }
-        let op = XsOp { op: XS_OP_MAP, prot, va, size, offset, result: 0 };
+        if (0x1_8000_0000..0x10_0000_0000).contains(&va) && crate::arm64_emu::v95_user_band_pools_active() {
+            crate::arm64_emu::v95_check_guest_map_band_overlap(handle, va, size);
+        }
+        let op = XsOp {
+            op: XS_OP_MAP,
+            prot: prot | if shadow_off.is_some() { cssc_fd_flag() } else { 0 },
+            va,
+            size,
+            offset: shadow_off.unwrap_or(offset),
+            result: 0,
+        };
         let p = perf::current();
         if MAP_DEFER.load(Relaxed) {
             // A TLB fill: it must be in place before any thread of the task touches the page again through this
@@ -1809,6 +1942,13 @@ mod machine {
         let Some(t) = task_of(handle) else { return neg(libc::ESRCH) };
         if !user_range(va, size) {
             return neg(libc::EINVAL);
+        }
+        let pva = t.cssc_pool_va.load(Acquire);
+        if pva != 0 && pva != CSSC_POOL_BLOCKED && ranges_overlap(va, size, pva, crate::mem::USER_CSSC_POOL_SIZE) {
+            let _ = t.cssc_pool_va.compare_exchange(pva, 0, AcqRel, Acquire);
+        }
+        if t.cssc_band_mapped.load(Acquire) != 0 && va.saturating_add(size) > 0x1_8000_0000 {
+            t.cssc_band_mapped.store(0, Release);
         }
         let op = XsOp { op: XS_OP_UNMAP, va, size, ..ZERO_OP };
         let p = perf::current();
@@ -2449,12 +2589,67 @@ mod machine {
                 *trap = ptr::read(addr_of_mut!((*tp).trap));
             }
             if crate::arm64_emu::v95_user_lowering_active() {
-                let req_pc = word64!(tp, emu_stub_v95_cssc_req_pc).load(Relaxed);
-                if req_pc != 0 {
-                    let req_insn = word!(tp, emu_stub_v95_cssc_req_insn).load(Relaxed);
-                    word64!(tp, emu_stub_v95_cssc_req_pc).store(0, Relaxed);
+                let cnt = (word!(tp, emu_stub_v95_cssc_req_cnt).load(Relaxed) as usize).min(XS_V95_REQ_CAP);
+                if cnt != 0 {
+                    let mut reqs = [(0u64, 0u32); XS_V95_REQ_CAP];
+                    for (i, slot) in reqs.iter_mut().take(cnt).enumerate() {
+                        // SAFETY: `tp` is a slot of the trap memfd, the thread is stopped in `xs_handler`, and `i < XS_V95_REQ_CAP`.
+                        *slot = unsafe {
+                            (
+                                AtomicU64::from_ptr(addr_of_mut!((*tp).emu_stub_v95_cssc_req_pc[i])).load(Relaxed),
+                                AtomicU32::from_ptr(addr_of_mut!((*tp).emu_stub_v95_cssc_req_insn[i])).load(Relaxed),
+                            )
+                        };
+                    }
+                    word!(tp, emu_stub_v95_cssc_req_cnt).store(0, Relaxed);
+                    word!(tp, emu_stub_v95_cssc_streak).store(0, Relaxed);
                     let task_handle = u64::from(th.task.load(Relaxed)) + 1;
-                    crate::arm64_emu::try_patch_user_cssc_site(task_handle, req_pc, req_insn);
+                    let mut batch = [ZERO_OP; 32];
+                    let mut batch_len = 0usize;
+                    let mut pending_band_mask = 0u64;
+                    let mut any_patched = false;
+                    for &(req_pc, req_insn) in &reqs[..cnt] {
+                        if req_pc == 0 {
+                            continue;
+                        }
+                        let ops = crate::arm64_emu::try_patch_user_cssc_site(task_handle, req_pc, req_insn);
+                        if ops.len > 0 {
+                            any_patched = true;
+                            for &op in &ops.ops[..ops.len] {
+                                if let Some(bi) = op.band_idx {
+                                    if bi < 64 && (t.cssc_band_mapped.load(Acquire) & (1u64 << bi)) != 0 {
+                                        continue;
+                                    }
+                                    if bi < 64 {
+                                        pending_band_mask |= 1u64 << bi;
+                                    }
+                                }
+                                if !batch[..batch_len]
+                                    .iter()
+                                    .any(|b| b.va == op.va && b.offset == op.offset && b.size == op.size)
+                                    && batch_len < batch.len()
+                                {
+                                    batch[batch_len] = XsOp {
+                                        op: XS_OP_MAP,
+                                        prot: XH_PROT_READ | XH_PROT_EXEC | cssc_fd_flag(),
+                                        va: op.va,
+                                        size: op.size,
+                                        offset: op.offset,
+                                        result: 0,
+                                    };
+                                    batch_len += 1;
+                                }
+                            }
+                        }
+                    }
+                    if batch_len > 0 && order(t, &batch[..batch_len]) == 0 && pending_band_mask != 0 {
+                        t.cssc_band_mapped.fetch_or(pending_band_mask, AcqRel);
+                    }
+                    if any_patched {
+                        word!(tp, emu_stub_v95_cssc_cooldown).store(0, Relaxed);
+                    }
+                } else if trap.kind != XS_TRAP_V95_PATCH {
+                    word!(tp, emu_stub_v95_cssc_streak).store(0, Relaxed);
                 }
             }
             // The two hand-offs of this stay (counter ticks of the same clock in both processes).
@@ -2470,6 +2665,92 @@ mod machine {
             }
             if kicked && trap.kind == XH_TRAP_INTERRUPT {
                 p.step(Step::Kick, perf::ticks_ns(seen - kicked_at));
+            }
+            if trap.kind == XS_TRAP_V95_PATCH {
+                if t.dead() {
+                    trap.kind = XH_TRAP_EXITED;
+                    trap.exit_status = t.exit_status.load(Relaxed);
+                    break;
+                }
+                if v.cpu.irq_pending.load(Relaxed) != 0 || session::stopping() {
+                    trap.kind = XH_TRAP_INTERRUPT;
+                    break;
+                }
+                entered = cpu::counter();
+                continue;
+            }
+            if trap.kind == XH_TRAP_FAULT && trap.far == state.pc && crate::arm64_emu::v95_user_lowering_active() {
+                if let Some(op) = crate::arm64_emu::v95_user_trampoline_fault_op(
+                    u64::from(th.task.load(Relaxed)) + 1,
+                    trap.far,
+                    state.pc,
+                ) {
+                    let is_pool = op.size == crate::mem::USER_CSSC_POOL_SIZE;
+                    if !is_pool || t.cssc_pool_va.load(Acquire) != CSSC_POOL_BLOCKED {
+                        let rc = order(
+                            t,
+                            &[XsOp {
+                                op: XS_OP_MAP,
+                                prot: XH_PROT_READ | XH_PROT_EXEC | cssc_fd_flag(),
+                                va: op.va,
+                                size: op.size,
+                                offset: op.offset,
+                                result: 0,
+                            }],
+                        );
+                        if rc == 0 {
+                            if is_pool {
+                                let cur = t.cssc_pool_va.load(Acquire);
+                                if cur != CSSC_POOL_BLOCKED {
+                                    let _ = t.cssc_pool_va.compare_exchange(cur, op.va, AcqRel, Acquire);
+                                }
+                            } else if let Some(bi) = op.band_idx.filter(|&b| b < 64) {
+                                t.cssc_band_mapped.fetch_or(1u64 << bi, AcqRel);
+                            }
+                            if t.dead() {
+                                trap.kind = XH_TRAP_EXITED;
+                                trap.exit_status = t.exit_status.load(Relaxed);
+                                break;
+                            }
+                            if v.cpu.irq_pending.load(Relaxed) != 0 || session::stopping() {
+                                trap.kind = XH_TRAP_INTERRUPT;
+                                break;
+                            }
+                            entered = cpu::counter();
+                            continue;
+                        }
+                    }
+                }
+            }
+            if trap.kind == XH_TRAP_ILLEGAL && trap.insn == 0 && crate::arm64_emu::v95_user_lowering_active() {
+                if let Some((slot_va, slot_off)) =
+                    crate::arm64_emu::v95_user_shadow_trampoline_for_pc(u64::from(th.task.load(Relaxed)) + 1, state.pc)
+                {
+                    let rc = order(
+                        t,
+                        &[XsOp {
+                            op: XS_OP_MAP,
+                            prot: XH_PROT_READ | XH_PROT_EXEC | cssc_fd_flag(),
+                            va: slot_va,
+                            size: 4096,
+                            offset: slot_off,
+                            result: 0,
+                        }],
+                    );
+                    if rc == 0 {
+                        if t.dead() {
+                            trap.kind = XH_TRAP_EXITED;
+                            trap.exit_status = t.exit_status.load(Relaxed);
+                            break;
+                        }
+                        if v.cpu.irq_pending.load(Relaxed) != 0 || session::stopping() {
+                            trap.kind = XH_TRAP_INTERRUPT;
+                            break;
+                        }
+                        entered = cpu::counter();
+                        continue;
+                    }
+                }
             }
             if xh_core::insn::TEXT_FIXUP_SVC.load(Relaxed)
                 && trap.kind == XH_TRAP_ILLEGAL
@@ -2674,6 +2955,22 @@ mod tests {
     }
 
     #[test]
+    fn filter_allows_cssc_fd_when_present() {
+        let mut f = [XsFilterInsn { code: 0, jt: 0, jf: 0, k: 0 }; XS_FILTER_MAX];
+        let (lo, hi) = (0x7e_0000_0000u64, 0x7e_0000_3000u64);
+        let n = filter_with_cssc(&mut f, lo, hi, 5, 6, 17) as usize;
+        assert!(n > 0 && n <= XS_FILTER_MAX);
+        let f = &f[..n];
+        let (trap, allow, arm) = (SECCOMP_RET_TRAP, SECCOMP_RET_ALLOW, AUDIT_ARCH_AARCH64);
+        assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 5, 0], arm), allow);
+        assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 6, 0], arm), allow);
+        assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 17, 0], arm), allow);
+        assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, u64::MAX, 0], arm), allow);
+        assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 18, 0], arm), trap);
+        assert_eq!(bpf_run(f, 222, 0x1_8000_1234, &[0, 0, 0, 0, 17, 0], arm), trap);
+    }
+
+    #[test]
     fn tasks_health_line() {
         // tasks: nothing moved, no line; a move, one line with the differences and the live count
         let before = TaskCounts { made: 10, refused: 0, ended: 4, died: 0, fatal: 1, live: 6, most: 7 };
@@ -2853,5 +3150,28 @@ mod tests {
         assert_eq!(effective_spin_ticks(None, true, hot + 1, hot, spin), 0); // long/idle turn: never spin
         assert_eq!(effective_spin_ticks(None, true, 120, hot, spin), spin); // hot multi-core burst: spin 16 us
         assert_eq!(effective_spin_ticks(None, true, hot, hot, spin), spin);
+    }
+
+    #[test]
+    fn cssc_pool_ranges_overlap_boundary_cases() {
+        let base = 0x1_7fe2_4000u64;
+        let size = crate::mem::USER_CSSC_POOL_SIZE;
+        // Zero-sized ranges never overlap.
+        assert!(!ranges_overlap(base, 0, base, size));
+        assert!(!ranges_overlap(base, size, base, 0));
+        // Adjacent below and above do not overlap.
+        assert!(!ranges_overlap(base - 0x4000, 0x4000, base, size));
+        assert!(!ranges_overlap(base + size, 0x4000, base, size));
+        // Disjoint ranges far below or above do not overlap.
+        assert!(!ranges_overlap(0x1_0000_0000, 0x10_0000, base, size));
+        assert!(!ranges_overlap(base + size + 0x10_0000, 0x10_0000, base, size));
+        // Partial overlaps at lower or upper edge, exact match, and containment overlap.
+        assert!(ranges_overlap(base - 0x1000, 0x2000, base, size));
+        assert!(ranges_overlap(base + size - 0x1000, 0x2000, base, size));
+        assert!(ranges_overlap(base, size, base, size));
+        assert!(ranges_overlap(base + 0x4000, 0x4000, base, size));
+        assert!(ranges_overlap(base - 0x4000, size + 0x8000, base, size));
+        // Saturating addition avoids wraparound false negatives/panics near u64::MAX.
+        assert!(ranges_overlap(u64::MAX - 0x1000, 0x2000, u64::MAX - 0x800, 0x800));
     }
 }

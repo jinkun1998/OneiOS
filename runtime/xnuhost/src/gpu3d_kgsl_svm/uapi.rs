@@ -10,6 +10,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use xh_core::bytes::le;
 use xh_core::ioctl::{iow, iowr};
@@ -59,6 +60,14 @@ pub const KGSL_CACHEMODE_WRITEBACK: u32 = 3 << 26;
 pub const KGSL_MEMFLAGS_GPUREADONLY: u32 = 1 << 24;
 pub const KGSL_MEMFLAGS_USE_CPU_MAP: u32 = 1 << 28;
 pub const KGSL_MEMFLAGS_IOCOHERENT: u64 = 1u64 << 31;
+pub const KGSL_MEMFLAGS_VBO: u64 = 1u64 << 34;
+pub const KGSL_MEMFLAGS_VBO_NO_MAP_ZERO: u64 = 1u64 << 35;
+
+pub const KGSL_USER_MEM_TYPE_ADDR: u32 = 2;
+pub const KGSL_USER_MEM_TYPE_DMABUF: u32 = 3;
+
+pub const KGSL_GPUMEM_RANGE_OP_BIND: u32 = 1;
+pub const KGSL_GPUMEM_RANGE_OP_UNBIND: u32 = 2;
 
 pub const KGSL_GPUMEM_CACHE_TO_GPU: u32 = 1 << 0;
 pub const KGSL_GPUMEM_CACHE_FROM_GPU: u32 = 1 << 1;
@@ -71,6 +80,9 @@ pub const KGSL_CONTEXT_SAVE_GMEM: u32 = 0x01;
 pub const KGSL_CONTEXT_NO_GMEM_ALLOC: u32 = 0x02;
 pub const KGSL_CONTEXT_PREAMBLE: u32 = 0x10;
 pub const KGSL_CONTEXT_USER_GENERATED_TS: u32 = 0x80;
+pub const KGSL_CONTEXT_PWR_CONSTRAINT: u32 = 0x0800;
+pub const KGSL_CONTEXT_PRIORITY_MASK: u32 = 0xf000;
+pub const KGSL_CONTEXT_PRIORITY_SHIFT: u32 = 12;
 
 pub const KGSL_CTX_STAT_NO_ERROR: u32 = 0;
 pub const KGSL_CTX_STAT_GUILTY_CONTEXT_RESET_EXT: u32 = 1;
@@ -81,9 +93,18 @@ const KGSL_IOC_TYPE: u8 = 0x09;
 
 const KGSL_PROP_DEVICE_INFO: u32 = 0x01;
 const KGSL_PROP_GPU_RESET_STAT: u32 = 0x09;
+const KGSL_PROP_PWR_CONSTRAINT: u32 = 0x12;
 const KGSL_PROP_UCHE_GMEM_VADDR: u32 = 0x13;
 const KGSL_PROP_HIGHEST_BANK_BIT: u32 = 0x17;
+const KGSL_PROP_L3_PWR_CONSTRAINT: u32 = 0x22;
 const KGSL_PROP_UCHE_TRAP_BASE: u32 = 0x2f;
+
+const KGSL_CONSTRAINT_NONE: u32 = 0;
+const KGSL_CONSTRAINT_PWRLEVEL: u32 = 1;
+const KGSL_CONSTRAINT_PWR_MAX: u32 = 1;
+const KGSL_CONSTRAINT_L3_NONE: u32 = 2;
+const KGSL_CONSTRAINT_L3_PWRLEVEL: u32 = 3;
+const KGSL_CONSTRAINT_L3_MAX: u32 = 1;
 
 /// Hardcoded UCHE trap base fallback when `KGSL_PROP_UCHE_TRAP_BASE` is absent (matches `drm2kgsl_renderer.c`).
 const FALLBACK_UCHE_TRAP_BASE: u64 = 0x0001_ffff_ffff_f000;
@@ -212,6 +233,20 @@ struct KgslDeviceWaittimestampCtxtid {
 }
 
 const IOCTL_KGSL_DEVICE_GETPROPERTY: u32 = iowr(KGSL_IOC_TYPE, 0x02, size_of::<KgslDeviceGetproperty>());
+const IOCTL_KGSL_SETPROPERTY: u32 = iow(KGSL_IOC_TYPE, 0x32, size_of::<KgslDeviceGetproperty>());
+
+#[repr(C)]
+struct KgslDeviceConstraintPwrlevel {
+    level: u32,
+}
+
+#[repr(C)]
+struct KgslDeviceConstraint {
+    kind: u32,
+    context_id: u32,
+    data: u64,
+    size: usize,
+}
 const IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID: u32 =
     iow(KGSL_IOC_TYPE, 0x07, size_of::<KgslDeviceWaittimestampCtxtid>());
 const IOCTL_KGSL_DRAWCTXT_CREATE: u32 = iowr(KGSL_IOC_TYPE, 0x13, size_of::<KgslDrawctxtCreate>());
@@ -219,9 +254,79 @@ const IOCTL_KGSL_DRAWCTXT_DESTROY: u32 = iow(KGSL_IOC_TYPE, 0x14, size_of::<Kgsl
 const IOCTL_KGSL_GPUMEM_ALLOC_ID: u32 = iowr(KGSL_IOC_TYPE, 0x34, size_of::<KgslGpumemAllocId>());
 const IOCTL_KGSL_GPUMEM_FREE_ID: u32 = iowr(KGSL_IOC_TYPE, 0x35, size_of::<KgslGpumemFreeId>());
 const IOCTL_KGSL_GPUMEM_GET_INFO: u32 = iowr(KGSL_IOC_TYPE, 0x36, size_of::<KgslGpumemGetInfo>());
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpuobjAlloc {
+    size: u64,
+    flags: u64,
+    va_len: u64,
+    mmapsize: u64,
+    id: u32,
+    metadata_len: u32,
+    metadata: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpuobjFree {
+    flags: u64,
+    priv_ptr: u64,
+    id: u32,
+    free_type: u32,
+    len: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpuobjImport {
+    priv_ptr: u64,
+    priv_len: u64,
+    flags: u64,
+    mem_type: u32,
+    id: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpuobjImportDmabuf {
+    fd: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpuobjImportUseraddr {
+    virtaddr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KgslGpumemBindRange {
+    child_offset: u64,
+    target_offset: u64,
+    length: u64,
+    child_id: u32,
+    op: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpumemBindRanges {
+    ranges: u64,
+    ranges_nents: u32,
+    ranges_size: u32,
+    id: u32,
+    flags: u32,
+    fence_id: i32,
+    padding: u32,
+}
+
 const IOCTL_KGSL_GPUMEM_SYNC_CACHE: u32 = iow(KGSL_IOC_TYPE, 0x37, size_of::<KgslGpumemSyncCache>());
+const IOCTL_KGSL_GPUOBJ_ALLOC: u32 = iowr(KGSL_IOC_TYPE, 0x45, size_of::<KgslGpuobjAlloc>());
+const IOCTL_KGSL_GPUOBJ_FREE: u32 = iow(KGSL_IOC_TYPE, 0x46, size_of::<KgslGpuobjFree>());
 const IOCTL_KGSL_GPUOBJ_INFO: u32 = iowr(KGSL_IOC_TYPE, 0x47, size_of::<KgslGpuobjInfo>());
+const IOCTL_KGSL_GPUOBJ_IMPORT: u32 = iowr(KGSL_IOC_TYPE, 0x48, size_of::<KgslGpuobjImport>());
 const IOCTL_KGSL_GPU_COMMAND: u32 = iowr(KGSL_IOC_TYPE, 0x4a, size_of::<KgslGpuCommand>());
+const IOCTL_KGSL_GPUMEM_BIND_RANGES: u32 = iowr(KGSL_IOC_TYPE, 0x56, size_of::<KgslGpumemBindRanges>());
 
 // ---- MSM CCMD & DRM/MSM wire protocol constants (msm_proto.h, msm_drm.h) ---------------------------------------------
 pub const MSM_CCMD_NOP: u32 = 1;
@@ -363,6 +468,10 @@ pub trait KgslDev: Send + Sync {
     fn sync_cache(&self, id: u32, offset: u64, length: u64, op: u32) -> Result<(), Errno>;
     fn drawctxt_create(&self, flags: u32) -> Result<u32, Errno>;
     fn drawctxt_destroy(&self, drawctxt_id: u32);
+    fn set_pwr_constraint(&self, _drawctxt_id: u32, _on: bool) -> Result<(), Errno> {
+        Ok(())
+    }
+    fn set_l3_constraint(&self, drawctxt_id: u32, on: bool) -> Result<(), Errno>;
     fn gpu_command(&self, drawctxt_id: u32, timestamp: u32, cmds: &[CmdIb]) -> Result<(), Errno>;
     fn wait_timestamp(&self, drawctxt_id: u32, timestamp: u32, timeout_ms: u32) -> Result<(), Errno>;
     fn reset_stat(&self, drawctxt_id: u32) -> Result<u32, Errno>;
@@ -374,11 +483,37 @@ pub trait KgslDev: Send + Sync {
     }
 }
 
+/// One child->VBO bind or unbind operation for [`KgslVboDev::bind_ranges`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BindRange {
+    pub child_offset: u64,
+    pub target_offset: u64,
+    pub length: u64,
+    pub child_id: u32,
+    pub op: u32,
+}
+
+/// Mockable KGSL VBO + memory-import device interface built on top of [`KgslDev`].
+pub trait KgslVboDev: KgslDev {
+    fn as_kgsl_dev(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn KgslDev>;
+    fn probe_vbo_hw(&self) -> Result<ProbeInfo, String>;
+    fn alloc_vbo(&self, size: u64, flags: u64) -> Result<(u32, u64), Errno>;
+    fn free_gpuobj(&self, id: u32);
+    fn import_dmabuf(&self, dmabuf_fd: std::os::fd::RawFd, flags: u64) -> Result<u32, Errno>;
+    fn import_useraddr(&self, virtaddr: u64, flags: u64) -> Result<u32, Errno>;
+    fn bind_ranges(&self, vbo_id: u32, ranges: &[BindRange]) -> Result<(), Errno>;
+}
+
 // ---- RealKgsl (/dev/kgsl-3d0) ----------------------------------------------------------------------------------------
+fn is_l3_unsupported_errno(code: i32) -> bool {
+    code == libc::EINVAL || code == libc::ENOTSUP || code == libc::ENOSYS || code == libc::EOPNOTSUPP
+}
+
 /// Live `/dev/kgsl-3d0` device driver implementing [`KgslDev`].
 #[derive(Debug)]
 pub struct RealKgsl {
     fd: OwnedFd,
+    l3_unsupported: AtomicBool,
 }
 
 impl RealKgsl {
@@ -391,7 +526,7 @@ impl RealKgsl {
             return Err(format!("{KGSL_DEVICE_NODE}: {}", xh_core::sys::error_text(&err)));
         }
         // SAFETY: `fd` is a newly opened descriptor owned exclusively by this struct.
-        Ok(Self { fd: unsafe { OwnedFd::from_raw_fd(fd) } })
+        Ok(Self { fd: unsafe { OwnedFd::from_raw_fd(fd) }, l3_unsupported: AtomicBool::new(false) })
     }
 
     /// Calls `ioctl` retrying on `EINTR`.
@@ -413,6 +548,22 @@ impl RealKgsl {
     fn getprop<T>(&self, kind: u32, out: &mut T) -> Result<(), Errno> {
         let mut req = KgslDeviceGetproperty { kind, value: (out as *mut T).cast(), sizebytes: size_of::<T>() };
         self.ioctl(IOCTL_KGSL_DEVICE_GETPROPERTY, &mut req)
+    }
+
+    fn set_constraint(&self, prop_kind: u32, kind: u32, level: u32, drawctxt_id: u32, on: bool) -> Result<(), Errno> {
+        let pwr = KgslDeviceConstraintPwrlevel { level };
+        let mut constraint = KgslDeviceConstraint {
+            kind,
+            context_id: drawctxt_id,
+            data: if on { (&pwr as *const KgslDeviceConstraintPwrlevel) as u64 } else { 0 },
+            size: if on { size_of::<KgslDeviceConstraintPwrlevel>() } else { 0 },
+        };
+        let mut prop = KgslDeviceGetproperty {
+            kind: prop_kind,
+            value: (&mut constraint as *mut KgslDeviceConstraint).cast::<c_void>(),
+            sizebytes: size_of::<KgslDeviceConstraint>(),
+        };
+        self.ioctl(IOCTL_KGSL_SETPROPERTY, &mut prop)
     }
 
     /// Probes the low SVM aperture bound (and optional cache sync) using a hint of `0x1000` (clamps up to `svm_lo`).
@@ -753,13 +904,43 @@ impl KgslDev for RealKgsl {
 
     fn drawctxt_create(&self, flags: u32) -> Result<u32, Errno> {
         let mut req = KgslDrawctxtCreate { flags, drawctxt_id: 0 };
-        self.ioctl(IOCTL_KGSL_DRAWCTXT_CREATE, &mut req)?;
-        Ok(req.drawctxt_id)
+        match self.ioctl(IOCTL_KGSL_DRAWCTXT_CREATE, &mut req) {
+            Ok(()) => Ok(req.drawctxt_id),
+            Err(e)
+                if e.0 == libc::EINVAL && (flags & (KGSL_CONTEXT_PRIORITY_MASK | KGSL_CONTEXT_PWR_CONSTRAINT)) != 0 =>
+            {
+                let fallback = flags & !(KGSL_CONTEXT_PRIORITY_MASK | KGSL_CONTEXT_PWR_CONSTRAINT);
+                let mut req2 = KgslDrawctxtCreate { flags: fallback, drawctxt_id: 0 };
+                self.ioctl(IOCTL_KGSL_DRAWCTXT_CREATE, &mut req2)?;
+                Ok(req2.drawctxt_id)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn drawctxt_destroy(&self, drawctxt_id: u32) {
         let mut req = KgslDrawctxtDestroy { drawctxt_id };
         let _ = self.ioctl(IOCTL_KGSL_DRAWCTXT_DESTROY, &mut req);
+    }
+
+    fn set_pwr_constraint(&self, drawctxt_id: u32, on: bool) -> Result<(), Errno> {
+        let kind = if on { KGSL_CONSTRAINT_PWRLEVEL } else { KGSL_CONSTRAINT_NONE };
+        self.set_constraint(KGSL_PROP_PWR_CONSTRAINT, kind, KGSL_CONSTRAINT_PWR_MAX, drawctxt_id, on)
+    }
+
+    fn set_l3_constraint(&self, drawctxt_id: u32, on: bool) -> Result<(), Errno> {
+        if self.l3_unsupported.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let kind = if on { KGSL_CONSTRAINT_L3_PWRLEVEL } else { KGSL_CONSTRAINT_L3_NONE };
+        match self.set_constraint(KGSL_PROP_L3_PWR_CONSTRAINT, kind, KGSL_CONSTRAINT_L3_MAX, drawctxt_id, on) {
+            Ok(()) => Ok(()),
+            Err(Errno(code)) if is_l3_unsupported_errno(code) => {
+                self.l3_unsupported.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn gpu_command(&self, drawctxt_id: u32, timestamp: u32, cmds: &[CmdIb]) -> Result<(), Errno> {
@@ -819,6 +1000,388 @@ impl KgslDev for RealKgsl {
     }
 }
 
+impl KgslVboDev for RealKgsl {
+    fn as_kgsl_dev(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn KgslDev> {
+        self
+    }
+
+    fn probe_vbo_hw(&self) -> Result<ProbeInfo, String> {
+        let mut devinfo = KgslDevinfo::default();
+        self.getprop(KGSL_PROP_DEVICE_INFO, &mut devinfo)
+            .map_err(|e| format!("KGSL_PROP_DEVICE_INFO failed: {e}"))?;
+
+        let raw_chip_id = devinfo.chip_id as u64;
+        let chip_id = canonical_chip_id(raw_chip_id);
+        let mut gpu_id = devinfo.gpu_id;
+        if gpu_id == 0 {
+            gpu_id = ((devinfo.chip_id >> 24) & 0xff) * 100
+                + ((devinfo.chip_id >> 16) & 0xff) * 10
+                + ((devinfo.chip_id >> 8) & 0xff);
+        }
+        let gmem_size = devinfo.gmem_sizebytes as u32;
+
+        let mut gmem_base: u64 = 0;
+        let _ = self.getprop(KGSL_PROP_UCHE_GMEM_VADDR, &mut gmem_base);
+
+        let mut highest_bank_bit: u32 = 0;
+        let _ = self.getprop(KGSL_PROP_HIGHEST_BANK_BIT, &mut highest_bank_bit);
+
+        let mut uche_trap_base: u64 = 0;
+        if self.getprop(KGSL_PROP_UCHE_TRAP_BASE, &mut uche_trap_base).is_err() {
+            uche_trap_base = FALLBACK_UCHE_TRAP_BASE;
+        }
+
+        // Probe cache coherency / writeback without requiring an SVM aperture.
+        let (use_writeback, use_iocoherent) = {
+            let mut req = KgslGpuobjAlloc {
+                size: 4096,
+                flags: u64::from(KGSL_CACHEMODE_WRITEBACK) | KGSL_MEMFLAGS_IOCOHERENT,
+                ..KgslGpuobjAlloc::default()
+            };
+            if self.ioctl(IOCTL_KGSL_GPUOBJ_ALLOC, &mut req).is_ok() {
+                let (_, eff) = self.gpuobj_info(req.id);
+                let ioc = eff.is_some_and(|f| (f & KGSL_MEMFLAGS_IOCOHERENT) != 0);
+                self.free_gpuobj(req.id);
+                (true, ioc)
+            } else {
+                let mut wb_req =
+                    KgslGpuobjAlloc { size: 4096, flags: u64::from(KGSL_CACHEMODE_WRITEBACK), ..KgslGpuobjAlloc::default() };
+                if self.ioctl(IOCTL_KGSL_GPUOBJ_ALLOC, &mut wb_req).is_ok() {
+                    self.free_gpuobj(wb_req.id);
+                    (true, false)
+                } else {
+                    (false, false)
+                }
+            }
+        };
+
+        Ok(ProbeInfo {
+            chip_id,
+            raw_chip_id,
+            gpu_id,
+            gmem_size,
+            gmem_base,
+            highest_bank_bit,
+            uche_trap_base,
+            va_start: 0,
+            va_size: 0,
+            use_writeback,
+            use_iocoherent,
+        })
+    }
+
+    fn alloc_vbo(&self, size: u64, flags: u64) -> Result<(u32, u64), Errno> {
+        let mut req = KgslGpuobjAlloc { size, flags: KGSL_MEMFLAGS_VBO | flags, ..KgslGpuobjAlloc::default() };
+        self.ioctl(IOCTL_KGSL_GPUOBJ_ALLOC, &mut req)?;
+        let (gpuaddr, _) = self.gpuobj_info(req.id);
+        match gpuaddr {
+            Ok(addr) if addr != 0 => Ok((req.id, addr)),
+            Ok(_) => {
+                self.free_gpuobj(req.id);
+                Err(Errno(libc::ENOMEM))
+            }
+            Err(e) => {
+                self.free_gpuobj(req.id);
+                Err(e)
+            }
+        }
+    }
+
+    fn free_gpuobj(&self, id: u32) {
+        let mut req = KgslGpuobjFree { id, ..KgslGpuobjFree::default() };
+        if self.ioctl(IOCTL_KGSL_GPUOBJ_FREE, &mut req).is_err() {
+            self.free_id(id);
+        }
+    }
+
+    fn import_dmabuf(&self, dmabuf_fd: std::os::fd::RawFd, flags: u64) -> Result<u32, Errno> {
+        let mut priv_data = KgslGpuobjImportDmabuf { fd: dmabuf_fd };
+        let mut req = KgslGpuobjImport {
+            priv_ptr: (&mut priv_data as *mut KgslGpuobjImportDmabuf) as u64,
+            priv_len: size_of::<KgslGpuobjImportDmabuf>() as u64,
+            flags,
+            mem_type: KGSL_USER_MEM_TYPE_DMABUF,
+            id: 0,
+        };
+        self.ioctl(IOCTL_KGSL_GPUOBJ_IMPORT, &mut req)?;
+        Ok(req.id)
+    }
+
+    fn import_useraddr(&self, virtaddr: u64, flags: u64) -> Result<u32, Errno> {
+        let mut priv_data = KgslGpuobjImportUseraddr { virtaddr };
+        let mut req = KgslGpuobjImport {
+            priv_ptr: (&mut priv_data as *mut KgslGpuobjImportUseraddr) as u64,
+            priv_len: size_of::<KgslGpuobjImportUseraddr>() as u64,
+            flags,
+            mem_type: KGSL_USER_MEM_TYPE_ADDR,
+            id: 0,
+        };
+        self.ioctl(IOCTL_KGSL_GPUOBJ_IMPORT, &mut req)?;
+        Ok(req.id)
+    }
+
+    fn bind_ranges(&self, vbo_id: u32, ranges: &[BindRange]) -> Result<(), Errno> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let mut k_ranges: Vec<KgslGpumemBindRange> = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            k_ranges.push(KgslGpumemBindRange {
+                child_offset: r.child_offset,
+                target_offset: r.target_offset,
+                length: r.length,
+                child_id: r.child_id,
+                op: r.op,
+            });
+        }
+        let mut req = KgslGpumemBindRanges {
+            ranges: k_ranges.as_ptr() as u64,
+            ranges_nents: u32::try_from(k_ranges.len()).map_err(|_| Errno(libc::EINVAL))?,
+            ranges_size: size_of::<KgslGpumemBindRange>() as u32,
+            id: vbo_id,
+            flags: 0,
+            fence_id: 0,
+            padding: 0,
+        };
+        self.ioctl(IOCTL_KGSL_GPUMEM_BIND_RANGES, &mut req)
+    }
+}
+
+/// Maps `[0, len)` of `fd` through a closed second-open `/proc/self/fd/<fd>` view so `KGSL_USER_MEM_TYPE_ADDR`
+/// does not find an entry in the process fd table (matching `gpuctl.rs:svm_routes`). Falls back to direct `fd` map.
+pub(crate) fn mmap_closed_memfd_slice(fd: std::os::fd::RawFd, offset: i64, len: usize) -> Result<*mut u8, Errno> {
+    let path = std::ffi::CString::new(format!("/proc/self/fd/{fd}")).map_err(|_| Errno(libc::EINVAL))?;
+    // SAFETY: NUL-terminated procfs path; returned fd is closed immediately after `mmap`.
+    let view = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    let map_fd = if view >= 0 { view } else { fd };
+    // SAFETY: maps our valid memfd/slice into a fresh kernel-chosen VA (`MAP_SHARED`).
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            map_fd,
+            offset,
+        )
+    };
+    let err = if ptr == libc::MAP_FAILED { Some(Errno::last()) } else { None };
+    if view >= 0 {
+        // SAFETY: closing temporary second-open fd; mapping retains references to the pages.
+        unsafe { libc::close(view) };
+    }
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(ptr.cast::<u8>())
+}
+
+fn verify_swapped_bind_and_dual_alias(dev: &RealKgsl, vbo_id: u32, child_id: u32) -> Result<(), String> {
+    let half = 512u64 << 10;
+    let init = [
+        BindRange {
+            child_offset: half,
+            target_offset: 0,
+            length: half,
+            child_id,
+            op: KGSL_GPUMEM_RANGE_OP_BIND,
+        },
+        BindRange {
+            child_offset: 0,
+            target_offset: half,
+            length: half,
+            child_id,
+            op: KGSL_GPUMEM_RANGE_OP_BIND,
+        },
+        BindRange {
+            child_offset: 0,
+            target_offset: 2 << 20,
+            length: half,
+            child_id,
+            op: KGSL_GPUMEM_RANGE_OP_BIND,
+        },
+    ];
+    if let Err(e) = dev.bind_ranges(vbo_id, &init) {
+        return Err(format!("BIND_RANGES (non-zero child_offset + dual-alias): {e}"));
+    }
+    // Verify single-alias UNBIND leaves sibling aliases intact.
+    let single_unbind = [BindRange {
+        child_offset: 0,
+        target_offset: half,
+        length: half,
+        child_id,
+        op: KGSL_GPUMEM_RANGE_OP_UNBIND,
+    }];
+    let res = dev.bind_ranges(vbo_id, &single_unbind);
+    let cleanup = [
+        BindRange {
+            child_offset: 0,
+            target_offset: 0,
+            length: half,
+            child_id,
+            op: KGSL_GPUMEM_RANGE_OP_UNBIND,
+        },
+        BindRange {
+            child_offset: 0,
+            target_offset: 2 << 20,
+            length: half,
+            child_id,
+            op: KGSL_GPUMEM_RANGE_OP_UNBIND,
+        },
+    ];
+    let _ = dev.bind_ranges(vbo_id, &cleanup);
+    res.map_err(|e| format!("BIND_RANGES (single-alias unbind): {e}"))
+}
+
+/// Fast ~1 ms startup probe for Route 1: `KGSL_MEMFLAGS_VBO` + `KGSL_USER_MEM_TYPE_ADDR` over a closed-view `memfd`
+/// VMA + multi-entry non-zero `child_offset` `BIND_RANGES`. Cleans up all temporary resources before returning.
+pub fn probe_vbo_useraddr_support() -> Result<(), String> {
+    let dev = RealKgsl::open()?;
+    let (vbo_id, _) = dev
+        .alloc_vbo(4 << 20, KGSL_MEMFLAGS_VBO_NO_MAP_ZERO)
+        .map_err(|e| format!("VBO alloc: {e}"))?;
+    let mem_res = xh_core::fd::sealed_memfd(c"oneios-vbo-probe", 0, 1 << 20);
+    let memfd = match mem_res {
+        Ok(fd) => fd,
+        Err(e) => {
+            dev.free_gpuobj(vbo_id);
+            return Err(format!("memfd: {}", xh_core::sys::error_text(&e)));
+        }
+    };
+    let map = match mmap_closed_memfd_slice(memfd.as_raw_fd(), 0, 1 << 20) {
+        Ok(p) => p,
+        Err(e) => {
+            dev.free_gpuobj(vbo_id);
+            return Err(format!("mmap closed view: {e}"));
+        }
+    };
+    let flag_tries = [
+        KGSL_MEMFLAGS_IOCOHERENT | u64::from(KGSL_CACHEMODE_WRITEBACK),
+        KGSL_MEMFLAGS_IOCOHERENT,
+        u64::from(KGSL_CACHEMODE_WRITEBACK),
+        0,
+    ];
+    let mut child_id = 0u32;
+    let mut last_err = Errno(libc::EINVAL);
+    for flags in flag_tries {
+        match dev.import_useraddr(map as u64, flags) {
+            Ok(id) => {
+                child_id = id;
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    if child_id == 0 {
+        // SAFETY: `map` was returned by `mmap_closed_memfd_slice(..., 1 << 20)`.
+        unsafe { libc::munmap(map.cast(), 1 << 20) };
+        dev.free_gpuobj(vbo_id);
+        return Err(format!("USER_MEM_TYPE_ADDR: {last_err}"));
+    }
+    let check = verify_swapped_bind_and_dual_alias(&dev, vbo_id, child_id);
+    dev.free_gpuobj(child_id);
+    // SAFETY: child gpuobj is freed before unmapping the user VMA.
+    unsafe { libc::munmap(map.cast(), 1 << 20) };
+    dev.free_gpuobj(vbo_id);
+    check
+}
+
+/// Fast ~1 ms startup probe for Route 2A: `/dev/dma_heap/system` RWX `mmap` (with ARM64 code-exec test) + KGSL
+/// `USER_MEM_TYPE_DMABUF` + `KGSL_MEMFLAGS_VBO` + multi-entry non-zero `child_offset` `BIND_RANGES`.
+pub fn probe_vbo_dma_heap_support() -> Result<(), String> {
+    #[repr(C)]
+    struct DmaHeapAllocationData {
+        len: u64,
+        fd: u32,
+        fd_flags: u32,
+        heap_flags: u64,
+    }
+    const DMA_HEAP_IOCTL_ALLOC: u32 = xh_core::ioctl::iowr(b'H', 0, size_of::<DmaHeapAllocationData>());
+
+    let dev = RealKgsl::open()?;
+    let (vbo_id, _) = dev
+        .alloc_vbo(4 << 20, KGSL_MEMFLAGS_VBO_NO_MAP_ZERO)
+        .map_err(|e| format!("VBO alloc: {e}"))?;
+    let heap = match std::fs::OpenOptions::new().read(true).open("/dev/dma_heap/system") {
+        Ok(f) => f,
+        Err(e) => {
+            dev.free_gpuobj(vbo_id);
+            return Err(format!("/dev/dma_heap/system: {}", xh_core::sys::error_text(&e)));
+        }
+    };
+    let mut alloc = DmaHeapAllocationData {
+        len: 1 << 20,
+        fd: 0,
+        fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
+        heap_flags: 0,
+    };
+    // SAFETY: `DMA_HEAP_IOCTL_ALLOC` writes `alloc.fd` for our open heap descriptor.
+    if let Err(e) = unsafe { xh_core::ioctl::ioctl(heap.as_raw_fd(), DMA_HEAP_IOCTL_ALLOC, &mut alloc) } {
+        dev.free_gpuobj(vbo_id);
+        return Err(format!("DMA_HEAP_IOCTL_ALLOC: {}", xh_core::sys::error_text(&e)));
+    }
+    // SAFETY: new owned dma-buf fd from `DMA_HEAP_IOCTL_ALLOC`.
+    let dmabuf = unsafe { OwnedFd::from_raw_fd(alloc.fd as i32) };
+    // SAFETY: maps 1 MiB RWX from our dma-buf fd to test kernel/SELinux exec permission.
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            1 << 20,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_SHARED,
+            dmabuf.as_raw_fd(),
+            0,
+        )
+    };
+    if map == libc::MAP_FAILED {
+        let e = Errno::last();
+        dev.free_gpuobj(vbo_id);
+        return Err(format!("dma-heap mmap(RWX): {e}"));
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: offset 4096 inside our 1 MiB RWX mapping; writes `ret` (`0xd65f_03c0`), cleans D$/I$, and calls it.
+        unsafe {
+            let code_ptr = map.cast::<u8>().add(4096).cast::<u32>();
+            code_ptr.write_volatile(0xd65f_03c0);
+            std::arch::asm!(
+                "dc cvau, {p}",
+                "dsb ish",
+                "ic ivau, {p}",
+                "dsb ish",
+                "isb",
+                p = in(reg) code_ptr,
+                options(nostack)
+            );
+            let f: extern "C" fn() = std::mem::transmute(code_ptr);
+            f();
+        }
+    }
+    // SAFETY: unmaps the probe RWX mapping now that execution succeeded.
+    unsafe { libc::munmap(map, 1 << 20) };
+
+    let flag_tries = [KGSL_MEMFLAGS_IOCOHERENT | u64::from(KGSL_CACHEMODE_WRITEBACK), KGSL_MEMFLAGS_IOCOHERENT, 0];
+    let mut child_id = 0u32;
+    let mut last_err = Errno(libc::EINVAL);
+    for flags in flag_tries {
+        match dev.import_dmabuf(dmabuf.as_raw_fd(), flags) {
+            Ok(id) => {
+                child_id = id;
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    if child_id == 0 {
+        dev.free_gpuobj(vbo_id);
+        return Err(format!("USER_MEM_TYPE_DMABUF: {last_err}"));
+    }
+    let check = verify_swapped_bind_and_dual_alias(&dev, vbo_id, child_id);
+    dev.free_gpuobj(child_id);
+    dev.free_gpuobj(vbo_id);
+    check
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,8 +1399,19 @@ mod tests {
         assert_eq!(IOCTL_KGSL_GPUMEM_GET_INFO, 0xc048_0936);
         assert_eq!(size_of::<KgslGpumemSyncCache>(), 32);
         assert_eq!(IOCTL_KGSL_GPUMEM_SYNC_CACHE, 0x4020_0937);
+        assert_eq!(size_of::<KgslGpuobjAlloc>(), 48);
+        assert_eq!(IOCTL_KGSL_GPUOBJ_ALLOC, 0xc030_0945);
+        assert_eq!(size_of::<KgslGpuobjFree>(), 32);
+        assert_eq!(IOCTL_KGSL_GPUOBJ_FREE, 0x4020_0946);
         assert_eq!(size_of::<KgslGpuobjInfo>(), 48);
         assert_eq!(IOCTL_KGSL_GPUOBJ_INFO, 0xc030_0947);
+        assert_eq!(size_of::<KgslGpuobjImport>(), 32);
+        assert_eq!(IOCTL_KGSL_GPUOBJ_IMPORT, 0xc020_0948);
+        assert_eq!(size_of::<KgslGpuobjImportDmabuf>(), 4);
+        assert_eq!(size_of::<KgslGpuobjImportUseraddr>(), 8);
+        assert_eq!(size_of::<KgslGpumemBindRange>(), 32);
+        assert_eq!(size_of::<KgslGpumemBindRanges>(), 32);
+        assert_eq!(IOCTL_KGSL_GPUMEM_BIND_RANGES, 0xc020_0956);
         assert_eq!(size_of::<KgslDrawctxtCreate>(), 8);
         assert_eq!(IOCTL_KGSL_DRAWCTXT_CREATE, 0xc008_0913);
         assert_eq!(size_of::<KgslDrawctxtDestroy>(), 4);
@@ -847,6 +1421,21 @@ mod tests {
         assert_eq!(IOCTL_KGSL_GPU_COMMAND, 0xc040_094a);
         assert_eq!(size_of::<KgslDeviceWaittimestampCtxtid>(), 12);
         assert_eq!(IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, 0x400c_0907);
+        assert_eq!(IOCTL_KGSL_SETPROPERTY, 0x4018_0932);
+        assert_eq!(size_of::<KgslDeviceConstraintPwrlevel>(), 4);
+        assert_eq!(size_of::<KgslDeviceConstraint>(), 24);
+        assert_eq!(KGSL_CONTEXT_PWR_CONSTRAINT, 0x0800);
+        assert_eq!(KGSL_CONTEXT_PRIORITY_MASK, 0xf000);
+        assert_eq!(KGSL_CONTEXT_PRIORITY_SHIFT, 12);
+        assert_eq!(KGSL_PROP_L3_PWR_CONSTRAINT, 0x22);
+        assert_eq!(KGSL_CONSTRAINT_L3_NONE, 2);
+        assert_eq!(KGSL_CONSTRAINT_L3_PWRLEVEL, 3);
+        assert_eq!(KGSL_CONSTRAINT_L3_MAX, 1);
+        assert!(is_l3_unsupported_errno(libc::EINVAL));
+        assert!(is_l3_unsupported_errno(libc::ENOTSUP));
+        assert!(is_l3_unsupported_errno(libc::ENOSYS));
+        assert!(is_l3_unsupported_errno(libc::EOPNOTSUPP));
+        assert!(!is_l3_unsupported_errno(libc::EIO));
     }
 
     #[test]

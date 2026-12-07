@@ -12,7 +12,8 @@ use std::ffi::{c_char, c_void, CStr};
 use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 // ---- JNI's types and the four functions of its table that are called --------------------------------------------
 
@@ -168,6 +169,7 @@ impl Window {
     }
 
     fn unlock_and_post(&self) {
+        maybe_ensure_cfms_takeover_stub("window-post");
         // SAFETY: a live window with a locked buffer.
         unsafe { ANativeWindow_unlockAndPost(self.0) };
     }
@@ -569,6 +571,7 @@ impl xhd::present::Backend for Ahb {
                     ASurfaceTransaction_setFrameRate(t, self.sc, self.hz as f32, 0);
                 }
             }
+            maybe_ensure_cfms_takeover_stub("ahb-post");
             ASurfaceTransaction_setOnComplete(t, context, completed);
             ASurfaceTransaction_apply(t);
             ASurfaceTransaction_delete(t);
@@ -636,6 +639,7 @@ pub extern "C" fn Java_OneiOSDisplay_nRun(
     dataspace: Jint,
     ready_path: Jstring,
 ) -> Jint {
+    maybe_ensure_cfms_takeover_stub("nRun");
     // SAFETY: the Java half passes the handle nOpen gave it.
     let c = unsafe { context(handle) };
     let Some(f) = c.frame.as_ref() else { return -1 };
@@ -656,4 +660,280 @@ pub extern "C" fn Java_OneiOSDisplay_nRun(
     let end = run::run(c.fd.as_fd(), f, &mut c.direct, &present, format, dataspace, ready, signal_fd, &stopping);
     drop(present); // the child hidden and let go, then the window
     end as Jint
+}
+
+// ---- takeover binder stubs ---------------------------------------------------------------------------------------
+
+static TAKEOVER_MODE: AtomicBool = AtomicBool::new(false);
+static CFMS_STUB_REGISTERED: AtomicBool = AtomicBool::new(false);
+static CFMS_ALIVE_LOGGED: AtomicBool = AtomicBool::new(false);
+static CFMS_DIAG_LOGGED: AtomicBool = AtomicBool::new(false);
+static CFMS_ADD_FAILURES: AtomicU32 = AtomicU32::new(0);
+static CFMS_LAST_CHECK_SEC: AtomicI64 = AtomicI64::new(-1);
+static CFMS_CLASS: OnceLock<usize> = OnceLock::new();
+static CFMS_SENTINEL: AtomicU8 = AtomicU8::new(1);
+static CFMS_WRITE_I32: OnceLock<unsafe extern "C" fn(*mut c_void, i32) -> i32> = OnceLock::new();
+static CFMS_STUB_BINDER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Resolves a function pointer from an open shared library handle.
+///
+/// # Safety
+/// `handle` must be a valid handle returned by `libc::dlopen` (or `libc::RTLD_DEFAULT`), and `T` must be a C
+/// function pointer matching `name`.
+unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
+    // SAFETY: caller guarantees `handle` is valid and `name` is NUL-terminated.
+    let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
+    if sym.is_null() {
+        return None;
+    }
+    // SAFETY: `T` is a C function pointer of pointer size derived from non-null `dlsym`.
+    Some(unsafe { std::mem::transmute_copy(&sym) })
+}
+
+fn monotonic_secs() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid aligned out-pointer for `CLOCK_MONOTONIC`.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+        ts.tv_sec
+    } else {
+        0
+    }
+}
+
+fn dlerror_string() -> String {
+    // SAFETY: `dlerror` returns a thread-local NUL-terminated string or null.
+    let err = unsafe { libc::dlerror() };
+    if err.is_null() {
+        return "unknown dlopen error".to_string();
+    }
+    // SAFETY: `err` is non-null and NUL-terminated.
+    unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+}
+
+fn open_libbinder_ndk() -> Result<*mut c_void, String> {
+    // SAFETY: loading standard system NDK library locally; intentionally leaked for binder callback lifetime.
+    let first = unsafe { libc::dlopen(c"libbinder_ndk.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if !first.is_null() {
+        return Ok(first);
+    }
+    let err1 = dlerror_string();
+    // SAFETY: fallback explicit path on Android `/system/lib64`.
+    let second = unsafe { libc::dlopen(c"/system/lib64/libbinder_ndk.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if !second.is_null() {
+        return Ok(second);
+    }
+    let err2 = dlerror_string();
+    // SAFETY: probe `RTLD_DEFAULT` in case `libbinder_ndk.so` is already mapped globally.
+    let check: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void> =
+        unsafe { load_sym(libc::RTLD_DEFAULT, c"AServiceManager_checkService") };
+    if check.is_some() {
+        return Ok(libc::RTLD_DEFAULT);
+    }
+    Err(format!("dlopen(libbinder_ndk.so): {err1}; dlopen(/system/lib64/libbinder_ndk.so): {err2}"))
+}
+
+extern "C" fn cfms_on_create(args: *mut c_void) -> *mut c_void {
+    args
+}
+
+extern "C" fn cfms_on_destroy(_data: *mut c_void) {}
+
+extern "C" fn cfms_on_transact(
+    _binder: *mut c_void,
+    _code: u32,
+    _in_parcel: *const c_void,
+    out_parcel: *mut c_void,
+) -> i32 {
+    if !out_parcel.is_null() {
+        if let Some(&write_i32) = CFMS_WRITE_I32.get() {
+            // SAFETY: `out_parcel` is a valid libbinder_ndk reply parcel for this synchronous transaction.
+            unsafe {
+                let _ = write_i32(out_parcel, 0); // AIDL EX_NONE
+                let _ = write_i32(out_parcel, 0); // default zero int/boolean result
+            }
+        }
+    }
+    0 // STATUS_OK
+}
+
+fn maybe_ensure_cfms_takeover_stub(phase: &str) {
+    if !TAKEOVER_MODE.load(Ordering::Relaxed) || CFMS_STUB_REGISTERED.load(Ordering::Acquire) {
+        return;
+    }
+    if CFMS_ADD_FAILURES.load(Ordering::Relaxed) >= 3 {
+        return;
+    }
+    if phase != "init" && phase != "nRun" {
+        let now = monotonic_secs();
+        let last = CFMS_LAST_CHECK_SEC.load(Ordering::Relaxed);
+        if last >= 0 && now.saturating_sub(last) < 2 {
+            return;
+        }
+    }
+    ensure_cfms_takeover_stub(phase);
+}
+
+fn ensure_cfms_takeover_stub(phase: &str) {
+    CFMS_LAST_CHECK_SEC.store(monotonic_secs(), Ordering::Relaxed);
+    let lib = match open_libbinder_ndk() {
+        Ok(h) => h,
+        Err(why) => {
+            if !CFMS_DIAG_LOGGED.swap(true, Ordering::AcqRel) {
+                eprintln!("oneios-display: CFMS takeover stub skipped at {phase}: {why}");
+            }
+            CFMS_ADD_FAILURES.store(3, Ordering::Release);
+            return;
+        }
+    };
+
+    type CheckService = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type AddService = unsafe extern "C" fn(*mut c_void, *const c_char) -> i32;
+    type ClassDefine = unsafe extern "C" fn(
+        *const c_char,
+        extern "C" fn(*mut c_void) -> *mut c_void,
+        extern "C" fn(*mut c_void),
+        extern "C" fn(*mut c_void, u32, *const c_void, *mut c_void) -> i32,
+    ) -> *mut c_void;
+    type BinderNew = unsafe extern "C" fn(*const c_void, *mut c_void) -> *mut c_void;
+    type DecStrong = unsafe extern "C" fn(*mut c_void);
+    type IsAlive = unsafe extern "C" fn(*const c_void) -> u8;
+    type WriteInt32 = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+    type StartThreadPool = unsafe extern "C" fn();
+
+    // SAFETY: `lib` is an open handle to `libbinder_ndk.so` (or `RTLD_DEFAULT`) and all signatures match API 29+.
+    let (check_service, add_service, class_define, binder_new, dec_strong, write_i32) = unsafe {
+        (
+            load_sym::<CheckService>(lib, c"AServiceManager_checkService"),
+            load_sym::<AddService>(lib, c"AServiceManager_addService"),
+            load_sym::<ClassDefine>(lib, c"AIBinder_Class_define"),
+            load_sym::<BinderNew>(lib, c"AIBinder_new"),
+            load_sym::<DecStrong>(lib, c"AIBinder_decStrong"),
+            load_sym::<WriteInt32>(lib, c"AParcel_writeInt32"),
+        )
+    };
+
+    let (
+        Some(check_service),
+        Some(add_service),
+        Some(class_define),
+        Some(binder_new),
+        Some(dec_strong),
+        Some(write_i32),
+    ) = (check_service, add_service, class_define, binder_new, dec_strong, write_i32)
+    else {
+        let mut missing = Vec::new();
+        if check_service.is_none() {
+            missing.push("AServiceManager_checkService");
+        }
+        if add_service.is_none() {
+            missing.push("AServiceManager_addService");
+        }
+        if class_define.is_none() {
+            missing.push("AIBinder_Class_define");
+        }
+        if binder_new.is_none() {
+            missing.push("AIBinder_new");
+        }
+        if dec_strong.is_none() {
+            missing.push("AIBinder_decStrong");
+        }
+        if write_i32.is_none() {
+            missing.push("AParcel_writeInt32");
+        }
+        if !CFMS_DIAG_LOGGED.swap(true, Ordering::AcqRel) {
+            eprintln!(
+                "oneios-display: CFMS takeover stub missing libbinder_ndk symbols at {phase}: {}",
+                missing.join(", ")
+            );
+        }
+        CFMS_ADD_FAILURES.store(3, Ordering::Release);
+        return;
+    };
+
+    // SAFETY: optional helpers in libbinder_ndk.so API 29+.
+    let is_alive = unsafe { load_sym::<IsAlive>(lib, c"AIBinder_isAlive") };
+    // SAFETY: optional thread-pool start ensures binder transactions on the stub are serviced promptly.
+    let start_pool = unsafe { load_sym::<StartThreadPool>(lib, c"ABinderProcess_startThreadPool") };
+
+    // SAFETY: `AServiceManager_checkService` takes a static NUL-terminated service name.
+    let existing = unsafe { check_service(c"CustomFrequencyManagerService".as_ptr()) };
+    if !existing.is_null() {
+        // SAFETY: `existing` is a live non-null AIBinder reference returned by `AServiceManager_checkService`.
+        let alive = is_alive.is_none_or(|f| unsafe { f(existing) != 0 });
+        // SAFETY: release reference returned by `AServiceManager_checkService`.
+        unsafe { dec_strong(existing) };
+        if alive {
+            if !CFMS_ALIVE_LOGGED.swap(true, Ordering::AcqRel) {
+                eprintln!(
+                    "oneios-display: CustomFrequencyManagerService still alive at {phase}; deferring takeover stub until system_server exits"
+                );
+            }
+            return;
+        }
+        eprintln!(
+            "oneios-display: CustomFrequencyManagerService handle is dead at {phase}; replacing with takeover stub"
+        );
+    }
+
+    let _ = CFMS_WRITE_I32.set(write_i32);
+    let clazz_addr = *CFMS_CLASS.get_or_init(|| {
+        // SAFETY: `AIBinder_Class_define` registers callbacks for `android.os.ICustomFrequencyManager`.
+        (unsafe {
+            class_define(
+                c"android.os.ICustomFrequencyManager".as_ptr(),
+                cfms_on_create,
+                cfms_on_destroy,
+                cfms_on_transact,
+            )
+        }) as usize
+    });
+    if clazz_addr == 0 {
+        if !CFMS_DIAG_LOGGED.swap(true, Ordering::AcqRel) {
+            eprintln!(
+                "oneios-display: AIBinder_Class_define returned null for CustomFrequencyManagerService at {phase}"
+            );
+        }
+        CFMS_ADD_FAILURES.store(3, Ordering::Release);
+        return;
+    }
+
+    // SAFETY: `clazz_addr` is a non-null `AIBinder_Class` pointer and `CFMS_SENTINEL` is valid static storage.
+    let binder = unsafe { binder_new(clazz_addr as *const c_void, &CFMS_SENTINEL as *const AtomicU8 as *mut c_void) };
+    if binder.is_null() {
+        let attempt = CFMS_ADD_FAILURES.fetch_add(1, Ordering::AcqRel) + 1;
+        eprintln!("oneios-display: AIBinder_new returned null for CustomFrequencyManagerService at {phase} (attempt {attempt}/3)");
+        return;
+    }
+
+    if let Some(start_pool) = start_pool {
+        // SAFETY: safe to invoke before publishing binder services.
+        unsafe { start_pool() };
+    }
+
+    // SAFETY: `binder` is a valid AIBinder and `"CustomFrequencyManagerService"` is static.
+    let status = unsafe { add_service(binder, c"CustomFrequencyManagerService".as_ptr()) };
+    if status == 0 {
+        CFMS_STUB_BINDER.store(binder, Ordering::Release);
+        CFMS_STUB_REGISTERED.store(true, Ordering::Release);
+        eprintln!("oneios-display: takeover stub registered for CustomFrequencyManagerService ({phase})");
+    } else {
+        // SAFETY: release our reference if registration failed.
+        unsafe { dec_strong(binder) };
+        let attempt = CFMS_ADD_FAILURES.fetch_add(1, Ordering::AcqRel) + 1;
+        eprintln!(
+            "oneios-display: CustomFrequencyManagerService takeover stub failed at {phase} (status {status}, attempt {attempt}/3)"
+        );
+    }
+}
+
+/// Registers takeover-only binder service stubs that One UI's compositor queries when `system_server` is stopped.
+///
+/// Samsung One UI 8's `surfaceflinger` calls `getService("CustomFrequencyManagerService")` synchronously on its
+/// main compositor thread (`GpisRequestThread::connectCFMS()`), sleeping 5,000 ms per frame while the service is
+/// absent. Registering a no-op `android.os.ICustomFrequencyManager` stub once `system_server`'s live handle is gone
+/// keeps `composite()` unblocked and vanishes automatically when `oneios-display` exits on return to One UI.
+#[no_mangle]
+pub extern "C" fn Java_OneiOSDisplay_nTakeoverServices(_env: Env, _type: Jobject) {
+    TAKEOVER_MODE.store(true, Ordering::Release);
+    maybe_ensure_cfms_takeover_stub("init");
 }

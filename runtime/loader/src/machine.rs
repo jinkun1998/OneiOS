@@ -895,6 +895,13 @@ impl Machine {
                 b"APPLE10:APPLE9:APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0\0",
                 self.astc,
             );
+            // Omit `/product/display0` (`surface-type=1`, `.cover`) and `/product/display1` (`surface-type=2`,
+            // `.inner`) on single-framebuffer V68 hosted boots: exposing those dual-panel entries without a live
+            // second display / hinge angle causes SpringBoard `DisplayContentMode` to classify `SB-main` as `.cover`,
+            // overlay `<SBWindowSceneAuxiliaryContentWindow>` with `homeGestureConsumption: Always`, and globally
+            // disable system gestures and `DismissCoverSheet`. Omitting them keeps `SB-main` on `.default:pri`
+            // with touch & `DismissCoverSheet` working while `SCALE_FIXUPS_3X` + `subtype 2034` + `1878x2256@3x`
+            // still drive `D77`, `<FloatingDock>`, and `STUIStatusBarVisualProvider_AxisAlignableSplit1878`.
         } else {
             product.put_str("product-name", "OneiOS guest");
             // iOS 16's product (xnuhost, an iOS 16.5 image set): MobileGestalt finds it by product-id and reads the
@@ -1312,6 +1319,11 @@ mod memory_class_tests {
         assert_eq!(prod.get("ui-pip").unwrap().value, 1u32.to_le_bytes());
         assert_eq!(prod.get("artwork-device-subtype").unwrap().value, 2034u32.to_le_bytes());
         assert_eq!(prod.get("graphics-featureset-class").unwrap().value, b"APPLE11\0");
+        assert!(prod.get("island-notch-location").is_none());
+
+        let base_prod = base.child("product").unwrap();
+        assert!(base_prod.child("display0").is_none() && base_prod.child("display1").is_none());
+        assert!(prod.child("display0").is_none() && prod.child("display1").is_none());
         assert_ne!(identity_hash(&duo), identity_hash(&base));
     }
 }

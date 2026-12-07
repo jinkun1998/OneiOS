@@ -15,11 +15,12 @@ os = "iOS"
 version = "27.2.1"
 
 [display]
-# Galaxy Z Fold4 main folding panel at its native portrait mode (`oneios-display` active mode 1812x2176@120).
-width = 1812
-height = 2176
-scale = 2
-points = [906, 1088]
+# Galaxy Z Fold4 main folding panel (1812x2176@120) mapped to 1878x2256@3x (626x752pt, matching AxisAlignableSplit1878
+# width and 1.201 aspect ratio edge-to-edge without touch drift).
+width = 1878
+height = 2256
+scale = 3
+points = [626, 752]
 ppi = 374
 orientation = "portrait"
 refresh_hz = 120
@@ -38,12 +39,12 @@ osenvironment = "main"
 "certificate-security-mode" = 1
 "effective-security-mode-sep" = 1
 "amfi-only-platform-code" = 1
-"display-scale" = 2
+"display-scale" = 3
 
 [adt.product]
 "artwork-device-idiom" = "phone"
-"artwork-scale-factor" = 2
-"artwork-device-subtype" = 2034        # [F] verified 2026-12-02 on 24B91034 devicetree.bin via xnuloader-inspect adt: 0x7f2; home-button-type 2; model iPhone19,4; unique-model V68AP; DT artwork-scale-factor is 3, the profile uses 2 (Fold4 panel)
+"artwork-scale-factor" = 3
+"artwork-device-subtype" = 2034        # [F] verified 2026-12-02 on 24B91034 devicetree.bin via xnuloader-inspect adt: 0x7f2; home-button-type 2; model iPhone19,4; unique-model V68AP; DT artwork-scale-factor is 3
 "artwork-display-gamut" = "sRGB"         # [I] 24B91034 devicetree.bin says P3; sRGB as the S24 Ultra profile (the display helper tags frames sRGB)
 
 [adt.buttons]
@@ -71,9 +72,9 @@ baseband = "DT has baseband node; omit without modem so CommCenter does not abor
 ProductType = "iPhone19,4"
 DeviceClass = "iPhone"
 DeviceClassNumber = "1"
-"main-screen-width" = "1812"
-"main-screen-height" = "2176"
-"main-screen-scale" = "2"
+"main-screen-width" = "1878"
+"main-screen-height" = "2256"
+"main-screen-scale" = "3"
 ArtworkDeviceSubType = "2034"
 
 [builds]

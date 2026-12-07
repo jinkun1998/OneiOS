@@ -279,3 +279,75 @@ fn sns_report(suid: &Suid, events: &[(u32, Vec<u8>)]) -> Vec<u8> {
     sns::qmi_message(sns::QMI_INDICATION, 0, sns::REPORT_IND, &[(0x01, &0xc0ffee_u64.to_le_bytes()), (0x02, &tlv)])
         .unwrap()
 }
+
+#[test]
+fn motion_rate_limiter_downsamples_104hz_to_25hz() {
+    let t0 = Instant::now();
+    let mut last = None;
+    let mut emitted = 0u32;
+    // Fold4's lsm6dso offers 26/52/104 Hz and delivers 104 Hz (~9615 us period) when 25-50 Hz is requested.
+    for i in 0..104u64 {
+        let now = t0 + Duration::from_micros(i * 9615);
+        let got = should_emit_motion(&mut last, now, 25);
+        assert_eq!(got, i % 4 == 0, "sample {i} at {} us", i * 9615);
+        if got {
+            emitted += 1;
+        }
+    }
+    assert!((25..=26).contains(&emitted), "expected ~25-26/s at 104 Hz -> 25 Hz, got {emitted}");
+
+    // hz=0 guards against division by zero via hz.max(1).
+    let mut zero_last = None;
+    assert!(should_emit_motion(&mut zero_last, t0, 0));
+    assert!(!should_emit_motion(&mut zero_last, t0 + Duration::from_millis(500), 0));
+    assert!(should_emit_motion(&mut zero_last, t0 + Duration::from_millis(900), 0));
+}
+
+#[test]
+fn motion_rate_limiter_preserves_jittered_50hz_without_skips() {
+    let t0 = Instant::now();
+    let mut last = None;
+    let mut now = t0;
+    let gaps_us = [18_500u64, 21_500, 19_000, 21_000, 18_500, 20_000];
+    let mut emitted = 0u32;
+    // S24 Ultra nominal 50 Hz stream with realistic jitter (18.5..21.5 ms) stays above the 90% threshold (18 ms).
+    for i in 0..100usize {
+        if i > 0 {
+            now += Duration::from_micros(gaps_us[i % gaps_us.len()]);
+        }
+        assert!(should_emit_motion(&mut last, now, 50), "spurious skip at jittered sample {i}");
+        emitted += 1;
+    }
+    assert_eq!(emitted, 100);
+
+    // A sample strictly under the 18 ms (90% of 20 ms) threshold is dropped.
+    assert!(!should_emit_motion(&mut last, now + Duration::from_micros(17_999), 50));
+}
+
+#[test]
+fn take_with_limiter_updates_accel_even_when_rate_limited() {
+    let mut h = hub();
+    h.hz = 25;
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let f2 = Arc::clone(&frames);
+    let motion: MotionFn = Arc::new(move |m: &Motion| {
+        f2.lock().unwrap().push(*m);
+        true
+    });
+    let mut m = Motion::default();
+    let mut last = None;
+    let pkt1 = sns_report(&ACC, &[(1025, Writer::new().float(1, 1.0).float(1, 2.0).float(1, 3.0).varint(2, 3).done())]);
+    h.take_with_limiter(Kind::Accel, &pkt1, &mut m, Some(&motion), None, Some(&mut last));
+    assert_eq!(frames.lock().unwrap().len(), 1);
+    assert!(last.is_some());
+
+    // Simulate an excess sample arriving well inside the 36 ms period: guest frame is skipped, m.accel stays fresh.
+    last = Some(Instant::now() + Duration::from_secs(1));
+    let pkt2 = sns_report(&ACC, &[(1025, Writer::new().float(1, 4.0).float(1, 5.0).float(1, 6.0).varint(2, 3).done())]);
+    h.take_with_limiter(Kind::Accel, &pkt2, &mut m, Some(&motion), None, Some(&mut last));
+    assert_eq!(frames.lock().unwrap().len(), 1);
+    assert_eq!(m.accel, [4.0, 5.0, 6.0]);
+    assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 2);
+    assert_eq!(h.counts.frames.load(Relaxed), 1);
+    assert_eq!(h.counts.dropped.load(Relaxed), 0);
+}

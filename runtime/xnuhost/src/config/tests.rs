@@ -112,6 +112,14 @@ fn settings_and_sizes() {
     assert!(c.set("haptics-native-impacts", "maybe").is_err());
     assert!(c.set("cpu-pin", "2").is_ok() && c.cpu_pin == CpuPin::Always);
     assert!(c.set("cpu-pin", "0").is_ok() && c.cpu_pin == CpuPin::Off && c.set("cpu-pin", "3").is_err());
+    assert!(!c.cpu_core_ctl_unisolate && c.set("cpu-core-ctl-unisolate", "1").is_ok() && c.cpu_core_ctl_unisolate);
+    assert!(
+        c.set("cpu-core-ctl-unisolate", "0").is_ok()
+            && !c.cpu_core_ctl_unisolate
+            && c.set("cpu-core-ctl-unisolate", "2").is_err()
+    );
+    assert!(!c.cpu_walt_tune && c.set("cpu-walt-tune", "1").is_ok() && c.cpu_walt_tune);
+    assert!(c.set("cpu-walt-tune", "0").is_ok() && !c.cpu_walt_tune && c.set("cpu-walt-tune", "2").is_err());
     assert!(
         c.set("clusters", "EEPPPPPP").is_ok()
             && c.set("clusters", "EEPPPPPPP").is_err()
@@ -910,19 +918,22 @@ fn ram_config() {
     let e = run(&["--image", &image, "--ram", "65G"]).unwrap_err();
     assert_eq!(e.lines, ["--ram must be a multiple of 2 MiB, at least 256 MiB, at most 64 GiB"]);
     // The image set's xnuhost.conf: its ram= and ram-percent= apply when the command line has none; --ram auto wins.
-    write(&path, &format!("boot-args=-v debug=0x8\nram=3G\nram-percent=80\nram-fit=0\n{set_meminfo}\n"));
+    write(
+        &path,
+        &format!("boot-args=-v debug=0x8\nhost-device=none\nram=3G\nram-percent=80\nram-fit=0\n{set_meminfo}\n"),
+    );
     let c = run(&["--image", &image]).unwrap();
     assert!(c.ram_bytes == 3 * G && c.ram_percent == 80);
     let c = run(&["--image", &image, "--ram", "auto"]).unwrap();
     assert!(c.ram_bytes == 8960 * M && c.ram_auto_total == PHONE); // 80% of 11.2 GiB
                                                                    // The image set's own ram-giveback=0 holds the RAM fixed, at what fits (3840 MiB of MemAvailable 7 GiB)
-    write(&path, &format!("boot-args=-v debug=0x8\nram-percent=80\nram-giveback=0\n{set_meminfo}\n"));
+    write(&path, &format!("boot-args=-v debug=0x8\nhost-device=none\nram-percent=80\nram-giveback=0\n{set_meminfo}\n"));
     let c = run(&["--image", &image, "--ram", "auto"]).unwrap();
     assert!(c.ram_bytes == 3840 * M && !c.ram_giveback && c.ram_lock);
     let c = run(&["--image", &image, "--set", "ram-giveback=1"]).unwrap(); // the command line wins
     assert!(c.ram_bytes == 3840 * M && c.ram_giveback && !c.ram_lock);
     // ... and its ram-ondemand=1 too; the command line's =0 wins
-    write(&path, &format!("boot-args=-v debug=0x8\nram-ondemand=1\n{set_meminfo}\n"));
+    write(&path, &format!("boot-args=-v debug=0x8\nhost-device=none\nram-ondemand=1\n{set_meminfo}\n"));
     let c = run(&["--image", &image]).unwrap();
     assert!(c.ram_ondemand && c.ram_giveback && !c.ram_prefault);
     let c = run(&["--image", &image, "--set", "ram-ondemand=0"]).unwrap();
@@ -942,7 +953,7 @@ fn ram_auto_refresh() {
     let mem =
         |avail_mib: u64| format!("MemTotal:       {} kB\nMemAvailable:   {} kB\n", 11113u64 << 10, avail_mib << 10);
     write(&meminfo_path, &mem(5476));
-    let mut c = run_lock(&["--image", &image, "--set", &set_meminfo], true).unwrap();
+    let mut c = run_lock(&["--image", &image, "--set", &set_meminfo, "--set", "host-device=none"], true).unwrap();
     assert_eq!(c.ram_bytes, 2560 * M);
     assert_eq!(c.ram_auto_available, 5476 * M);
     // Flat MemAvailable is a 0-op.
@@ -962,7 +973,7 @@ fn ram_auto_refresh() {
     assert_eq!(c.ram_lock_fit, 5376 * M);
     // Unlocked host (1792 MiB reserve) grows 2304 -> 5120 MiB for the same 5476 -> 8440 MiB jump.
     write(&meminfo_path, &mem(5476));
-    let mut u = run_lock(&["--image", &image, "--set", &set_meminfo], false).unwrap();
+    let mut u = run_lock(&["--image", &image, "--set", &set_meminfo, "--set", "host-device=none"], false).unwrap();
     assert_eq!(u.ram_bytes, 2304 * M);
     write(&meminfo_path, &mem(8440));
     assert_eq!(u.refresh_ram_auto(), Some((5476 * M, 8440 * M, 2304 * M, 5120 * M)));
@@ -970,7 +981,9 @@ fn ram_auto_refresh() {
     assert_eq!(u.ram_lock_fit, 0);
     // Explicit --ram SIZE is never touched by refresh_ram_auto.
     write(&meminfo_path, &mem(5476));
-    let mut explicit = run_lock(&["--image", &image, "--set", &set_meminfo, "--ram", "3G"], true).unwrap();
+    let mut explicit =
+        run_lock(&["--image", &image, "--set", &set_meminfo, "--set", "host-device=none", "--ram", "3G"], true)
+            .unwrap();
     assert_eq!(explicit.ram_bytes, 3 * G);
     assert_eq!(explicit.ram_auto_total, 0);
     write(&meminfo_path, &mem(8440));
@@ -1250,16 +1263,53 @@ fn display_mode() {
     one(&mut c.text_fixups);
     scale_fixups(Some("24B156"), 2, &mut c.text_fixups);
     assert_eq!(c.text_fixups.len_bytes(), 17);
-    // every build's entries: two, in .01, each a change of whole instructions that keeps the length
+    // 27.2.1 V68 (24B91034): preferredScale @3x in _x1.01, D77 inner screenType + metrics in _x1.17,
+    // AxisAlignableSplit notch width/height b.hi -> nop in _x1.36 for Split2007, D77 native 4x6 Fold4 portrait insets,
+    // visiblePageSlots orientation-0 fixes, and FBProcess watchdog decline fix in _x1.17 / _x1.36.
+    one(&mut c.text_fixups);
+    scale_fixups(Some("24B91034"), 3, &mut c.text_fixups);
+    let f = c.text_fixups.entries();
+    assert_eq!(
+        f[1..],
+        [
+            "dyld_shared_cache_arm64e_x1.01,3f27f6c,0809c411,080dc411",
+            "dyld_shared_cache_arm64e_x1.01,3f27f7c,280080520895889a,680080521f2003d5",
+            "dyld_shared_cache_arm64e_x1.17,4a29ef4,20060034,1f2003d5",
+            "dyld_shared_cache_arm64e_x1.17,4a2a750,c8990d90084143f90041c03d6002803d,8810e8d20911e8d2682600a91f2003d5",
+            "dyld_shared_cache_arm64e_x1.36,43f96d8,a8060054,1f2003d5",
+            "dyld_shared_cache_arm64e_x1.36,43f96e8,28060054,1f2003d5",
+            "dyld_shared_cache_arm64e_x1.17,4e0e908,00000000008054400000000000306240,00000000000038400000000000806340",
+            "dyld_shared_cache_arm64e_x1.17,4e0e918,0000000000606b400000000000306240,00000000000068400000000000806340",
+            "dyld_shared_cache_arm64e_x1.17,4e0e954,00805440,00003840",
+            "dyld_shared_cache_arm64e_x1.17,4e0e964,00a06640,00006840",
+            "dyld_shared_cache_arm64e_x1.17,4d0b360,1f0900f1,5f0c00f1",
+            "dyld_shared_cache_arm64e_x1.17,4c7c6d4,1f0900f1,5f0c00f1",
+            "dyld_shared_cache_arm64e_x1.36,557501c,1f0500f1,5f0800f1",
+            "dyld_shared_cache_arm64e_x1.17,49d36e0,f50300aa40020037,150080d21f2003d5",
+        ]
+    );
+    let mut only_duo = TextFixups::default();
+    scale_fixups(Some("24B91034"), 3, &mut only_duo);
+    assert_eq!(only_duo.entries().len(), 14);
+    one(&mut c.text_fixups);
+    scale_fixups(Some("24B91034"), 2, &mut c.text_fixups);
+    assert_eq!(c.text_fixups.len_bytes(), 17);
+    // every build's entries: whole-instruction or <=16-byte page-local replacements in a dyld_shared_cache_arm64e* slice
     for (build, fixups) in SCALE_FIXUPS_3X {
-        assert_eq!(fixups.len(), 2, "{build}");
+        let want_count = if *build == "24B91034" { 14 } else { 2 };
+        assert_eq!(fixups.len(), want_count, "{build}");
         for f in fixups.iter() {
+            assert!(f.len() < 160, "{build}: entry too long: {f}");
             let p: Vec<&str> = f.split(',').collect();
+            let off = u64::from_str_radix(p[1], 16).unwrap();
+            let nbytes = (p[2].len() / 2) as u64;
             assert!(
                 p.len() == 4
-                    && p[0] == "dyld_shared_cache_arm64e.01"
+                    && p[0].starts_with("dyld_shared_cache_arm64e")
                     && p[2].len() == p[3].len()
-                    && p[2].len() % 8 == 0,
+                    && p[2].len() % 8 == 0
+                    && nbytes <= 16
+                    && (off & 0xfff) + nbytes <= 4096,
                 "{build}: {f}"
             );
         }
@@ -1523,10 +1573,17 @@ fn host_device() {
                 "return-graceful-ms" => assert_eq!(c.return_graceful_ms, want.return_graceful_ms),
                 "pen" => assert_eq!(c.pen, want.pen),
                 "encoder" => assert_eq!(c.encoder, want.encoder),
+                "encoder-10bit" => assert_eq!(c.encoder_10bit, want.encoder_10bit),
                 "ram-gpu-reserve" => assert_eq!(c.ram_gpu_reserve, want.ram_gpu_reserve),
                 "ram-tasks" => assert_eq!(c.ram_tasks, want.ram_tasks),
                 "ram-tasks-awake" => assert_eq!(c.ram_tasks_awake, want.ram_tasks_awake),
                 "ram-task-cost" => assert_eq!(c.ram_task_cost, want.ram_task_cost),
+                "display-ack" => assert_eq!(c.display_ack_send, want.display_ack_send),
+                "sensors-hz" => assert_eq!(c.sensors_hz, want.sensors_hz),
+                "gpu-anim-hold-ms" => assert_eq!(c.gpu_anim_hold_ms, want.gpu_anim_hold_ms),
+                "cpu-core-ctl-unisolate" => assert_eq!(c.cpu_core_ctl_unisolate, want.cpu_core_ctl_unisolate),
+                "cpu-walt-tune" => assert_eq!(c.cpu_walt_tune, want.cpu_walt_tune),
+                "takeover-swappiness" => assert_eq!(c.takeover_swappiness, want.takeover_swappiness),
                 "ram-session-reserve" => {
                     let min = if c.ram_lock || c.ram_ondemand { c.ram_unlock_below + RAM_VALVE_MARGIN } else { 0 };
                     assert_eq!(c.ram_session_reserve, want.ram_session_reserve.max(min));
@@ -1761,7 +1818,12 @@ fn the_switches() {
     assert!(c.gpu_blob_entries == 65532 && c.stop_loop == StopLoop::Wait);
     assert!(!c.display_post_serial);
     assert!(!c.display_ack_send, "display-ack=done by default");
+    assert!(!c.cpu_walt_tune, "cpu-walt-tune=0 by default");
     assert!(c.timer_coalesce);
+    let default_switches_line = c.switches_line();
+    assert!(c.set("cpu-walt-tune", "1").is_ok() && c.cpu_walt_tune);
+    assert_eq!(c.switches_line(), default_switches_line, "cpu-walt-tune is a key, not in switches_line");
+    assert!(c.set("cpu-walt-tune", "0").is_ok() && !c.cpu_walt_tune);
     assert!(c.memory_class == MemoryClass::Off && !c.brightness_hold_off && c.haptic_min_intensity == 0);
     for (k, v) in [
         ("wifi-ring-wait", "0"),
@@ -2197,6 +2259,8 @@ fn the_catalog() {
         ("display-format", DisplayFormat::ALL.iter().map(|v| v.as_str()).collect()),
         ("gpu", Gpu::ALL.iter().map(|v| v.as_str()).collect()),
         ("gpu-level", GpuLevel::ALL.iter().map(|v| v.as_str()).collect()),
+        ("gpu-kgsl", GpuKgsl::ALL.iter().map(|v| v.as_str()).collect()),
+        ("ram-backing", RamBacking::ALL.iter().map(|v| v.as_str()).collect()),
         ("bluetooth", Bluetooth::ALL.iter().map(|v| v.as_str()).collect()),
         ("haptics", Haptics::ALL.iter().map(|v| v.as_str()).collect()),
         ("wifi", Wifi::ALL.iter().map(|v| v.as_str()).collect()),
@@ -2485,7 +2549,7 @@ fn gunyah_switches_and_defaults() {
         &user_conf,
         "vm-backend=auto\ngunyah-mem-mib=3072\ngunyah-vcpus=4\ngunyah-crosvm=/data/local/tmp/crosvm\ngunyah-force=1\n",
     );
-    let c = run(&["--image", &image, "--ram", "4G"]).unwrap();
+    let c = run(&["--image", &image, "--ram", "4G", "--set", "host-device=none"]).unwrap();
     assert_eq!(c.vm_backend, VmBackend::Auto);
     assert_eq!(c.gunyah_mem_mib, 3072);
     assert_eq!(c.gunyah_vcpus, 4);
@@ -2897,5 +2961,61 @@ fn default_ncpu_recovers_core_ctl_isolated_core() {
     assert_eq!(default_ncpu(8, Some(&t_ctl)), 8);
     assert_eq!(default_ncpu(4, None), 4);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ram_backing_and_gpu_kgsl_parse_and_merge() {
+    let mut def = Config::default();
+    assert_eq!(def.ram_backing, RamBacking::Auto);
+    assert_eq!(def.gpu_kgsl, GpuKgsl::Auto);
+    assert!(def.set("ram-backing", "dma-heap").is_ok());
+    assert!(def.set("gpu-kgsl", "vbo").is_ok());
+    assert_eq!(def.ram_backing, RamBacking::DmaHeap);
+    assert_eq!(def.gpu_kgsl, GpuKgsl::Vbo);
+    assert!(def.set("ram-backing", "memfd").is_ok());
+    assert!(def.set("gpu-kgsl", "svm").is_ok());
+    assert!(def.set("ram-backing", "bogus").is_err());
+    assert!(def.set("gpu-kgsl", "bogus").is_err());
+
+    let dir = testdir("ram-backing-and-gpu-kgsl");
+    let img = dir.join("image");
+    let data = dir.join("data");
+    fs::create_dir_all(&img).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    write(img.join("xnuhost.conf"), "ram-backing=dma-heap\ngpu-kgsl=vbo\n");
+    let image = img.to_str().unwrap().to_owned();
+    let data_str = data.to_str().unwrap().to_owned();
+    let base_args: Vec<String> = ["xnuhost", "--image", &image, "--data", &data_str, "--ram", "4G"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut cfg = Config::new();
+    cfg.args(&base_args).unwrap();
+    cfg.finish_with(&|| true).unwrap();
+    assert_eq!(cfg.ram_backing, RamBacking::DmaHeap);
+    assert_eq!(cfg.gpu_kgsl, GpuKgsl::Vbo);
+
+    let over_args: Vec<String> = [
+        "xnuhost",
+        "--image",
+        &image,
+        "--data",
+        &data_str,
+        "--ram",
+        "4G",
+        "--set",
+        "ram-backing=memfd",
+        "--set",
+        "gpu-kgsl=svm",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let mut over = Config::new();
+    over.args(&over_args).unwrap();
+    over.finish_with(&|| true).unwrap();
+    assert_eq!(over.ram_backing, RamBacking::Memfd);
+    assert_eq!(over.gpu_kgsl, GpuKgsl::Svm);
     let _ = fs::remove_dir_all(&dir);
 }

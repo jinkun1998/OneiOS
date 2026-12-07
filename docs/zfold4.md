@@ -1,10 +1,10 @@
 # Galaxy Z Fold4 (SM-F936B) Port & Milestones
 
-> **Status (`2026-12-06` / `2026-12-07`):** Boots **iOS 27.2.1 (`24B156`)** to Home Screen, opens apps, uses **Wi-Fi**, **Control Center**, **Bluetooth**, **Audio**, **S Pen**, **Haptics**, **Sensors**, and returns cleanly to One UI on stock Android 16 (Linux `5.10.252`). UI is currently **slightly laggy** on the `kgsl-svm` path; the zero-copy `kgsl-vbo` renderer is built and host-tested, awaiting phone verification.
+> **Status (`2026-12-06` / `2026-12-07`):** Boots **iOS 27.2.1 (`24B91034`, `iPhone19,4` / `V68AP`)** to Home Screen, opens apps, uses **Wi-Fi**, **Control Center**, **Bluetooth**, **Audio**, **S Pen**, **Haptics**, **Sensors**, and returns cleanly to One UI on stock Android 16 (Linux `5.10.252`). UI is currently **slightly laggy** on the `kgsl-svm` path; the zero-copy `kgsl-vbo` renderer is built and host-tested, awaiting phone verification.
 
 ## Demo Video (2026-12-06)
 
-Shows iOS 27.2.1 (`24B156`) running on **Galaxy Z Fold4 (`SM-F936B`)**: Home Screen, opening apps, Wi-Fi, and Control Center (`kgsl-svm` + `metal2vulkan-rt` + Turnip; UI slightly laggy prior to `kgsl-vbo` on-device testing):
+Shows iOS 27.2.1 (`24B91034`) running on **Galaxy Z Fold4 (`SM-F936B`)**: Home Screen, opening apps, Wi-Fi, and Control Center (`kgsl-svm` + `metal2vulkan-rt` + Turnip; UI slightly laggy prior to `kgsl-vbo` on-device testing):
 
 https://github.com/user-attachments/assets/f8e98ebb-fdb5-4bd8-8a6a-9f1b3f9132be
 

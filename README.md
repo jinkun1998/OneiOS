@@ -27,7 +27,7 @@ Unlike Android guests in OneOS that run directly on the host Linux kernel, iOS u
 
 ## Galaxy Z Fold4 (SM-F936B) Milestone (2026-12-06)
 
-Running **iOS 27.2.1 (`24B156`)** on a **Samsung Galaxy Z Fold4 (`SM-F936B`, `SM8475` / Adreno 730)** on stock Android 16 (Linux `5.10.252`, no `/dev/udmabuf`, 39-bit VA). Video from **2026-12-06** shows the Home Screen, opening apps, Wi-Fi, and Control Center (UI is still slightly laggy on `kgsl-svm`; a zero-copy `kgsl-vbo` path in [`gpu3d_kgsl_vbo.rs`](runtime/xnuhost/src/gpu3d_kgsl_vbo.rs) is built and host-tested, pending phone testing):
+Running **iOS 27.2.1 (`24B91034`, `iPhone19,4` / `V68AP`)** on a **Samsung Galaxy Z Fold4 (`SM-F936B`, `SM8475` / Adreno 730)** on stock Android 16 (Linux `5.10.252`, no `/dev/udmabuf`, 39-bit VA). Video from **2026-12-06** shows the Home Screen, opening apps, Wi-Fi, and Control Center (UI is still slightly laggy on `kgsl-svm`; a zero-copy `kgsl-vbo` path in [`gpu3d_kgsl_vbo.rs`](runtime/xnuhost/src/gpu3d_kgsl_vbo.rs) is built and host-tested, pending phone testing):
 
 https://github.com/user-attachments/assets/f8e98ebb-fdb5-4bd8-8a6a-9f1b3f9132be
 

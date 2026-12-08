@@ -31,6 +31,8 @@ const MESA_PATCHES: &[&str] = &[
     "turnip-dynamic-feedback-gmem",
     "turnip-a750-sysmem-clear-coherency",
     "turnip-a750-sysmem-prim-mode",
+    "turnip-a725-clear-sp-xs-bases",
+    "turnip-darwin-device-va",
 ];
 const EXTRA_MESA_PATCHES: &[&str] = &[
     "trace-turnip-init.patch",
@@ -46,6 +48,8 @@ const EXTRA_MESA_PATCHES: &[&str] = &[
     "turnip-dynamic-feedback-gmem.patch",
     "turnip-a750-sysmem-clear-coherency.patch",
     "turnip-a750-sysmem-prim-mode.patch",
+    "turnip-a725-clear-sp-xs-bases.patch",
+    "turnip-darwin-device-va.patch",
 ];
 const PLUGIN_INCLUDES: &[(&str, &str)] = &[
     (

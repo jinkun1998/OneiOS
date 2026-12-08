@@ -248,7 +248,7 @@ fn host_device() {
                 "sensors-hz=25",
                 "gpu-level=hold",
                 "gpu-anim-hold-ms=1500",
-                "cpu-ui-hold-ms=100",
+                "cpu-ui-hold-ms=20",
                 "cpu-core-ctl-unisolate=1",
                 "cpu-walt-tune=1",
                 "takeover-swappiness=10",

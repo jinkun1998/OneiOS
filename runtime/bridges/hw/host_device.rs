@@ -103,7 +103,7 @@ static TABLE: [HostDevice; 11] = [
     // 114-168% host CPU, case 30.2 C, SoC 37-57 C, 0 thermal bounces; vs issue #133 defaults at 740% CPU / 50.5 C case /
     // 26 bounces): pen=auto, encoder=auto, session-mode=takeover, display-ack=send, gpu-level=hold,
     // gpu-anim-hold-ms=1200, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M,
-    // thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, and the hosted 0115/0117/0122/0125/prox/baro boot-args.
+    // thermal-cap-uclamp-max=640, thermal-cap-dwell-ms=60000, and the hosted 0115/0117/0122/0125/prox/baro boot-args.
     // display=drm is intentionally not defaulted here because OneOS's oneios_switch.sh only stops SurfaceFlinger when
     // xnuhost.conf names display=drm. Every key can still be overridden by xnuhost.conf or CLI.
     // env (2026-12-06, Boot11 S24 Ultra A/B proof): ONEIOS_CPU_FAST_FIRST=1 + ONEIOS_CPU_PIN_CORE_CTL=1 dropped first
@@ -126,8 +126,8 @@ static TABLE: [HostDevice; 11] = [
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
+            "thermal-cap-uclamp-max=640",
+            "thermal-cap-dwell-ms=60000",
             "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
@@ -179,8 +179,8 @@ static TABLE: [HostDevice; 11] = [
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
+            "thermal-cap-uclamp-max=640",
+            "thermal-cap-dwell-ms=60000",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
@@ -221,8 +221,8 @@ static TABLE: [HostDevice; 11] = [
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
+            "thermal-cap-uclamp-max=640",
+            "thermal-cap-dwell-ms=60000",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
@@ -266,8 +266,8 @@ static TABLE: [HostDevice; 11] = [
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
+            "thermal-cap-uclamp-max=640",
+            "thermal-cap-dwell-ms=60000",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
@@ -307,8 +307,8 @@ static TABLE: [HostDevice; 11] = [
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
+            "thermal-cap-uclamp-max=640",
+            "thermal-cap-dwell-ms=60000",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
         ],
         env: &[
@@ -341,8 +341,8 @@ static TABLE: [HostDevice; 11] = [
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
+            "thermal-cap-uclamp-max=640",
+            "thermal-cap-dwell-ms=60000",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
         ],
         env: &[
@@ -482,8 +482,8 @@ static TABLE: [HostDevice; 11] = [
             "gpu-anim-hold-ms=1200",
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
+            "thermal-cap-uclamp-max=640",
+            "thermal-cap-dwell-ms=60000",
             "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
@@ -502,7 +502,7 @@ static TABLE: [HostDevice; 11] = [
     // encoder-10bit=8bit [F] (2026-12-06, Boot 14): SM8475's c2.qti.hevc.encoder wedges MediaCodec::returnBuffersToCodecOnPort
     // in a nice -16 100% CPU loop on 128x128 P010 Main10 tile encodes, whereas NV12 8-bit encodes cleanly.
     // sensors-hz=25 [F] (2026-12-06, Boot 19 & Boot 20) + host-side ODR decimation, gpu-level=hold +
-    // gpu-anim-hold-ms=1500 + cpu-ui-hold-ms=100 + thermal-cap-uclamp-max=448 + thermal-cap-dwell-ms=120000,
+    // gpu-anim-hold-ms=1500 + cpu-ui-hold-ms=20 + thermal-cap-uclamp-max=640 + thermal-cap-dwell-ms=60000,
     // cpu-core-ctl-unisolate=1 (core_ctl 3/3 & 1/1 in Boot 22), cpu-walt-tune=1 + takeover-swappiness=10 (Boot 23),
     // ONEIOS_CPU_FAST_FIRST=1 + ONEIOS_CPU_PIN_CORE_CTL=1 (Prime X2 + A710 placement/1:1 pins), and hosted
     // 0115/0117/0036/0111/0080/0112 boot-args (`oneios-cpufreq-classes=0x3c8`,
@@ -533,13 +533,13 @@ static TABLE: [HostDevice; 11] = [
             "sensors-hz=25",
             "gpu-level=hold",
             "gpu-anim-hold-ms=1500",
-            "cpu-ui-hold-ms=100",
+            "cpu-ui-hold-ms=20",
             "cpu-core-ctl-unisolate=1",
             "cpu-walt-tune=1",
             "takeover-swappiness=10",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
-            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1",
+            "thermal-cap-uclamp-max=640",
+            "thermal-cap-dwell-ms=60000",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",

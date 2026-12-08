@@ -104,6 +104,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 a.push(Value::String("patches/mesa/turnip-a750-sysmem-prim-mode.patch".into()));
                 // userland/metal/turnip-a725-clear-sp-xs-bases.patch: Adreno 730v3 / FD725 (cmdbuf_start_a725_quirk) SP register clear at static-reg/preamble init & disabled stages.
                 a.push(Value::String("patches/mesa/turnip-a725-clear-sp-xs-bases.patch".into()));
+                // userland/metal/turnip-darwin-device-va.patch: adopt the real VkDevice context's VA slice in darwin_device_init so concurrent probes or slice imports cannot push BoMap out of range.
+                a.push(Value::String("patches/mesa/turnip-darwin-device-va.patch".into()));
             }
             _ => bail!("{}: no list \"patches\"", pins.display()),
         },

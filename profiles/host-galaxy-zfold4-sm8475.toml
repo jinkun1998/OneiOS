@@ -37,13 +37,13 @@ nvcpu_default = 8
 cpu-core-ctl-unisolate = 1
 # Boot 23: tune WALT cpufreq rate limits (up_rate_limit_us=0, down_rate_limit_us=20000 on scaling_governor=walt policies, restored on exit)
 cpu-walt-tune = 1
-# Wave 3/4: Prime X2 + A710 fastest-first P-vCPU placement & 1:1 core_ctl pinning, 100 ms UI hold, and thermal uclamp ceiling
-cpu-ui-hold-ms = 100
+# Wave 3/4: Prime X2 + A710 fastest-first P-vCPU placement & 1:1 core_ctl pinning, 20 ms UI hold, and thermal uclamp ceiling
+cpu-ui-hold-ms = 20
 ONEIOS_CPU_FAST_FIRST = 1
 ONEIOS_CPU_PIN_CORE_CTL = 1
-thermal-cap-uclamp-max = 448
-thermal-cap-dwell-ms = 120000
-boot-args-add = "oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1"
+thermal-cap-uclamp-max = 640
+thermal-cap-dwell-ms = 60000
+boot-args-add = "oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1"
 
 [memory]
 # [F] 12 GB RAM Fold4 (SM-F936B) Boot 19-23 measurements (2026-12-06) + Wave 3 zero-copy kgsl-vbo:
@@ -76,7 +76,7 @@ svm_window = "0x1000000000..0x4000000000 (192 GiB; ENOMEM hole 0x100000000..0x7f
 dma_heap = "/dev/dma_heap/system + KGSL GPUOBJ_ALLOC + 4 GiB VBO bind @ 0x4000000000 pass"
 path = "virtio-gpu 3D -> pure-Rust zero-copy KGSL VBO (gpu-kgsl=auto|vbo, fallback kgsl-svm)"
 gpu_level = "hold"
-# config.rs adds `oneios-idle-dl-fps=1` for gpu!=2d, plus `oneios-bb-*` bounds (30s reserve / 15s idle / 128M idle-max / 96M BO cache on `gpu-kgsl=auto|vbo`, or tighter 5s reserve / 16M BO cache on `gpu-kgsl=svm`).
+# config.rs adds `oneios-idle-dl-fps=1` for gpu!=2d, plus `oneios-bb-*` bounds (4M blocks / 45s reserve / 45s idle / 384M idle-max / 128M BO cache: `oneios-bb-block-mib=4 oneios-bb-reserve-ms=45000 oneios-bb-idle-ms=45000 oneios-bb-idle-max-mib=384 oneios-bb-bo-cache-mb=128 oneios-idle-dl-fps=1` on `gpu-kgsl=auto|vbo`, or tighter 5s reserve / 16M BO cache on `gpu-kgsl=svm`).
 
 [display]
 form = "dual_screen"

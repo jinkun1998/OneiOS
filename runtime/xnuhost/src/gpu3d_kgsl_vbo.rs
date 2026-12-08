@@ -11,7 +11,7 @@
 //!   after `Arena::new()` probes [`VBO_LADDER`] and verifies child import IOMMU VA headroom beside the probe VBO.
 //!   Each VBO is allocated without `KGSL_MEMFLAGS_VBO_NO_MAP_ZERO` so unbound reads hit KGSL's safe zero page.
 //! - `GEM_SET_IOVA` and `BLOB_HOST3D_GUEST` bind guest RAM `Entry` segments into the context's VBO with `BIND_RANGES`
-//!   in batches of [`MAX_BIND_BATCH`] (rolling back earlier batches on error) and enqueue single-op wildcard `UNBIND`
+//!   in batches of [`MAX_BIND_BATCH`] / [`BG_BIND_BATCH`] (rolling back earlier batches on error) and enqueue single-op wildcard `UNBIND`
 //!   (`child_id = 0`) via `Arc<VboMapping>` onto a per-context queue drained asynchronously in [`UNBIND_SLICE_BYTES`]
 //!   (4 MiB) slices by [`unbind_worker`] at CFS `nice = +10` (or drained synchronously only for overlapping VA on rebind,
 //!   and skipped during `ctx_destroy` before `CtxVbo::drop` frees the VBO). [`SmmuBindGate`] serializes `BIND_RANGES`
@@ -42,11 +42,25 @@ use crate::gpu3d_kgsl_svm::{
 pub const VBO_LADDER: [u64; 5] = [192 << 30, 128 << 30, 64 << 30, 16 << 30, 4 << 30];
 /// Default closed-view slice size (256 MiB) for Route 1 `KGSL_USER_MEM_TYPE_ADDR` imports of `ram_fd`.
 pub const USERADDR_SLICE_BYTES: u64 = 256 << 20;
+/// Maximum `BIND_RANGES` batch size for urgent (`Class::Render` / `Class::Front`) binds.
 const MAX_BIND_BATCH: usize = 512;
+/// Smaller `BIND_RANGES` batch size for background contexts so urgent binds preempt within fewer pages.
+const BG_BIND_BATCH: usize = 128;
+
+/// Returns the `BIND_RANGES` batch size for `urgent` (`Class::Render`/`Class::Front`) vs background binds.
+const fn bind_batch_size(urgent: bool) -> usize {
+    if urgent {
+        MAX_BIND_BATCH
+    } else {
+        BG_BIND_BATCH
+    }
+}
 /// Background wildcard unbind slice size (4 MiB, matching `oneios-bb-block-mib=4`).
 const UNBIND_SLICE_BYTES: u64 = 4 << 20;
 /// Queued background unbind range count at which `unbind_worker` stops yielding to prevent unbounded backlog.
 const BG_UNBIND_HIGH_WATER: usize = 512;
+/// Time-to-live for a parked probe VBO awaiting the same process's real `VkDevice` context.
+const PARKED_VBO_TTL_US: u64 = 15_000_000;
 
 /// Backing strategy for zero-copy child imports into the process-wide VBO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,8 +468,9 @@ fn run_bind_batches(
     if ops.is_empty() {
         return Ok(());
     }
+    let batch_size = bind_batch_size(urgent);
     let mut bound = 0usize;
-    for chunk in ops.chunks(MAX_BIND_BATCH) {
+    for chunk in ops.chunks(batch_size) {
         let res = {
             let _smmu = smmu_gate.enter(urgent);
             dev.bind_ranges(vbo_id, chunk)
@@ -472,7 +487,7 @@ fn run_bind_batches(
                         op: KGSL_GPUMEM_RANGE_OP_UNBIND,
                     })
                     .collect();
-                for rchunk in rollback.chunks(MAX_BIND_BATCH) {
+                for rchunk in rollback.chunks(batch_size) {
                     let _smmu = smmu_gate.enter(urgent);
                     let _ = dev.bind_ranges(vbo_id, rchunk);
                 }
@@ -904,7 +919,7 @@ impl Arena {
         let t0 = now_us();
         run_bind_batches(self.dev.as_ref(), &self.unbind_queue.smmu_gate, ctx_vbo.vbo_id, &bind_ops, urgent)?;
         self.telemetry.bind_ops.fetch_add(bind_ops.len() as u64, Ordering::Relaxed);
-        self.telemetry.bind_calls.fetch_add(bind_ops.len().div_ceil(MAX_BIND_BATCH) as u64, Ordering::Relaxed);
+        self.telemetry.bind_calls.fetch_add(bind_ops.len().div_ceil(bind_batch_size(urgent)) as u64, Ordering::Relaxed);
         self.telemetry.bind_us.fetch_add(now_us().saturating_sub(t0), Ordering::Relaxed);
 
         self.live_bytes.fetch_add(alloc_size, Ordering::Relaxed);
@@ -1232,9 +1247,37 @@ struct Context {
     report_resets: bool,
     unbacked: Vec<(u64, u64)>,
     refused: u64,
+    ever_used_bo: bool,
 }
 
 impl Context {
+    fn new(name: String, cls: Class, va_slice_idx: usize, ctx_vbo: Arc<CtxVbo>) -> Self {
+        let va_slice_base = ctx_vbo.vbo_base;
+        let va_slice_size = ctx_vbo.vbo_size;
+        Self {
+            name,
+            cls,
+            hint: [0; 3],
+            va_slice_idx,
+            va_slice_base,
+            va_slice_size,
+            ctx_vbo,
+            shmem: None,
+            pending_gems: HashMap::new(),
+            objects: HashMap::new(),
+            queues: HashMap::new(),
+            retired_ts: HashMap::new(),
+            pending_ring: HashMap::new(),
+            in_flight: 0,
+            draining_retired: false,
+            retired_mappings: Vec::new(),
+            report_resets: false,
+            unbacked: Vec::new(),
+            refused: 0,
+            ever_used_bo: false,
+        }
+    }
+
     fn has_busy_work(&self) -> bool {
         self.in_flight > 0 || !self.pending_ring.is_empty()
     }
@@ -1271,6 +1314,13 @@ impl Context {
     }
 }
 
+struct ParkedVbo {
+    name: String,
+    slice_idx: usize,
+    ctx_vbo: Arc<CtxVbo>,
+    parked_at_us: u64,
+}
+
 struct State {
     ctx: HashMap<u32, Context>,
     res: HashMap<u32, Resource>,
@@ -1286,9 +1336,61 @@ struct State {
     scanout_blobs: HashSet<u32>,
     quarantine: Vec<Arc<VboMapping>>,
     quarantine_bytes: u64,
+    parked_vbos: VecDeque<ParkedVbo>,
 }
 
 impl State {
+    fn reap_expired_parked_vbos(&mut self, now: u64) -> Vec<Arc<CtxVbo>> {
+        let mut expired = Vec::new();
+        let mut i = 0;
+        while i < self.parked_vbos.len() {
+            if now.saturating_sub(self.parked_vbos[i].parked_at_us) >= PARKED_VBO_TTL_US {
+                if let Some(p) = self.parked_vbos.remove(i) {
+                    self.used_slices &= !(1u32 << p.slice_idx);
+                    expired.push(p.ctx_vbo);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        expired
+    }
+
+    fn insert_context(
+        &mut self,
+        log: LogFn,
+        ctx_id: u32,
+        name: String,
+        slice_idx: usize,
+        ctx_vbo: Arc<CtxVbo>,
+        reused: bool,
+    ) {
+        let vbo_id = ctx_vbo.vbo_id;
+        let va_slice_base = ctx_vbo.vbo_base;
+        let va_slice_size = ctx_vbo.vbo_size;
+        let cls = policy::class_of(
+            name.as_bytes(),
+            0,
+            0,
+            false,
+            self.background.as_deref(),
+            self.front.as_deref(),
+        );
+        self.context_lines += 1;
+        let k = self.context_lines;
+        if k <= 400 || k % 100 == 0 {
+            let suffix = if reused { " (reused)" } else { "" };
+            log(
+                1,
+                &format!(
+                    "gpu: context {ctx_id} {name}: kgsl-vbo id={vbo_id} [0x{va_slice_base:x}, +{} MiB){suffix}",
+                    va_slice_size >> 20
+                ),
+            );
+        }
+        self.ctx.insert(ctx_id, Context::new(name, cls, slice_idx, ctx_vbo));
+    }
+
     fn is_scanout_match(&self, res_id: u32, entries: &[Entry]) -> bool {
         if self.scanout_blobs.contains(&res_id) {
             return true;
@@ -1744,6 +1846,7 @@ impl KgslVbo {
             return Err(Errno(libc::EINVAL));
         }
         c.pending_gems.insert(blob_id, PendingGem { iova, size, alloc_size, flags: flags & !MSM_BO_GUEST_ALLOC });
+        c.ever_used_bo = true;
         Ok(None)
     }
 
@@ -2001,6 +2104,7 @@ impl KgslVbo {
             if kcmds.is_empty() {
                 return Ok(None);
             }
+            c.ever_used_bo = true;
 
             let keep_alive: Vec<Arc<VboMapping>> = c.objects.values().filter_map(|bo| bo.vbo.clone()).collect();
             let cls = c.cls;
@@ -2209,7 +2313,9 @@ impl KgslVbo {
         let refused = self.arena.telemetry.refused_total.load(Ordering::Relaxed);
         let not_ret = figs.not_retired.load(Ordering::Relaxed);
         let q_mib = st.quarantine_bytes >> 20;
+        let expired_parked = st.reap_expired_parked_vbos(now);
         drop(st);
+        drop(expired_parked);
 
         let bind_ops = self.arena.telemetry.bind_ops.swap(0, Ordering::Relaxed);
         let bind_calls = self.arena.telemetry.bind_calls.swap(0, Ordering::Relaxed);
@@ -2253,18 +2359,39 @@ impl Gpu3d for KgslVbo {
         if capset != gpu3d::CAPSET_DRM {
             return Err(Errno(libc::EINVAL));
         }
-        let slice_idx = {
+        let name = String::from_utf8_lossy(name).into_owned();
+        let now = now_us();
+        let (slice_idx, expired_vbos) = {
             let mut st = self.st();
             if st.ctx.contains_key(&ctx_id) {
                 return Err(Errno(libc::EEXIST));
             }
-            let idx = (0..self.nslices).find(|&i| (st.used_slices & (1u32 << i)) == 0).ok_or_else(|| {
+            let mut expired_vbos = st.reap_expired_parked_vbos(now);
+            if let Some(pos) = st.parked_vbos.iter().position(|p| p.name == name) {
+                let parked = st.parked_vbos.remove(pos).expect("checked index");
+                // Reused slice keeps its `used_slices` bit set.
+                st.insert_context(self.log, ctx_id, name, parked.slice_idx, parked.ctx_vbo, true);
+                drop(st);
+                drop(expired_vbos);
+                return Ok(());
+            }
+            let idx = if let Some(idx) = (0..self.nslices).find(|&i| (st.used_slices & (1u32 << i)) == 0) {
+                st.used_slices |= 1u32 << idx;
+                idx
+            } else if let Some(evicted) = st.parked_vbos.pop_front() {
+                // Keep the evicted slice's `used_slices` bit set for this context, freeing its VBO below.
+                expired_vbos.push(evicted.ctx_vbo);
+                evicted.slice_idx
+            } else {
                 err!(self, "gpu: kgsl-vbo: context {ctx_id}: out of VA slices ({} active)", self.nslices);
-                Errno(libc::ENOMEM)
-            })?;
-            st.used_slices |= 1u32 << idx;
-            idx
+                drop(st);
+                drop(expired_vbos);
+                return Err(Errno(libc::ENOMEM));
+            };
+            (idx, expired_vbos)
         };
+        // Drop expired/evicted VBOs BEFORE allocating the replacement so KGSL frees their VA ranges first.
+        drop(expired_vbos);
 
         let (vbo_id, vbo_base) = match self.dev.alloc_vbo(self.slice_size, 0) {
             Ok(v) => v,
@@ -2281,8 +2408,6 @@ impl Gpu3d for KgslVbo {
             self.slice_size,
             Arc::clone(&self.arena.unbind_queue),
         ));
-        let va_slice_base = vbo_base;
-        let va_slice_size = self.slice_size;
 
         let mut st = self.st();
         if st.ctx.contains_key(&ctx_id) {
@@ -2291,44 +2416,7 @@ impl Gpu3d for KgslVbo {
             drop(ctx_vbo);
             return Err(Errno(libc::EEXIST));
         }
-        let name = String::from_utf8_lossy(name).into_owned();
-        let cls = policy::class_of(name.as_bytes(), 0, 0, false, st.background.as_deref(), st.front.as_deref());
-        st.context_lines += 1;
-        let k = st.context_lines;
-        if k <= 400 || k % 100 == 0 {
-            (self.log)(
-                1,
-                &format!(
-                    "gpu: context {ctx_id} {name}: kgsl-vbo id={vbo_id} [0x{va_slice_base:x}, +{} MiB)",
-                    va_slice_size >> 20
-                ),
-            );
-        }
-
-        st.ctx.insert(
-            ctx_id,
-            Context {
-                name,
-                cls,
-                hint: [0; 3],
-                va_slice_idx: slice_idx,
-                va_slice_base,
-                va_slice_size,
-                ctx_vbo,
-                shmem: None,
-                pending_gems: HashMap::new(),
-                objects: HashMap::new(),
-                queues: HashMap::new(),
-                retired_ts: HashMap::new(),
-                pending_ring: HashMap::new(),
-                in_flight: 0,
-                draining_retired: false,
-                retired_mappings: Vec::new(),
-                report_resets: false,
-                unbacked: Vec::new(),
-                refused: 0,
-            },
-        );
+        st.insert_context(self.log, ctx_id, name, slice_idx, ctx_vbo, false);
         Ok(())
     }
 
@@ -2345,6 +2433,25 @@ impl Gpu3d for KgslVbo {
         for drawctxt_id in queues {
             clear_ctxt_constraint(self.dev.as_ref(), &self.pol, drawctxt_id);
             self.dev.drawctxt_destroy(drawctxt_id);
+        }
+        let can_park = !gone.ever_used_bo
+            && gone.objects.is_empty()
+            && gone.retired_mappings.is_empty()
+            && gone.pending_gems.is_empty()
+            && !gone.name.is_empty()
+            && Arc::strong_count(&gone.ctx_vbo) == 1;
+        if can_park {
+            // Never call `mark_skip_unbind()`: a real context reusing this VBO needs unbinds enabled.
+            let parked_at_us = now_us();
+            let Context { name, ctx_vbo, .. } = gone;
+            let expired = {
+                let mut st = self.st();
+                let expired = st.reap_expired_parked_vbos(parked_at_us);
+                st.parked_vbos.push_back(ParkedVbo { name, slice_idx, ctx_vbo, parked_at_us });
+                expired
+            };
+            drop(expired);
+            return;
         }
         gone.mark_skip_unbind();
         self.arena.cancel_ctx_unbinds(gone.ctx_vbo.vbo_id);
@@ -2630,6 +2737,7 @@ impl Gpu3d for KgslVbo {
                         return Err(Errno(libc::EINVAL));
                     }
                     c.pending_gems.remove(&(blob_id as u32));
+                    c.ever_used_bo = true;
                     (g, Arc::clone(&c.ctx_vbo), matches!(c.cls, Class::Render | Class::Front))
                 };
 
@@ -2753,6 +2861,7 @@ impl Gpu3d for KgslVbo {
                     res,
                     CtxBo { size: r.size, alloc_size, iova: 0, mappable, is_scanout_target, vbo: None, failed_iova: 0 },
                 );
+                c.ever_used_bo = true;
                 None
             }
         };
@@ -2849,7 +2958,7 @@ impl Drop for KgslVbo {
         if lock(&self.pol).use_sysfs {
             quiesce();
         }
-        let (ctxs, queues, quarantine): (Vec<Context>, Vec<u32>, Vec<Arc<VboMapping>>) = {
+        let (ctxs, queues, parked, quarantine): (Vec<Context>, Vec<u32>, VecDeque<ParkedVbo>, Vec<Arc<VboMapping>>) = {
             let mut st = self.st();
             let mut ctxs = Vec::new();
             let mut queues = Vec::new();
@@ -2858,8 +2967,9 @@ impl Drop for KgslVbo {
                 c.queues.clear();
                 ctxs.push(c);
             }
+            let parked = std::mem::take(&mut st.parked_vbos);
             let quarantine = std::mem::take(&mut st.quarantine);
-            (ctxs, queues, quarantine)
+            (ctxs, queues, parked, quarantine)
         };
         for c in &ctxs {
             c.mark_skip_unbind();
@@ -2869,6 +2979,7 @@ impl Drop for KgslVbo {
             clear_ctxt_constraint(self.dev.as_ref(), &self.pol, q);
             self.dev.drawctxt_destroy(q);
         }
+        drop(parked);
         drop(ctxs);
         drop(quarantine);
     }
@@ -3008,6 +3119,7 @@ pub fn open_with_dev(
             scanout_blobs: HashSet::new(),
             quarantine: Vec::new(),
             quarantine_bytes: 0,
+            parked_vbos: VecDeque::new(),
         })),
         waiter,
         retire: Mutex::new(None),
@@ -3118,6 +3230,7 @@ mod tests {
         fail_bind_after_n_batches: Option<usize>,
         fail_gpu_command: bool,
         bind_batches_seen: usize,
+        bind_call_sizes: Vec<(u32, usize)>,
         in_flight_bind_calls: usize,
         max_concurrent_bind_calls: usize,
         unbind_gate: Option<Arc<UnbindGate>>,
@@ -3147,6 +3260,7 @@ mod tests {
                     fail_bind_after_n_batches: None,
                     fail_gpu_command: false,
                     bind_batches_seen: 0,
+                    bind_call_sizes: Vec::new(),
                     in_flight_bind_calls: 0,
                     max_concurrent_bind_calls: 0,
                     unbind_gate: None,
@@ -3311,6 +3425,7 @@ mod tests {
             }
             let batch_idx = st.bind_batches_seen;
             st.bind_batches_seen += 1;
+            st.bind_call_sizes.push((vbo_id, ranges.len()));
             if let Some(fail_at) = st.fail_bind_after_n_batches {
                 if batch_idx == fail_at && ranges.first().is_some_and(|r| r.op == KGSL_GPUMEM_RANGE_OP_BIND) {
                     return Err(Errno(libc::ENOMEM));
@@ -3469,7 +3584,7 @@ mod tests {
     fn bind_ranges_splits_batches_and_rolls_back_on_error() {
         let mut ram = TestRam::new(16);
         let dev = Arc::new(FakeVboKgsl::new(true, true));
-        // Fail on the 2nd batch (index 1, after first 512 entries succeeded).
+        // Fail on the 2nd batch (index 1, after first BG_BIND_BATCH (128) entries succeeded).
         dev.state.lock().unwrap().fail_bind_after_n_batches = Some(1);
         let backing = ArenaBacking::DmaHeap { ram_fd: 3, total_size: ram.total_bytes() };
         let pool_ptr = ram.pool_ptr();
@@ -4408,7 +4523,7 @@ mod tests {
         assert_eq!(lock(&gate.state).urgent_waiters, 0);
         drop(gate.enter(false));
 
-        // 2. End-to-end KgslVbo check: multi-batch background bind yields between MAX_BIND_BATCH chunks to
+        // 2. End-to-end KgslVbo check: multi-batch background bind yields between BG_BIND_BATCH chunks to
         // Class::Render (`BLOB_HOST3D_GUEST`) and Class::Front (`GEM_SET_IOVA`) with zero concurrent bind_ranges calls.
         let mut ram = TestRam::new(16);
         let dev = Arc::new(FakeVboKgsl::new(true, true));
@@ -4493,7 +4608,7 @@ mod tests {
             let pos_c1_b1 = st
                 .ops
                 .iter()
-                .position(|op| matches!(op, DevOp::Bind(v, br) if *v == vbo1_id && br.op == KGSL_GPUMEM_RANGE_OP_BIND && br.target_offset == (MAX_BIND_BATCH as u64) * PAGE_SIZE))
+                .position(|op| matches!(op, DevOp::Bind(v, br) if *v == vbo1_id && br.op == KGSL_GPUMEM_RANGE_OP_BIND && br.target_offset == (BG_BIND_BATCH as u64) * PAGE_SIZE))
                 .unwrap();
             let pos_c2 = st
                 .ops
@@ -4581,7 +4696,7 @@ mod tests {
             .unwrap();
         let pos_c1_b1 = tail
             .iter()
-            .position(|op| matches!(op, DevOp::Bind(v, br) if *v == vbo1_id && br.op == KGSL_GPUMEM_RANGE_OP_BIND && br.target_offset == 0x100_0000 + (MAX_BIND_BATCH as u64) * PAGE_SIZE))
+            .position(|op| matches!(op, DevOp::Bind(v, br) if *v == vbo1_id && br.op == KGSL_GPUMEM_RANGE_OP_BIND && br.target_offset == 0x100_0000 + (BG_BIND_BATCH as u64) * PAGE_SIZE))
             .unwrap();
         let pos_c4 = tail
             .iter()
@@ -4593,5 +4708,211 @@ mod tests {
             .unwrap();
         assert!(pos_c1_b0 < pos_c4 && pos_c4 < pos_c1_b1, "Front must preempt background between batches");
         assert!(pos_c4 < pos_c3, "Front must preempt queued background bind");
+    }
+
+    #[test]
+    fn urgent_and_background_bind_batch_sizes() {
+        assert_eq!(bind_batch_size(true), 512);
+        assert_eq!(bind_batch_size(false), 128);
+
+        let mut ram = TestRam::new(16);
+        let dev = Arc::new(FakeVboKgsl::new(true, true));
+        let backing = ArenaBacking::DmaHeap { ram_fd: 3, total_size: ram.total_bytes() };
+        let pool_ptr = ram.pool_ptr();
+        let r = open_with_dev(
+            dev.clone(),
+            backing,
+            ram.phys,
+            ram.total_bytes(),
+            pool_ptr,
+            ram.phys + ram.pool_off,
+            ram.pool_size,
+            noop_log,
+        )
+        .unwrap();
+
+        r.ctx_create(1, gpu3d::CAPSET_DRM, b"backboardd").unwrap();
+        r.ctx_create(2, gpu3d::CAPSET_DRM, b"photoanalysisd").unwrap();
+        let (vbo_urgent, b_urgent) = {
+            let v = ctx_vbo_of(&r, 1);
+            (v.vbo_id, v.vbo_base)
+        };
+        let (vbo_bg, b_bg) = {
+            let v = ctx_vbo_of(&r, 2);
+            (v.vbo_id, v.vbo_base)
+        };
+
+        let entries: Vec<Entry> = (0..200u64)
+            .map(|i| Entry { addr: ram.phys + (i * 2) * PAGE_SIZE, length: PAGE_SIZE as u32, pad: 0 })
+            .collect();
+
+        bind_guest_blob(&r, 1, 1, 201, 1, b_urgent, 200 * PAGE_SIZE, &entries);
+        assert_eq!(r.arena.telemetry.bind_calls.load(Ordering::Relaxed), 1);
+
+        bind_guest_blob(&r, 2, 1, 202, 1, b_bg, 200 * PAGE_SIZE, &entries);
+        assert_eq!(r.arena.telemetry.bind_calls.load(Ordering::Relaxed), 3);
+
+        let st = dev.state.lock().unwrap();
+        let urgent_calls: Vec<usize> =
+            st.bind_call_sizes.iter().filter(|&&(vid, _)| vid == vbo_urgent).map(|&(_, len)| len).collect();
+        let bg_calls: Vec<usize> =
+            st.bind_call_sizes.iter().filter(|&&(vid, _)| vid == vbo_bg).map(|&(_, len)| len).collect();
+        assert_eq!(urgent_calls, vec![200]);
+        assert_eq!(bg_calls, vec![128, 72]);
+    }
+
+    #[test]
+    fn probe_ctx_parks_and_reuses_vbo_across_competing_process() {
+        let mut ram = TestRam::new(16);
+        let dev = Arc::new(FakeVboKgsl::new(true, true));
+        let backing = ArenaBacking::DmaHeap { ram_fd: 3, total_size: ram.total_bytes() };
+        let pool_ptr = ram.pool_ptr();
+        let r = open_with_dev(
+            dev.clone(),
+            backing,
+            ram.phys,
+            ram.total_bytes(),
+            pool_ptr,
+            ram.phys + ram.pool_off,
+            ram.pool_size,
+            noop_log,
+        )
+        .unwrap();
+
+        let query_va_start = |ctx_id: u32, shmem_off: u64, seqno: u32| -> u64 {
+            let mut body = vec![0u8; 4 + 24];
+            le::put_u32(&mut body, 0, (DRM_COMMAND_BASE + DRM_MSM_GET_PARAM) | IOC_OUT | (24 << 16));
+            le::put_u32(&mut body, 4, 0x10);
+            le::put_u32(&mut body, 8, MSM_PARAM_VA_START);
+            r.pool_write(shmem_off + SHMEM_HDR_SIZE as u64, &32u32.to_le_bytes());
+            r.submit(ctx_id, &mk_ccmd(MSM_CCMD_IOCTL_SIMPLE, seqno, 0, &body)).unwrap();
+            let lo = u64::from(r.pool_read32(shmem_off + SHMEM_HDR_SIZE as u64 + 16));
+            let hi = u64::from(r.pool_read32(shmem_off + SHMEM_HDR_SIZE as u64 + 20));
+            lo | (hi << 32)
+        };
+
+        // 1. Short-lived enumeration probe context (no BOs created/submitted): destroys -> parks VBO.
+        let _q1 = setup_shmem_named(&r, 1, 100, b"xnu:backboardd");
+        let (off1, _) = r.map_blob(100).unwrap();
+        let va1 = query_va_start(1, off1, 2);
+        let vbo1_id = ctx_vbo_of(&r, 1).vbo_id;
+        r.unref(100);
+        r.ctx_destroy(1);
+        {
+            let st_vbo = r.st();
+            assert_eq!(st_vbo.parked_vbos.len(), 1);
+            assert_eq!(st_vbo.parked_vbos[0].name, "xnu:backboardd");
+        }
+        assert!(dev.state.lock().unwrap().vbo_ids.contains(&vbo1_id));
+
+        // 2. Competing process opens a context between probe close and real VkDevice init.
+        let _q2 = setup_shmem_named(&r, 2, 101, b"xnu:cameracaptured");
+        let (off2, _) = r.map_blob(101).unwrap();
+        let va2 = query_va_start(2, off2, 2);
+        let vbo2_id = ctx_vbo_of(&r, 2).vbo_id;
+        assert_ne!(vbo2_id, vbo1_id);
+        assert_ne!(va2, va1);
+
+        // 3. Same process creates its real VkDevice context -> reuses exact parked VBO & VA range.
+        let _q3 = setup_shmem_named(&r, 3, 102, b"xnu:backboardd");
+        let (off3, _) = r.map_blob(102).unwrap();
+        let va3 = query_va_start(3, off3, 2);
+        let vbo3_id = ctx_vbo_of(&r, 3).vbo_id;
+        assert_eq!(vbo3_id, vbo1_id);
+        assert_eq!(va3, va1);
+        assert!(r.st().parked_vbos.is_empty());
+
+        // 4. Reused context still unbinds freed BOs normally (`unbind.destroyed == false`), and freeing
+        //    after real BO use releases the VBO without re-parking it.
+        bind_guest_blob(&r, 3, 3, 200, 1, va3 + 0x1000, 4096, &[Entry { addr: ram.phys, length: 4096, pad: 0 }]);
+        r.unref(200);
+        r.arena.flush_pending_unbinds();
+        assert_eq!(r.arena.telemetry.bg_unbind_ops.load(Ordering::Relaxed), 1);
+
+        r.unref(102);
+        r.ctx_destroy(3);
+        assert!(r.st().parked_vbos.is_empty());
+        assert!(!dev.state.lock().unwrap().vbo_ids.contains(&vbo1_id));
+    }
+
+    #[test]
+    fn parked_probe_vbo_evicted_when_slices_full() {
+        let mut ram = TestRam::new(16);
+        let dev = Arc::new(FakeVboKgsl::new(true, true));
+        dev.state.lock().unwrap().vbo_reject_above = 4 << 30;
+        let backing = ArenaBacking::DmaHeap { ram_fd: 3, total_size: ram.total_bytes() };
+        let pool_ptr = ram.pool_ptr();
+        let r = open_with_dev(
+            dev.clone(),
+            backing,
+            ram.phys,
+            ram.total_bytes(),
+            pool_ptr,
+            ram.phys + ram.pool_off,
+            ram.pool_size,
+            noop_log,
+        )
+        .unwrap();
+
+        let nslices = r.nslices;
+        assert!(nslices >= 2, "expected at least 2 slices, got {nslices}");
+        let child_id = {
+            let ArenaChild::DmaHeap { child_id } = r.arena.child else {
+                panic!("expected single DmaHeap child");
+            };
+            child_id
+        };
+
+        // Park slice 0 (no BOs used).
+        r.ctx_create(1, gpu3d::CAPSET_DRM, b"xnu:parked_first").unwrap();
+        let parked1_id = ctx_vbo_of(&r, 1).vbo_id;
+        r.ctx_destroy(1);
+        assert_eq!(r.st().parked_vbos.len(), 1);
+
+        // Fill remaining slices with active contexts (not parked).
+        for i in 1..nslices {
+            let ctx_id = 10 + i as u32;
+            r.ctx_create(ctx_id, gpu3d::CAPSET_DRM, format!("xnu:active_{i}").as_bytes()).unwrap();
+        }
+        assert_eq!(dev.state.lock().unwrap().vbo_ids.len(), nslices);
+
+        // Creating one more context with a different name evicts `parked_first` before `alloc_vbo`.
+        r.ctx_create(100, gpu3d::CAPSET_DRM, b"xnu:new_owner").unwrap();
+        let new_id = ctx_vbo_of(&r, 100).vbo_id;
+        assert_ne!(new_id, parked1_id);
+        {
+            let st = dev.state.lock().unwrap();
+            assert!(!st.vbo_ids.contains(&parked1_id));
+            assert!(st.vbo_ids.contains(&new_id));
+            assert_eq!(st.ops.iter().filter(|op| matches!(op, DevOp::FreeGpuobj(id) if *id == parked1_id)).count(), 1);
+        }
+
+        // Now all slices are genuinely occupied by active contexts -> ENOMEM.
+        let err = r.ctx_create(101, gpu3d::CAPSET_DRM, b"xnu:overflow").unwrap_err();
+        assert_eq!(err, Errno(libc::ENOMEM));
+
+        // Park one context again, then verify `reap_expired_parked_vbos` after TTL and `Drop` ordering.
+        r.ctx_destroy(100);
+        let parked2_id = r.st().parked_vbos.back().unwrap().ctx_vbo.vbo_id;
+        {
+            let mut st_vbo = r.st();
+            st_vbo.parked_vbos[0].parked_at_us = now_us().saturating_sub(PARKED_VBO_TTL_US + 1);
+            let expired = st_vbo.reap_expired_parked_vbos(now_us());
+            assert_eq!(expired.len(), 1);
+            drop(st_vbo);
+            drop(expired);
+        }
+        assert!(!dev.state.lock().unwrap().vbo_ids.contains(&parked2_id));
+
+        // Leave a parked probe in `parked_vbos` across `Drop for KgslVbo` and check it frees before `child_id`.
+        r.ctx_create(102, gpu3d::CAPSET_DRM, b"xnu:parked_at_drop").unwrap();
+        let parked3_id = ctx_vbo_of(&r, 102).vbo_id;
+        r.ctx_destroy(102);
+        drop(r);
+
+        let st = dev.state.lock().unwrap();
+        let parked3_free = st.ops.iter().position(|op| matches!(op, DevOp::FreeGpuobj(id) if *id == parked3_id)).unwrap();
+        let child_free = st.ops.iter().position(|op| matches!(op, DevOp::FreeGpuobj(id) if *id == child_id)).unwrap();
+        assert!(parked3_free < child_free, "parked probe VBO must be freed before Arena child gpuobj");
     }
 }

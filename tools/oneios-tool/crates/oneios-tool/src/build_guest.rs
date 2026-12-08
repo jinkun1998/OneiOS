@@ -33,6 +33,8 @@ enum Build {
     A446,
     #[value(name = "24B156")]
     B156,
+    #[value(name = "24B91034")]
+    B91034,
 }
 
 impl Build {
@@ -40,17 +42,22 @@ impl Build {
         match self {
             Self::A446 => "24A446",
             Self::B156 => "24B156",
+            Self::B91034 => "24B91034",
         }
     }
 
     fn target(self) -> String {
-        format!("iPhone18,2 {}", self.id())
+        match self {
+            Self::A446 => "iPhone18,2 24A446".into(),
+            Self::B156 => "iPhone18,2 24B156".into(),
+            Self::B91034 => "iPhone19,4 24B91034".into(),
+        }
     }
 }
 
 #[derive(Args)]
 struct GuestOutput {
-    /// Target iPhone18,2 firmware build.
+    /// Target iPhone18,2 (24A446/24B156) or iPhone19,4 (24B91034) firmware build.
     #[arg(long, value_enum, default_value = "24B156")]
     build: Build,
     /// Directory for generated guest components.
@@ -664,4 +671,33 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
     metal::addon(&out.join("H9ISP.gpuaddon"), None, Some(&out), None)?;
     println!("built {}", plugin.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_metal_build(args: &[&str]) -> Build {
+        let cli = Cli::try_parse_from(std::iter::once("guest").chain(args.iter().copied()))
+            .expect("parse guest metal args");
+        match cli.action {
+            Action::Metal(options) => options.guest.build,
+            _ => panic!("expected metal subcommand"),
+        }
+    }
+
+    #[test]
+    fn metal_build_targets_expected_device() {
+        let default_build = parse_metal_build(&["metal"]);
+        assert_eq!(default_build.id(), "24B156");
+        assert_eq!(default_build.target(), "iPhone18,2 24B156");
+
+        let a446 = parse_metal_build(&["metal", "--build", "24A446"]);
+        assert_eq!(a446.id(), "24A446");
+        assert_eq!(a446.target(), "iPhone18,2 24A446");
+
+        let b91034 = parse_metal_build(&["metal", "--build", "24B91034"]);
+        assert_eq!(b91034.id(), "24B91034");
+        assert_eq!(b91034.target(), "iPhone19,4 24B91034");
+    }
 }

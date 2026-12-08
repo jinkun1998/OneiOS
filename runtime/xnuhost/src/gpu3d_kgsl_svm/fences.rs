@@ -149,7 +149,7 @@ impl Waiter {
         for (idx, lane) in waiter.lanes.iter().enumerate() {
             let name = lane_name(idx);
             let l = lane.clone();
-            let thread = xh_core::thread::spawn(&name, move || run(l))
+            let thread = xh_core::thread::spawn(&name, move || run(l, idx == 0))
                 .map_err(|e| format!("{name} thread: {}", xh_core::sys::error_text(&e)))?;
             waiter.threads.push(thread);
         }
@@ -222,8 +222,76 @@ impl Drop for Waiter {
     }
 }
 
-fn run(lane: Arc<Lane>) {
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+const RENDER_FENCE_NICE: i32 = -5;
+
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SchedAttr {
+    size: u32,
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+    util_min: u32,
+    util_max: u32,
+}
+
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+const fn render_fence_sched_attr(uclamp_min: u32) -> SchedAttr {
+    // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20):
+    // Keep SCHED_OTHER (never realtime) while applying CFS nice = -5 and uclamp.min.
+    SchedAttr {
+        size: std::mem::size_of::<SchedAttr>() as u32,
+        policy: 0,
+        flags: 0x08 | 0x20,
+        nice: RENDER_FENCE_NICE,
+        priority: 0,
+        runtime: 0,
+        deadline: 0,
+        period: 0,
+        util_min: uclamp_min,
+        util_max: 0,
+    }
+}
+
+/// Gives `kgsl-svm-fence-render` (`is_render_lane == true`) CFS `SCHED_OTHER` priority `nice = -5` plus P-core fit
+/// `uclamp.min` (never realtime, keeping the way back to One UI responsive), falling back to
+/// [`super::boost_svm_thread_uclamp`] on `EPERM`/`EACCES`. Non-render lanes keep [`super::boost_svm_thread_uclamp`].
+fn apply_fence_lane_priority(is_render_lane: bool) {
+    if !is_render_lane {
+        super::boost_svm_thread_uclamp();
+        return;
+    }
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        let attr = render_fence_sched_attr(super::pcore_fit_uclamp());
+        loop {
+            // SAFETY: `attr` is a complete `sched_attr` struct of `attr.size` bytes; pid 0 targets the calling thread.
+            let rc = unsafe { libc::syscall(libc::SYS_sched_setattr, 0i32, &attr as *const SchedAttr, 0u32) };
+            if rc == 0 {
+                return;
+            }
+            let err = xh_core::sys::errno();
+            if err == libc::EINTR {
+                continue;
+            }
+            if err == libc::EPERM || err == libc::EACCES {
+                super::boost_svm_thread_uclamp();
+            }
+            return;
+        }
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
     super::boost_svm_thread_uclamp();
+}
+
+fn run(lane: Arc<Lane>, is_render_lane: bool) {
+    apply_fence_lane_priority(is_render_lane);
     loop {
         let item = {
             let mut g = lock(&lane.state);
@@ -565,5 +633,25 @@ mod tests {
                 "retire:2:1:2",
             ]
         );
+    }
+
+    #[test]
+    fn render_fence_sched_attr_and_lane_priority_keep_sched_other() {
+        let attr = render_fence_sched_attr(624);
+        assert_eq!(attr.size, std::mem::size_of::<SchedAttr>() as u32);
+        assert_eq!(attr.policy, 0);
+        assert_eq!(attr.flags, 0x28);
+        assert_eq!(attr.nice, -5);
+        assert_eq!(attr.priority, 0);
+        assert_eq!(attr.runtime, 0);
+        assert_eq!(attr.deadline, 0);
+        assert_eq!(attr.period, 0);
+        assert_eq!(attr.util_min, 624);
+        assert_eq!(attr.util_max, 0);
+
+        // Verify applying render and non-render lane priorities on ephemeral threads handles both CAP_SYS_NICE and
+        // unprivileged fallback cleanly.
+        std::thread::spawn(|| apply_fence_lane_priority(true)).join().unwrap();
+        std::thread::spawn(|| apply_fence_lane_priority(false)).join().unwrap();
     }
 }

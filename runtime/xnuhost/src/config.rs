@@ -2179,14 +2179,14 @@ impl Config {
         // 18 GB/10s forever. Under forced `gpu-kgsl=svm`, bound backboardd's pooled block size, reserve window, and
         // BO cache (`oneios-bb-*`, read by RtSwitches.inc) so non-PM4-narrowable Shared/Staging host pools shrink 4x
         // (cutting per-submit kgsl-svm upload/download scan bytes); under zero-copy `kgsl-vbo` (`gpu-kgsl=auto|vbo`),
-        // use 4 MiB blocks with a 30 s reserve / 15 s idle trim (128 MiB idle cap) and 96 MiB BO cache so warm BOs stay
+        // use 4 MiB blocks with a 45 s reserve / 45 s idle trim (384 MiB idle cap) and 128 MiB BO cache so warm BOs stay
         // bound across frames without thrashing. Added after user/image boot-args and boot-args-add so any explicit
         // override wins individually.
         if self.host.is_some_and(|h| h.0.name == "galaxy-zfold4") && self.gpu != Gpu::TwoD {
             let fold4_gpu_args = if self.gpu_kgsl == GpuKgsl::Svm {
                 "oneios-bb-block-mib=4 oneios-bb-reserve-ms=5000 oneios-bb-bo-cache-mb=16 oneios-idle-dl-fps=1"
             } else {
-                "oneios-bb-block-mib=4 oneios-bb-reserve-ms=30000 oneios-bb-idle-ms=15000 oneios-bb-idle-max-mib=128 oneios-bb-bo-cache-mb=96 oneios-idle-dl-fps=1"
+                "oneios-bb-block-mib=4 oneios-bb-reserve-ms=45000 oneios-bb-idle-ms=45000 oneios-bb-idle-max-mib=384 oneios-bb-bo-cache-mb=128 oneios-idle-dl-fps=1"
             };
             if add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, fold4_gpu_args).is_err() {
                 return Err(ConfigError::new(format!(
@@ -3820,12 +3820,12 @@ mod tests_xiaomi_mi_a3 {
         }
 
         // 8. Galaxy Z Fold4: adds 1 Hz idle link clamp (`oneios-idle-dl-fps=1`) for gpu=auto|3d, injects
-        // `oneios-bb-*` BO pool bounds tuned per KGSL mode (4 MiB blocks, 30 s reserve / 15 s idle / 128 MiB idle cap /
-        // 96 MiB BO cache on zero-copy `gpu-kgsl=auto|vbo`; tighter 5 s reserve / 16 MiB BO cache on `gpu-kgsl=svm`),
+        // `oneios-bb-*` BO pool bounds tuned per KGSL mode (4 MiB blocks, 45 s reserve / 45 s idle / 384 MiB idle cap /
+        // 128 MiB BO cache on zero-copy `gpu-kgsl=auto|vbo`; tighter 5 s reserve / 16 MiB BO cache on `gpu-kgsl=svm`),
         // omits both for gpu=2d, always applies Fold4 `boot-args-add` (`oneios-cpufreq-classes=0x3c8`,
         // `oneios-malloc-reclaim=backboardd,SpringBoard`, `oneios-icons-generation=8`, `oneios-gpu-role=1`,
         // `oneios-protect-runs=1`, `oneios-display-trim-layers=1`), defaults display-ack=send, Fold4 RAM fit terms
-        // (`ram-gpu-reserve=256M`), gpu-level=hold, gpu-anim-hold-ms=1500, cpu-ui-hold-ms=100,
+        // (`ram-gpu-reserve=256M`), gpu-level=hold, gpu-anim-hold-ms=1500, cpu-ui-hold-ms=20,
         // cpu-core-ctl-unisolate=1, cpu-walt-tune=1, takeover-swappiness=10, thermal-cap-uclamp-max=448,
         // thermal-cap-dwell-ms=120000, and sensors-hz=25, and honors explicit per-key overrides.
         let fold4_boot_args = [
@@ -3838,10 +3838,10 @@ mod tests_xiaomi_mi_a3 {
         ];
         let fold4_vbo_defaults = [
             "oneios-bb-block-mib=4",
-            "oneios-bb-reserve-ms=30000",
-            "oneios-bb-idle-ms=15000",
-            "oneios-bb-idle-max-mib=128",
-            "oneios-bb-bo-cache-mb=96",
+            "oneios-bb-reserve-ms=45000",
+            "oneios-bb-idle-ms=45000",
+            "oneios-bb-idle-max-mib=384",
+            "oneios-bb-bo-cache-mb=128",
         ];
         let fold4_svm_defaults = ["oneios-bb-block-mib=4", "oneios-bb-reserve-ms=5000", "oneios-bb-bo-cache-mb=16"];
         let fold4_bb_keys = [
@@ -3868,13 +3868,13 @@ mod tests_xiaomi_mi_a3 {
             assert_eq!(c.sensors_hz, 25);
             assert_eq!(c.gpu_level, GpuLevel::Hold);
             assert_eq!(c.gpu_anim_hold_ms, 1500);
-            assert_eq!(c.cpu_ui_hold_ms, 100);
+            assert_eq!(c.cpu_ui_hold_ms, 20);
             assert!(c.cpu_core_ctl_unisolate, "fold4 defaults cpu-core-ctl-unisolate=1: {}", c.host_line);
             assert!(c.cpu_walt_tune, "fold4 defaults cpu-walt-tune=1: {}", c.host_line);
             assert_eq!(c.takeover_swappiness, Some(10), "fold4 defaults takeover-swappiness=10: {}", c.host_line);
-            assert_eq!(c.thermal_cap_uclamp_max, Some(448));
-            assert_eq!(c.thermal_cap_dwell_ms, 120_000);
-            assert!(c.boot_args.len() < BOOT_ARGS_SIZE, "boot_args overflow: {}", c.boot_args.len());
+            assert_eq!(c.thermal_cap_uclamp_max, Some(640));
+            assert_eq!(c.thermal_cap_dwell_ms, 60_000);
+            assert!(c.boot_args.len() <= 1023, "boot_args overflow: {}", c.boot_args.len());
             let mut boot = c.boot_args.clone();
             display_boot_args(&mut boot, BOOT_ARGS_SIZE, 3, 120, DisplayFormat::Bgrx8, c.display_ack_send).unwrap();
             assert!(words(&boot).any(|w| w == "sheng-vsync-grid=1"), "{boot}");
@@ -3935,12 +3935,12 @@ mod tests_xiaomi_mi_a3 {
             assert_eq!(c.sensors_hz, 25);
             assert_eq!(c.gpu_level, GpuLevel::Hold);
             assert_eq!(c.gpu_anim_hold_ms, 1500);
-            assert_eq!(c.cpu_ui_hold_ms, 100);
+            assert_eq!(c.cpu_ui_hold_ms, 20);
             assert!(c.cpu_core_ctl_unisolate, "fold4 keeps cpu-core-ctl-unisolate=1 with gpu=2d");
             assert!(c.cpu_walt_tune, "fold4 keeps cpu-walt-tune=1 with gpu=2d");
             assert_eq!(c.takeover_swappiness, Some(10), "fold4 keeps takeover-swappiness=10 with gpu=2d");
-            assert_eq!(c.thermal_cap_uclamp_max, Some(448));
-            assert_eq!(c.thermal_cap_dwell_ms, 120_000);
+            assert_eq!(c.thermal_cap_uclamp_max, Some(640));
+            assert_eq!(c.thermal_cap_dwell_ms, 60_000);
             for want in fold4_boot_args {
                 assert!(words(&c.boot_args).any(|w| w == want), "missing {want} with gpu=2d: {}", c.boot_args);
             }
@@ -3994,16 +3994,16 @@ mod tests_xiaomi_mi_a3 {
         assert!(!c.boot_args.contains("oneios-idle-dl-fps=1"), "{}", c.boot_args);
         assert!(!c.boot_args.contains("oneios-cpufreq-classes=0x3c8"), "{}", c.boot_args);
         assert!(!c.boot_args.contains("oneios-gpu-role=1"), "{}", c.boot_args);
-        assert!(!c.boot_args.contains("oneios-bb-reserve-ms=30000"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("oneios-bb-reserve-ms=45000"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-malloc-reclaim=backboardd,SpringBoard"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-icons-generation=8"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-protect-runs=1"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-display-trim-layers=1"), "{}", c.boot_args);
         for want in [
             "oneios-bb-block-mib=4",
-            "oneios-bb-idle-ms=15000",
-            "oneios-bb-idle-max-mib=128",
-            "oneios-bb-bo-cache-mb=96",
+            "oneios-bb-idle-ms=45000",
+            "oneios-bb-idle-max-mib=384",
+            "oneios-bb-bo-cache-mb=128",
         ] {
             assert!(words(&c.boot_args).any(|w| w == want), "missing {want} on auto/vbo: {}", c.boot_args);
         }

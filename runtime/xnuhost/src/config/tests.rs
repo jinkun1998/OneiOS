@@ -1199,6 +1199,10 @@ fn display_mode() {
     assert!(r.set("cpu-ui-hold-ms", "150").is_ok() && r.cpu_ui_hold_ms == 150);
     assert!(r.set("cpu-ui-hold-ms", "0").is_ok() && r.cpu_ui_hold_ms == 0);
     assert!(r.set("cpu-ui-hold-ms", "10001").is_err());
+    assert_eq!(c.ipi_coalesce_us, 0, "ipi-coalesce-us defaults to 0 (S24 Ultra unchanged)");
+    assert!(r.set("ipi-coalesce-us", "64").is_ok() && r.ipi_coalesce_us == 64);
+    assert!(r.set("ipi-coalesce-us", "0").is_ok() && r.ipi_coalesce_us == 0);
+    assert!(r.set("ipi-coalesce-us", "1001").is_err());
     assert!(!c.frame_gap_probe, "frame-gap-probe defaults off");
     assert!(r.set("frame-gap-probe", "1").is_ok() && r.frame_gap_probe);
     assert!(r.set("frame-gap-probe", "0").is_ok() && !r.frame_gap_probe);

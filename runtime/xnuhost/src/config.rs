@@ -591,6 +591,7 @@ const GIVEN_KEYS: &[&str] = &[
     "gpu-off-level",
     "gpu-anim-hold-ms",
     "cpu-ui-hold-ms",
+    "ipi-coalesce-us",
     "frame-gap-probe",
     "stop-loop",
     "uclamp-rule",
@@ -907,6 +908,8 @@ pub struct Config {
     /// cpu-ui-hold-ms (0, off): keeps the clamp of the last interactive turn for this many milliseconds
     /// at idle entry under uclamp-rule=work.
     pub cpu_ui_hold_ms: u32,
+    /// ipi-coalesce-us (0, off): delays an IPI to a busy vCPU by this many microseconds so bursts share one host signal.
+    pub ipi_coalesce_us: u32,
     /// frame-gap-probe (0, off): reports aggregate vCPU activity between consecutive flushes.
     /// Reads each started vCPU's schedstat at every flush when enabled.
     pub frame_gap_probe: bool,
@@ -1303,6 +1306,7 @@ impl Config {
             gpu_off_level: true,
             gpu_anim_hold_ms: 0,
             cpu_ui_hold_ms: 0,
+            ipi_coalesce_us: 0,
             frame_gap_probe: false,
             stop_loop: StopLoop::Wait,
             uclamp_rule: UclampRule::Work,
@@ -1597,6 +1601,7 @@ impl Config {
             "gpu-off-level" => self.gpu_off_level = flag(value)?,
             "gpu-anim-hold-ms" => self.gpu_anim_hold_ms = number(value, 0, 10_000)?,
             "cpu-ui-hold-ms" => self.cpu_ui_hold_ms = number(value, 0, 10_000)?,
+            "ipi-coalesce-us" => self.ipi_coalesce_us = number(value, 0, 1_000)?,
             "frame-gap-probe" => self.frame_gap_probe = flag(value)?,
             "stop-loop" => self.stop_loop = named(StopLoop::parse(value))?,
             "uclamp-rule" => self.uclamp_rule = named(UclampRule::parse(value))?,
@@ -1982,6 +1987,10 @@ impl Config {
         take!(self, image, "cpu-ui-hold-ms", cpu_ui_hold_ms);
         if !self.given("cpu-ui-hold-ms") && !image.given("cpu-ui-hold-ms") && device.given("cpu-ui-hold-ms") {
             self.cpu_ui_hold_ms = device.cpu_ui_hold_ms;
+        }
+        take!(self, image, "ipi-coalesce-us", ipi_coalesce_us);
+        if !self.given("ipi-coalesce-us") && !image.given("ipi-coalesce-us") && device.given("ipi-coalesce-us") {
+            self.ipi_coalesce_us = device.ipi_coalesce_us;
         }
         take!(self, image, "frame-gap-probe", frame_gap_probe);
         take!(self, image, "stop-loop", stop_loop);
@@ -2600,6 +2609,7 @@ impl Config {
             | "thermal-cap-dwell-ms"
             | "thermal-cap-uclamp-max"
             | "cpu-ui-hold-ms"
+            | "ipi-coalesce-us"
             | "pen"
             | "encoder"
             | "encoder-10bit"
@@ -2725,6 +2735,7 @@ fn device_key(key: &str) -> bool {
             | "display-ack"
             | "gpu-anim-hold-ms"
             | "cpu-ui-hold-ms"
+            | "ipi-coalesce-us"
             | "hz"
             | "width"
             | "height"
@@ -3412,6 +3423,7 @@ impl Config {
             "brightness-hold-off" => on(self.brightness_hold_off),
             "haptic-min-intensity" => self.haptic_min_intensity.to_string(),
             "cpu-ui-hold-ms" => self.cpu_ui_hold_ms.to_string(),
+            "ipi-coalesce-us" => self.ipi_coalesce_us.to_string(),
             "frame-gap-probe" => on(self.frame_gap_probe),
             "vm-backend" => self.vm_backend.as_str().to_string(),
             "gunyah-mem-mib" => self.gunyah_mem_mib.to_string(),
@@ -3826,8 +3838,8 @@ mod tests_xiaomi_mi_a3 {
         // `oneios-malloc-reclaim=backboardd,SpringBoard`, `oneios-icons-generation=8`, `oneios-gpu-role=1`,
         // `oneios-protect-runs=1`, `oneios-display-trim-layers=1`), defaults display-ack=send, Fold4 RAM fit terms
         // (`ram-gpu-reserve=256M`), gpu-level=hold, gpu-anim-hold-ms=1500, cpu-ui-hold-ms=20,
-        // cpu-core-ctl-unisolate=1, cpu-walt-tune=1, takeover-swappiness=10, thermal-cap-uclamp-max=448,
-        // thermal-cap-dwell-ms=120000, and sensors-hz=25, and honors explicit per-key overrides.
+        // ipi-coalesce-us=64, cpu-core-ctl-unisolate=1, cpu-walt-tune=1, takeover-swappiness=10,
+        // thermal-cap-uclamp-max=640, thermal-cap-dwell-ms=60000, and sensors-hz=25, and honors explicit per-key overrides.
         let fold4_boot_args = [
             "oneios-cpufreq-classes=0x3c8",
             "oneios-malloc-reclaim=backboardd,SpringBoard",
@@ -3835,6 +3847,7 @@ mod tests_xiaomi_mi_a3 {
             "oneios-gpu-role=1",
             "oneios-protect-runs=1",
             "oneios-display-trim-layers=1",
+            "oneios-edge-pullback=1",
         ];
         let fold4_vbo_defaults = [
             "oneios-bb-block-mib=4",
@@ -3869,6 +3882,7 @@ mod tests_xiaomi_mi_a3 {
             assert_eq!(c.gpu_level, GpuLevel::Hold);
             assert_eq!(c.gpu_anim_hold_ms, 1500);
             assert_eq!(c.cpu_ui_hold_ms, 20);
+            assert_eq!(c.ipi_coalesce_us, 64);
             assert!(c.cpu_core_ctl_unisolate, "fold4 defaults cpu-core-ctl-unisolate=1: {}", c.host_line);
             assert!(c.cpu_walt_tune, "fold4 defaults cpu-walt-tune=1: {}", c.host_line);
             assert_eq!(c.takeover_swappiness, Some(10), "fold4 defaults takeover-swappiness=10: {}", c.host_line);
@@ -3936,6 +3950,7 @@ mod tests_xiaomi_mi_a3 {
             assert_eq!(c.gpu_level, GpuLevel::Hold);
             assert_eq!(c.gpu_anim_hold_ms, 1500);
             assert_eq!(c.cpu_ui_hold_ms, 20);
+            assert_eq!(c.ipi_coalesce_us, 64);
             assert!(c.cpu_core_ctl_unisolate, "fold4 keeps cpu-core-ctl-unisolate=1 with gpu=2d");
             assert!(c.cpu_walt_tune, "fold4 keeps cpu-walt-tune=1 with gpu=2d");
             assert_eq!(c.takeover_swappiness, Some(10), "fold4 keeps takeover-swappiness=10 with gpu=2d");
@@ -3961,6 +3976,8 @@ mod tests_xiaomi_mi_a3 {
             "--set",
             "cpu-ui-hold-ms=0",
             "--set",
+            "ipi-coalesce-us=0",
+            "--set",
             "cpu-core-ctl-unisolate=0",
             "--set",
             "cpu-walt-tune=0",
@@ -3977,6 +3994,7 @@ mod tests_xiaomi_mi_a3 {
         assert_eq!(c.gpu_level, GpuLevel::Deadline, "explicit gpu-level=deadline overrides fold4 default");
         assert_eq!(c.gpu_anim_hold_ms, 0, "explicit gpu-anim-hold-ms=0 overrides fold4 default");
         assert_eq!(c.cpu_ui_hold_ms, 0, "explicit cpu-ui-hold-ms=0 overrides fold4 default");
+        assert_eq!(c.ipi_coalesce_us, 0, "explicit ipi-coalesce-us=0 overrides fold4 default");
         assert!(!c.cpu_core_ctl_unisolate, "explicit cpu-core-ctl-unisolate=0 overrides fold4 default");
         assert!(!c.cpu_walt_tune, "explicit cpu-walt-tune=0 overrides fold4 default");
         assert!(c.takeover_swappiness.is_none(), "explicit takeover-swappiness=keep overrides fold4 default");

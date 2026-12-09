@@ -70,6 +70,7 @@ fn host_device() {
                     | "display-ack"
                     | "gpu-anim-hold-ms"
                     | "cpu-ui-hold-ms"
+                    | "ipi-coalesce-us"
                     | "hz"
                     | "width"
                     | "height"
@@ -249,12 +250,13 @@ fn host_device() {
                 "gpu-level=hold",
                 "gpu-anim-hold-ms=1500",
                 "cpu-ui-hold-ms=20",
+                "ipi-coalesce-us=64",
                 "cpu-core-ctl-unisolate=1",
                 "cpu-walt-tune=1",
                 "takeover-swappiness=10",
-                "thermal-cap-uclamp-max=448",
-                "thermal-cap-dwell-ms=120000",
-                "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1",
+                "thermal-cap-uclamp-max=640",
+                "thermal-cap-dwell-ms=60000",
+                "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1",
             ]
     );
     assert!(fold4.config.contains(&"ram-gpu-reserve=256M"));

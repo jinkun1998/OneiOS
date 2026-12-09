@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/f8e98ebb-fdb5-4bd8-8a6a-9f1b3f9132be
 | **Haptics** | ✅ works | `/dev/input/event12` (`sec_vibrator_inputff`) sine effects (`4..10 ms`) | Phone-booted |
 | **Hardware Video Encode** | ✅ works | Qualcomm MediaCodec `c2.qti.hevc.encoder` (`encoder-10bit=8bit`, 8-bit safe default) | Phone-booted (Boot 14+) |
 | **Sensors & Battery** | ✅ works | Qualcomm SSC/QRTR (`service 400`) `lsm6dso` accel/gyro/mag + `TCS3407 Light` ALS (`sensors-hz=25` + host ODR downsampling `should_emit_motion`); `/sys/class/power_supply` | Phone-booted (Boot 19+) |
-| **CPU & Memory Tuning** | ✅ works | Reversible Qualcomm `core_ctl` un-isolation (`cpu4 2→3`, `cpu7 0→1`), reversible `walt` tuning (`up=0`/`down=20000`), `ram-gpu-reserve=256M` (`4864–5120 MiB` guest RAM on zero-copy `kgsl-vbo`), `gpu-level=hold`, `cpu-ui-hold-ms=100`, `thermal-cap-uclamp-max=448`, `thermal-cap-dwell-ms=120000`, `ONEIOS_CPU_FAST_FIRST=1`, `ONEIOS_CPU_PIN_CORE_CTL=1`, reversible `takeover-swappiness=10`, `oneios-protect-runs=1`, `oneios-display-trim-layers=1`, `oneios-idle-dl-fps=1`, and Fold4 VBO `oneios-bb-block-mib=4 oneios-bb-reserve-ms=30000 oneios-bb-idle-ms=15000 oneios-bb-idle-max-mib=128 oneios-bb-bo-cache-mb=96` | Phone-booted (Boot 30; `core_ctl`/RAM Boot 22, `walt`/`swappiness` Boot 23) |
+| **CPU & Memory Tuning** | ✅ works | Reversible Qualcomm `core_ctl` un-isolation (`cpu4 2→3`, `cpu7 0→1`), reversible `walt` tuning (`up=0`/`down=20000`), `ram-gpu-reserve=256M` (`4864–5120 MiB` guest RAM on zero-copy `kgsl-vbo`), `gpu-level=hold`, `cpu-ui-hold-ms=20`, `oneios-edge-pullback=1`, `thermal-cap-uclamp-max=640`, `thermal-cap-dwell-ms=60000`, `ONEIOS_CPU_FAST_FIRST=1`, `ONEIOS_CPU_PIN_CORE_CTL=1`, reversible `takeover-swappiness=10`, `oneios-protect-runs=1`, `oneios-display-trim-layers=1`, `oneios-idle-dl-fps=1`, and Fold4 VBO `oneios-bb-block-mib=4 oneios-bb-reserve-ms=30000 oneios-bb-idle-ms=15000 oneios-bb-idle-max-mib=128 oneios-bb-bo-cache-mb=96` | Phone-booted (Boot 32; `core_ctl`/RAM Boot 22, `walt`/`swappiness` Boot 23) |
 | **Dual-panel / Hinge & Camera** | 🟡 in progress | Cover touch (`sec_touchscreen2`) & `SW_LID` (`event5`) unit-tested (`8 passed`), HIDL `ICameraProvider` checked standalone; full iOS session integration pending | Host/standalone tested only |
 
 ---
@@ -98,6 +98,26 @@ Remaining Wave 4 bottlenecks targeted next:
 1. **`policy4` (`96%` top, `2,671/2,745 MHz`) & `policy7` (`95%` top, `3,067/3,187 MHz`) pinned near max clocks even when settled `busy 8–12%`**, largely sustained by `cpu-ui-hold-ms=100` overlapping `~9 Hz` (`111 ms`) idle wakes and `15,878` `sched_setattr` vCPU uclamp updates/`30 s`.
 2. **Peak `130,522`-op bind burst & `512`-op bg chunks**: `oneios-bb-idle-max-mib=128` still evicted/rebound poster/widget caches after `15 s`, while background `512`-op `BIND_RANGES` batches (~`4.4 ms` at `8.54 us/op`) and `nice=0` `kgsl-svm-fence-render` coincided with `22–343 ms` burst `retired -> guest flush` tails and `4/9` missed gesture frames.
 3. **`StocksWidget` poll loop**: widget extension spun `100%` vCPU (`select` syscall `75` loop) until `runningboardd` watchdogged it (`com.apple.stocks.widget` x4 in `ioslog-health`).
+
+---
+
+### Boot 32 Result and Busy-IPI Fix (`2026-12-08`)
+
+Boot 32 fixed the Metal `vkCreateDevice` address mismatch (`0` `no-device` failures across `3,789.4 s`) and enabled
+`oneios-edge-pullback=1`. Settled wake latency improved to `20–26 us` from `47–155 ms`, and `touch -> next flush`
+reached `12.6 ms` p50 / `58.7 ms` p95 across 63 touches. GPU and disk were not the remaining bottleneck.
+
+The repeatable widget/app-open burst still produced:
+- `78,920` scheduler IPIs to busy vCPUs in one 30-second window (`0091 preempt 6,171 idle / 78,920 busy`).
+- `72,125` interrupt-line raises, `64,811` iOS-thread placements, and Mach RPC mean `17.9 ms` / max `23.5 s`.
+- Wake-to-IPI mean `136.3 ms`, max `52.1 s`; SpringBoard hangs `55` / `78.4 s`; chronod watchdog kills `52`.
+
+**Fix:** `runtime/xnuhost/src/ipi.rs` adds `ipi-coalesce-us`. Busy-vCPU IPIs share one `64 us` timerfd delivery
+window; idle-vCPU wakeups stay immediate. Fold4 defaults to `64 us`; every other phone keeps `0`. The perf line
+`IPIs to busy vCPUs: N requested, M joined an earlier window, K delivered, F delivery failures` proves the
+coalescing on the next phone boot. The `640/60000` thermal ceiling remains Fold4-only; the S24 Ultra and other
+phones keep `448/120000` pending their own A/B boots. Host-tested in the Parallels Ubuntu ARM64 VM; phone A/B
+pending.
 
 ---
 

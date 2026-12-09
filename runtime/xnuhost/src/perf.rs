@@ -486,6 +486,16 @@ pub fn log(since_start: bool) {
         sum.count(KicksSkipped),
         sum.count(KicksAgain)
     );
+    let (requested, coalesced, sent, failed) = crate::ipi::stats();
+    if requested != 0 {
+        logi!(
+            "perf:   IPIs to busy vCPUs: {} requested, {} joined an earlier window, {} delivered, {} delivery failures",
+            requested,
+            coalesced,
+            sent,
+            failed
+        );
+    }
     // fix-mach-rpc (2026-11-15): what a release costs on the host before its hand-off (the `down` line starts after
     // it), and how often an iOS thread was put on another vCPU's core (one sched_setaffinity each).
     let releases = sum.h[Step::Down as usize].n.max(1);

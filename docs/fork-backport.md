@@ -191,9 +191,9 @@ Take exactly these candidates: [repo commit -> what it fixes, one line each]. Yo
 - Rewrite a C runtime change into the matching Rust module (runtime/RUST.md); never paste C into runtime/.
 - A new behaviour is opt-in and off on the S24 Ultra unless the brief says an A/B phone boot already proved it.
 - Credit each fork commit in the commit message (repo and short SHA) and in the doc you update.
-- Build and test on the build laptop (ssh akshay@100.76.16.53): export CARGO_TARGET_DIR=/home/akshay/Documents/
-  GitHub/OneiOS/out/cargo-target (one shared target dir for every worktree: a private target/ per worktree is
-  12-40 GB) and TMPDIR=/home/akshay/Documents/GitHub/OneiOS/out/tmp. Long jobs in tmux with their log ending in
+- Build and test on the build host (ssh parallels@10.211.55.5): export CARGO_TARGET_DIR=/home/parallels/OneiOS-codex/
+  out/cargo-target (one shared target dir for every worktree: a private target/ per worktree is 12-40 GB) and
+  TMPDIR=/home/parallels/OneiOS-codex/out/tmp. Long jobs in tmux with their log ending in
   EXIT=$?, followed with the Monitor tool; no sleep, no wait loops, no qemu boots.
 - Run the fast host tests of your area (runtime/host-tests.sh, kernel/tests/host.sh, tools' cargo test),
   .github/scripts/check-tracked-files.sh and .github/scripts/check-invariants.sh.

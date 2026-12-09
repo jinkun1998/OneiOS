@@ -109,9 +109,9 @@ not; mark guesses as guesses.
 
 ## The build host and long jobs
 
-- **Every build and test runs on the build laptop (owner's rule, 2026-11-23):** `ssh akshay@100.76.16.53` (Linux, 20
-  cores; checkout `/home/akshay/Documents/GitHub/OneiOS` with `secrets/oneios-debug.keystore` and `inputs/`). Push the
-  work to a branch, `git pull` there, run long jobs in tmux with their output in a log that ends with a line such as
+- **Every build and test runs on the build host (owner's rule, 2026-11-23):** `ssh parallels@10.211.55.5` (Ubuntu
+  24.04 ARM64, 4 cores, 8 GiB; checkout `/home/parallels/OneiOS-codex`). Sync the branch and `.git` metadata from
+  the Mac with `rsync`, then run long jobs in tmux with their output in a log that ends with a line such as
   `EXIT=$?`, and follow that log with the Monitor tool (from the Mac: `ssh ... 'tail -n 0 -F LOG | grep
   --line-buffered ...'` as the Monitor's command). Releases are made there (`scripts/release/release.sh`).
 - The Mac (`/Users/akshaycm/Documents/GitRepos/OneiOS`) edits, commits and pushes, and drives the phone (adb,

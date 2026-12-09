@@ -158,6 +158,9 @@ mod calls {
     }
 
     pub(crate) unsafe extern "C" fn ipi(_cpu: *mut XhCpu, target: u32, sgi: u32) {
+        if crate::ipi::send(target, sgi) {
+            return;
+        }
         gic::send_sgi(target as usize, sgi);
     }
 

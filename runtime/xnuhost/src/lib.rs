@@ -21,6 +21,8 @@ pub mod display;
 pub mod frame_path;
 /// The interrupt controller.
 pub mod gic;
+/// Coalesced delivery of IPIs to busy vCPUs.
+pub mod ipi;
 /// The 3D renderer's front.
 pub mod gpu3d;
 /// The amdgpu native-context renderer (the Galaxy A56's Xclipse, raw ioctls) behind the 3D front.

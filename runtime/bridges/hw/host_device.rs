@@ -508,7 +508,10 @@ static TABLE: [HostDevice; 11] = [
     // ONEIOS_CPU_FAST_FIRST=1 + ONEIOS_CPU_PIN_CORE_CTL=1 (Prime X2 + A710 placement/1:1 pins), and hosted
     // 0115/0117/0036/0111/0080/0112 boot-args (`oneios-cpufreq-classes=0x3c8`,
     // `oneios-malloc-reclaim=backboardd,SpringBoard`, `oneios-icons-generation=8`, `oneios-gpu-role=1`,
-    // `oneios-protect-runs=1`, `oneios-display-trim-layers=1`).
+    // `oneios-protect-runs=1`, `oneios-display-trim-layers=1`, `oneios-edge-pullback=1`).
+    // Fold4 Boot 45/46 A/B (2026-12-10) found chronod's widget work increased settled touch latency and
+    // SpringBoard hangs versus disabling it. `oneios-disable-jobs-add` appends chronod to the kernel's
+    // default disabled-job list instead of replacing that list.
     HostDevice {
         name: "galaxy-zfold4",
         label: "Galaxy Z Fold4 (SM-F936, SM8475)",
@@ -541,7 +544,7 @@ static TABLE: [HostDevice; 11] = [
             "takeover-swappiness=10",
             "thermal-cap-uclamp-max=640",
             "thermal-cap-dwell-ms=60000",
-            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-disable-jobs-add=com.apple.chronod",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",

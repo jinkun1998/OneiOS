@@ -425,6 +425,7 @@ if command -v "${CROSS_CLANG:-clang}" > /dev/null && "${CROSS_CLANG:-clang}" -ta
   for flag in -fptrauth-calls -fptrauth-returns -fptrauth-intrinsics -fptrauth-function-pointer-type-discrimination; do
     grep -q -- "\"$flag\"" <<< "$cc1" || fail "clang-wrapper: arm64e cc1 has no $flag"
   done
+  grep -q -- '"__PTRAUTH_INTRINSICS__=1"' <<< "$cc1" || fail "clang-wrapper: arm64e cc1 has no __PTRAUTH_INTRINSICS__"
   ok "clang-wrapper: arm64e PAC flags reach cc1 ($("${CROSS_CLANG:-clang}" --version | head -1))"
 elif [ -n "${cc1:-}" ]; then
   echo "skipped: clang-wrapper PAC flags ($("${CROSS_CLANG:-clang}" --version | head -1) refuses the kernel's flags: $(grep -m1 -i error <<< "$cc1" || head -1 <<< "$cc1"))"

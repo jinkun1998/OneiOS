@@ -26,6 +26,7 @@ The package version defaults to the local-only `0.0.0-dev`. Useful standalone st
 
 ```sh
 $T build kernel --profile 24B156 --out cli
+$T build kernel --profile 24B91034 --out fold4-0125
 $T build runtime out/stage-24B156
 $T build guest all --build 24B156
 $T build helpers core
@@ -45,6 +46,11 @@ ETA, and elapsed time. `--progress text` selects plain lines, `--progress json` 
 records prefixed with `@@BUILD_PROGRESS ` for the GUI and other clients, and `--progress off` hides progress
 while retaining tool output and errors. Non-terminal output never uses ANSI redraws.
 `scripts/bg.sh NAME "$T" build …` saves the output to `logs/NAME.log` for `tail -f`.
+
+`build kernel` accepts `24A446`, `24B156`, and Fold4's `24B91034` profile. The `24B91034` build uses
+`profiles/ios-27.2.1-iPhone19,4.toml`, `kernel/unixnu/profiles/os/ios-27.2.1-24B91034/`, and the matching
+`kernel/prelink/*-24B91034*.json` files; `--out fold4-0125` writes the kernel and collection under
+`out/kernel/24B91034-fold4-0125/`.
 
 Kernel and Android compilation use the CPUs available to the process. Android shares its job budget between
 the static and dynamic builds. Camera sources compile independently before linking. IPSW fetch uses parallel

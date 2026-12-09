@@ -3086,10 +3086,12 @@ a job of its own without turning the default's back on.
 names are skipped; a label that would not fit whole is left out with the rest (`oneios_jobs_list_add`). Absent or empty
 (the default): nothing is added. One console line: `oneios-jobs: oneios-disable-jobs-add: N labels added to the disable
 list (...)`, then 0053's usual `oneios-jobs: LABEL: disabled in disabled.plist` lines. The S25 Ultra's host row adds
-mediaanalysisd (and its service), intelligenceflowd and PerfPowerServices.
+mediaanalysisd (and its service), intelligenceflowd and PerfPowerServices. The Fold4 host row adds `com.apple.chronod`.
 
 **Tested:** `kernel/tests/host.sh` builds `oneios_jobs_list_add` from the patch with `tests/test_jobs_add.c` (7 cases)
-and `git apply --check` applies cleanly on top of 0001-0124. **Not booted.**
+and `git apply --check` applies cleanly on top of 0001-0124. Phone-booted on Fold4 (2026-12-10): Boots 45–47 used the
+additive switch with the `24B91034` kernel; the phone logged the added label and the per-label disabled-plist lines,
+and returned cleanly to One UI. Fold4's profile now carries `com.apple.chronod`; see `docs/zfold4.md`.
 ## 0126: Preserve hosted mappings when pages become reusable
 
 `oneios-reusable-keep=1` makes `MADV_FREE_REUSABLE` retain an installed mapping when an internal

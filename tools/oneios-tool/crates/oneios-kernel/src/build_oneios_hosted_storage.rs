@@ -48,7 +48,7 @@ pub fn main() -> Result<()> {
     let base = staged_base(&storage, &out)?;
 
     let record = ctx.record("iokit")?;
-    let objcopy = gen::which("llvm-objcopy", "/opt/homebrew/opt/llvm/bin/llvm-objcopy");
+    let objcopy = gen::which("llvm-objcopy", "objcopy");
     let mut objects = Vec::new();
     let mut report = Value::list();
     for source in [base.clone(), sources.join("OneiOSHostedDisk.cpp"), sources.join("OneiOSHostedStorage.cpp")] {

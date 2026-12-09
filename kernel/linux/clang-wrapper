@@ -8,6 +8,8 @@
 #        for an arm64e Darwin triple only in newer releases: clang 23 passes cc1 the same flags with or without them
 #        (kernel/tests/host.sh checks they reach cc1); on an older host clang [I] they are not implied, and its
 #        kernel would have no signed calls or returns. Taken from the Galaxy A56 fork (Musicalista/OneiOS-A56 691eeeb).
+#   -D__PTRAUTH_INTRINSICS__=1                         selects Apple's ptrauth.h builtins; clang 22 does not define it
+#        from -fptrauth-intrinsics, so the header otherwise puts a GNU statement expression in an attribute argument.
 #   -mllvm -disable-atexit-based-global-dtor-lowering  C++ static destructors go to __mod_term_func
 #   -D__ARM_ARCH_8_2__ .. 8_5__                       Apple clang predefines them for its CPUs
 # Dropped: -mno-implicit-sme (Apple-only; upstream emits no SME here).
@@ -45,6 +47,7 @@ if [ "$arch" = arm64e ]; then
   # Compiled code keeps the default CPU. (The S24 Ultra's cores are ARMv9.2.)
   exec "$real" -target "arm64e-apple-ios$ios" -Wa,-march=armv8.5-a -fptrauth-intrinsics -fptrauth-calls -fptrauth-returns \
     -fptrauth-function-pointer-type-discrimination \
+    -D__PTRAUTH_INTRINSICS__=1 \
     -mllvm -disable-atexit-based-global-dtor-lowering \
     -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1 "${args[@]}"
 fi

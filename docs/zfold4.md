@@ -1,6 +1,6 @@
 # Galaxy Z Fold4 (SM-F936B) Port & Milestones
 
-> **Status (`2026-12-08`):** Boots **iOS 27.2.1 (`24B91034`, `iPhone19,4` / `V68AP`)** to Home Screen, opens apps, uses **Wi-Fi**, **Control Center**, **Bluetooth**, **Audio**, **S Pen**, **Haptics**, **Sensors**, and returns cleanly to One UI on stock Android 16 (Linux `5.10.252`). Zero-copy **`kgsl-vbo`** (chunked `4 MiB` `/dev/dma_heap/system` slices, per-context `6144 MiB` VBOs, wildcard + foreground-yielding async `4 MiB`-sliced background unbind, leaf `SmmuBindGate`, `virtio-gpu-f` `nice = -5`, Fold4 VBO cache sizing + `oneios-idle-dl-fps=1`) and **single-pass NEON direct-to-AHB display** (`1281 x 4 MiB` chunks at `5120 MiB` guest RAM, early `Done` ack before Binder `unlock_and_post`, `oneios-display` `nice = -10` + P-core fit `uclamp`, `oneios-display-trim-layers=1`) are phone-verified on Fold4 (Boots 25–30), reaching first frame in `+75.0 s`, `0.1 ms` mean display wakeup, settled `confirmed after` `1.9–2.2 ms`, settled `oneios-gpu-report` `3.47 ms` (`77.1% < 4 ms`, `98.8% < 8 ms`), `-76.7%` `BIND_RANGES` ops (`535.9k`, `4.58 s` total), `-58%` hangs (`36` / `50.3 s`, `-64.8%` duration), `0` compressor-thrashing jetsam kills, settled `nominal` thermal (`34.7 C` case, `48.7–54.3 C` SoC), and settled `188–195%` host CPU (`xnuhost 32–36%`).
+> **Status (`2026-12-10`):** Boots **iOS 27.2.1 (`24B91034`, `iPhone19,4` / `V68AP`)** to Home Screen, opens apps, uses **Wi-Fi**, **Control Center**, **Bluetooth**, **Audio**, **S Pen**, **Haptics**, **Sensors**, and returns cleanly to One UI on stock Android 16 (Linux `5.10.252`). Zero-copy **`kgsl-vbo`** (chunked `4 MiB` `/dev/dma_heap/system` slices, per-context `6144 MiB` VBOs, wildcard + foreground-yielding async `4 MiB`-sliced background unbind, leaf `SmmuBindGate`, `virtio-gpu-f` `nice = -5`, Fold4 VBO cache sizing + `oneios-idle-dl-fps=1`) and **single-pass NEON direct-to-AHB display** (`1281 x 4 MiB` chunks at `5120 MiB` guest RAM, early `Done` ack before Binder `unlock_and_post`, `oneios-display` `nice = -10` + P-core fit `uclamp`, `oneios-display-trim-layers=1`) are phone-verified on Fold4 (Boots 25–30), reaching first frame in `+75.0 s`, `0.1 ms` mean display wakeup, settled `confirmed after` `1.9–2.2 ms`, settled `oneios-gpu-report` `3.47 ms` (`77.1% < 4 ms`, `98.8% < 8 ms`), `-76.7%` `BIND_RANGES` ops (`535.9k`, `4.58 s` total), `-58%` hangs (`36` / `50.3 s`, `-64.8%` duration), `0` compressor-thrashing jetsam kills, settled `nominal` thermal (`34.7 C` case, `48.7–54.3 C` SoC), and settled `188–195%` host CPU (`xnuhost 32–36%`). Boots 45–48 added the phone-built Fold4 `24B91034` kernel path and made the Fold4 host row append `com.apple.chronod` to the default disabled-job list; the nine-gesture automation now runs twice per boot, with the second burst at `402.7–502.9 ms` touch p95 and `270–358%` host CPU.
 
 ## Demo Video (2026-12-06)
 
@@ -145,6 +145,51 @@ Boot 37 versus Boot 38 measured:
   earlier equivalent runtime; the final full run passed `212` with two Parallels host-timing failures
   (`audio_helper` period count and haptics effect count), the haptics rerun passed, and the audio rerun repeated the
   host-timing failure (`178` periods). These failures do not touch the changed IPI path.
+
+---
+
+### Boot 45–48: Fold4 Kernel Profile and `chronod` A/B (`2026-12-10`)
+
+The Linux build host now builds Fold4's `24B91034` hosted kernel through
+`oneios-tool build kernel --profile 24B91034 --out fold4-0125`. The resulting collection's SHA-256 is
+`c1a686cfa958b45ac8d550a9479257181b049d095c18f4b764abd612acc64cbd`. The same build needed the Clang 22
+`__PTRAUTH_INTRINSICS__=1` definition and a Linux `llvm-objcopy`/`objcopy` lookup.
+
+The repeatable phone test injects the same nine-gesture burst twice, 60 seconds apart, after iOS settles. The
+second burst is the steady-state comparison:
+
+| Boot | Disabled jobs | Touch p95 | Second-burst host CPU | iOS health |
+|---|---|---:|---:|---:|
+| 45 | `chronod` added, old runtime | `519.2 ms`, then `994.8 ms` | `577%` | `54` hangs / `78.1 s`; `27` XPC timeouts |
+| 46 | none added (chronod enabled) | `587.7 ms`, then `895.1 ms` | `418%` | `78` hangs / `96.2 s`; `26` XPC timeouts |
+| 47 | Fold4 profile adds `chronod` | `402.7 ms`, then `852.9 ms` | `358%` | `63` hangs / `92.2 s`; `60` XPC timeouts |
+| 48 | profile plus five S24 background jobs | `502.9 ms`, then `935.1 ms` | `270%` | `77` hangs / `125.3 s`; `90` XPC timeouts |
+
+Boots 45 and 46 isolate `chronod`: it added widget-renderer hangs and raised burst host CPU to `768%`. The rebuilt
+Fold4 row in Boot 47 uses the additive kernel switch, so the kernel's default disabled-job list stays intact while
+`chronod` is off. Boot 48 tested the five extra S24 labels (`PerfPowerServices`, `mediaanalysisd`,
+`mediaanalysisd.service`, `intelligenceflowd`, `intelligenceplatformd`); lower CPU alone did not improve health or
+latency consistently, so they remain off the Fold4 default. The phone returned cleanly to One UI after every boot.
+The automation reached Spotlight with `0`, `2`, and `4` key taps in Boots 45, 47, and 48, so the XPC-timeout counts
+show interaction load as well as background load; touch p95 and host CPU are the direct burst comparisons.
+
+Boot 49 cleared the mutable config and booted the rebuilt profile alone. The kernel logged one added label
+(`com.apple.chronod`), the five jobs disabled only in Boot 48 were enabled again, and the nine-gesture burst measured
+`320.9 ms` touch p95 after its initial `1,262.1 ms` window at `293%` host CPU. iOS logged `73` hangs / `101.0 s`,
+`12` XPC timeouts, and `0` watchdog kills. The phone returned to
+One UI cleanly; its final logs are under `out/session-logs/2026-12-10/fold4-boot49-final-profile/`.
+
+**Changelog:**
+
+- Runtime/profile: Fold4 appends `oneios-disable-jobs-add=com.apple.chronod` in
+  [`runtime/bridges/hw/host_device.rs`](../runtime/bridges/hw/host_device.rs) and
+  [`profiles/host-galaxy-zfold4-sm8475.toml`](../profiles/host-galaxy-zfold4-sm8475.toml).
+- Tooling: `oneios-tool build kernel` accepts `24B91034`; Linux Clang receives Apple's ptrauth intrinsic definition.
+- Source: [full branch comparison](https://github.com/jinkun1998/OneiOS/compare/5bb0cf6aa1e76b24f069e050ce4a97e2887989f...feat/fold4-iphone-duo-27.2.1).
+- Phone proof: `out/session-logs/2026-12-10/fold4-boot45-kernel0125-additive/`,
+  `fold4-boot46-kernel0125-default/`, `fold4-boot47-chronod-profile/`, and `fold4-boot48-jobs/`.
+- Host proof: `kernel/tests/host.sh` passed `33/33`; the Fold4 host/config and phone-host mirror tests passed;
+  the Fold4 runtime build completed through `oneios-tool build runtime` on Parallels.
 
 ---
 

@@ -3,6 +3,10 @@
 `oneios-tool build all --profile 24B156` runs the complete fetch, kernel, guest, helper, runtime-package and image
 flow with shared caches and full available-CPU parallelism. `oneios-tool build --help` also lists every standalone
 fetch, kernel, runtime, guest, image, package, and helper builder.
+`oneios-tool build kernel --profile 24B91034 --out fold4-0125` builds Fold4's iOS 27.2.1 hosted kernel and
+collection from the `24B91034` image, UniXNU, and prelink profiles.
+The rebuilt Fold4 runtime adds `oneios-disable-jobs-add=com.apple.chronod` to its host defaults; the phone status line
+and the kernel's `oneios-jobs:` lines show the effective list.
 `build --progress json` emits `@@BUILD_PROGRESS ` records on stderr for the desktop GUI and other clients.
 Builds emit phase changes, completed units, measured units per second, and a phase ETA when available.
 The guest builder uses
@@ -3662,7 +3666,7 @@ kernelcache records have no golden of their own: each command writes the committ
 
 The commands use nothing of Linux alone (`std`, the `object`, `which` and `wait-timeout` crates; links are made
 with `std::os::unix`), and take the same tools the scripts took (`llvm-ar`, `llvm-nm`, `llvm-objcopy`,
-`llvm-objdump` from `PATH`, the storage generator's `/opt/homebrew/opt/llvm/bin/llvm-objcopy` when there is none,
+`llvm-objdump` from `PATH`; the storage generator falls back to `objcopy` when there is no `llvm-objcopy`,
 `xcrun` for the SDK's `TargetConditionals.h`). **Checked on Linux only**: the comparison, the kernel builds with the
 commands (`build-hosted.sh` three times, `build-linux.sh` once), `compare-golden.sh`, `cargo test`. Not run on a Mac: the build of this crate, `kernel/build-hosted.sh` with
 the commands (Xcode 27.2), `kernel/build-macos.sh` with `kernel build-record`. `save-env.sh` is a Linux script

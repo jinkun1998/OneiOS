@@ -41,8 +41,13 @@ fn profile(name: &str) -> Result<(&'static str, &'static str, &'static str), Str
         "24B156" | "ios-27.2.1-24B156" => {
             Ok(("24B156", "ios-27.2.1-24B156", "ios-27.2.1-iPhone18,2.toml"))
         }
+        "24B91034" | "ios-27.2.1-24B91034" => Ok((
+            "24B91034",
+            "ios-27.2.1-24B91034",
+            "ios-27.2.1-iPhone19,4.toml",
+        )),
         _ => Err(format!(
-            "unsupported hosted profile {name:?}; choose 24A446 or 24B156"
+            "unsupported hosted profile {name:?}; choose 24A446, 24B156 or 24B91034"
         )),
     }
 }
@@ -298,5 +303,22 @@ pub fn main(args: Args, root: &Path) -> i32 {
             eprintln!("build kernel: {error}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::profile;
+
+    #[test]
+    fn fold4_ios_2721_profile_is_supported() {
+        assert_eq!(
+            profile("24B91034").unwrap(),
+            (
+                "24B91034",
+                "ios-27.2.1-24B91034",
+                "ios-27.2.1-iPhone19,4.toml"
+            )
+        );
     }
 }

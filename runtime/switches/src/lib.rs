@@ -282,7 +282,7 @@ pub const SWITCHES: &[Switch] = &[
         conf("ipi-coalesce-us", Kind::Int { min: 0, max: 1000 }, "0", None),
         "CPU",
         "Coalesce busy IPIs",
-        "Microseconds an IPI to a busy vCPU waits so a burst shares one host signal. 0 delivers every IPI at once.",
+        "The first IPI to a busy vCPU is immediate; follow-ups in this window share one host signal. 0 disables coalescing.",
     ),
     text(
         conf("frame-gap-probe", BOOL, "0", None),

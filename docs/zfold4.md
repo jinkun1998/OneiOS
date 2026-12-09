@@ -101,7 +101,7 @@ Remaining Wave 4 bottlenecks targeted next:
 
 ---
 
-### Boot 32 Result and Busy-IPI Fix (`2026-12-08`)
+### Boot 32 Result and Busy-IPI Fix (`2026-12-08` to `2026-12-09`)
 
 Boot 32 fixed the Metal `vkCreateDevice` address mismatch (`0` `no-device` failures across `3,789.4 s`) and enabled
 `oneios-edge-pullback=1`. Settled wake latency improved to `20–26 us` from `47–155 ms`, and `touch -> next flush`
@@ -112,12 +112,39 @@ The repeatable widget/app-open burst still produced:
 - `72,125` interrupt-line raises, `64,811` iOS-thread placements, and Mach RPC mean `17.9 ms` / max `23.5 s`.
 - Wake-to-IPI mean `136.3 ms`, max `52.1 s`; SpringBoard hangs `55` / `78.4 s`; chronod watchdog kills `52`.
 
-**Fix:** `runtime/xnuhost/src/ipi.rs` adds `ipi-coalesce-us`. Busy-vCPU IPIs share one `64 us` timerfd delivery
-window; idle-vCPU wakeups stay immediate. Fold4 defaults to `64 us`; every other phone keeps `0`. The perf line
-`IPIs to busy vCPUs: N requested, M joined an earlier window, K delivered, F delivery failures` proves the
-coalescing on the next phone boot. The `640/60000` thermal ceiling remains Fold4-only; the S24 Ultra and other
-phones keep `448/120000` pending their own A/B boots. Host-tested in the Parallels Ubuntu ARM64 VM; phone A/B
-pending.
+**Fix:** `runtime/xnuhost/src/ipi.rs` adds `ipi-coalesce-us`. The first IPI to a busy vCPU is delivered
+immediately; follow-ups in the `64 us` window join one trailing timerfd delivery per target. Idle-vCPU wakeups
+stay immediate. Fold4 defaults to `64 us`; every other phone keeps `0`. The `640/60000` thermal ceiling remains
+Fold4-only; the S24 Ultra and other phones keep `448/120000` pending their own A/B boots.
+
+**Phone A/B:** Boots 33-36 proved the original trailing-edge coalescer could delay the first wake, and
+`oneios-edge-pullback=0` did not remove the busy preempt storm. Boot 37 changed the coalescer to leading-edge;
+Boot 38 was the settled control with the same Fold4 defaults but `ipi-coalesce-us=0`. After the guest settled,
+Boot 37 versus Boot 38 measured:
+
+- Worst busy preempt IPIs in 30 s: `10,074` versus `32,631` (`-69.1%`).
+- Worst wake-to-IPI mean: `1,077 us` versus `8,993 us` (`-88.0%`).
+- Final interrupt-line raises: `813,848` versus `1,130,783` (`-28.0%`).
+- Peak host CPU: `232%` versus `385%` (`-39.7%`).
+- Touch p95 remained mixed (`2,794 ms` outlier versus `940 ms`); app/widget startup work differed and Boot 38's
+  hold ended after six of nine gestures, so touch p95 is not claimed fixed. The scheduler-pressure and wake-latency
+  reductions are the proof for this change.
+
+**Changelog:**
+
+- Runtime: leading-edge busy-vCPU IPI delivery in [`runtime/xnuhost/src/ipi.rs`](../runtime/xnuhost/src/ipi.rs);
+  [full branch comparison](https://github.com/jinkun1998/OneiOS/compare/88b9af114702d9794d6fdce0a2fe0a1e35c95cce...feat/fold4-iphone-duo-27.2.1).
+- Phone proof: Boot 37 leading-edge and Boot 38 no-coalesce control under
+  `out/session-logs/2026-12-09/fold4-boot37-leading-settle/` and
+  `out/session-logs/2026-12-09/fold4-boot38-no-coalesce-settle/`; both returned to One UI cleanly.
+- Exact-final proof: Boot 39 booted the final `bin/xnuhost` SHA-256
+  `e0ba243e2735fef84a57cf0d65d3d0b8ab7182ff684583054cdf59e6b6ebf518`, ran the nine-gesture burst, logged no panic,
+  and returned to One UI cleanly.
+- Host proof: targeted xnuhost IPI/config tests, switches `10` passed, phone-host `3` passed, and
+  `rustfmt --check` passed for the changed Rust files in Parallels Ubuntu ARM64. Onebridges passed `214` on the
+  earlier equivalent runtime; the final full run passed `212` with two Parallels host-timing failures
+  (`audio_helper` period count and haptics effect count), the haptics rerun passed, and the audio rerun repeated the
+  host-timing failure (`178` periods). These failures do not touch the changed IPI path.
 
 ---
 

@@ -38,7 +38,8 @@ cpu-core-ctl-unisolate = 1
 # Boot 23: tune WALT cpufreq rate limits (up_rate_limit_us=0, down_rate_limit_us=20000 on scaling_governor=walt policies, restored on exit)
 cpu-walt-tune = 1
 # Wave 3/4: Prime X2 + A710 fastest-first P-vCPU placement & 1:1 core_ctl pinning, 20 ms UI hold,
-# 64 us busy-vCPU IPI coalescing (Boot 32 saw 78,920 busy scheduler IPIs in 30 s), and thermal uclamp ceiling
+# 64 us leading-edge busy-vCPU IPI coalescing (Boot 37 cut settled busy preempt IPIs 69.1% versus Boot 38),
+# and thermal uclamp ceiling
 cpu-ui-hold-ms = 20
 ipi-coalesce-us = 64
 ONEIOS_CPU_FAST_FIRST = 1

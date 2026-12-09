@@ -908,7 +908,7 @@ pub struct Config {
     /// cpu-ui-hold-ms (0, off): keeps the clamp of the last interactive turn for this many milliseconds
     /// at idle entry under uclamp-rule=work.
     pub cpu_ui_hold_ms: u32,
-    /// ipi-coalesce-us (0, off): delays an IPI to a busy vCPU by this many microseconds so bursts share one host signal.
+    /// ipi-coalesce-us (0, off): delivers the first IPI to a busy vCPU immediately, then coalesces follow-ups in this window.
     pub ipi_coalesce_us: u32,
     /// frame-gap-probe (0, off): reports aggregate vCPU activity between consecutive flushes.
     /// Reads each started vCPU's schedstat at every flush when enabled.

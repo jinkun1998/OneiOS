@@ -978,12 +978,12 @@ non-identity device trees such as `iPhone19,4` (`V68AP`), `runtime/loader/src/ma
   which is emulated to the same flag).
 - The line is `cpu->irq_pending`. A device, another CPU's SGI or the CPU's timer raises it and wakes the
   thread: a futex wake if it idles, `SIGRT+1` if it runs.
-- **Busy-vCPU IPIs can be coalesced** (`ipi-coalesce-us`, default `0`; Galaxy Z Fold4 `64`). `src/ipi.rs` keeps
-  one pending target bit per vCPU and a `timerfd` worker raises the GIC SGI after the window. Idle-vCPU wakeups
-  remain immediate; only a busy target is delayed. The kernel has already set its pending AST before the host
-  call, so coalescing changes delivery, not request order. The worker falls back to immediate delivery if the
-  timer cannot be armed. `perf: IPIs to busy vCPUs: ...` counts requests, coalesced requests, deliveries and
-  fallback failures.
+- **Busy-vCPU IPIs can be coalesced** (`ipi-coalesce-us`, default `0`; Galaxy Z Fold4 `64`). `src/ipi.rs` delivers
+  the first IPI to a busy vCPU immediately, then keeps one pending target bit per vCPU and a `timerfd` worker
+  raises one GIC SGI per target after the window. Follow-ups join that trailing delivery; idle-vCPU wakeups stay
+  immediate. The kernel has already set its pending AST before the host call, so coalescing changes delivery,
+  not request order. The worker falls back to immediate delivery if the timer cannot be armed.
+  `perf: IPIs to busy vCPUs: ...` counts requests, coalesced requests, deliveries and fallback failures.
 - If the vCPU runs kernel code unmasked, the signal handler copies the interrupted registers (integer and
   vector) into a `struct xh_frame` **on the interrupted kernel stack**, masks, and makes the signal return
   into `upcalls->irq(cpu, frame)`. The handler's own stack is free again at once, so the kernel may block or

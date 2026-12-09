@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Coalesced delivery of IPIs to busy vCPUs.
+//! Leading-edge coalesced delivery of IPIs to busy vCPUs.
 
 use crate::{cpu, gic};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -13,16 +13,20 @@ struct Pending {
     armed: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action {
+    Immediate,
+    Coalesce,
+}
+
 impl Pending {
-    fn push(&mut self, target: u32) -> (bool, bool) {
-        let bit = 1u32 << target;
-        let added = self.targets & bit == 0;
-        self.targets |= bit;
-        let arm = !self.armed;
-        if arm {
+    fn push(&mut self, target: u32) -> Action {
+        if !self.armed {
             self.armed = true;
+            return Action::Immediate;
         }
-        (added, arm)
+        self.targets |= 1u32 << target;
+        Action::Coalesce
     }
 
     fn take(&mut self) -> u32 {
@@ -39,7 +43,8 @@ static COALESCED: AtomicU64 = AtomicU64::new(0);
 static SENT: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 
-/// Delays an IPI to a busy vCPU. Returns true when the IPI was queued or delivered by the fallback.
+/// Delivers the first IPI to a busy vCPU immediately and coalesces follow-ups in the same window.
+/// Returns true when the IPI was delivered or queued by the coalescer.
 pub fn send(target: u32, sgi: u32) -> bool {
     let delay_us = crate::session::config().map_or(0, |config| config.ipi_coalesce_us);
     if delay_us == 0 || target >= MAX_TARGETS || sgi != 0 || target as usize >= cpu::ncpu() {
@@ -51,21 +56,19 @@ pub fn send(target: u32, sgi: u32) -> bool {
     }
 
     REQUESTED.fetch_add(1, Ordering::Relaxed);
-    let (added, arm) = {
+    let action = {
         let mut pending = PENDING.lock().unwrap_or_else(|error| error.into_inner());
         pending.push(target)
     };
-    if !arm {
+    if action == Action::Coalesce {
         COALESCED.fetch_add(1, Ordering::Relaxed);
         return true;
     }
-    if !added {
-        COALESCED.fetch_add(1, Ordering::Relaxed);
-    }
+    gic::send_sgi(target as usize, 0);
+    SENT.fetch_add(1, Ordering::Relaxed);
     if !start_worker() || !arm_timer(delay_us) {
         FAILED.fetch_add(1, Ordering::Relaxed);
         deliver_pending();
-        return true;
     }
     true
 }
@@ -157,13 +160,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_ipis_coalesce_by_target() {
+    fn first_ipi_is_immediate_and_followups_coalesce_by_target() {
         let mut pending = Pending::default();
-        assert_eq!(pending.push(3), (true, true));
-        assert_eq!(pending.push(3), (false, false));
-        assert_eq!(pending.push(4), (true, false));
+        assert_eq!(pending.push(3), Action::Immediate);
+        assert_eq!(pending.push(3), Action::Coalesce);
+        assert_eq!(pending.push(3), Action::Coalesce);
+        assert_eq!(pending.push(4), Action::Coalesce);
         assert_eq!(pending.take(), (1 << 3) | (1 << 4));
         assert_eq!(pending.take(), 0);
-        assert_eq!(pending.push(3), (true, true));
+        assert_eq!(pending.push(3), Action::Immediate);
     }
 }

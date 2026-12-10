@@ -2673,6 +2673,11 @@ an existing Data store. `V54` still uses `AID8022`, so the S24 Ultra path is unc
 must show `oneios-audio-tunings: ... AID8029/Haptics ... AID8029/VAD/actuator_general ... stage 5, status 0`,
 then no Core Haptics XPC timeouts and an Actuator signal above `-120 dB`.
 
+The first phone attempt (Boot 50, 2026-12-10) reached the tuning mount but data-aborted in its report: the new VAD
+board string and the existing entry count were passed to `printf` in the wrong order. The kernel stopped the session
+and One UI was restored. The argument order is fixed and covered by `kernel/tests/host.sh`; the rebuilt kernel still
+needs the phone boot above.
+
 ### The boot of 2026-11-23: no haptic was asked for (fix-haptics-waveform, 2026-11-23)
 
 **What the boot was read as:** main `44d9c49` with 0086 on the phone, `ONEIOS HAPTIC: counters: Actuator 1 opens ...

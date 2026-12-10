@@ -221,6 +221,12 @@ path keeps `AID8022`.
 - Proof state: Apple artifact hashes, APFS paths, kernel host tests, and focused runtime test pass on Parallels;
   phone A/B pending.
 
+The first phone attempt (Boot 50, 2026-12-10) exposed a report-only argument-order bug in `0127`: the tuning-folder
+entry count was passed where the new VAD-board `%s` was expected. `printf` data-aborted during kernel startup. The
+session stopped itself and One UI was restored; the proof is under
+`out/session-logs/2026-12-10/fold4-boot50-0128-panic/`. The patch now passes the VAD board before the count, and
+the host test checks that order. A rebuilt kernel must boot before the haptics and fault-around A/B can proceed.
+
 ---
 
 ### Per-Target Busy-vCPU IPI Delivery (`2026-12-10`, host-tested only)

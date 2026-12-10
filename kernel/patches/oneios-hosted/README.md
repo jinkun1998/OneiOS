@@ -3123,7 +3123,14 @@ selects `AID8029` only for `iPhone19,4`; the V54/S24 Ultra path is unchanged.
 Host proof: Apple's `DeviceTree.v68ap.im4p` matched the profile SHA-384 and gave acoustic ID `8029`;
 `oneios-tool image apfs-ls` on the decrypted `24B91034` OS volume found `AID8029/Haptics/
 hapticengineconfig.plist` and `AID8029/VAD/actuator_general.{austrip,dspg}`; `kernel/tests/host.sh` and the
-focused runtime test pass. Phone A/B pending.
+focused runtime test pass.
+
+The first Fold4 phone boot of this patch (Boot 50, 2026-12-10) found a report-only defect: the new `vad_board`
+string was placed after the entry-count argument although the format string reads it first. The count was passed
+to `%s`, and the kernel data-aborted in `printf` while mounting the tuning links. The phone stopped the session and
+restored One UI by itself; the log is under `out/session-logs/2026-12-10/fold4-boot50-0128-panic/`. The patch now
+passes `source, point, board, vad_board, made`, and `kernel/tests/host.sh` checks that order. The fixed kernel must
+be phone-booted before the A/B is valid.
 
 ## 0128-fault-around-coalesce.patch (2026-12-10)
 

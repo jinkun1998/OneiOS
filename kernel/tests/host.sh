@@ -651,8 +651,12 @@ EOF
   } > "$t/test.c"
   "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$t/test.c" -o "$t/test" || fail "0127: build"
   "$t/test" || fail "0127: acoustic-ID tuning rule"
+  grep -qF 'source, point, board, vad_board,' kernel/patches/oneios-hosted/0127-audio-tunings-acoustic-id.patch ||
+    fail "0127: the tuning report must pass the VAD board before the entry count"
+  ! grep -qF 'source, point, board, made < 0 ? 0 : made,' kernel/patches/oneios-hosted/0127-audio-tunings-acoustic-id.patch ||
+    fail "0127: the entry count must not be passed as the VAD board's string"
   rm -rf "$t"
-  ok "0127: AID#### tuning folders supply their own Actuator chain"
+  ok "0127: AID#### tuning folders supply their own Actuator chain and report their arguments in order"
 else
   echo "skipped: 0127's tuning rule (no ${CC:-cc})"
 fi

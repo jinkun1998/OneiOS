@@ -260,7 +260,7 @@ the runtime ELF check reported `0` failures. The phone remains on One UI and its
 **Changelog:**
 
 - Runtime: fast spin-budget counter in [`runtime/xnuhost/stub/src/main.rs`](../runtime/xnuhost/stub/src/main.rs).
-- Source: [Fold4 branch comparison](https://github.com/jinkun1998/OneiOS/compare/e21ef9890aef34d778a081147c3f56d529cf3ce4a...feat/fold4-iphone-duo-27.2.1).
+- Source: [Fold4 branch comparison](https://github.com/jinkun1998/OneiOS/compare/e21ef98906defe463e6a124d3c399467964b86c6...feat/fold4-iphone-duo-27.2.1).
 
 ---
 

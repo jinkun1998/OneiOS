@@ -3172,3 +3172,35 @@ older runtime and a different haptics state, so this is not a clean performance 
 `oneios-fault-around` remains opt-in and is not enabled by default. The proof is under
 `out/session-logs/2026-12-10/fold4-boot51-0129-fault-around/`; One UI was restored in place and the mutable config
 was cleared.
+
+## 0129-fault-around-runs-only.patch (2026-12-10)
+
+Boot 51 showed that 0128's physical batching did not remove the cost of fault-around: most valid neighbours were
+isolated physical pages, so 0128 still mapped each one separately and the host made more `task_map` calls than with
+fault-around off. The gesture burst did not improve either (`touch -> next flush` p95 `744.9 ms`, first burst
+`2,375.8 ms`, versus Boot 49's `320.9 ms` and `1,262.1 ms`).
+
+0129 leaves an isolated valid neighbour to its ordinary demand fault and maps only physically contiguous runs of at
+least two pages. The guest page table, permissions and `oneios-fault-around=0` default do not change. The phone A/B
+must show fewer host maps without a new latency or stability regression before this can replace 0128's phone result.
+
+Host proof on Parallels (`24B91034`): `kernel/tests/host.sh` passed 36/36. The hosted kernel compiled through all
+215 patches, and `kernel.kc` was emitted at SHA-256
+`bcc14f520e16ba374dfa0aba38fcb5d41b89933fb78be6f93860a0a0216ba077`: audit 2,718 paired, 89 functions on the stub,
+11 data unpaired, **0 failures**; stubs-check 666 good, 0 bad.
+
+Boot 53 (2026-12-10) reached the first frame with no panic, but its gestures ran about five seconds after that frame
+while SpringBoard was still starting. Its `8,589.9 ms` first touch-to-flush result is therefore not a settled-state
+comparison. Boot 54 repeated the test after the same roughly 200-second settle used by Boot 52. It ran the standard
+nine gestures with no panic; the settled window reported `touch -> next flush` p95 `118.0 ms`, while the first
+gesture window was slower at `1,909.5 ms`. Boot 55 repeated the settled test: p95 was `1,246.5 ms` in the first
+gesture window and `1,405.0 ms` in the next.
+
+The mapping result is consistent: Boot 51's old isolated-neighbour path used `1,195,939` to `2,190,107` host
+`task_map` calls per 30-second window against `432,213` to `736,785` guest faults. Boots 54 and 55 kept host maps
+within `5` to `186` of guest faults and mapped only `2` to `72` fault-around pages per report. That removes 0128's
+extra one-page host calls, but the repeat boot's latency varied too much to enable fault-around by default. It stays
+opt-in. Proof: `out/session-logs/2026-12-10/fold4-boot53-0129-fault-around/`,
+`out/session-logs/2026-12-10/fold4-boot54-0129-fault-around/`, and
+`out/session-logs/2026-12-10/fold4-boot55-0129-fault-around/`. One UI was restored in place after every boot and
+the mutable config was cleared.

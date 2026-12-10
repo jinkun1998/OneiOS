@@ -1,0 +1,21 @@
+# 0129 (2026-12-10): map only contiguous fault-around runs.
+#
+# Fold4 Boot 51 with oneios-fault-around=8 and 0128's batching showed that most valid neighbours were isolated
+# physical pages: the guest still made far more host task_map calls than without fault-around, and the gesture burst
+# did not improve. 0128 already groups physically contiguous pages, but it still maps every isolated neighbour as a
+# one-page run. This patch leaves isolated neighbours to their ordinary demand fault and maps only runs of at least two
+# pages. The guest page table and permissions stay unchanged, and oneios-fault-around remains opt-in.
+diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
+--- a/osfmk/arm64/hosted/hosted_pmap.h
++++ b/osfmk/arm64/hosted/hosted_pmap.h
+@@ -1134,5 +1134,9 @@ static bool
+ hosted_fill_run_locked(pmap_t pmap, uint64_t va, pmap_paddr_t pa, uint32_t prot, uint64_t pages)
+ {
+-	if (pages == 0) {
++	/*
++	 * 0129: an isolated valid neighbour is not worth a host map: its ordinary demand fault maps one page. Only a
++	 * physically contiguous run saves host calls by replacing them with one map.
++	 */
++	if (pages < 2) {
+ 		return true;
+ 	}

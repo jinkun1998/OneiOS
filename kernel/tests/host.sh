@@ -681,6 +681,18 @@ grep -qF 'fault-around maps %llu, windows done already %llu, batches %llu' "$p01
   fail "0128 must report fault-around pages and host map batches"
 ok "0128: fault-around coalesces contiguous physical runs and stays opt-in"
 
+# 0129: fault-around must not turn isolated valid neighbours into extra one-page host maps. The guard checks the
+# actual patch: 0128's batching stays, but a run shorter than two pages is left to the ordinary demand fault.
+p0129=kernel/patches/oneios-hosted/0129-fault-around-runs-only.patch
+git apply --numstat "$p0129" >/dev/null 2>&1 || fail "0129: the patch must parse"
+grep -q '^0129-fault-around-runs-only\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0129 must stand in the series"
+grep -qF 'if (pages < 2)' "$p0129" || fail "0129 must skip isolated fault-around neighbours"
+grep -qF 'HPC(task_map, pmap->hosted_task, va, pages * ARM_PGBYTES, prot, pa)' \
+  kernel/patches/oneios-hosted/0128-fault-around-coalesce.patch ||
+  fail "0129 must keep 0128's contiguous host map"
+ok "0129: fault-around maps only contiguous runs of at least two pages"
+
 # OSMetaClass::preModLoad() takes the global class-loading lock until OSMetaClass::postModLoad() releases it.
 # Short-circuiting postModLoad behind `||` or `&&` leaves the global lock held forever on a link mismatch.
 postmodload_short_circuit() {

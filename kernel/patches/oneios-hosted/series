@@ -739,3 +739,6 @@
 # 0128 (2026-12-10): coalesce contiguous fault-around neighbours into one host task_map call. The guest page table
 # and permissions stay unchanged; oneios-fault-around remains off by default until a target-phone A/B. README.md, "0128".
 0128-fault-around-coalesce.patch
+# 0129 (2026-12-10): fault-around maps only physically contiguous runs of at least two pages. Isolated neighbours
+# return to their ordinary demand fault instead of adding a one-page host map. oneios-fault-around stays opt-in.
+0129-fault-around-runs-only.patch

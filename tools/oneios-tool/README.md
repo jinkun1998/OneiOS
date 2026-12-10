@@ -3058,6 +3058,8 @@ oneios-tool cycle --only return,collect --name NAME
 - `--exercise` runs the repeatable Fold4 nine-gesture workload after the first frame and before the hold: unlock,
   page and Control Center swipes, app launch, then three scrolls. It needs `watch`; the cycle returns to One UI
   after it. `summary.md` records the exercise step's time and result.
+- `collect` also writes `analysis.md`: the collected `xnuhost.log` as a boot summary plus its performance tables,
+  so an automated exercise run leaves the latency and CPU evidence beside `summary.md` and iOS's health report.
 - With `--kernel-out NAME`, compile the 24B156 hosted kernel with `build kernel --reference --no-prelink`.
   The prelink step checks and stages the collection from `out/kernel/24B156-NAME/kernel.kc`.
 - The checkout is `ONEIOS_ROOT`, else the folder at or above the current one with `scripts/bg.sh` and

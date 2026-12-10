@@ -590,6 +590,18 @@ impl Cycle<'_> {
 
     // ------------------------------------------------------------ collect
 
+    /// The collected xnuhost log as a boot summary and performance tables.
+    fn analysis(&self) -> Result<()> {
+        let path = self.out.join("xnuhost.log");
+        let log = oneios_log::parse::load(&path)?;
+        let mut text = "# OneiOS analysis\n\n".to_string();
+        text.push_str(&oneios_log::summary::report(&log, oneios_log::summary::Window::default(), false));
+        let (tables, notes) = oneios_log::reports::perf(&log);
+        text.push_str("\n# Performance\n\n");
+        text.push_str(&oneios_log::table::render(&tables, &notes, oneios_log::table::Format::Text));
+        fs::write(self.out.join("analysis.md"), text).context("analysis.md")
+    }
+
     fn collect(&mut self, adb: &Adb) -> Result<()> {
         for (name, file) in [("xnuhost.log", "session/xnuhost.log"), ("switch.log", "switch.log"), ("return.log", "return.log"), ("return.outcome", "return.outcome")] {
             // the last 2000 lines of the fork's own logs, the whole session log
@@ -600,6 +612,8 @@ impl Cycle<'_> {
             let ok = child.wait()?.success();
             println!("  {name}: {} bytes{}", out.metadata()?.len(), if ok { "" } else { " (not there)" });
         }
+        self.analysis()?;
+        println!("  analysis.md: the boot summary and performance tables");
         if !self.out.join("sums.txt").exists() && !adb.session_open().unwrap_or(true) {
             if let Ok(text) = phone::sums_text(adb) {
                 fs::write(self.out.join("sums.txt"), text)?;

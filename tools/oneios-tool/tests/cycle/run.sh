@@ -274,8 +274,10 @@ cmp -s "$KC" "$S/image/kernel.kc" && grep -q "^version=0.1.7" "$S/runtime.conf" 
   && ok "cycle: the phone has the new collection (built with --reference and the reference) and the new runtime" || bad "cycle: what is staged"
 [ "$(cat "$S/image/data.seed")" = "seed stand-in" ] && ok "cycle: data.seed is untouched" || bad "cycle: data.seed"
 no_session "$P" && ok "cycle: One UI is back, no session" || bad "cycle: a session is left"
-for f in xnuhost.log switch.log return.log return.outcome sums.txt summary.md; do [ -s "$D/full/$f" ] || bad "cycle: $f is missing in out/session-logs/DATE/full"; done
+for f in xnuhost.log switch.log return.log return.outcome sums.txt summary.md analysis.md; do [ -s "$D/full/$f" ] || bad "cycle: $f is missing in out/session-logs/DATE/full"; done
 cmp -s "$D/full/xnuhost.log" "$S/session/xnuhost.log" && ok "cycle: out/session-logs/DATE/full has the session's log, the fork's logs and sums.txt" || bad "cycle: the collected log"
+grep -q '^# OneiOS analysis$' "$D/full/analysis.md" && grep -q '^# Performance$' "$D/full/analysis.md" \
+  && ok "cycle: analysis.md has the boot summary and performance tables" || bad "cycle: analysis.md"
 # The source version is the fork checkout's own (ONEOS_DIR), not a fixed one: it moves with each upstream merge.
 # The source's version as Gradle computes it (since the fork's 0.5.14 both are counted from git): the tool's own reader,
 # whose evaluation of both forms app.rs's unit tests check (source_version_*).

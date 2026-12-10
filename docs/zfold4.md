@@ -159,7 +159,9 @@ The repeatable phone test injects the same nine-gesture burst twice, 60 seconds 
 second burst is the steady-state comparison:
 
 `oneios-tool cycle --exercise` now runs this workload automatically after the first frame, before the hold, and
-returns to One UI afterward. Use it with `--pull-data` to collect iOS's health report with the same cycle.
+returns to One UI afterward. Use it with `--pull-data` to collect iOS's health report with the same cycle. The
+cycle's `collect` also writes `analysis.md`, with the boot summary and performance tables from the same
+`xnuhost.log`, so touch latency, CPU and fault evidence lands beside the health report.
 
 | Boot | Disabled jobs | Touch p95 | Second-burst host CPU | iOS health |
 |---|---|---:|---:|---:|

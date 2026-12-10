@@ -1406,9 +1406,14 @@ page in the task's process), and the host at 482 % of 800 with 212 % in Linux's 
 - **The deferred queue joins entries** (`queue_join` of `runtime/abi/src/stub.rs`, `stub_abi.h`'s `xs_queue_join` in the C; unit-tested there, `queue_joins` and `queue_join_contained_map_exhaustive`): adjacent VA/file maps with the same protection extend the last map in either direction (ascending or descending, overflow-checked; descending and contained-subset dedup ported 2026-11-29 from `YMGPwcca/OneiOS` `72a54f6b`/`45e51953`, host-tested, not yet booted); a contained subset map with identical protection and backing offset is dropped without changing the larger pending map; adjacent or overlapping unmaps become
   one; an unmap followed by a map of the same range is the map alone (`MAP_FIXED` replaces the old page in one step: the
   pattern of a fault that changes an entry, the flush then the refill); a map followed by an unmap of the same range is
-  the unmap alone; the same range mapped twice keeps the later map. Only the last entry is looked at (one compare per
-  call). An unmap joined into the last entry that has to be taken back (a thread of the task was counted running) puts the
-  entry back as it was and is ordered, as before. The `perf:   queue:` line counts the joins (one host call less each).
+  the unmap alone; the same range mapped twice keeps the later map. The last entry is tried first. When it cannot join,
+  a map may join an earlier map in the trailing run of map entries when both have the same protection, their VA and
+  backing-file ranges are exactly contiguous in either direction, and every intervening map is disjoint from the
+  combined range. An unmap or protect ends that run and is never crossed; overlapping intervening maps also block the
+  join. This turns separate fills of one contiguous region into one `mmap` while preserving the queue's ordering
+  barriers. An unmap joined into the last entry that has to be taken back (a thread of the task was counted running)
+  puts the entry back as it was and is ordered, as before. The `perf:   queue:` line counts the joins (one host call
+  less each).
 - **Maps are populated** (`MAP_POPULATE`, `XS_MAP_POPULATE`): the stub's maps of the RAM memfd, in the release and in an
   order, and the kernel's `kernel_map` fill the page tables in the same call, so the faulting instruction's retry does
   not take a second, Linux, fault on the page it was just given.

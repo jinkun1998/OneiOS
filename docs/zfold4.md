@@ -224,6 +224,28 @@ passed, and `oneios-tool build runtime out/runtime/gic-duplicate-sgi` completed 
 
 ---
 
+### Deferred Map Coalescing (`2026-12-10`, host-tested only)
+
+Boot 49's settled window carried `106,910` maps by release, mean `36.88 us` each and p99 `114.69 us`; only `4,916`
+queue operations joined. The deferred queue only compared a new map with the last entry, so contiguous guest regions
+split by another disjoint pending map still paid one `mmap` each. The queue now falls back to the trailing run of map
+entries and joins an earlier map when protection matches, virtual and backing-file ranges are exactly contiguous in
+either direction, and intervening maps are disjoint. Unmap and protect entries remain hard barriers; overlapping
+intervening maps are not reordered.
+
+**Proof state:** host-tested on Parallels; phone A/B pending. The focused coalescer test passed `1/1`, all task-module
+tests passed `12/12`, `rustfmt --check` passed, and `oneios-tool build runtime out/runtime/deferred-map-coalesce`
+completed with the `xnuhost` binary at `3,781,672` bytes. The full xnuhost suite reached `378` passing tests and five
+unrelated failures: missing local image artifacts in two config tests, the existing Xiaomi NoRoom case, one display
+host-timing case, and one GPU PM4 case. The phone remains on One UI and its mutable session config remains clear.
+
+**Changelog:**
+
+- Runtime: deferred map coalescing in [`runtime/xnuhost/src/task.rs`](../runtime/xnuhost/src/task.rs).
+- Source: [Fold4 branch comparison](https://github.com/jinkun1998/OneiOS/compare/d81932532ce43c2bdcc126cf39584ab8108ade34...feat/fold4-iphone-duo-27.2.1).
+
+---
+
 ## Verified Device & Firmware Facts (`[F]`)
 
 Recorded in [profiles/host-galaxy-zfold4-sm8475.toml](../profiles/host-galaxy-zfold4-sm8475.toml), [runtime/bridges/hw/host_device.rs](../runtime/bridges/hw/host_device.rs), and [docs/hardware.md](hardware.md):

@@ -10,7 +10,7 @@
 //! darlingserver over a socket. iOS's libsystem_kernel is Apple's and issues `svc #0x80` itself, so here the call is
 //! trapped (seccomp, SIGSYS) and the transport is a shared page and two futex words.
 
-use xnuhost_abi::{XsFilterInsn, XS_FILTER_MAX};
+use xnuhost_abi::{XsFilterInsn, XsOp, XS_FILTER_MAX, XS_OP_MAP};
 
 /// The hand-off's explicit spin defaults (spin-host, spin-task), in microseconds: docs/booter.md 2.6a has the
 /// measurement. When unset in config (`None`), bounded adaptive spin ([`ADAPTIVE_SPIN_US`]) activates only on
@@ -417,6 +417,53 @@ pub fn refresh_after_ack(event: u32, reload: impl FnOnce() -> u32) -> u32 {
 #[inline]
 pub const fn ranges_overlap(a: u64, a_size: u64, b: u64, b_size: u64) -> bool {
     a_size != 0 && b_size != 0 && a < b.saturating_add(b_size) && b < a.saturating_add(a_size)
+}
+
+fn queue_join_map(pending: &mut [XsOp], n: usize, op: &XsOp) -> Option<XsOp> {
+    let last = pending.get_mut(n.checked_sub(1)?)?;
+    let before = *last;
+    if last.queue_join(op) {
+        return Some(before);
+    }
+    if op.op != XS_OP_MAP {
+        return None;
+    }
+
+    let mut start = n;
+    while start != 0 && pending[start - 1].op == XS_OP_MAP {
+        start -= 1;
+    }
+    if start == n {
+        return None;
+    }
+    for index in (start..n - 1).rev() {
+        let candidate = pending[index];
+        let ascending = candidate.prot == op.prot
+            && candidate.va.checked_add(candidate.size) == Some(op.va)
+            && candidate.offset.checked_add(candidate.size) == Some(op.offset)
+            && candidate.size.checked_add(op.size).is_some();
+        let descending = candidate.prot == op.prot
+            && op.va.checked_add(op.size) == Some(candidate.va)
+            && op.offset.checked_add(op.size) == Some(candidate.offset)
+            && candidate.size.checked_add(op.size).is_some();
+        if !ascending && !descending {
+            continue;
+        }
+        let lo = candidate.va.min(op.va);
+        let hi = candidate.va.saturating_add(candidate.size).max(op.va.saturating_add(op.size));
+        if pending[index + 1..n].iter().any(|entry| ranges_overlap(entry.va, entry.size, lo, hi - lo)) {
+            break;
+        }
+        let before = candidate;
+        let merged = &mut pending[index];
+        if descending {
+            merged.va = op.va;
+            merged.offset = op.offset;
+        }
+        merged.size += op.size;
+        return Some(before);
+    }
+    None
 }
 
 pub use machine::*;
@@ -1845,6 +1892,9 @@ mod machine {
     /// before when `op` went into it (for a take-back).
     fn queue_join(t: &Task, q: &mut Queue, op: &XsOp) -> Option<XsOp> {
         let n = t.npending.load(Relaxed) as usize;
+        if op.op == XS_OP_MAP {
+            return queue_join_map(&mut q.pending, n, op);
+        }
         let last = q.pending[..n].last_mut()?;
         let before = *last;
         last.queue_join(op).then_some(before)
@@ -1852,7 +1902,11 @@ mod machine {
 
     #[inline]
     fn cssc_fd_flag() -> u32 {
-        if mem::state().cssc_fd >= 0 { xnuhost_abi::XS_PROT_CSSC_FD } else { 0 }
+        if mem::state().cssc_fd >= 0 {
+            xnuhost_abi::XS_PROT_CSSC_FD
+        } else {
+            0
+        }
     }
 
     fn ensure_user_cssc_pool_mapped(t: &Task, pool_va: u64, pool_off: u64, pool_size: u64) {
@@ -3232,5 +3286,48 @@ mod tests {
         assert!(ranges_overlap(base - 0x4000, size + 0x8000, base, size));
         // Saturating addition avoids wraparound false negatives/panics near u64::MAX.
         assert!(ranges_overlap(u64::MAX - 0x1000, 0x2000, u64::MAX - 0x800, 0x800));
+    }
+
+    #[test]
+    fn deferred_maps_merge_across_disjoint_maps_only() {
+        use xnuhost_abi::{XsOp, XS_OP_MAP, XS_OP_UNMAP};
+
+        const PAGE: u64 = 0x4000;
+        let map =
+            |va: u64, size: u64, prot: u32, offset: u64| XsOp { op: XS_OP_MAP, prot, va, size, offset, result: 0 };
+        let mut pending = [map(0x10_0000, PAGE, 3, 0x10_0000), map(0x30_0000, PAGE, 3, 0x30_0000)];
+        let middle = map(0x10_0000 + PAGE, PAGE, 3, 0x10_0000 + PAGE);
+        let count = pending.len();
+        assert!(queue_join_map(&mut pending, count, &middle).is_some());
+        assert_eq!(pending[0].va, 0x10_0000);
+        assert_eq!(pending[0].size, 2 * PAGE);
+        assert_eq!(pending[0].offset, 0x10_0000);
+        assert_eq!(pending[1].va, 0x30_0000);
+
+        let mut pending = [map(0x30_0000, PAGE, 3, 0x30_0000), map(0x10_0000, PAGE, 3, 0x10_0000)];
+        let middle = map(0x30_0000 - PAGE, PAGE, 3, 0x30_0000 - PAGE);
+        let count = pending.len();
+        assert!(queue_join_map(&mut pending, count, &middle).is_some());
+        assert_eq!(pending[0].va, 0x30_0000 - PAGE);
+        assert_eq!(pending[0].size, 2 * PAGE);
+        assert_eq!(pending[0].offset, 0x30_0000 - PAGE);
+        assert_eq!(pending[1].va, 0x10_0000);
+
+        let mut pending =
+            [map(0x10_0000, PAGE, 3, 0x10_0000), map(0x10_0000 + PAGE / 2, PAGE, 3, 0x10_0000 + PAGE / 2)];
+        let middle = map(0x10_0000 + PAGE, PAGE, 3, 0x10_0000 + PAGE);
+        let count = pending.len();
+        assert!(queue_join_map(&mut pending, count, &middle).is_none());
+
+        let mut pending = [
+            map(0x10_0000, PAGE, 3, 0x10_0000),
+            XsOp { op: XS_OP_UNMAP, prot: 0, va: 0x10_0000 + PAGE, size: PAGE, offset: 0, result: 0 },
+        ];
+        let middle = map(0x10_0000 + PAGE, PAGE, 3, 0x10_0000 + PAGE);
+        let count = pending.len();
+        assert!(queue_join_map(&mut pending, count, &middle).is_some());
+        assert_eq!(pending[0].va, 0x10_0000);
+        assert_eq!(pending[1].op, XS_OP_MAP);
+        assert_eq!(pending[1].va, 0x10_0000 + PAGE);
     }
 }

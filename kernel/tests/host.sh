@@ -657,6 +657,21 @@ else
   echo "skipped: 0127's tuning rule (no ${CC:-cc})"
 fi
 
+# 0128: fault-around must stay opt-in and map a contiguous run in one host call. The guard checks the actual patch,
+# not a copy of its logic: a per-page task_map would restore the syscall storm this patch removes.
+p0128=kernel/patches/oneios-hosted/0128-fault-around-coalesce.patch
+grep -q '^0128-fault-around-coalesce\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0128 must stand in the series"
+grep -qF 'TUNABLE(uint32_t, hosted_fault_around, "oneios-fault-around", 0)' "$p0128" ||
+  fail "0128 must keep oneios-fault-around off by default"
+grep -qF 'prot == run_prot && pa == run_pa + run_pages * ARM_PGBYTES' "$p0128" ||
+  fail "0128 must coalesce only equal-protection contiguous physical pages"
+grep -qF 'HPC(task_map, pmap->hosted_task, va, pages * ARM_PGBYTES, prot, pa)' "$p0128" ||
+  fail "0128 must map a contiguous fault-around run in one host call"
+grep -qF 'fault-around maps %llu, windows done already %llu, batches %llu' "$p0128" ||
+  fail "0128 must report fault-around pages and host map batches"
+ok "0128: fault-around coalesces contiguous physical runs and stays opt-in"
+
 # OSMetaClass::preModLoad() takes the global class-loading lock until OSMetaClass::postModLoad() releases it.
 # Short-circuiting postModLoad behind `||` or `&&` leaves the global lock held forever on a link mismatch.
 postmodload_short_circuit() {

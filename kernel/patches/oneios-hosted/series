@@ -736,3 +736,6 @@
 # An AID#### oneios-audio-tunings value now supplies both Haptics and VAD links; existing symlinks are refreshed so a
 # current Data store changes without a new seed. README.md, "0127".
 0127-audio-tunings-acoustic-id.patch
+# 0128 (2026-12-10): coalesce contiguous fault-around neighbours into one host task_map call. The guest page table
+# and permissions stay unchanged; oneios-fault-around remains off by default until a target-phone A/B. README.md, "0128".
+0128-fault-around-coalesce.patch

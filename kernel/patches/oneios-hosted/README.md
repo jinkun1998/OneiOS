@@ -3124,3 +3124,18 @@ Host proof: Apple's `DeviceTree.v68ap.im4p` matched the profile SHA-384 and gave
 `oneios-tool image apfs-ls` on the decrypted `24B91034` OS volume found `AID8029/Haptics/
 hapticengineconfig.plist` and `AID8029/VAD/actuator_general.{austrip,dspg}`; `kernel/tests/host.sh` and the
 focused runtime test pass. Phone A/B pending.
+
+## 0128-fault-around-coalesce.patch (2026-12-10)
+
+Fold4 Boot 49's first two 30-second windows spent 30.6 and 26.4 seconds of guest CPU in `vm_fault`, with 407,870 and
+437,320 full faults. Almost every fault also made one host `task_map`: the guest page tables demand pages one at a time,
+then the hosted TLB maps each one into the Linux task. `0046`'s fault-around already maps valid neighbours, but one page
+per host call; `0050` prevents repeating completed windows but does not reduce those calls.
+
+`0128` groups fault-around neighbours only when their XNU entries have the same protection and their guest physical
+pages are contiguous. Each run becomes one `task_map` call. The XNU page table, guest permissions, shared-region
+tracking and flush rules stay unchanged. A failed run leaves its window eligible for retry. `oneios-perf` now reports
+`fault-around maps P, windows done already W, batches B`; `P` is pages and `B` host map calls.
+
+`oneios-fault-around=N` stays off by default. This changes host mapping behavior, so the target phone must compare the
+same gesture/app workload before enabling it. Host-checked by `kernel/tests/host.sh`; **not phone-booted**.

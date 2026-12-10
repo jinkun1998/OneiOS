@@ -1,0 +1,128 @@
+# 0128 (2026-12-10): coalesce fault-around neighbours into contiguous host map calls.
+#
+# Fold4 boot 49 spent most guest CPU in XNU's vm_fault path: 407,870-437,320 full faults per 30 s and almost one
+# host task_map per guest fault. 0046's fault-around maps each valid neighbour separately, and 0050 stopped the old
+# repeated-window problem but still left one Linux mmap per page. 0128 groups neighbours whose XNU entries have the
+# same protection and whose guest physical pages are contiguous, then maps the whole run with one task_map call.
+# The guest page table and permissions are unchanged; oneios-fault-around remains off by default until a phone A/B
+# proves the batched mapping on the target device.
+diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
+--- a/osfmk/arm64/hosted/hosted_pmap.h
++++ b/osfmk/arm64/hosted/hosted_pmap.h
+@@ -414,6 +414,7 @@
+  * TLB lock's taken, contended, wait ticks, held ticks. Read without the lock: a report, not an exact sum. */
+ static uint64_t hosted_fault_around_maps;          /* 0046 (hosted_fill_around_locked) */
+ static uint64_t hosted_fault_around_skipped;       /* 0050: windows done already */
++static uint64_t hosted_fault_around_batches;       /* 0128: host map calls for fault-around runs */
+ static uint64_t hosted_kernel_enters_same;         /* 0075: kernel entries made again unchanged (hosted_kernel_enter_same) */
+ void hosted_pmap_perf(uint64_t out[18]);
+ void
+@@ -1127,6 +1128,27 @@
+  * entries that already allowed the access; each costs a trap and a release, a fault-around map one mmap in the task.
+  */
+ static TUNABLE(uint32_t, hosted_fault_around, "oneios-fault-around", 0);
++
++/* One host map for a run of contiguous virtual and physical pages. */
++static bool
++hosted_fill_run_locked(pmap_t pmap, uint64_t va, pmap_paddr_t pa, uint32_t prot, uint64_t pages)
++{
++	if (pages == 0) {
++		return true;
++	}
++	for (uint64_t i = 0; i < pages; i++) {
++		hosted_nested_mark(pmap, va + i * ARM_PGBYTES);
++	}
++	if (HPC(task_map, pmap->hosted_task, va, pages * ARM_PGBYTES, prot, pa) != 0) {
++		return false;
++	}
++	for (uint64_t i = 0; i < pages; i++) {
++		os_atomic_add(&hosted_fault_around_maps, 1, relaxed);
++		hosted_check_filled(pmap, va + i * ARM_PGBYTES, pa + i * ARM_PGBYTES, prot);
++	}
++	os_atomic_inc(&hosted_fault_around_batches, relaxed);
++	return true;
++}
+ 
+ /* The neighbours of a filled page. The pmap's lock (shared) and its TLB word held. */
+ static void
+@@ -1150,20 +1172,53 @@
+ 		os_atomic_inc(&hosted_fault_around_skipped, relaxed);
+ 		return;
+ 	}
+-	*slot = base | 1;
++	uint64_t run_va = 0, run_pages = 0;
++	pmap_paddr_t run_pa = 0;
++	uint32_t run_prot = 0;
++	bool complete = true;
+ 	for (uint64_t at = base; at < base + span; at += ARM_PGBYTES) {
+ 		if (at == va || at >= hosted_info.user_va_limit) {
++			if (run_pages != 0 && !hosted_fill_run_locked(pmap, run_va, run_pa, run_prot, run_pages)) {
++				complete = false;
++			}
++			run_pages = 0;
+ 			continue;
+ 		}
+ 		pt_entry_t pte = hosted_walk(pmap, at);
+ 		uint32_t prot = hosted_pte_prot(pte, true);
+ 		if (prot == 0 || !hosted_pa_in_window(pte_to_pa(pte))) {
++			if (run_pages != 0 && !hosted_fill_run_locked(pmap, run_va, run_pa, run_prot, run_pages)) {
++				complete = false;
++			}
++			run_pages = 0;
+ 			continue;
+ 		}
+-		hosted_nested_mark(pmap, at);
+-		if (HPC(task_map, pmap->hosted_task, at, ARM_PGBYTES, prot, pte_to_pa(pte)) == 0) {
+-			os_atomic_inc(&hosted_fault_around_maps, relaxed);
+-			hosted_check_filled(pmap, at, pte_to_pa(pte), prot);
++		pmap_paddr_t pa = pte_to_pa(pte);
++		if (run_pages != 0 && prot == run_prot && pa == run_pa + run_pages * ARM_PGBYTES) {
++			run_pages++;
++			continue;
++		}
++		if (run_pages != 0 && !hosted_fill_run_locked(pmap, run_va, run_pa, run_prot, run_pages)) {
++			complete = false;
++		}
++		run_va = at;
++		run_pa = pa;
++		run_prot = prot;
++		run_pages = 1;
++	}
++	if (run_pages != 0 && !hosted_fill_run_locked(pmap, run_va, run_pa, run_prot, run_pages)) {
++		complete = false;
++	}
++	if (complete) {
++		*slot = base | 1;
++	}
++}
++
++uint64_t hosted_pmap_fault_around_batches(void);
++uint64_t
++hosted_pmap_fault_around_batches(void)
++{
++	return os_atomic_load(&hosted_fault_around_batches, relaxed);
+ 		}
+ 	}
+ }
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1367,11 +1367,16 @@
+ 		    hosted_perf_us(pm[7] - pmap_last[7]) * 100 / wall_us, hosted_perf_us(pm[7] - pmap_last[7]) * 1000 / wall_us % 10,
+ 		    hosted_copyio_stats.copies - copies_last, hosted_copyio_stats.faults - copy_faults_last);
+ 		/* 0045: the user pmaps' own TLB words, and where the user unmaps came from */
++		extern uint64_t hosted_pmap_fault_around_batches(void);
++		static uint64_t fault_around_batches_last;
++		uint64_t fault_around_batches = hosted_pmap_fault_around_batches();
+ 		printf("oneios-perf:   user TLB words taken %llu, %llu waited (%llu us waiting); unmaps: %llu for a task's own flushes, "
+ 		    "%llu from %llu shared-region or commpage flushes, which skipped %llu tasks that never filled there; "
+-		    "fault-around maps %llu, windows done already %llu\n", pm[8] - pmap_last[8], pm[9] - pmap_last[9],
++		    "fault-around maps %llu, windows done already %llu, batches %llu\n", pm[8] - pmap_last[8], pm[9] - pmap_last[9],
+ 		    hosted_perf_us(pm[10] - pmap_last[10]), pm[11] - pmap_last[11], pm[12] - pmap_last[12], pm[13] - pmap_last[13],
+-		    pm[14] - pmap_last[14], pm[15] - pmap_last[15], pm[16] - pmap_last[16]);
++		    pm[14] - pmap_last[14], pm[15] - pmap_last[15], pm[16] - pmap_last[16],
++		    fault_around_batches - fault_around_batches_last);
++		fault_around_batches_last = fault_around_batches;
+ 		/* 0075: the fills' time is their own (a fill whose thread was switched out is counted here, not timed); the kernel's
+ 		 * own entries made again unchanged (no host map); the hints given to the host for its clocks */
+ 		printf("oneios-perf:   0075: fills switched out %llu (not in the fill time); kernel entries made again unchanged %llu "

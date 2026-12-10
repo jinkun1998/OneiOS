@@ -235,6 +235,19 @@ updated runtime. The same boot's opt-in fault-around A/B was not an improvement 
 `744.9 ms`, first burst `2,375.8 ms`, versus Boot 49's `320.9 ms` and `1,262.1 ms`), so `oneios-fault-around`
 remains off by default. Proof: `out/session-logs/2026-12-10/fold4-boot51-0129-fault-around/`.
 
+Boot 52 (2026-12-10) phone-booted runtime `0.1.57-fold4.4` with the corrected kernel. The report now names
+`AID8029/Haptics` and `AID8029/VAD/actuator_general`, stage 5/status 0; iOS's haptics report shows the server up,
+preset missing `0`, gave up `0`, chain made `1`, and no missing strips file. The first frame was reached without a
+panic, the nine-gesture cycle completed, and One UI was restored in place. Proof:
+`out/session-logs/2026-12-10/fold4-boot52-haptics-runtime/`.
+
+**Changelog:**
+
+- Runtime acoustic-ID selection: [`798b3eab`](https://github.com/jinkun1998/OneiOS/commit/798b3eabb34fe2da766631bfd72a598190c96177).
+- Kernel report context and argument order: [`4174dcc7`](https://github.com/jinkun1998/OneiOS/commit/4174dcc708ab133ec0d6ad009472263ec7546b08).
+- Proof state: corrected kernel and updated runtime phone-booted on Fold4; `oneios-fault-around` remains host-tested
+  and opt-in only.
+
 ---
 
 ### Per-Target Busy-vCPU IPI Delivery (`2026-12-10`, host-tested only)

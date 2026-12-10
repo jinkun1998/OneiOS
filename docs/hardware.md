@@ -2683,6 +2683,11 @@ the tuning mount reached stage 5/status 0. The staged runtime was still `0.1.57-
 updated runtime must boot before the `AID8029` haptics behavior is proved. One UI was restored in place and the
 mutable config was cleared.
 
+Boot 52 (2026-12-10) proved the repair on Fold4 with runtime `0.1.57-fold4.4` and the corrected kernel. The kernel
+report names `AID8029/Haptics` and `AID8029/VAD/actuator_general`, stage 5/status 0. iOS's haptics report shows the
+server up, preset missing `0`, gave up `0`, chain made `1`, and no missing strips file. The boot reached its first
+frame, completed the nine-gesture cycle, and restored One UI in place.
+
 ### The boot of 2026-11-23: no haptic was asked for (fix-haptics-waveform, 2026-11-23)
 
 **What the boot was read as:** main `44d9c49` with 0086 on the phone, `ONEIOS HAPTIC: counters: Actuator 1 opens ...

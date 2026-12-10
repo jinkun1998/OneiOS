@@ -3136,8 +3136,14 @@ and the patch applies to the full 214-patch series.
 Boot 51 (2026-12-10) phone-booted the corrected kernel, SHA-256
 `8ac9054864ee08f9294e783f2feaf3fa2bc59e18aef27c32ec89c2fc042d4885`: it reached the first frame with no panic and
 reported `oneios-audio-tunings: ... V68/Haptics ... AID8022/VAD/actuator_general ... stage 5, status 0`. The phone's
-staged runtime was still the older `0.1.57-fold4.3` and selected `V68`, so the acoustic-ID runtime selection still
-needs its own phone boot. One UI was restored in place and the mutable config was cleared.
+staged runtime was still the older `0.1.57-fold4.3` and selected `V68`.
+
+Boot 52 (2026-12-10) phone-booted runtime `0.1.57-fold4.4` (`xnuhost` SHA-256
+`cb3ecc0507fb290381de887b5e7d64268a939a763c99535b7a7a2628e4fe4c5a`) with the corrected kernel. It reached the first
+frame with no panic and reported `oneios,xnuhost/Haptics -> AID8029/Haptics` and
+`oneios,xnuhost/VAD/d42_actuator_general -> AID8029/VAD/actuator_general`, stage 5/status 0. iOS's haptics report
+shows the server up, preset missing `0`, gave up `0`, chain made `1`, and no missing strips file. One UI was restored
+in place and the mutable config was cleared. Proof: `out/session-logs/2026-12-10/fold4-boot52-haptics-runtime/`.
 
 ## 0128-fault-around-coalesce.patch (2026-12-10)
 

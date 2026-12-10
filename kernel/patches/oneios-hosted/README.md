@@ -3096,7 +3096,8 @@ and returned cleanly to One UI. Fold4's profile now carries `com.apple.chronod`;
 Fold4 Boot 59 (2026-12-10) also added `com.apple.chrono.WidgetRenderer-Default`. The kernel proved the new label was
 written to `disabled.plist`, but iOS still launched `WidgetRenderer_Default`; its GPU submissions and 15,000+ faults
 continued, and the gesture windows reported `898.7 ms` and `771.5 ms` touch p95. The label is therefore not a way to
-stop the extension and is not a Fold4 default.
+stop the extension and is not a Fold4 default. The latest phone logs are under
+`out/session-logs/2026-12-10/fold4-boot59-widget-renderer-off/`.
 ## 0126: Preserve hosted mappings when pages become reusable
 
 `oneios-reusable-keep=1` makes `MADV_FREE_REUSABLE` retain an installed mapping when an internal
@@ -3115,8 +3116,7 @@ Fold4 Boots 56 and 57 (2026-12-10) phone-tested the option. It retained `20,000`
 30-second report and Boot 56 had no jetsam kills, but SpringBoard and widget hangs increased and the repeat's first
 gesture window reached `2,933.9 ms` touch p95 with six of nine gestures lacking a following guest frame. The repeat
 also let `ram=auto` grow the guest to `5,888 MiB`, leaving the host near `1.7 GiB` and swapping Android pages. The
-option stays off on Fold4; proof is under `out/session-logs/2026-12-10/fold4-boot56-reusable-keep/` and
-`out/session-logs/2026-12-10/fold4-boot57-reusable-keep-repeat/`.
+option stays off on Fold4.
 [Fork patch and measurements](https://github.com/DriftCore647/OneiOS-S25-Ultra/commit/2c07baaf9b9b4c6682d9db0b2d1648ab2d9b14d6)
 
 ## 0127-audio-tunings-acoustic-id.patch (2026-12-10)
@@ -3155,7 +3155,7 @@ Boot 52 (2026-12-10) phone-booted runtime `0.1.57-fold4.4` (`xnuhost` SHA-256
 frame with no panic and reported `oneios,xnuhost/Haptics -> AID8029/Haptics` and
 `oneios,xnuhost/VAD/d42_actuator_general -> AID8029/VAD/actuator_general`, stage 5/status 0. iOS's haptics report
 shows the server up, preset missing `0`, gave up `0`, chain made `1`, and no missing strips file. One UI was restored
-in place and the mutable config was cleared. Proof: `out/session-logs/2026-12-10/fold4-boot52-haptics-runtime/`.
+in place and the mutable config was cleared.
 
 ## 0128-fault-around-coalesce.patch (2026-12-10)
 
@@ -3181,9 +3181,8 @@ Boot 51 (2026-12-10) phone-booted the corrected haptics kernel with `oneios-faul
 frame with no panic, then ran the standard nine gestures. The gesture burst reported `touch -> next flush` p95
 `744.9 ms` (first burst `2,375.8 ms`), versus Boot 49's `320.9 ms` (first burst `1,262.1 ms`). Boot 51 used the
 older runtime and a different haptics state, so this is not a clean performance A/B; the conservative result is that
-`oneios-fault-around` remains opt-in and is not enabled by default. The proof is under
-`out/session-logs/2026-12-10/fold4-boot51-0129-fault-around/`; One UI was restored in place and the mutable config
-was cleared.
+`oneios-fault-around` remains opt-in and is not enabled by default. One UI was restored in place and the mutable
+config was cleared; the session folder was cleaned after the findings were recorded.
 
 ## 0129-fault-around-runs-only.patch (2026-12-10)
 
@@ -3212,7 +3211,5 @@ The mapping result is consistent: Boot 51's old isolated-neighbour path used `1,
 `task_map` calls per 30-second window against `432,213` to `736,785` guest faults. Boots 54 and 55 kept host maps
 within `5` to `186` of guest faults and mapped only `2` to `72` fault-around pages per report. That removes 0128's
 extra one-page host calls, but the repeat boot's latency varied too much to enable fault-around by default. It stays
-opt-in. Proof: `out/session-logs/2026-12-10/fold4-boot53-0129-fault-around/`,
-`out/session-logs/2026-12-10/fold4-boot54-0129-fault-around/`, and
-`out/session-logs/2026-12-10/fold4-boot55-0129-fault-around/`. One UI was restored in place after every boot and
-the mutable config was cleared.
+opt-in. One UI was restored in place after every boot and the mutable config was cleared; the session folders were
+cleaned after these metrics were recorded.

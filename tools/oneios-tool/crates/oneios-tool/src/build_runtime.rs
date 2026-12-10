@@ -174,7 +174,7 @@ impl Build {
             .into_iter()
             .find_map(setting)
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.ndk.join("../.."));
+            .unwrap_or_else(|| sdk_root_from_ndk(&self.ndk));
         let sdk = std::path::absolute(sdk)?;
         let d8 = fs::read_dir(sdk.join("build-tools"))
             .into_iter()
@@ -251,6 +251,10 @@ fn mode(path: &Path, bits: u32) -> io::Result<()> {
 fn executable(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn sdk_root_from_ndk(ndk: &Path) -> PathBuf {
+    ndk.parent().and_then(Path::parent).unwrap_or(ndk).to_path_buf()
 }
 
 fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Result<()> {
@@ -528,5 +532,16 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("build runtime: {err}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_root_uses_ndk_parent_without_dotdot() {
+        let ndk = Path::new("/home/user/Android/Sdk/ndk/28.2.13676358");
+        assert_eq!(sdk_root_from_ndk(ndk), Path::new("/home/user/Android/Sdk"));
     }
 }

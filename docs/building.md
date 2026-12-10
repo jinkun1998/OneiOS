@@ -409,6 +409,8 @@ runtime/tests/host.sh             # what CI runs for the runtime: cargo test, fm
 program is stripped with the NDK's `llvm-strip` into `STAGE/bin`. The two target dirs keep the two builds from
 rebuilding each other. `xnuhost`'s Rust build script builds the task stub and links its
 flat blob in; `drm2kgsl-sys`'s `build.rs` compiles the patched renderer from `external/virglrenderer` (below).
+When `ANDROID_SDK_ROOT` and `ANDROID_HOME` are unset, the Rust build derives the SDK root from the NDK directory's
+parent path without a `..` component, so a symlinked `Sdk/ndk/<revision>` still finds sibling `build-tools/*/d8`.
 
 For work on one crate (`cd runtime` first):
 

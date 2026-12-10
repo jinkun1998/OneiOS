@@ -3129,8 +3129,15 @@ The first Fold4 phone boot of this patch (Boot 50, 2026-12-10) found a report-on
 string was placed after the entry-count argument although the format string reads it first. The count was passed
 to `%s`, and the kernel data-aborted in `printf` while mounting the tuning links. The phone stopped the session and
 restored One UI by itself; the log is under `out/session-logs/2026-12-10/fold4-boot50-0128-panic/`. The patch now
-passes `source, point, board, vad_board, made`, and `kernel/tests/host.sh` checks that order. The fixed kernel must
-be phone-booted before the A/B is valid.
+passes `source, point, board, vad_board, made`, and `kernel/tests/host.sh` checks that order. The first rebuild after
+that source edit also exposed a dropped base-context line in the report hunk; the host test now checks that context,
+and the patch applies to the full 214-patch series.
+
+Boot 51 (2026-12-10) phone-booted the corrected kernel, SHA-256
+`8ac9054864ee08f9294e783f2feaf3fa2bc59e18aef27c32ec89c2fc042d4885`: it reached the first frame with no panic and
+reported `oneios-audio-tunings: ... V68/Haptics ... AID8022/VAD/actuator_general ... stage 5, status 0`. The phone's
+staged runtime was still the older `0.1.57-fold4.3` and selected `V68`, so the acoustic-ID runtime selection still
+needs its own phone boot. One UI was restored in place and the mutable config was cleared.
 
 ## 0128-fault-around-coalesce.patch (2026-12-10)
 
@@ -3150,4 +3157,12 @@ same gesture/app workload before enabling it.
 Host proof on Parallels (`24B91034`, 4 jobs): `kernel/tests/host.sh` passed 35/35. The hosted kernel compiled through
 all 214 patches (`xnu.macho` SHA-256 `7c6184953524f11a...`), and `kernel.kc` was emitted at SHA-256
 `593cab3fc9d8d52d...`: audit 2,718 paired, 89 functions on the stub, 11 data unpaired, **0 failures**; stubs-check
-666 good, 0 bad. **Not phone-booted.**
+666 good, 0 bad.
+
+Boot 51 (2026-12-10) phone-booted the corrected haptics kernel with `oneios-fault-around=8`. It reached the first
+frame with no panic, then ran the standard nine gestures. The gesture burst reported `touch -> next flush` p95
+`744.9 ms` (first burst `2,375.8 ms`), versus Boot 49's `320.9 ms` (first burst `1,262.1 ms`). Boot 51 used the
+older runtime and a different haptics state, so this is not a clean performance A/B; the conservative result is that
+`oneios-fault-around` remains opt-in and is not enabled by default. The proof is under
+`out/session-logs/2026-12-10/fold4-boot51-0129-fault-around/`; One UI was restored in place and the mutable config
+was cleared.

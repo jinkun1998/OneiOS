@@ -2675,8 +2675,13 @@ then no Core Haptics XPC timeouts and an Actuator signal above `-120 dB`.
 
 The first phone attempt (Boot 50, 2026-12-10) reached the tuning mount but data-aborted in its report: the new VAD
 board string and the existing entry count were passed to `printf` in the wrong order. The kernel stopped the session
-and One UI was restored. The argument order is fixed and covered by `kernel/tests/host.sh`; the rebuilt kernel still
-needs the phone boot above.
+and One UI was restored. The argument order is fixed and covered by `kernel/tests/host.sh`; the first rebuild also
+caught a dropped base-context line in that report hunk, now covered by the host test and a full-series patch apply.
+
+Boot 51 (2026-12-10) phone-booted the corrected kernel (`8ac9054864ee08f9...`): first frame reached, no panic, and
+the tuning mount reached stage 5/status 0. The staged runtime was still `0.1.57-fold4.3`, so it selected `V68`; the
+updated runtime must boot before the `AID8029` haptics behavior is proved. One UI was restored in place and the
+mutable config was cleared.
 
 ### The boot of 2026-11-23: no haptic was asked for (fix-haptics-waveform, 2026-11-23)
 

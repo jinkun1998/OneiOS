@@ -90,7 +90,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			made++;
  		}
  	}
-@@ -10227,12 +10263,16 @@
+@@ -10227,14 +10263,17 @@
  	native_gpu_addon_mount(p, scratch, 0xa00, source, sizeof(source), point, sizeof(point), visible, own,
  	    &oneios_audio_tunings_stage, &oneios_audio_tunings_status);
  	vnode_t vp = NULLVP;
@@ -103,8 +103,11 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	printf("oneios-audio-tunings: %s over %s: oneios,xnuhost/Haptics -> %s/Haptics, oneios,xnuhost/VAD/d42_actuator_general -> "
 -	    "AID8022/VAD/actuator_general (%d entries made%s), the Actuator's strip %s; stage %d, status %d (stage 5 status 0: "
 +	    "%s/VAD/actuator_general (%d entries made or refreshed%s), the Actuator's strip %s; stage %d, status %d (stage 5 status 0: "
-+	    "mounted, the iPhone's haptics preset visible as oneios,xnuhost's)\n", source, point, board, vad_board,
-+	    made < 0 ? 0 : made, made < 0 ? ", an error" : "", strip ? "visible" : "NOT visible", oneios_audio_tunings_stage,
+-	    "mounted, the iPhone's haptics preset visible as oneios,xnuhost's)\n", source, point, board, made < 0 ? 0 : made,
++	    "mounted, the iPhone's haptics preset visible as oneios,xnuhost's)\n", source, point, board,
++	    vad_board, made < 0 ? 0 : made,
+-	    made < 0 ? ", an error" : "", strip ? "visible" : "NOT visible", oneios_audio_tunings_stage,
++	    made < 0 ? ", an error" : "", strip ? "visible" : "NOT visible", oneios_audio_tunings_stage,
  	    oneios_audio_tunings_status);
  }
  #endif /* XNU_HOSTED */

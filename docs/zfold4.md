@@ -225,7 +225,15 @@ The first phone attempt (Boot 50, 2026-12-10) exposed a report-only argument-ord
 entry count was passed where the new VAD-board `%s` was expected. `printf` data-aborted during kernel startup. The
 session stopped itself and One UI was restored; the proof is under
 `out/session-logs/2026-12-10/fold4-boot50-0128-panic/`. The patch now passes the VAD board before the count, and
-the host test checks that order. A rebuilt kernel must boot before the haptics and fault-around A/B can proceed.
+the host test checks that order. The first rebuild also caught a dropped base-context line in the report hunk; the
+host test now checks that context and the patch applies to the full hosted series.
+
+Boot 51 (2026-12-10) phone-booted the corrected kernel (`8ac9054864ee08f9...`): first frame reached, no panic,
+`oneios-audio-tunings` mounted at stage 5/status 0, and One UI restored in place afterward. The staged runtime was
+still `0.1.57-fold4.3`, so it selected `V68` rather than `AID8029`; the haptics repair still needs a boot with the
+updated runtime. The same boot's opt-in fault-around A/B was not an improvement (`touch -> next flush` p95
+`744.9 ms`, first burst `2,375.8 ms`, versus Boot 49's `320.9 ms` and `1,262.1 ms`), so `oneios-fault-around`
+remains off by default. Proof: `out/session-logs/2026-12-10/fold4-boot51-0129-fault-around/`.
 
 ---
 

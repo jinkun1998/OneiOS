@@ -2655,6 +2655,24 @@ plays (a toggle in Settings, a long press on an icon); then `ONEIOS HAPTIC: coun
 Settings > Sounds & Haptics > Keyboard Feedback > Haptic on (iOS's default is off). If the strip is visible and the
 Actuator still gets silence, the next reading is VirtualAudio's DSP set-up lines for `[vzzz]` in the same log.
 
+#### Fold4's `V68` tuning name (`2026-12-10`, host-tested; phone A/B pending)
+
+Boot 49's Fold4 profile passed `oneios-audio-tunings=V68`. The union mounted, but the kernel reported
+`stage 3, status 2`: the sealed `24B91034` OS volume has no `V68` tuning folder, so Core Haptics' server could not
+load `hapticengineconfig.plist`, gave up, and SpringBoard logged `12` XPC timeouts.
+
+The source is the device's acoustic ID, not its board name. Apple's `DeviceTree.v68ap.im4p` (SHA-384
+`3994b59e…`) gives `/product/audio/acoustic-id = 0x1f5d` (`8029`), and the decrypted OS volume contains
+`/Library/Audio/Tunings/AID8029/Haptics/hapticengineconfig.plist` plus
+`AID8029/VAD/actuator_general.{austrip,dspg}`. The runtime now selects `AID8029` for `iPhone19,4` only.
+Hosted 0127 makes an `AID####` tuning name supply both the Haptics and VAD links and refreshes stale symlinks in
+an existing Data store. `V54` still uses `AID8022`, so the S24 Ultra path is unchanged.
+
+**Tested:** the device tree and APFS paths above were read from Apple's exact `24B91034` artifacts;
+`kernel/tests/host.sh` and the focused xnuhost test pass on Parallels. **Not phone-booted:** the next Fold4 boot
+must show `oneios-audio-tunings: ... AID8029/Haptics ... AID8029/VAD/actuator_general ... stage 5, status 0`,
+then no Core Haptics XPC timeouts and an Actuator signal above `-120 dB`.
+
 ### The boot of 2026-11-23: no haptic was asked for (fix-haptics-waveform, 2026-11-23)
 
 **What the boot was read as:** main `44d9c49` with 0086 on the phone, `ONEIOS HAPTIC: counters: Actuator 1 opens ...

@@ -891,6 +891,7 @@ impl Session {
         let set_target = self.image_set.as_ref().and_then(|s| s.target_type());
         let guest_model = set_model.unwrap_or("iPhone18,2");
         let guest_target = set_target.as_deref().unwrap_or("V54");
+        let audio_tuning = audio_tuning_for(guest_model, guest_target);
         let is_duo = guest_target == "V68" || guest_model.starts_with("iPhone19,");
         machine.model = Some(guest_model.into());
         machine.target_type = Some(guest_target.into()); // its board: iOS finds com.apple.jetsamproperties.<board>.plist by it
@@ -900,7 +901,7 @@ impl Session {
             if config.identity.is_empty() {
                 for arg in [
                     format!("oneios-disable-allowed={guest_target}"),
-                    format!("oneios-audio-tunings={guest_target}"),
+                    format!("oneios-audio-tunings={audio_tuning}"),
                     format!("oneios-cmcapture-model={guest_target}"),
                 ] {
                     let key = arg.split('=').next().unwrap_or("");
@@ -1314,6 +1315,14 @@ fn clear_cache(start: *mut u8, len: usize) {
     let _ = (start, len);
 }
 
+fn audio_tuning_for<'a>(model: &str, target: &'a str) -> &'a str {
+    if model == "iPhone19,4" {
+        "AID8029"
+    } else {
+        target
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1377,6 +1386,12 @@ mod tests {
         assert_eq!(s.next(), (xm::BOARD_VIRTIO + xm::BOARD_VIRTIO_SIZE, xm::BOARD_VIRTIO_SPI + 1));
         let mut args = "a=1 b".to_owned();
         assert!(add_boot_arg(&mut args, "oneios-pen=1").is_ok() && args == "a=1 b oneios-pen=1");
+    }
+
+    #[test]
+    fn duo_audio_tuning_uses_its_acoustic_id() {
+        assert_eq!(audio_tuning_for("iPhone19,4", "V68"), "AID8029");
+        assert_eq!(audio_tuning_for("iPhone18,2", "V54"), "V54");
     }
 
     #[test]

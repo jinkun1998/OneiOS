@@ -731,3 +731,8 @@
 0120-arm64e-grade-hosted.patch
 # Fold4 0121 (2026-12-02): log the exact branch and CPU type/subtype when exec or Mach-O loading returns EBADARCH / LOAD_BADARCH under XNU_HOSTED.
 0121-ebadarch-diag.patch
+# 0127 (2026-12-10): use the guest's acoustic-ID tuning folder for Core Haptics and the Actuator chain. The Fold4's
+# iPhone19,4 device tree gives /product/audio/acoustic-id 8029, while 0086's VAD links were fixed to the V54's AID8022.
+# An AID#### oneios-audio-tunings value now supplies both Haptics and VAD links; existing symlinks are refreshed so a
+# current Data store changes without a new seed. README.md, "0127".
+0127-audio-tunings-acoustic-id.patch

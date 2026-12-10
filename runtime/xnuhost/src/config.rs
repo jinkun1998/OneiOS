@@ -3902,7 +3902,7 @@ mod tests_xiaomi_mi_a3 {
                 concat!(
                     "oneios-pen=1 oneios-motion=15 oneios-als-spu=1 oneios-audio-latency=1920 droidvm-vt-paravirt=1 ",
                     "owner-hide-vmm=wifip2pd,airplayd,cameracaptured ",
-                    "oneios-disable-allowed=V68 oneios-audio-tunings=V68 oneios-cmcapture-model=V68",
+                    "oneios-disable-allowed=V68 oneios-audio-tunings=AID8029 oneios-cmcapture-model=V68",
                 ),
             )
             .unwrap();

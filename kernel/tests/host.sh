@@ -612,6 +612,51 @@ else
   echo "skipped: 0125's list (no ${CC:-cc})"
 fi
 
+# Hosted 0127's tuning-folder rule: V54 keeps the V54 image's AID8022 VAD source, while an AID#### tuning folder
+# supplies its own Actuator chain. Invalid AID names fall back instead of becoming paths.
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  {
+    printf '%s\n' '#include <assert.h>' '#include <stddef.h>' '#include <string.h>' '#define strlcpy test_strlcpy' \
+      'size_t test_strlcpy(char *dst, const char *src, size_t size);'
+    printf '%s\n' 'static void'
+    awk 'index($0, "+oneios_audio_tunings_vad_board(") == 1 { on = 1 }
+      on { sub(/^[+]/, ""); print; if (index($0, "}") == 1 && substr($0, 1, 1) == "}") exit }' \
+      kernel/patches/oneios-hosted/0127-audio-tunings-acoustic-id.patch
+    cat <<'EOF'
+size_t test_strlcpy(char *dst, const char *src, size_t size)
+{
+    size_t n = strlen(src);
+    if (size) {
+        size_t copy = n < size - 1 ? n : size - 1;
+        memcpy(dst, src, copy);
+        dst[copy] = 0;
+    }
+    return n;
+}
+int main(void)
+{
+    char out[32];
+    oneios_audio_tunings_vad_board("V54", out, sizeof(out));
+    assert(strcmp(out, "AID8022") == 0);
+    oneios_audio_tunings_vad_board("AID8029", out, sizeof(out));
+    assert(strcmp(out, "AID8029") == 0);
+    oneios_audio_tunings_vad_board("AID", out, sizeof(out));
+    assert(strcmp(out, "AID8022") == 0);
+    oneios_audio_tunings_vad_board("AID80x9", out, sizeof(out));
+    assert(strcmp(out, "AID8022") == 0);
+    return 0;
+}
+EOF
+  } > "$t/test.c"
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$t/test.c" -o "$t/test" || fail "0127: build"
+  "$t/test" || fail "0127: acoustic-ID tuning rule"
+  rm -rf "$t"
+  ok "0127: AID#### tuning folders supply their own Actuator chain"
+else
+  echo "skipped: 0127's tuning rule (no ${CC:-cc})"
+fi
+
 # OSMetaClass::preModLoad() takes the global class-loading lock until OSMetaClass::postModLoad() releases it.
 # Short-circuiting postModLoad behind `||` or `&&` leaves the global lock held forever on a link mismatch.
 postmodload_short_circuit() {

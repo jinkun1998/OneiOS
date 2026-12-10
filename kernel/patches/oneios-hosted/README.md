@@ -3106,3 +3106,21 @@ for both advice values. The enabled path reports `oneios-perf:   0126: reusable 
 Compare that line, refmod flushes, resident/compressed memory, and frame intervals on the same S25 Ultra
 workload with the option on and off. The backport requires a phone boot and memory-pressure validation.
 [Fork patch and measurements](https://github.com/DriftCore647/OneiOS-S25-Ultra/commit/2c07baaf9b9b4c6682d9db0b2d1648ab2d9b14d6)
+
+## 0127-audio-tunings-acoustic-id.patch (2026-12-10)
+
+The Fold4's iOS 27.2.1 (`24B91034`) boot used the board name `V68` for
+`oneios-audio-tunings`. That name is not an audio-tuning folder: the sealed OS volume has
+`/Library/Audio/Tunings/AID8029`, while its device tree gives `/product/audio/acoustic-id = 0x1f5d`
+(`8029`). Boot 49 therefore mounted the union but could not find the folder, Core Haptics' server gave up,
+and SpringBoard logged `12` XPC timeouts.
+
+`oneios-audio-tunings=AID####` now supplies both `Haptics` and the Actuator's
+`VAD/actuator_general.{austrip,dspg}` links. `V54` keeps the V54 image's `AID8022` VAD source. Existing
+symlinks are refreshed, so a current Data store follows the corrected source without a new seed. The runtime
+selects `AID8029` only for `iPhone19,4`; the V54/S24 Ultra path is unchanged.
+
+Host proof: Apple's `DeviceTree.v68ap.im4p` matched the profile SHA-384 and gave acoustic ID `8029`;
+`oneios-tool image apfs-ls` on the decrypted `24B91034` OS volume found `AID8029/Haptics/
+hapticengineconfig.plist` and `AID8029/VAD/actuator_general.{austrip,dspg}`; `kernel/tests/host.sh` and the
+focused runtime test pass. Phone A/B pending.

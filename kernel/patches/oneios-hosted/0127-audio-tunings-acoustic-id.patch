@@ -1,0 +1,111 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10129,19 +10129,35 @@
+  * oneios,xnuhost) is replaced by the folder; an entry that is there already is left as it is. Nothing of Apple's is
+  * copied. oneios-audio-tunings-vad=0: the VAD links are not made (the folder keeps only Haptics). Returns how many
+  * entries were made, or -errno.
++ * 0127: an AID#### tuning folder also supplies the Actuator chain, and stale symlinks are refreshed in place so an
++ * existing Data store follows a corrected board without being rebuilt.
+  */
+ extern int oneios_kern_unlink(const char *path, vfs_context_t ctx);      /* 0004 */
++static void
++oneios_audio_tunings_vad_board(const char *board, char *out, size_t size)
++{
++	strlcpy(out, "AID8022", size);
++	size_t n = strlen(board);
++	int aid = n > 3 && !strncmp(board, "AID", 3);
++	for (size_t i = 3; aid && i < n; i++) {
++		aid = board[i] >= '0' && board[i] <= '9';
++	}
++	if (aid) {
++		strlcpy(out, board, size);
++	}
++}
+ static int
+ oneios_audio_tunings_folder(const char *board, const char *folder, vfs_context_t ctx)
+ {
+-	static const char *const vad[][2] = {
+-		{ "VAD/d42_actuator_general.austrip", "../../AID8022/VAD/actuator_general.austrip" },
+-		{ "VAD/d42_actuator_general.dspg", "../../AID8022/VAD/actuator_general.dspg" },
++	static const char *const vad[] = {
++		"VAD/d42_actuator_general.austrip",
++		"VAD/d42_actuator_general.dspg",
+ 	};
+-	char path[160], target[64];
++	char path[160], target[96], vad_board[32];
+ 	int made = 0, error;
+ 	uint32_t with_vad = 1;
+ 	(void)PE_parse_boot_argn("oneios-audio-tunings-vad", &with_vad, sizeof(with_vad));
++	oneios_audio_tunings_vad_board(board, vad_board, sizeof(vad_board));
+ 	vnode_t vp = NULLVP;
+ 	if (vnode_lookup(folder, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) == 0) {
+ 		int is_link = vnode_islnk(vp);
+@@ -10158,10 +10174,19 @@
+ 	snprintf(path, sizeof(path), "%s/Haptics", folder);
+ 	snprintf(target, sizeof(target), "../%s/Haptics", board);
+ 	if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) == 0) {
++		int is_link = vnode_islnk(vp);
+ 		vnode_put(vp);
+-	} else if ((error = oneios_kern_symlink(target, path, ctx)) != 0) {
+-		return -error;
++		if (is_link) {
++			if ((error = oneios_kern_unlink(path, ctx)) != 0 ||
++			    (error = oneios_kern_symlink(target, path, ctx)) != 0) {
++				return -error;
++			}
++			made++;
++		}
+ 	} else {
++		if ((error = oneios_kern_symlink(target, path, ctx)) != 0) {
++			return -error;
++		}
+ 		made++;
+ 	}
+ 	if (!with_vad) {
+@@ -10174,12 +10199,23 @@
+ 	}
+ 	made += error == 0;
+ 	for (unsigned i = 0; i < sizeof(vad) / sizeof(vad[0]); i++) {
+-		snprintf(path, sizeof(path), "%s/%s", folder, vad[i][0]);
++		snprintf(path, sizeof(path), "%s/%s", folder, vad[i]);
++		snprintf(target, sizeof(target), "../../%s/VAD/actuator_general.%s", vad_board,
++		    i == 0 ? "austrip" : "dspg");
+ 		if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) == 0) {
++			int is_link = vnode_islnk(vp);
+ 			vnode_put(vp);
+-		} else if ((error = oneios_kern_symlink(vad[i][1], path, ctx)) != 0) {
+-			return -error;
++			if (is_link) {
++				if ((error = oneios_kern_unlink(path, ctx)) != 0 ||
++				    (error = oneios_kern_symlink(target, path, ctx)) != 0) {
++					return -error;
++				}
++				made++;
++			}
+ 		} else {
++			if ((error = oneios_kern_symlink(target, path, ctx)) != 0) {
++				return -error;
++			}
+ 			made++;
+ 		}
+ 	}
+@@ -10227,14 +10263,16 @@
+ 	native_gpu_addon_mount(p, scratch, 0xa00, source, sizeof(source), point, sizeof(point), visible, own,
+ 	    &oneios_audio_tunings_stage, &oneios_audio_tunings_status);
+ 	vnode_t vp = NULLVP;
++	char vad_board[32];
++	oneios_audio_tunings_vad_board(board, vad_board, sizeof(vad_board));
+ 	int strip = vnode_lookup("/Library/Audio/Tunings/oneios,xnuhost/VAD/d42_actuator_general.austrip", 0, &vp, ctx) == 0;
+ 	if (strip) {
+ 		vnode_put(vp);
+ 	}
+ 	printf("oneios-audio-tunings: %s over %s: oneios,xnuhost/Haptics -> %s/Haptics, oneios,xnuhost/VAD/d42_actuator_general -> "
+-	    "AID8022/VAD/actuator_general (%d entries made%s), the Actuator's strip %s; stage %d, status %d (stage 5 status 0: "
++	    "%s/VAD/actuator_general (%d entries made or refreshed%s), the Actuator's strip %s; stage %d, status %d (stage 5 status 0: "
+ 	    "mounted, the iPhone's haptics preset visible as oneios,xnuhost's)\n", source, point, board, made < 0 ? 0 : made,
+-	    made < 0 ? ", an error" : "", strip ? "visible" : "NOT visible", oneios_audio_tunings_stage,
++	    vad_board, made < 0 ? ", an error" : "", strip ? "visible" : "NOT visible", oneios_audio_tunings_stage,
+ 	    oneios_audio_tunings_status);
+ }
+ #endif /* XNU_HOSTED */

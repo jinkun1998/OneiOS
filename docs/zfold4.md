@@ -193,6 +193,31 @@ One UI cleanly; its final logs are under `out/session-logs/2026-12-10/fold4-boot
 
 ---
 
+### Core Haptics Tuning Repair (`2026-12-10`, host-tested only)
+
+Boot 49's kernel line showed `oneios-audio-tunings: ... V68/Haptics ... stage 3, status 2`. Core Haptics'
+server then reported its preset missing and gave up; SpringBoard logged `12` XPC timeouts. The cause was the
+guest model name being used as an audio-tuning folder. `24B91034`'s sealed OS volume has
+`/Library/Audio/Tunings/AID8029`, not `V68`, and Apple's `DeviceTree.v68ap.im4p` gives
+`/product/audio/acoustic-id = 0x1f5d` (`8029`). The decrypted image contains both
+`AID8029/Haptics/hapticengineconfig.plist` and `AID8029/VAD/actuator_general.{austrip,dspg}`.
+
+The runtime now selects `AID8029` only for `iPhone19,4`. Hosted patch 0127 makes an `AID####` tuning name supply
+both Haptics and Actuator-chain links and refreshes stale symlinks in the current Data store. The V54/S24 Ultra
+path keeps `AID8022`.
+
+**Changelog:**
+
+- Runtime: [`runtime/xnuhost/src/session/board.rs`](../runtime/xnuhost/src/session/board.rs) selects the device's
+  acoustic-ID tuning folder for iPhone19,4.
+- Kernel: [`kernel/patches/oneios-hosted/0127-audio-tunings-acoustic-id.patch`](../kernel/patches/oneios-hosted/0127-audio-tunings-acoustic-id.patch)
+  refreshes existing tuning links and derives the VAD source from `AID####`.
+- Source: [full branch comparison](https://github.com/jinkun1998/OneiOS/compare/a2846920...feat/fold4-iphone-duo-27.2.1).
+- Proof state: Apple artifact hashes, APFS paths, kernel host tests, and focused runtime test pass on Parallels;
+  phone A/B pending.
+
+---
+
 ### Per-Target Busy-vCPU IPI Delivery (`2026-12-10`, host-tested only)
 
 Boot 49's final settled burst logged `476,720` busy-vCPU IPI requests in 30 seconds, `161,271` requests joining an

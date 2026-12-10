@@ -249,9 +249,20 @@ impl Gic {
         wake
     }
 
+    fn pend_sgi(&mut self, c: usize, sgi: u32) -> bool {
+        if c >= self.ncpu || sgi >= 16 {
+            return false;
+        }
+        let mask = 1 << sgi;
+        if self.cpu[c].pending & mask != 0 {
+            return false;
+        }
+        self.cpu[c].pending |= mask;
+        true
+    }
+
     fn send_sgi(&mut self, c: usize, sgi: u32) -> u16 {
-        if c < self.ncpu && sgi < 16 {
-            self.cpu[c].pending |= 1 << sgi;
+        if self.pend_sgi(c, sgi) {
             self.update_cpu(c)
         } else {
             0
@@ -776,6 +787,18 @@ pub(crate) mod tests {
         let _m = cpu::tests::machine();
         run_gic();
         crate::sysreg::tests::run_sysreg();
+    }
+
+    #[test]
+    fn duplicate_sgi_is_already_pending() {
+        let _m = cpu::tests::machine();
+        cpu::init(1).unwrap();
+        init(1, 0x800_0000, 0x80a_0000);
+
+        let mut g = gic();
+        assert!(g.pend_sgi(0, 0));
+        assert!(!g.pend_sgi(0, 0));
+        assert_eq!(g.cpu[0].pending & 1, 1);
     }
 
     #[test]

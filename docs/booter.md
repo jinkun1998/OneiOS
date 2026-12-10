@@ -983,8 +983,10 @@ non-identity device trees such as `iPhone19,4` (`V68AP`), `runtime/loader/src/ma
   one GIC SGI per repeated target after the window. A first IPI to another target does not wait for that window or
   extend it; repeat IPIs to the same target join its trailing delivery. Idle-vCPU wakeups stay immediate. The kernel
   has already set its pending AST before the host call, so coalescing changes delivery, not request order. The worker
-  falls back to immediate delivery if the timer cannot be armed. `perf: IPIs to busy vCPUs: ...` separates requests,
-  repeats, first-target deliveries, trailing deliveries, total deliveries and fallback failures.
+  falls back to immediate delivery if the timer cannot be armed. The GIC does not recompute an interrupt line when
+  the same SGI is already pending, so a coalesced burst avoids repeated host-side line checks and signals.
+  `perf: IPIs to busy vCPUs: ...` separates requests, repeats, first-target deliveries, trailing deliveries, total
+  deliveries and fallback failures.
 - If the vCPU runs kernel code unmasked, the signal handler copies the interrupted registers (integer and
   vector) into a `struct xh_frame` **on the interrupted kernel stack**, masks, and makes the signal return
   into `upcalls->irq(cpu, frame)`. The handler's own stack is free again at once, so the kernel may block or

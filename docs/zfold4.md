@@ -202,16 +202,24 @@ targets separately: the first IPI to each target is delivered immediately, repea
 trailing delivery, and a new target neither waits for nor extends the active window. The perf report separates
 first-target and trailing deliveries so a later phone A/B can prove both latency and delivery cost.
 
+The same path still asked the GIC to recompute the target's interrupt line for every duplicate SGI, even when that
+SGI was already pending. The GIC now treats that duplicate as a no-op: it neither recomputes the line nor signals the
+target again. This removes repeated work from the `469,845` host deliveries seen in Boot 49 without changing which
+interrupt the target eventually takes.
+
 **Proof state:** host-tested on Parallels; phone A/B pending. The focused xnuhost IPI test passed `1/1`, the
 `oneios-tool` SDK-path test passed `1/1`, `rustfmt --check` passed for both changed Rust files, `kernel/tests/host.sh`
 passed `33/33`, and `oneios-tool build runtime out/runtime/ipi-per-target` completed with the `xnuhost` binary at
-`3,783,944` bytes. The phone remains on One UI and its mutable session config remains clear.
+`3,783,944` bytes. The focused GIC tests and IPI test then passed with the duplicate-SGI change, `rustfmt --check`
+passed, and `oneios-tool build runtime out/runtime/gic-duplicate-sgi` completed with the `xnuhost` binary at
+`3,784,008` bytes. The phone remains on One UI and its mutable session config remains clear.
 
 **Changelog:**
 
 - Runtime: per-target leading-edge coalescing in
   [`runtime/xnuhost/src/ipi.rs`](../runtime/xnuhost/src/ipi.rs) and split delivery counters in
-  [`runtime/xnuhost/src/perf.rs`](../runtime/xnuhost/src/perf.rs).
+  [`runtime/xnuhost/src/perf.rs`](../runtime/xnuhost/src/perf.rs); duplicate pending SGIs skip repeated line work in
+  [`runtime/xnuhost/src/gic.rs`](../runtime/xnuhost/src/gic.rs).
 - Source: [Fold4 branch comparison](https://github.com/jinkun1998/OneiOS/compare/eda0f119f3aaada41b7a89a7ef80cf885a61c126...feat/fold4-iphone-duo-27.2.1).
 
 ---

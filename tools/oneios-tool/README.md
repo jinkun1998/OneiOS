@@ -3299,7 +3299,8 @@ split an unquoted `$LIST`) was looked up as one name and recorded as "no static 
 `prelink emit` keeps a reviewed leaf's current matcher mapping when a compiler renames that local clone and the
 known-good symbol is absent (for example, macOS's `___lck_rw_gate_wait_block_invoke.98` on Linux). The report records
 `known_good_unavailable`; `prelink audit` still accepts the mapping only when the leaf's instructions exactly match
-the original. Non-leaf known-good pairs never use this fallback.
+the original. Non-leaf known-good pairs never use this fallback. Fold4 `24B91034` on Parallels prelinked with this
+path: audit 0 failures and stubs-check 666 good, 0 bad.
 
 What the Rust steps still read from the matcher folder (`--xnuprelink`: `external/XnuPrelink`, or the OneOS app's
 `kb/match`): its reviewed fixtures (`fixtures/fileset-*-symbols.json`), nothing else; a folder without one is refused

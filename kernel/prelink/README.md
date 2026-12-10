@@ -336,6 +336,10 @@ Linux PC's. So the result of the pairing is now a committed list, and every buil
   another suffix on Linux). When such a reviewed leaf name is absent, emit keeps the matcher's current mapping and
   records it under `known_good_unavailable`; the audit still accepts it only when its instructions are exactly the
   original leaf's. Non-leaf pairs never use this fallback.
+
+  Linux proof (Parallels, 2026-12-10): Ubuntu clang 21 named that clone `.73`/`.77`/... instead of macOS's `.98`.
+  The Fold4 `24B91034` prelink kept the matcher's leaf mapping, then the audit passed with 2,718 paired, 89 functions
+  on the stub, 11 data unpaired and 0 failures; stubs-check 666 good, 0 bad.
 - `prelink audit` (step 6b of `build.sh`, 3.5 s) reads every chained-fixup site of the kexts whose target is in Apple's
   kernel, the target it has in the built `kernel.kc`, and our kernel's symbol there. **The build fails** when an
   import is on the stub or unpaired without an entry in the stub list, when a stub-list entry is bound, when a bound

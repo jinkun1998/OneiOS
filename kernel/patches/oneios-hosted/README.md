@@ -3138,4 +3138,9 @@ tracking and flush rules stay unchanged. A failed run leaves its window eligible
 `fault-around maps P, windows done already W, batches B`; `P` is pages and `B` host map calls.
 
 `oneios-fault-around=N` stays off by default. This changes host mapping behavior, so the target phone must compare the
-same gesture/app workload before enabling it. Host-checked by `kernel/tests/host.sh`; **not phone-booted**.
+same gesture/app workload before enabling it.
+
+Host proof on Parallels (`24B91034`, 4 jobs): `kernel/tests/host.sh` passed 35/35. The hosted kernel compiled through
+all 214 patches (`xnu.macho` SHA-256 `7c6184953524f11a...`), and `kernel.kc` was emitted at SHA-256
+`593cab3fc9d8d52d...`: audit 2,718 paired, 89 functions on the stub, 11 data unpaired, **0 failures**; stubs-check
+666 good, 0 bad. **Not phone-booted.**

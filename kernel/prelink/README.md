@@ -332,7 +332,10 @@ Linux PC's. So the result of the pairing is now a committed list, and every buil
   the stub list unpaired. Names resolve to our kernel's **external** symbol: Xcode's kernel has local functions with
   the names of external ones (two `_kalloc_type_impl`, `_kalloc_type_var_impl`, `_kfree_type_var_impl`), and the old
   `setdefault` over all symbols could take the local one (it did for those three in a first build of this list; the
-  audit caught it).
+  audit caught it). A compiler may rename a local leaf clone (`___lck_rw_gate_wait_block_invoke.98` on macOS became
+  another suffix on Linux). When such a reviewed leaf name is absent, emit keeps the matcher's current mapping and
+  records it under `known_good_unavailable`; the audit still accepts it only when its instructions are exactly the
+  original leaf's. Non-leaf pairs never use this fallback.
 - `prelink audit` (step 6b of `build.sh`, 3.5 s) reads every chained-fixup site of the kexts whose target is in Apple's
   kernel, the target it has in the built `kernel.kc`, and our kernel's symbol there. **The build fails** when an
   import is on the stub or unpaired without an entry in the stub list, when a stub-list entry is bound, when a bound

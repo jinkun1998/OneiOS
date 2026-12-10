@@ -1041,7 +1041,7 @@ pub fn run(args: Args) -> Result<()> {
     let (mut functions, mut data) = (load_side(&payload, "functions")?, load_side(&payload, "data")?);
     let list = |record: &Value, key: &str| -> Vec<Value> { record.get(key).and_then(Value::as_list).map(<[Value]>::to_vec).unwrap_or_default() };
     let was = |previous: &Option<(u64, Option<String>)>| -> Value { previous.as_ref().and_then(|p| p.1.clone()).into() };
-    let mut applied: IndexMap<&str, Vec<Value>> = ["functions", "functions_absent", "data", "data_inferred", "sites", "aligned", "known_good", "known_good_replaced", "known_good_absent", "stub_list"].into_iter().map(|k| (k, Vec::new())).collect();
+    let mut applied: IndexMap<&str, Vec<Value>> = ["functions", "functions_absent", "data", "data_inferred", "sites", "aligned", "known_good", "known_good_replaced", "known_good_absent", "known_good_unavailable", "stub_list"].into_iter().map(|k| (k, Vec::new())).collect();
     for path in &args.aligned {
         let record = json::load(path)?;
         for pair in list(&record, "data") {
@@ -1101,6 +1101,12 @@ pub fn run(args: Args) -> Result<()> {
                         let previous = side.shift_remove(orig);
                         applied["known_good_absent"].push(row(&[("original", orig.into()), ("native", full.into()), ("was", was(&previous))]));
                         continue;
+                    }
+                    if truthy(entry.get("leaf")) {
+                        if let Some((address, symbol)) = side.get(orig) {
+                            applied["known_good_unavailable"].push(row(&[("original", orig.into()), ("known_good", full.into()), ("native", symbol.clone().unwrap_or_default().into()), ("address", format!("{address:#x}").into())]));
+                            continue;
+                        }
                     }
                     bail!("{name} (known-good pair of {orig}) is not in this kernel");
                 };

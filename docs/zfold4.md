@@ -158,6 +158,9 @@ The Linux build host now builds Fold4's `24B91034` hosted kernel through
 The repeatable phone test injects the same nine-gesture burst twice, 60 seconds apart, after iOS settles. The
 second burst is the steady-state comparison:
 
+`oneios-tool cycle --exercise` now runs this workload automatically after the first frame, before the hold, and
+returns to One UI afterward. Use it with `--pull-data` to collect iOS's health report with the same cycle.
+
 | Boot | Disabled jobs | Touch p95 | Second-burst host CPU | iOS health |
 |---|---|---:|---:|---:|
 | 45 | `chronod` added, old runtime | `519.2 ms`, then `994.8 ms` | `577%` | `54` hangs / `78.1 s`; `27` XPC timeouts |

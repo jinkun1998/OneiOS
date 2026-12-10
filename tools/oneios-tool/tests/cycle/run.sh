@@ -227,6 +227,10 @@ for want in "scripts/bg.sh cycle-kernel $T build kernel --profile 24B156 --out t
 done
 check "cycle --only with a word that is no step" 1 "boot is not a step \(build, tests, stage, switch, watch, hold, return, collect\)" cycle --only boot
 check "cycle --dry-run --only watch,return" 0 "^cycle c1: watch, return \(dry run" cycle --dry-run --only watch,return --name c1
+out=$(cycle --dry-run --only watch --exercise --name exercise 2>&1); st=$?
+[ $st = 0 ] && printf '%s\n' "$out" | grep -q '^== exercise$' && [ "$(printf '%s\n' "$out" | grep -c '^would: exercise [1-9]:')" = 9 ] \
+  && ok "cycle --dry-run --exercise: the repeatable nine-gesture workload" || bad "cycle --dry-run --exercise" "status $st: $(printf '%s\n' "$out" | tail -n 12 | tr '\n' '|')"
+check "cycle --exercise without watch" 1 "--exercise needs the watch step" cycle --dry-run --only return --exercise --name noexercise
 
 # ---- the app's checkout is the one `oneios-tool app` finds: app/ of the OneiOS checkout (the submodule) when
 # none is named by hand. $R is its own git checkout, so nothing of this box is beside it.

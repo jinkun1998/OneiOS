@@ -7,7 +7,7 @@
 
 use crate::adb::{last_lines, Adb, STAGE};
 use crate::log::{catch_stop, sleep_or_stop, stopped, Mark, Markers};
-use crate::{app, phone, pull};
+use crate::{app, phone, pull, session};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
@@ -64,6 +64,9 @@ pub struct Args {
     /// watch: seconds to wait for the first frame before returning
     #[arg(long, default_value_t = 300)]
     ready_timeout: u64,
+    /// after the first frame: inject the repeatable nine-gesture UI exercise before the hold
+    #[arg(long)]
+    exercise: bool,
     /// collect: also copy the Data store (phone pull-data) and run ioslog on it (boots, checks, and health into
     /// ioslog-health.txt). Without it, collect writes ioslog-health.txt from a data.img or an ioslog.txt that is
     /// already in the session's folder
@@ -486,6 +489,19 @@ impl Cycle<'_> {
 
     // ------------------------------------------------------------ watch and hold
 
+    /// The repeatable Fold4 UI workload: unlock, page and Control Center swipes, app launch, then scrolls.
+    fn exercise(&mut self, adb: &Adb) -> Result<()> {
+        let gestures = exercise_gestures();
+        for (index, gesture) in gestures.iter().enumerate() {
+            println!("  exercise {}: {}", index + 1, gesture_name(gesture));
+            session::inject(adb, gesture)?;
+            if index + 1 < gestures.len() && sleep_or_stop(Duration::from_secs(1)) {
+                bail!("exercise stopped by Ctrl-C");
+            }
+        }
+        Ok(())
+    }
+
     /// The log's new lines since the last look; the markers among them are printed. A failed look is not an error
     /// (adb drops while the framework stops).
     fn look(&mut self, adb: &Adb) {
@@ -765,6 +781,12 @@ impl Cycle<'_> {
                     println!("== {step}\nwould: {what}");
                 }
             }
+            if self.a.exercise && on("watch") {
+                println!("== exercise\nwould: inject the repeatable nine-gesture UI exercise after the first frame");
+                for (index, gesture) in exercise_gestures().iter().enumerate() {
+                    println!("would: exercise {}: {}", index + 1, gesture_name(gesture));
+                }
+            }
             println!("would write: {}", self.out.display());
             return Ok(());
         }
@@ -826,7 +848,16 @@ impl Cycle<'_> {
             self.timed("watch", start, &ended);
             match ended {
                 Ok(()) => {
-                    if on("hold") {
+                    if self.a.exercise {
+                        println!("== exercise");
+                        let start = Instant::now();
+                        let r = self.exercise(adb);
+                        self.timed("exercise", start, &r);
+                        if let Err(e) = r {
+                            failure = Some(e);
+                        }
+                    }
+                    if failure.is_none() && on("hold") {
                         println!("== hold");
                         let start = Instant::now();
                         back = self.hold(adb).unwrap_or(true);
@@ -880,6 +911,28 @@ fn mark_name(mark: &Mark) -> String {
     }
 }
 
+fn gesture_name(gesture: &session::Gesture) -> String {
+    match gesture {
+        session::Gesture::Tap { x, y } => format!("tap {x} {y}"),
+        session::Gesture::Swipe { x1, y1, x2, y2, steps, ms } => format!("swipe {x1} {y1} {x2} {y2} ({steps} steps, {ms} ms)"),
+    }
+}
+
+fn exercise_gestures() -> Vec<session::Gesture> {
+    use session::Gesture::{Swipe, Tap};
+    vec![
+        Swipe { x1: 50.0, y1: 92.0, x2: 50.0, y2: 20.0, steps: 12, ms: 200 },
+        Swipe { x1: 85.0, y1: 50.0, x2: 15.0, y2: 50.0, steps: 12, ms: 200 },
+        Swipe { x1: 15.0, y1: 50.0, x2: 85.0, y2: 50.0, steps: 12, ms: 200 },
+        Swipe { x1: 85.0, y1: 4.0, x2: 85.0, y2: 45.0, steps: 12, ms: 200 },
+        Swipe { x1: 50.0, y1: 92.0, x2: 50.0, y2: 25.0, steps: 12, ms: 200 },
+        Tap { x: 25.0, y: 25.0 },
+        Swipe { x1: 50.0, y1: 75.0, x2: 50.0, y2: 25.0, steps: 12, ms: 200 },
+        Swipe { x1: 50.0, y1: 75.0, x2: 50.0, y2: 25.0, steps: 12, ms: 200 },
+        Swipe { x1: 50.0, y1: 75.0, x2: 50.0, y2: 25.0, steps: 12, ms: 200 },
+    ]
+}
+
 pub fn main(a: Args) -> i32 {
     let run = || -> Result<()> {
         for s in a.only.iter().chain(&a.skip) {
@@ -888,6 +941,9 @@ pub fn main(a: Args) -> i32 {
             }
         }
         let steps: Vec<&str> = STEPS.iter().copied().filter(|s| (a.only.is_empty() || a.only.iter().any(|o| o == s)) && !a.skip.iter().any(|k| k == s)).collect();
+        if a.exercise && !steps.contains(&"watch") {
+            bail!("--exercise needs the watch step");
+        }
         let root = repo_root()?;
         let (date, time) = local_date_time();
         let name = a.name.clone().unwrap_or_else(|| format!("cycle-{time}"));
@@ -908,5 +964,25 @@ pub fn main(a: Args) -> i32 {
             eprintln!("oneios-tool cycle: {e:#}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{exercise_gestures, gesture_name};
+
+    #[test]
+    fn exercise_is_the_repeatable_nine_gesture_fold4_workload() {
+        let names: Vec<String> = exercise_gestures().iter().map(gesture_name).collect();
+        assert_eq!(names.len(), 9);
+        assert_eq!(names[0], "swipe 50 92 50 20 (12 steps, 200 ms)");
+        assert_eq!(names[1], "swipe 85 50 15 50 (12 steps, 200 ms)");
+        assert_eq!(names[2], "swipe 15 50 85 50 (12 steps, 200 ms)");
+        assert_eq!(names[3], "swipe 85 4 85 45 (12 steps, 200 ms)");
+        assert_eq!(names[4], "swipe 50 92 50 25 (12 steps, 200 ms)");
+        assert_eq!(names[5], "tap 25 25");
+        assert_eq!(names[6], "swipe 50 75 50 25 (12 steps, 200 ms)");
+        assert_eq!(names[7], "swipe 50 75 50 25 (12 steps, 200 ms)");
+        assert_eq!(names[8], "swipe 50 75 50 25 (12 steps, 200 ms)");
     }
 }

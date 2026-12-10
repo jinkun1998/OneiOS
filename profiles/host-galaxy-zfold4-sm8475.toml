@@ -58,6 +58,9 @@ boot-args-add = "oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,S
 #     swappiness=130. Setting ram-tasks=360, ram-tasks-awake=160 (520 MiB task allowance), and
 #     ram-session-reserve=1536M kept Boot 22 steady at 2.7-3.1 GiB host MemAvailable beside kgsl-svm's 1536M GPU
 #     reserve, while Boot 23 added takeover-swappiness=10 (restored on exit).
+#     Fold4 Boot 58 (2026-12-10) tried ram-session-reserve=2560M: ram=auto chose 4608 MiB and the host settled near
+#     2.9 GiB available, but touch p95 was 1292.6/325.4 ms and SpringBoard still hung for up to 14.75 s. It did not
+#     beat the 1536M default reliably, so the default stays 1536M.
 #     Wave 3 (kgsl-vbo, default under gpu-kgsl=auto|vbo): zero-copy KGSL VBO uses < 2 MiB KGSL kernel pages
 #     instead of 1536 MiB kgsl-svm, so ram-gpu-reserve=256M frees ~1.28 GiB host reserve (~5888 MiB guest RAM at
 #     8793 MiB MemAvailable vs 4608 MiB) so iOS avoids 3072 MiB compressor thrashing / jetsam /

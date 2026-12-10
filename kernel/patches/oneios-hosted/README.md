@@ -3092,6 +3092,11 @@ mediaanalysisd (and its service), intelligenceflowd and PerfPowerServices. The F
 and `git apply --check` applies cleanly on top of 0001-0124. Phone-booted on Fold4 (2026-12-10): Boots 45–47 used the
 additive switch with the `24B91034` kernel; the phone logged the added label and the per-label disabled-plist lines,
 and returned cleanly to One UI. Fold4's profile now carries `com.apple.chronod`; see `docs/zfold4.md`.
+
+Fold4 Boot 59 (2026-12-10) also added `com.apple.chrono.WidgetRenderer-Default`. The kernel proved the new label was
+written to `disabled.plist`, but iOS still launched `WidgetRenderer_Default`; its GPU submissions and 15,000+ faults
+continued, and the gesture windows reported `898.7 ms` and `771.5 ms` touch p95. The label is therefore not a way to
+stop the extension and is not a Fold4 default.
 ## 0126: Preserve hosted mappings when pages become reusable
 
 `oneios-reusable-keep=1` makes `MADV_FREE_REUSABLE` retain an installed mapping when an internal
@@ -3105,6 +3110,13 @@ When enabled, this path takes precedence over 0116's early return for `MADV_FREE
 for both advice values. The enabled path reports `oneios-perf:   0126: reusable pages kept mapped N`.
 Compare that line, refmod flushes, resident/compressed memory, and frame intervals on the same S25 Ultra
 workload with the option on and off. The backport requires a phone boot and memory-pressure validation.
+
+Fold4 Boots 56 and 57 (2026-12-10) phone-tested the option. It retained `20,000` to `36,000` reusable mappings per
+30-second report and Boot 56 had no jetsam kills, but SpringBoard and widget hangs increased and the repeat's first
+gesture window reached `2,933.9 ms` touch p95 with six of nine gestures lacking a following guest frame. The repeat
+also let `ram=auto` grow the guest to `5,888 MiB`, leaving the host near `1.7 GiB` and swapping Android pages. The
+option stays off on Fold4; proof is under `out/session-logs/2026-12-10/fold4-boot56-reusable-keep/` and
+`out/session-logs/2026-12-10/fold4-boot57-reusable-keep-repeat/`.
 [Fork patch and measurements](https://github.com/DriftCore647/OneiOS-S25-Ultra/commit/2c07baaf9b9b4c6682d9db0b2d1648ab2d9b14d6)
 
 ## 0127-audio-tunings-acoustic-id.patch (2026-12-10)

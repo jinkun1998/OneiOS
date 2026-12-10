@@ -614,6 +614,8 @@ fi
 
 # Hosted 0127's tuning-folder rule: V54 keeps the V54 image's AID8022 VAD source, while an AID#### tuning folder
 # supplies its own Actuator chain. Invalid AID names fall back instead of becoming paths.
+p0127=kernel/patches/oneios-hosted/0127-audio-tunings-acoustic-id.patch
+git apply --numstat "$p0127" >/dev/null 2>&1 || fail "0127: the patch must parse"
 if command -v "${CC:-cc}" > /dev/null; then
   t=$(mktemp -d)
   {

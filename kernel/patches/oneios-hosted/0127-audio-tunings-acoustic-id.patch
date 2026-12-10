@@ -90,7 +90,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			made++;
  		}
  	}
-@@ -10227,14 +10263,16 @@
+@@ -10227,12 +10263,16 @@
  	native_gpu_addon_mount(p, scratch, 0xa00, source, sizeof(source), point, sizeof(point), visible, own,
  	    &oneios_audio_tunings_stage, &oneios_audio_tunings_status);
  	vnode_t vp = NULLVP;

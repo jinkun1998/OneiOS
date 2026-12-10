@@ -5361,7 +5361,8 @@ change makes that leading edge per target: a first IPI to another busy vCPU is i
 the same target join one trailing delivery without extending the active window. The GIC also skips line recomputation
 when the same SGI is already pending, removing repeated work from the busy-vCPU storm. These changes are host-tested
 only; phone A/B is pending. Deferred task maps also coalesce across disjoint intervening maps when their virtual and
-backing ranges are contiguous, reducing separate `mmap` calls without crossing unmap or protect barriers. Against settled Boot 38
+backing ranges are contiguous, reducing separate `mmap` calls without crossing unmap or protect barriers. The task
+stub's adaptive-spin deadline check also avoids an instruction-pipeline flush on every iteration. Against settled Boot 38
 with coalescing off, Boot 37 reduced the worst busy preempt window from `32,631` to `10,074` IPIs (`-69.1%`),
 worst wake-to-IPI mean from `8,993 us` to `1,077 us` (`-88.0%`), final interrupt-line raises from `1,130,783` to
 `813,848` (`-28.0%`), and peak host CPU from `385%` to `232%` (`-39.7%`). Touch p95 stayed mixed because app and

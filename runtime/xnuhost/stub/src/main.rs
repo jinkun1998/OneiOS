@@ -134,6 +134,13 @@ fn counter() -> u64 {
     v
 }
 
+fn counter_fast() -> u64 {
+    let v: u64;
+    // SAFETY: reads the virtual counter, which EL0 may read.
+    unsafe { asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
 /// xnuhost-abi's stub.rs, the hand-off: store `event` on the futex word, then wake the other side only if it said it sleeps.
 fn post(w: &AtomicU32, sleeping: &AtomicU32, event: u32) {
     w.store(event, Ordering::Release);
@@ -149,9 +156,9 @@ fn await_word(w: &AtomicU32, sleeping: &AtomicU32, ticks: u64) -> u32 {
         return 0;
     }
     if ticks != 0 {
-        let began = counter();
+        let began = counter_fast();
         while w.load(Ordering::Acquire) == 0 {
-            if counter().wrapping_sub(began) > ticks {
+            if counter_fast().wrapping_sub(began) > ticks {
                 break;
             }
             // SAFETY: a hint instruction.
@@ -951,7 +958,11 @@ unsafe fn run_vm_op(config: *mut XsConfig, op: *mut XsOp) -> i64 {
                         fd,
                         (*op).offset
                     );
-                    if r < 0 { r } else { 0 }
+                    if r < 0 {
+                        r
+                    } else {
+                        0
+                    }
                 } else {
                     let shift = (*config).ram_chunk_shift;
                     if !(12..=30).contains(&shift) {

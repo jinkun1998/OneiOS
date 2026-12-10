@@ -1259,7 +1259,9 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
   spin every time and stays `0 us`. When a vCPU runs on a multi-core cluster mask (`mask.count_ones() > 1`, e.g. S24
   Ultra's 6 P-cores under Qualcomm `core_ctl`) and `spin-host`/`spin-task` are unset, each side spins up to `16 us`
   (`ADAPTIVE_SPIN_US`) only while the previous turn was a hot fault/syscall burst (`<= 100 us`, `ADAPTIVE_SPIN_HOT_US`),
-  staying `0 us` on idle or long compute turns (2026-12-03, host-tested only). In the same change, `task.rs` + `cpu.rs`
+  staying `0 us` on idle or long compute turns (2026-12-03, host-tested only). The iOS task stub reads the virtual
+  counter without an `isb` while checking this spin budget, so each iteration does not flush the instruction pipeline;
+  its precise timestamp counter still uses `isb`. In the same change, `task.rs` + `cpu.rs`
   coalesce redundant `sched_setaffinity` calls when moving between vCPUs sharing the same affinity mask, quantize
   `uclamp.min` to 64-unit buckets, skip initial `sched_setattr` for fresh default (`0..1024`) threads, and apply 2 ms
   downward hysteresis on active vCPU `own_uclamp` (`idle()` still clears to `0` immediately).

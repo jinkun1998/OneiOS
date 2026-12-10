@@ -246,6 +246,24 @@ host-timing case, and one GPU PM4 case. The phone remains on One UI and its muta
 
 ---
 
+### Adaptive-Spin Counter (`2026-12-10`, host-tested only)
+
+The iOS task stub's adaptive hand-off spin checked its virtual-counter deadline with an `isb` before every counter
+read. That flushed the instruction pipeline on every spin iteration and consumed host CPU without improving wake
+latency. The spin budget now uses a plain counter read, matching xnuhost's hot-path counter. The stub's separate
+precise timestamp counter keeps `isb`, so hand-off and Mach-time measurements remain unchanged.
+
+**Proof state:** host-tested on Parallels; phone A/B pending. `rustfmt --check` passed and the canonical
+`oneios-tool build runtime out/runtime/stub-fast-counter` completed with the `xnuhost` binary at `3,781,672` bytes;
+the runtime ELF check reported `0` failures. The phone remains on One UI and its mutable session config remains clear.
+
+**Changelog:**
+
+- Runtime: fast spin-budget counter in [`runtime/xnuhost/stub/src/main.rs`](../runtime/xnuhost/stub/src/main.rs).
+- Source: [Fold4 branch comparison](https://github.com/jinkun1998/OneiOS/compare/e21ef9890aef34d778a081147c3f56d529cf3ce4a...feat/fold4-iphone-duo-27.2.1).
+
+---
+
 ## Verified Device & Firmware Facts (`[F]`)
 
 Recorded in [profiles/host-galaxy-zfold4-sm8475.toml](../profiles/host-galaxy-zfold4-sm8475.toml), [runtime/bridges/hw/host_device.rs](../runtime/bridges/hw/host_device.rs), and [docs/hardware.md](hardware.md):

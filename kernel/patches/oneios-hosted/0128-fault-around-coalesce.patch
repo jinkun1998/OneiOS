@@ -17,11 +17,10 @@ diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
  static uint64_t hosted_kernel_enters_same;         /* 0075: kernel entries made again unchanged (hosted_kernel_enter_same) */
  void hosted_pmap_perf(uint64_t out[18]);
  void
-@@ -1127,6 +1128,27 @@
-  * entries that already allowed the access; each costs a trap and a release, a fault-around map one mmap in the task.
+@@ -1128,6 +1129,27 @@
   */
  static TUNABLE(uint32_t, hosted_fault_around, "oneios-fault-around", 0);
-+
+ 
 +/* One host map for a run of contiguous virtual and physical pages. */
 +static bool
 +hosted_fill_run_locked(pmap_t pmap, uint64_t va, pmap_paddr_t pa, uint32_t prot, uint64_t pages)
@@ -42,10 +41,11 @@ diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
 +	os_atomic_inc(&hosted_fault_around_batches, relaxed);
 +	return true;
 +}
- 
++
  /* The neighbours of a filled page. The pmap's lock (shared) and its TLB word held. */
  static void
-@@ -1150,20 +1172,53 @@
+ hosted_fill_around_locked(pmap_t pmap, uint64_t va)
+@@ -1150,24 +1172,55 @@
  		os_atomic_inc(&hosted_fault_around_skipped, relaxed);
  		return;
  	}
@@ -79,7 +79,7 @@ diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
 +		if (run_pages != 0 && prot == run_prot && pa == run_pa + run_pages * ARM_PGBYTES) {
 +			run_pages++;
 +			continue;
-+		}
+ 		}
 +		if (run_pages != 0 && !hosted_fill_run_locked(pmap, run_va, run_pa, run_prot, run_pages)) {
 +			complete = false;
 +		}
@@ -87,23 +87,25 @@ diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
 +		run_pa = pa;
 +		run_prot = prot;
 +		run_pages = 1;
-+	}
+ 	}
 +	if (run_pages != 0 && !hosted_fill_run_locked(pmap, run_va, run_pa, run_prot, run_pages)) {
 +		complete = false;
 +	}
 +	if (complete) {
 +		*slot = base | 1;
 +	}
-+}
-+
+ }
+ 
 +uint64_t hosted_pmap_fault_around_batches(void);
 +uint64_t
 +hosted_pmap_fault_around_batches(void)
 +{
 +	return os_atomic_load(&hosted_fault_around_batches, relaxed);
- 		}
- 	}
- }
++}
++
+ /*
+  * A user fault at va in pmap: fill it from the tables if they allow `access`. Thread context, no locks held.
+  * The pmap's lock keeps its table pages while they are walked.
 diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
 --- a/osfmk/arm64/hosted/hosted_user.c
 +++ b/osfmk/arm64/hosted/hosted_user.c

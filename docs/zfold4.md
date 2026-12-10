@@ -193,6 +193,29 @@ One UI cleanly; its final logs are under `out/session-logs/2026-12-10/fold4-boot
 
 ---
 
+### Per-Target Busy-vCPU IPI Delivery (`2026-12-10`, host-tested only)
+
+Boot 49's final settled burst logged `476,720` busy-vCPU IPI requests in 30 seconds, `161,271` requests joining an
+earlier window, and `469,845` host deliveries. The old leading-edge coalescer made only the first target immediate;
+an IPI for another busy vCPU could wait for the trailing `64 us` timer. The runtime now tracks seen and pending
+targets separately: the first IPI to each target is delivered immediately, repeat IPIs to that target join one
+trailing delivery, and a new target neither waits for nor extends the active window. The perf report separates
+first-target and trailing deliveries so a later phone A/B can prove both latency and delivery cost.
+
+**Proof state:** host-tested on Parallels; phone A/B pending. The focused xnuhost IPI test passed `1/1`, the
+`oneios-tool` SDK-path test passed `1/1`, `rustfmt --check` passed for both changed Rust files, `kernel/tests/host.sh`
+passed `33/33`, and `oneios-tool build runtime out/runtime/ipi-per-target` completed with the `xnuhost` binary at
+`3,783,944` bytes. The phone remains on One UI and its mutable session config remains clear.
+
+**Changelog:**
+
+- Runtime: per-target leading-edge coalescing in
+  [`runtime/xnuhost/src/ipi.rs`](../runtime/xnuhost/src/ipi.rs) and split delivery counters in
+  [`runtime/xnuhost/src/perf.rs`](../runtime/xnuhost/src/perf.rs).
+- Source: [Fold4 branch comparison](https://github.com/jinkun1998/OneiOS/compare/eda0f119f3aaada41b7a89a7ef80cf885a61c126...feat/fold4-iphone-duo-27.2.1).
+
+---
+
 ## Verified Device & Firmware Facts (`[F]`)
 
 Recorded in [profiles/host-galaxy-zfold4-sm8475.toml](../profiles/host-galaxy-zfold4-sm8475.toml), [runtime/bridges/hw/host_device.rs](../runtime/bridges/hw/host_device.rs), and [docs/hardware.md](hardware.md):

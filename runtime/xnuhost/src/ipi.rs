@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Leading-edge coalesced delivery of IPIs to busy vCPUs.
+//! Per-target leading-edge coalesced delivery of IPIs to busy vCPUs.
 
 use crate::{cpu, gic};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -10,36 +10,46 @@ const MAX_TARGETS: u32 = 32;
 #[derive(Default)]
 struct Pending {
     targets: u32,
-    armed: bool,
+    seen: u32,
+    timer_armed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
+    ImmediateStart,
     Immediate,
     Coalesce,
 }
 
 impl Pending {
     fn push(&mut self, target: u32) -> Action {
-        if !self.armed {
-            self.armed = true;
-            return Action::Immediate;
+        let bit = 1u32 << target;
+        if self.seen & bit == 0 {
+            self.seen |= bit;
+            if self.timer_armed {
+                return Action::Immediate;
+            }
+            self.timer_armed = true;
+            return Action::ImmediateStart;
         }
-        self.targets |= 1u32 << target;
+        self.targets |= bit;
         Action::Coalesce
     }
 
     fn take(&mut self) -> u32 {
-        self.armed = false;
+        self.timer_armed = false;
+        self.seen = 0;
         std::mem::take(&mut self.targets)
     }
 }
 
-static PENDING: Mutex<Pending> = Mutex::new(Pending { targets: 0, armed: false });
+static PENDING: Mutex<Pending> = Mutex::new(Pending { targets: 0, seen: 0, timer_armed: false });
 static TIMER_FD: AtomicI32 = AtomicI32::new(-1);
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
 static REQUESTED: AtomicU64 = AtomicU64::new(0);
 static COALESCED: AtomicU64 = AtomicU64::new(0);
+static IMMEDIATE: AtomicU64 = AtomicU64::new(0);
+static TRAILING: AtomicU64 = AtomicU64::new(0);
 static SENT: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 
@@ -65,19 +75,24 @@ pub fn send(target: u32, sgi: u32) -> bool {
         return true;
     }
     gic::send_sgi(target as usize, 0);
+    IMMEDIATE.fetch_add(1, Ordering::Relaxed);
     SENT.fetch_add(1, Ordering::Relaxed);
-    if !start_worker() || !arm_timer(delay_us) {
-        FAILED.fetch_add(1, Ordering::Relaxed);
-        deliver_pending();
+    if action == Action::ImmediateStart {
+        if !start_worker() || !arm_timer(delay_us) {
+            FAILED.fetch_add(1, Ordering::Relaxed);
+            deliver_pending();
+        }
     }
     true
 }
 
 /// Counts for the perf report.
-pub fn stats() -> (u64, u64, u64, u64) {
+pub fn stats() -> (u64, u64, u64, u64, u64, u64) {
     (
         REQUESTED.load(Ordering::Relaxed),
         COALESCED.load(Ordering::Relaxed),
+        IMMEDIATE.load(Ordering::Relaxed),
+        TRAILING.load(Ordering::Relaxed),
         SENT.load(Ordering::Relaxed),
         FAILED.load(Ordering::Relaxed),
     )
@@ -150,6 +165,7 @@ fn deliver_pending() {
     for target in 0..MAX_TARGETS {
         if targets & (1u32 << target) != 0 {
             gic::send_sgi(target as usize, 0);
+            TRAILING.fetch_add(1, Ordering::Relaxed);
             SENT.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -160,14 +176,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_ipi_is_immediate_and_followups_coalesce_by_target() {
+    fn first_ipi_per_target_is_immediate_and_repeats_coalesce() {
         let mut pending = Pending::default();
-        assert_eq!(pending.push(3), Action::Immediate);
+        assert_eq!(pending.push(3), Action::ImmediateStart);
         assert_eq!(pending.push(3), Action::Coalesce);
         assert_eq!(pending.push(3), Action::Coalesce);
+        assert_eq!(pending.push(4), Action::Immediate);
         assert_eq!(pending.push(4), Action::Coalesce);
         assert_eq!(pending.take(), (1 << 3) | (1 << 4));
         assert_eq!(pending.take(), 0);
-        assert_eq!(pending.push(3), Action::Immediate);
+        assert_eq!(pending.push(3), Action::ImmediateStart);
     }
 }

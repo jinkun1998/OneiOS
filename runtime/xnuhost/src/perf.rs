@@ -486,12 +486,15 @@ pub fn log(since_start: bool) {
         sum.count(KicksSkipped),
         sum.count(KicksAgain)
     );
-    let (requested, coalesced, sent, failed) = crate::ipi::stats();
+    let (requested, coalesced, immediate, trailing, sent, failed) = crate::ipi::stats();
     if requested != 0 {
         logi!(
-            "perf:   IPIs to busy vCPUs: {} requested, {} joined an earlier window, {} delivered, {} delivery failures",
+            "perf:   IPIs to busy vCPUs: {} requested, {} repeated a target in the window, {} first-target deliveries, \
+             {} trailing deliveries, {} delivered, {} delivery failures",
             requested,
             coalesced,
+            immediate,
+            trailing,
             sent,
             failed
         );

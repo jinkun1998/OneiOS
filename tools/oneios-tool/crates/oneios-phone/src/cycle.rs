@@ -75,6 +75,9 @@ pub struct Args {
     /// already in the session's folder
     #[arg(long)]
     pull_data: bool,
+    /// before return: pull iOS's log as text (phone pull-log) and write its health, keyboard and haptics reports
+    #[arg(long)]
+    pull_log: bool,
     /// The phone's adb serial (or ANDROID_SERIAL)
     #[arg(long, short = 's')]
     serial: Option<String>,
@@ -839,6 +842,9 @@ impl Cycle<'_> {
                     println!("would: settled exercise {}: {}", index + 1, gesture_name(gesture));
                 }
             }
+            if self.a.pull_log && on("watch") {
+                println!("== pull log\nwould: pull iOS's log as text before returning, then write its health, keyboard and haptics reports");
+            }
             println!("would write: {}", self.out.display());
             return Ok(());
         }
@@ -934,6 +940,17 @@ impl Cycle<'_> {
             self.timed("settled exercise", start, &r);
             if let Err(e) = r {
                 failure = Some(e);
+            }
+        }
+        if self.a.pull_log {
+            println!("== pull log");
+            let start = Instant::now();
+            let result = crate::pulllog::pull_log(adb, &self.out.display().to_string(), "last", false, false);
+            self.timed("pull log", start, &result);
+            if let Err(error) = result {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
             }
         }
         if on("return") && back {
@@ -1069,6 +1086,9 @@ pub fn main(a: Args) -> i32 {
         }
         if a.settled_exercise && !steps.contains(&"hold") {
             bail!("--settled-exercise needs the hold step");
+        }
+        if a.pull_log && !steps.contains(&"watch") {
+            bail!("--pull-log needs the watch step");
         }
         let root = repo_root()?;
         let (date, time) = local_date_time();

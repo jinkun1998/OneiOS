@@ -3055,7 +3055,7 @@ oneios-tool cycle --dry-run [...]                 # what each step would do; not
 oneios-tool cycle --kernel-out NAME --runtime-version V --tests --hold 120 --name NAME
 oneios-tool cycle --skip build,tests [--image DIR] [--runtime DIR] [--stay] [--ready-timeout 300] [--pull-data]
 oneios-tool cycle --skip build,tests --exercise --hold 30 --pull-data
-oneios-tool cycle --skip build,tests --exercise --settled-exercise --hold 120 --pull-data
+oneios-tool cycle --skip build,tests --exercise --settled-exercise --hold 120 --pull-log
 oneios-tool cycle --only return,collect --name NAME
 ```
 
@@ -3067,6 +3067,8 @@ oneios-tool cycle --only return,collect --name NAME
 - `--settled-exercise` runs the same workload again after the hold, when startup services have settled. It needs
   `hold`. `collect` writes `settled-exercise.md` with only that phase's touch records, its frame-response count,
   p50/p95/max frame latency, the gestures, and each touch-to-frame answer.
+- `--pull-log` pulls iOS's log as text before the return, while the session is open. It writes `ioslog.txt` plus
+  the health, keyboard and haptics reports without copying the Data store. It needs `watch`.
 - `collect` also writes `analysis.md`: the collected `xnuhost.log` as a boot summary plus its performance tables,
   so an automated exercise run leaves the latency and CPU evidence beside `summary.md` and iOS's health report.
 - With `--kernel-out NAME`, compile the 24B156 hosted kernel with `build kernel --reference --no-prelink`.

@@ -3063,10 +3063,10 @@ oneios-tool cycle --only return,collect --name NAME
 - `--exercise` runs the repeatable Fold4 ten-gesture workload after the first frame and before the hold: unlock,
   page and Control Center swipes, app launch, three scrolls, then the app-close swipe. It needs `watch`; the cycle returns to One UI
   after it. `summary.md` records the exercise step's time and result; `collect` writes `exercise.md` with the exact
-  gestures and each touch-to-frame answer (or the missing frame), including display swaps that held the answer.
+  gestures, a per-action touch-to-frame table (including unlock, app open and app close), and the phase timeline.
 - `--settled-exercise` runs the same workload again after the hold, when startup services have settled. It needs
   `hold`. `collect` writes `settled-exercise.md` with only that phase's touch records, its frame-response count,
-  p50/p95/max frame latency, the gestures, and each touch-to-frame answer.
+  p50/p95/max frame latency, the gestures, and the per-action touch-to-frame table.
 - `--pull-log` pulls iOS's log as text before the return, while the session is open. It writes `ioslog.txt` plus
   the health, keyboard and haptics reports without copying the Data store. It needs `watch`.
 - `collect` also writes `analysis.md`: the collected `xnuhost.log` as a boot summary plus its performance tables,

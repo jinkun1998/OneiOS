@@ -93,6 +93,16 @@ pub const KINDS: &[Kind] = &[
         texts_in_line: false,
     },
     Kind {
+        name: "extension-timeouts",
+        what: "launchd extensions that missed their five-second check-in and were killed, by the extension the kernel's kill line names",
+        texts: &[("check-in timeout", r"oneios-kill: launchd\[\d+\] -> (?P<who>[A-Za-z0-9_.-]+)(?:\[\d+\])?: namespace .*extension check-in timeout")],
+        by: By::Named,
+        names: "extensions",
+        who: &[r"oneios-kill: launchd\[\d+\] -> (?P<who>[A-Za-z0-9_.-]+)(?:\[\d+\])?:"],
+        over: 0.0,
+        texts_in_line: false,
+    },
+    Kind {
         name: "xpc-timeouts",
         what: "XPC calls that timed out (`Initial XPC call to server timed out`, `Default XPC timeout`, `XPC timeout`), by the client that logged the line; the services are the names in the lines",
         texts: &[("initial call", r"Initial XPC call to server timed out"), ("default", r"Default XPC timeout"), ("timeout", r"XPC timeout")],

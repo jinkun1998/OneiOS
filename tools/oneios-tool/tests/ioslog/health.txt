@@ -20,6 +20,8 @@ its second line: Hang detected: 1.25s (always-on hang reporting)
 2026-11-15 09:02:10.000000Z SpringBoard[30] Default [com.apple.FrontBoard:Process] [xpcservice<com.example.clock.widget([osservice<com.apple.chronod>:87])>:120] Process exited: <RBSProcessExitContext| specific, status:<RBSProcessExitStatus| domain:watchdog(20) code:0x8BADF00D>>.
 2026-11-15 09:02:11.000000Z SpringBoard[30] Default [com.apple.FrontBoard:Process] [osservice<com.apple.chronod>:87] Process exited: <RBSProcessExitContext| specific, status:<RBSProcessExitStatus| domain:signal(2) code:SIGABRT(6)>>.
 2026-11-15 09:02:12.000000Z backboardd[52] Fault the watchdog fired after 20 s without a name in the line
+2026-11-15 09:02:20.000000Z kernel.development[0] Default oneios-kill: launchd[1] -> PhotosFileProvider[239]: namespace 7 code 0x3 flags 0x102: "extension check-in timeout"
+2026-11-15 09:02:21.000000Z kernel.development[0] Default oneios-kill: launchd[1] -> com.apple.CloudDocs.iCloudDriveF[235]: namespace 7 code 0x3 flags 0x102: "extension check-in timeout"
 2026-11-15 09:03:00.000000Z SpringBoard[30] Error [com.apple.example:client] Initial XPC call to server timed out (com.example.photos.service)
 2026-11-15 09:03:05.000000Z SpringBoard[30] Error [com.apple.example:client] Initial XPC call to server timed out (com.example.photos.service)
 2026-11-15 09:03:09.000000Z SpringBoard[30] Error [com.apple.example:client] Default XPC timeout reached for com.example.settings.service

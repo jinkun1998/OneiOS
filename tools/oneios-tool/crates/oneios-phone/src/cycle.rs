@@ -67,6 +67,9 @@ pub struct Args {
     /// after the first frame: inject the repeatable nine-gesture UI exercise before the hold
     #[arg(long)]
     exercise: bool,
+    /// after the hold: inject the repeatable nine-gesture UI exercise again to measure settled latency
+    #[arg(long)]
+    settled_exercise: bool,
     /// collect: also copy the Data store (phone pull-data) and run ioslog on it (boots, checks, and health into
     /// ioslog-health.txt). Without it, collect writes ioslog-health.txt from a data.img or an ioslog.txt that is
     /// already in the session's folder
@@ -177,6 +180,13 @@ struct Cycle<'a> {
     runtime_dir: Option<PathBuf>,
     image_dir: Option<PathBuf>,
     way_back: String,
+    exercise_phases: Vec<ExercisePhase>,
+}
+
+struct ExercisePhase {
+    name: &'static str,
+    start_line: usize,
+    end_line: usize,
 }
 
 impl Cycle<'_> {
@@ -490,7 +500,8 @@ impl Cycle<'_> {
     // ------------------------------------------------------------ watch and hold
 
     /// The repeatable Fold4 UI workload: unlock, page and Control Center swipes, app launch, then scrolls.
-    fn exercise(&mut self, adb: &Adb) -> Result<()> {
+    fn exercise(&mut self, adb: &Adb, name: &'static str) -> Result<()> {
+        let start_line = self.log_lines(adb)?;
         let gestures = exercise_gestures();
         for (index, gesture) in gestures.iter().enumerate() {
             println!("  exercise {}: {}", index + 1, gesture_name(gesture));
@@ -499,7 +510,14 @@ impl Cycle<'_> {
                 bail!("exercise stopped by Ctrl-C");
             }
         }
+        let end_line = self.log_lines(adb)?;
+        self.exercise_phases.push(ExercisePhase { name, start_line, end_line });
         Ok(())
+    }
+
+    fn log_lines(&self, adb: &Adb) -> Result<usize> {
+        let ran = adb.root(&format!("wc -l < {STAGE}/session/xnuhost.log 2>/dev/null || echo 0"))?;
+        Ok(ran.out.trim().parse().unwrap_or(0))
     }
 
     /// The log's new lines since the last look; the markers among them are printed. A failed look is not an error
@@ -600,8 +618,14 @@ impl Cycle<'_> {
         text.push_str("\n# Performance\n\n");
         text.push_str(&oneios_log::table::render(&tables, &notes, oneios_log::table::Format::Text));
         fs::write(self.out.join("analysis.md"), text).context("analysis.md")?;
-        if self.a.exercise {
-            fs::write(self.out.join("exercise.md"), exercise_report(&log)).context("exercise.md")?;
+        for phase in &self.exercise_phases {
+            let report = if phase.name == "settled" {
+                settled_exercise_report(&log, phase.start_line, phase.end_line)
+            } else {
+                exercise_report(&log)
+            };
+            let file = if phase.name == "settled" { "settled-exercise.md" } else { "exercise.md" };
+            fs::write(self.out.join(file), report).with_context(|| file)?;
         }
         Ok(())
     }
@@ -618,8 +642,9 @@ impl Cycle<'_> {
         }
         self.analysis()?;
         println!("  analysis.md: the boot summary and performance tables");
-        if self.a.exercise {
-            println!("  exercise.md: the nine gestures and the guest's response after each touch");
+        for phase in &self.exercise_phases {
+            let file = if phase.name == "settled" { "settled-exercise.md" } else { "exercise.md" };
+            println!("  {file}: the nine gestures and the guest's response after each touch");
         }
         if !self.out.join("sums.txt").exists() && !adb.session_open().unwrap_or(true) {
             if let Ok(text) = phone::sums_text(adb) {
@@ -808,6 +833,12 @@ impl Cycle<'_> {
                     println!("would: exercise {}: {}", index + 1, gesture_name(gesture));
                 }
             }
+            if self.a.settled_exercise && on("hold") {
+                println!("== settled exercise\nwould: inject the repeatable nine-gesture UI exercise after the hold");
+                for (index, gesture) in exercise_gestures().iter().enumerate() {
+                    println!("would: settled exercise {}: {}", index + 1, gesture_name(gesture));
+                }
+            }
             println!("would write: {}", self.out.display());
             return Ok(());
         }
@@ -855,6 +886,7 @@ impl Cycle<'_> {
         // from here on a session may be open: whatever happens, the way back is taken (unless --stay left it open)
         let mut back = true;
         let mut failure = None;
+        let mut held = false;
         if on("watch") {
             println!("== watch");
             let start = Instant::now();
@@ -872,7 +904,7 @@ impl Cycle<'_> {
                     if self.a.exercise {
                         println!("== exercise");
                         let start = Instant::now();
-                        let r = self.exercise(adb);
+                        let r = self.exercise(adb, "startup");
                         self.timed("exercise", start, &r);
                         if let Err(e) = r {
                             failure = Some(e);
@@ -883,6 +915,7 @@ impl Cycle<'_> {
                         let start = Instant::now();
                         back = self.hold(adb).unwrap_or(true);
                         self.timed("hold", start, &Ok(()));
+                        held = true;
                     }
                 }
                 Err(e) => failure = Some(e),
@@ -892,6 +925,16 @@ impl Cycle<'_> {
             let start = Instant::now();
             back = self.hold(adb).unwrap_or(true);
             self.timed("hold", start, &Ok(()));
+            held = true;
+        }
+        if self.a.settled_exercise && failure.is_none() && held {
+            println!("== settled exercise");
+            let start = Instant::now();
+            let r = self.exercise(adb, "settled");
+            self.timed("settled exercise", start, &r);
+            if let Err(e) = r {
+                failure = Some(e);
+            }
         }
         if on("return") && back {
             println!("== return");
@@ -966,6 +1009,53 @@ fn exercise_report(log: &oneios_log::parse::Log) -> String {
     out
 }
 
+fn settled_exercise_report(log: &oneios_log::parse::Log, start_line: usize, end_line: usize) -> String {
+    let recs: Vec<_> = log
+        .recs
+        .iter()
+        .filter(|rec| rec.line > start_line && rec.line <= end_line)
+        .cloned()
+        .collect();
+    let mut latencies = Vec::new();
+    let mut missing = 0;
+    for rec in &recs {
+        if !rec.text.starts_with("input: touch: ") {
+            continue;
+        }
+        if let Some(value) = rec.text.split("the guest's next frame ").nth(1).and_then(|tail| tail.split_whitespace().next()).and_then(|value| value.parse::<f64>().ok()) {
+            latencies.push(value);
+        } else if rec.text.contains("no guest frame after the touch-down") {
+            missing += 1;
+        }
+    }
+    latencies.sort_by(f64::total_cmp);
+    let percentile = |fraction: f64| latencies.get(((latencies.len() as f64 * fraction).ceil() as usize).saturating_sub(1)).copied();
+    let phase_log = oneios_log::parse::Log {
+        path: log.path.clone(),
+        lines: end_line.saturating_sub(start_line),
+        recs,
+    };
+    let mut out = "# Fold4 settled UI exercise\n\n".to_string();
+    out.push_str(&format!("- responses: {} of {} gestures drew a frame; {} had no frame before lift\n", latencies.len(), latencies.len() + missing, missing));
+    if let Some(value) = percentile(0.50) {
+        out.push_str(&format!("- frame latency: p50 {value:.1} ms"));
+        if let Some(value) = percentile(0.95) {
+            out.push_str(&format!(", p95 {value:.1} ms"));
+        }
+        if let Some(value) = latencies.last() {
+            out.push_str(&format!(", max {value:.1} ms"));
+        }
+        out.push('\n');
+    }
+    out.push_str("\n## Gestures\n\n");
+    for (index, gesture) in exercise_gestures().iter().enumerate() {
+        out.push_str(&format!("{}. {}\n", index + 1, gesture_name(gesture)));
+    }
+    out.push_str("\n## Guest response\n\n");
+    out.push_str(&oneios_log::timeline::report(&phase_log).replacen(&phase_log.path, "xnuhost.log", 1));
+    out
+}
+
 pub fn main(a: Args) -> i32 {
     let run = || -> Result<()> {
         for s in a.only.iter().chain(&a.skip) {
@@ -977,6 +1067,9 @@ pub fn main(a: Args) -> i32 {
         if a.exercise && !steps.contains(&"watch") {
             bail!("--exercise needs the watch step");
         }
+        if a.settled_exercise && !steps.contains(&"hold") {
+            bail!("--settled-exercise needs the hold step");
+        }
         let root = repo_root()?;
         let (date, time) = local_date_time();
         let name = a.name.clone().unwrap_or_else(|| format!("cycle-{time}"));
@@ -984,7 +1077,7 @@ pub fn main(a: Args) -> i32 {
         let out = root.join("out/session-logs").join(date).join(&name);
         catch_stop();
         println!("cycle {name}: {}{}", steps.join(", "), if a.dry_run { " (dry run: nothing is built, the phone is not touched)" } else { "" });
-        let mut c = Cycle { a: &a, root, name, out, dry: a.dry_run, times: Vec::new(), notes: Vec::new(), markers: Markers::default(), marker_times: Vec::new(), watched: false, lines_seen: 0, switched: None, switch_epoch: None, runtime_dir: None, image_dir: None, way_back: String::new() };
+        let mut c = Cycle { a: &a, root, name, out, dry: a.dry_run, times: Vec::new(), notes: Vec::new(), markers: Markers::default(), marker_times: Vec::new(), watched: false, lines_seen: 0, switched: None, switch_epoch: None, runtime_dir: None, image_dir: None, way_back: String::new(), exercise_phases: Vec::new() };
         let result = c.run(&steps);
         if stopped() && result.is_ok() {
             println!("cycle: ended by Ctrl-C");
@@ -1002,7 +1095,7 @@ pub fn main(a: Args) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{exercise_gestures, exercise_report, gesture_name};
+    use super::{exercise_gestures, exercise_report, gesture_name, settled_exercise_report};
 
     #[test]
     fn exercise_is_the_repeatable_nine_gesture_fold4_workload() {
@@ -1038,5 +1131,38 @@ mod tests {
         assert!(report.contains("1. swipe 50 92 50 20 (12 steps, 200 ms)"), "{report}");
         assert!(report.contains("the guest's next frame 12.5 ms after the touch-down"), "{report}");
         assert!(!report.contains("test.log"), "{report}");
+    }
+
+    #[test]
+    fn settled_exercise_report_separates_frame_answers_from_missing_frames() {
+        let log = oneios_log::parse::Log {
+            path: "test.log".to_string(),
+            lines: 3,
+            recs: vec![
+                oneios_log::parse::Rec {
+                    line: 1,
+                    time: Some(1.0),
+                    src: oneios_log::parse::Src::Host('I'),
+                    text: "input: touch: 10 frames in 100 ms, 1 contact; the guest's next frame 12.5 ms after the touch-down".to_string(),
+                    appended: false,
+                    head_cut: false,
+                    tail_cut: false,
+                },
+                oneios_log::parse::Rec {
+                    line: 2,
+                    time: Some(2.0),
+                    src: oneios_log::parse::Src::Host('I'),
+                    text: "input: touch: 10 frames in 100 ms, 1 contact; no guest frame after the touch-down".to_string(),
+                    appended: false,
+                    head_cut: false,
+                    tail_cut: false,
+                },
+            ],
+        };
+        let report = settled_exercise_report(&log, 0, 2);
+        assert!(report.contains("responses: 1 of 2 gestures drew a frame; 1 had no frame before lift"), "{report}");
+        assert!(report.contains("p50 12.5 ms"), "{report}");
+        assert!(report.contains("the guest's next frame 12.5 ms"), "{report}");
+        assert!(report.contains("NO guest frame from the touch-down to the lift"), "{report}");
     }
 }

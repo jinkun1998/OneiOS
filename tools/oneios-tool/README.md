@@ -955,7 +955,7 @@ oneios-tool ioslog show SOURCE [-f text|csv|jsonl] [-o OUT] [filters] [--sort] [
 oneios-tool ioslog boots SOURCE                       # the boots: UUID, start, first and last entry, entries
 oneios-tool ioslog checks SOURCE [--boot last|all|UUID] [--examples N]
 oneios-tool ioslog health [SOURCE] [--boot last|all|UUID] [--top N] [--detail] [--examples N] [-o FILE] [--stage DIR]
-                                                      # hangs, watchdog kills, XPC timeouts, jetsam kills, crashes, stuck
+                                                      # hangs, watchdog kills, extension check-in timeouts, XPC timeouts, jetsam kills, crashes, stuck
                                                       # idle demotions, encode failures, VirtualAudio's start: one line per kind ("health" below)
 oneios-tool ioslog keyboard [SOURCE] [the same options as health]
                                                       # the keyboard's path: key taps by app, hangs, asset locks and
@@ -3055,6 +3055,7 @@ oneios-tool cycle --dry-run [...]                 # what each step would do; not
 oneios-tool cycle --kernel-out NAME --runtime-version V --tests --hold 120 --name NAME
 oneios-tool cycle --skip build,tests [--image DIR] [--runtime DIR] [--stay] [--ready-timeout 300] [--pull-data]
 oneios-tool cycle --skip build,tests --exercise --hold 30 --pull-data
+oneios-tool cycle --skip build,tests --exercise --settled-exercise --hold 120 --pull-data
 oneios-tool cycle --only return,collect --name NAME
 ```
 
@@ -3063,6 +3064,9 @@ oneios-tool cycle --only return,collect --name NAME
   page and Control Center swipes, app launch, then three scrolls. It needs `watch`; the cycle returns to One UI
   after it. `summary.md` records the exercise step's time and result; `collect` writes `exercise.md` with the exact
   gestures and each touch-to-frame answer (or the missing frame), including display swaps that held the answer.
+- `--settled-exercise` runs the same workload again after the hold, when startup services have settled. It needs
+  `hold`. `collect` writes `settled-exercise.md` with only that phase's touch records, its frame-response count,
+  p50/p95/max frame latency, the gestures, and each touch-to-frame answer.
 - `collect` also writes `analysis.md`: the collected `xnuhost.log` as a boot summary plus its performance tables,
   so an automated exercise run leaves the latency and CPU evidence beside `summary.md` and iOS's health report.
 - With `--kernel-out NAME`, compile the 24B156 hosted kernel with `build kernel --reference --no-prelink`.
@@ -3090,7 +3094,7 @@ oneios-tool cycle --only return,collect --name NAME
   `watch` ran). A `collect` that failed (a log that could not be copied, `--pull-data`'s copy or its `ioslog`)
   fails the cycle too: status 1, `oneios-tool cycle: collect: ...`.
 - **`ioslog-health.txt`** (2026-11-15): `collect` writes iOS's own counts of the last boot (hangs, watchdog
-  kills, XPC timeouts, jetsam kills, crashes, stuck idle demotions, encode failures: `ioslog health`, "health"
+  kills, extension check-in timeouts, XPC timeouts, jetsam kills, crashes, stuck idle demotions, encode failures: `ioslog health`, "health"
   above) into the session's folder, prints `--- ioslog health SOURCE`, the report's head and one line per kind,
   and `summary.md` gets them as its last section (`## iOS's log: hangs, kills and timeouts`); the file also has
   each kind's texts, every process and example lines. The source is the folder's `data.img`: this run's

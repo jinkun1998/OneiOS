@@ -26,7 +26,7 @@ fn the_table() {
     // every text and name compiles, and the names are one word each and differ
     Counter::new(0).unwrap();
     let names: Vec<&str> = KINDS.iter().map(|k| k.name).collect();
-    assert_eq!(names, ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio", "sensors"]);
+    assert_eq!(names, ["hangs", "watchdog", "extension-timeouts", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio", "sensors"]);
     for kind in KINDS {
         assert!(!kind.texts.is_empty() && !kind.what.is_empty() && !kind.name.contains(' '), "{}", kind.name);
         // a kind filed by the name in its lines needs a way to find it; one filed by the logger that also names
@@ -39,8 +39,8 @@ fn the_table() {
 #[test]
 fn the_fixture() {
     let r = report(FIXTURE);
-    assert_eq!(r.entries, 42);
-    assert_eq!(r.head(), "health.txt: the entries of a text file (ioslog show's), 42 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)");
+    assert_eq!(r.entries, 44);
+    assert_eq!(r.head(), "health.txt: the entries of a text file (ioslog show's), 44 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)");
 
     // hangs: by the process that hung, with the seconds
     let hangs = kind(&r, "hangs");
@@ -64,6 +64,11 @@ fn the_fixture() {
     assert_eq!(watchdog.texts, [1, 3, 1]);
     assert_eq!(counts(&watchdog.loggers), [("chronod", 3), ("SpringBoard", 1), ("backboardd", 1)]);
     assert_eq!(counts(&watchdog.names), [("com.example.clock.widget", 2), ("com.example.weather.widget", 2)]);
+
+    // extension check-in timeouts: by the extension the kernel's kill line names
+    let extension_timeouts = kind(&r, "extension-timeouts");
+    assert_eq!(extension_timeouts.all.count, 2);
+    assert_eq!(counts(&extension_timeouts.names), [("PhotosFileProvider", 1), ("com.apple.CloudDocs.iCloudDriveF", 1)]);
 
     // XPC timeouts: `Default XPC timeout` also holds `XPC timeout` and is counted once, under the first text
     let xpc = kind(&r, "xpc-timeouts");
@@ -101,6 +106,7 @@ fn the_lines() {
         [
             "hangs              8  109.7 s in all, longest 61.27 s (Preferences), 5 over 1 s; Preferences 4 (64.9 s, longest 61.27 s, 2 over 1 s), SpringBoard 2 (40.1 s, longest 39.34 s, 1 over 1 s), and 1 more with 2",
             "watchdog           5  chronod 3, SpringBoard 1, and 1 more with 1; named: com.example.clock.widget 2, com.example.weather.widget 2",
+            "extension-timeouts      2  PhotosFileProvider 1, com.apple.CloudDocs.iCloudDriveF 1",
             "xpc-timeouts       4  SpringBoard 3, Preferences 1; services: com.example.photos.service 2, com.example.settings.service 1",
             "jetsam             4  MobileSafari 2, Preferences 1, and 1 more with 1",
             "crashes            3  chronod 2, Preferences 1",
@@ -133,7 +139,7 @@ fn the_lines() {
 fn nothing_found() {
     let r = report("2026-11-15 09:00:00.000000Z SpringBoard[30] Default [com.apple.SpringBoard:Common] a quiet boot\n");
     assert_eq!(r.entries, 1);
-    assert_eq!(r.summary(TOP), ["hangs              0", "watchdog           0", "xpc-timeouts       0", "jetsam             0", "crashes            0", "stuck-idle         0", "encode-fail        0", "audio              0  started 0, webcam 0, failed at 0, failed 0, status 0, not ready 0", "sensors            0  no accelerometer 0, no deviceMotion 0, orientation timeout 0, hid services 0, lux 0, ramps 0"]);
+    assert_eq!(r.summary(TOP), ["hangs              0", "watchdog           0", "extension-timeouts      0", "xpc-timeouts       0", "jetsam             0", "crashes            0", "stuck-idle         0", "encode-fail        0", "audio              0  started 0, webcam 0, failed at 0, failed 0, status 0, not ready 0", "sensors            0  no accelerometer 0, no deviceMotion 0, orientation timeout 0, hid services 0, lux 0, ramps 0"]);
     assert!(r.text(TOP, true).contains("hangs              0\n    counts: HangTracer's"));
     // no entry at all: the head says so, and has no times
     let r = report("not a line of ioslog show\n");
@@ -184,7 +190,7 @@ fn the_sources() {
     assert!(is_text(text) && !is_text(dir.to_str().unwrap()) && !is_text("/nonexistent/log.txt"));
     // a text file: every entry, whatever `last` or `all`; a boot by its UUID cannot be chosen
     let r = read(text, &How::default(), "last", 0).unwrap();
-    assert_eq!((r.entries, kind(&r, "hangs").all.count), (42, 8));
+    assert_eq!((r.entries, kind(&r, "hangs").all.count), (44, 8));
     assert!(read(text, &How::default(), "all", 0).is_ok());
     let e = read(text, &How::default(), "9A6A", 0).err().unwrap().to_string();
     assert!(e.ends_with("a text file names no boots; choose the boot when the file is written (ioslog show --boot 9A6A)"), "{e}");
@@ -196,7 +202,7 @@ fn the_sources() {
     let out = dir.join("ioslog-health.txt");
     let lines = write(text, &out).unwrap();
     assert_eq!(lines.len(), 1 + KINDS.len());
-    assert!(lines[0].ends_with("42 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)") && lines[1].starts_with("hangs              8  109.7 s in all"));
+    assert!(lines[0].ends_with("44 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)") && lines[1].starts_with("hangs              8  109.7 s in all"));
     let saved = std::fs::read_to_string(&out).unwrap();
     assert_eq!(summary_of(&saved), lines[1..]);
     assert!(saved.contains("\n    texts: initial call 2 (SpringBoard 2), default 1 (SpringBoard 1), timeout 1 (Preferences 1)\n"));

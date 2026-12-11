@@ -421,9 +421,16 @@ The nine-gesture exercise completed with no panic, watchdog kill or XPC timeout.
 mutable config was cleared. iOS health was `22` hangs / `73.2 s`, `0` jetsam and `5` crashes. Proof:
 `out/session-logs/2026-12-11/fold4-boot77-kernel-pageout-batch/`.
 
+Boot 78 then paired the same kernel with the rebuilt `0.1.57-fold4.4` runtime. Its staged Fold4 profile disables
+`chronod` and `promotedcontentd` by default, so the mutable config was absent rather than repeating Boot 77's override.
+The first 30-second window took `52,057` TLB locks and kernel entry to first frame was `60.8 s`. iOS health was `21`
+hangs / `67.7 s`, `0` jetsam and `5` crashes, with no watchdog kill or XPC timeout. Proof:
+`out/session-logs/2026-12-11/fold4-boot78-final-runtime-defaults/`.
+
 **Changelog:**
 
 - Bulk kernel paging host-map batching: [`b7f04117`](https://github.com/jinkun1998/OneiOS/commit/b7f04117).
+- Fold4 promoted-content default: [`4d858e0d`](https://github.com/jinkun1998/OneiOS/commit/4d858e0d).
 
 ---
 

@@ -3278,3 +3278,8 @@ Boot 69's `69.5 s` to `63.9 s` (`5.6 s` faster), and the cycle reported first fr
 The boot ran the nine-gesture exercise, had no panic, watchdog kill or XPC timeout, restored One UI in place, and
 cleared its mutable config. iOS health was `22` hangs / `73.2 s`, `0` jetsam and `5` crashes. Proof is in
 `out/session-logs/2026-12-11/fold4-boot77-kernel-pageout-batch/`.
+
+Boot 78 paired the same kernel with the rebuilt Fold4 runtime and no mutable config. Its first 30-second window took
+`52,057` TLB locks, and kernel entry to first frame was `60.8 s`. iOS health was `21` hangs / `67.7 s`, `0` jetsam,
+`5` crashes, no watchdog kill and no XPC timeout. Proof is in
+`out/session-logs/2026-12-11/fold4-boot78-final-runtime-defaults/`.

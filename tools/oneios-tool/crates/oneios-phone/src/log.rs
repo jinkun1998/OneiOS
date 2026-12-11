@@ -209,6 +209,10 @@ impl Markers {
     pub fn ready(&self) -> bool {
         self.seen[8]
     }
+    /// Whether a named boot stage was seen.
+    pub fn stage(&self, name: &str) -> bool {
+        STAGES.iter().position(|(stage, _)| *stage == name).is_some_and(|at| self.seen[at])
+    }
 }
 
 /// The seconds a line's `[seconds.millis]` stamp names.
@@ -671,6 +675,7 @@ mod tests {
             "[    0.500] xnuhost I cpu0: entering the kernel at 0x1",
             "[    9.000] guest     backboardd[66]: a",
             "[    9.100] guest     backboardd[66]: b",
+            "[   10.000] guest     SpringBoard[30]: ready",
             "[   20.000] xnuhost I guest ready: first frame",
             "[   21.000] guest     panic(cpu 0 caller 0x1): x",
             "[   21.100] xnuhost I the guest asked for a restart: starting again",
@@ -681,10 +686,12 @@ mod tests {
         assert_eq!(marks[0], Some(Mark::Stage("xnuhost")));
         assert_eq!(marks[2], Some(Mark::Stage("backboardd")));
         assert_eq!(marks[3], None);
-        assert_eq!(marks[4], Some(Mark::Stage("ready")));
-        assert_eq!(marks[5], Some(Mark::Panic));
-        assert_eq!(marks[6], Some(Mark::End));
-        assert_eq!(marks[8], Some(Mark::Stage("backboardd")));
+        assert_eq!(marks[4], Some(Mark::Stage("SpringBoard")));
+        assert_eq!(marks[5], Some(Mark::Stage("ready")));
+        assert!(m.stage("backboardd") && !m.stage("SpringBoard"));
+        assert_eq!(marks[6], Some(Mark::Panic));
+        assert_eq!(marks[7], Some(Mark::End));
+        assert_eq!(marks[9], Some(Mark::Stage("backboardd")));
         assert!(!m.ready());
         // A panic whose `p` the console lost (the phone, 2026-11-23) is a panic too; running text is not.
         assert_eq!(m.line("[ 24469.789] guest     anic(cpu 0 caller 0xfffffff00ade5440): DebuggerXCallEnter>Debugger synch pending on cpu 1"), Some(Mark::Panic));

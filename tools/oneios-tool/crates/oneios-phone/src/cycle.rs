@@ -504,6 +504,12 @@ impl Cycle<'_> {
 
     /// The repeatable Fold4 UI workload: unlock, page and Control Center swipes, app launch, then scrolls.
     fn exercise(&mut self, adb: &Adb, name: &'static str) -> Result<()> {
+        if name == "startup" && !self.markers.stage("SpringBoard") {
+            println!("  waiting for SpringBoard before the unlock");
+            if !self.wait_for_springboard(adb)? {
+                bail!("exercise: SpringBoard did not come up");
+            }
+        }
         let start_line = self.log_lines(adb)?;
         let gestures = exercise_gestures();
         for (index, gesture) in gestures.iter().enumerate() {
@@ -516,6 +522,32 @@ impl Cycle<'_> {
         let end_line = self.log_lines(adb)?;
         self.exercise_phases.push(ExercisePhase { name, start_line, end_line });
         Ok(())
+    }
+
+    /// Until SpringBoard appears, the session ends, Ctrl-C, or the ready timeout. Its first appearance is delayed
+    /// by the 30-second process report, but it is still later than the first frame and avoids testing the lock
+    /// screen while SpringBoard is still starting.
+    fn wait_for_springboard(&mut self, adb: &Adb) -> Result<bool> {
+        let start = Instant::now();
+        loop {
+            self.look(adb);
+            if self.markers.stage("SpringBoard") {
+                println!("  SpringBoard seen after {:.0} s", start.elapsed().as_secs_f64());
+                return Ok(true);
+            }
+            if let Some(why) = self.ended() {
+                self.notes.push(format!("exercise: {why} before SpringBoard"));
+                return Ok(false);
+            }
+            if start.elapsed().as_secs() >= self.a.ready_timeout {
+                self.notes.push(format!("exercise: no SpringBoard within {} s", self.a.ready_timeout));
+                return Ok(false);
+            }
+            if sleep_or_stop(Duration::from_secs(2)) {
+                self.notes.push("exercise: stopped by Ctrl-C".into());
+                return Ok(false);
+            }
+        }
     }
 
     fn log_lines(&self, adb: &Adb) -> Result<usize> {
@@ -831,7 +863,7 @@ impl Cycle<'_> {
                 }
             }
             if self.a.exercise && on("watch") {
-                println!("== exercise\nwould: inject the repeatable ten-gesture UI exercise after the first frame");
+            println!("== exercise\nwould: wait for SpringBoard, then inject the repeatable ten-gesture UI exercise");
                 for (index, gesture) in exercise_gestures().iter().enumerate() {
                     println!("would: exercise {}: {}", index + 1, gesture_name(gesture));
                 }

@@ -321,7 +321,7 @@ the runtime ELF check reported `0` failures. The phone remains on One UI and its
 
 ---
 
-### Boot 53–62: Mapping Cost and App-Transition Proof (`2026-12-11`)
+### Boot 53–63: Mapping Cost and App-Transition Proof (`2026-12-11`)
 
 Boots 53–55 phone-tested kernel patch `0129-fault-around-runs-only.patch`. It removes 0128's extra one-page host maps
 for isolated neighbours: Boot 51's old path used `1,195,939` to `2,190,107` host maps per 30 seconds against
@@ -355,9 +355,18 @@ touch-to-frame answer for every touch, including the missing-frame cases and dis
 Parallels built the release tool and the focused tests passed `2/2`; `cargo fmt --check` over the pre-existing
 workspace reported unrelated formatting differences, while the changed code passed compilation and `git diff --check`.
 
+Boot 63 phone-tested the exact remote `oneios-tool cycle --exercise` path end to end: stage `1.9 s`, switch `11.7 s`,
+watch `89.7 s`, exercise `22.5 s`, hold `32.3 s`, return `68.9 s`, and collect `0.4 s` all succeeded, with no panic and
+One UI restored in place. The guest reached its first frame at `+77.2 s` and SpringBoard appeared at `+79.2 s`. The
+exercise ran nine gestures immediately after first frame: eight had no following guest frame before lift, while one
+was not measured because the screen moved during the gesture. This isolates the remaining startup lag ahead of the
+guest's first responsive frame rather than a cycle-tool failure. Proof:
+`out/session-logs/2026-12-11/fold4-boot63-cycle-exercise/`.
+
 **Changelog:**
 
 - Cycle gesture-response report: [`4177dd21`](https://github.com/jinkun1998/OneiOS/commit/4177dd21).
+- Portable cycle exercise report: [`fba956db`](https://github.com/jinkun1998/OneiOS/commit/fba956dbdc97741e83dfe31521ff2d58c35d7935).
 - Fault-around mapping fix: [`e31b522e`](https://github.com/jinkun1998/OneiOS/commit/e31b522eb7fdcfcddd8f4537aa2a458afdb4ed5b).
 
 ---

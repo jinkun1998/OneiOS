@@ -355,6 +355,11 @@ touch-to-frame answer for every touch, including the missing-frame cases and dis
 Parallels built the release tool and the focused tests passed `2/2`; `cargo fmt --check` over the pre-existing
 workspace reported unrelated formatting differences, while the changed code passed compilation and `git diff --check`.
 
+**Changelog:**
+
+- Cycle gesture-response report: [`4177dd21`](https://github.com/jinkun1998/OneiOS/commit/4177dd21).
+- Fault-around mapping fix: [`e31b522e`](https://github.com/jinkun1998/OneiOS/commit/e31b522eb7fdcfcddd8f4537aa2a458afdb4ed5b).
+
 ---
 
 ## Verified Device & Firmware Facts (`[F]`)

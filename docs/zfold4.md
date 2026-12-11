@@ -401,6 +401,32 @@ guest's first responsive frame rather than a cycle-tool failure. Proof:
 
 ---
 
+### Boot 77: Bulk Kernel Paging Host-Map Batching (`2026-12-11`)
+
+The startup pmap report showed about `1.55` million explicit kernel host-map lock acquisitions before SpringBoard.
+Permanent counters separated demand fills from explicit maps and flushed ranges: Boot 71 reported only `808` demand-fill
+locks, while `1,536,306` explicit kernel maps dominated. Further samples identified `PMAP_OPTIONS_INTERNAL` bulk
+kernel-paging ranges in `vm_pageout`, not demand faults or ordinary zone allocation.
+
+Kernel patch `0132-kernel-pageout-batch.patch` now defers the host mappings made while a UPL range or VM-object range is
+bulk-mapped into the kernel pmap, then walks each completed range once. Guest PTEs, protections, object locks, page
+accounting and single-page paths stay unchanged.
+
+Boot 77 used kernel `cb322f2807f7374afe9487da83fa8e95a1785c14e916d25d4f79f095240d2a2d`. The first 30-second window took
+`54,024` TLB locks instead of Boot 69's `1,550,094` (`96.5%` fewer). Explicit kernel host-map locks fell from
+`1,550,094` to `41,116` (`97.3%` fewer), and TLB wait time fell from `2,027,755 us` to `1,568,737 us`. Kernel entry to
+first frame improved from `69.5 s` to `63.9 s`; the cycle reported first frame in `81 s` instead of `87 s`.
+
+The nine-gesture exercise completed with no panic, watchdog kill or XPC timeout. One UI was restored in place and the
+mutable config was cleared. iOS health was `22` hangs / `73.2 s`, `0` jetsam and `5` crashes. Proof:
+`out/session-logs/2026-12-11/fold4-boot77-kernel-pageout-batch/`.
+
+**Changelog:**
+
+- Bulk kernel paging host-map batching: [`b7f04117`](https://github.com/jinkun1998/OneiOS/commit/b7f04117).
+
+---
+
 ## Verified Device & Firmware Facts (`[F]`)
 
 Recorded in [profiles/host-galaxy-zfold4-sm8475.toml](../profiles/host-galaxy-zfold4-sm8475.toml), [runtime/bridges/hw/host_device.rs](../runtime/bridges/hw/host_device.rs), and [docs/hardware.md](hardware.md):

@@ -64,10 +64,10 @@ pub struct Args {
     /// watch: seconds to wait for the first frame before returning
     #[arg(long, default_value_t = 300)]
     ready_timeout: u64,
-    /// after the first frame: inject the repeatable nine-gesture UI exercise before the hold
+    /// after the first frame: inject the repeatable ten-gesture UI exercise before the hold
     #[arg(long)]
     exercise: bool,
-    /// after the hold: inject the repeatable nine-gesture UI exercise again to measure settled latency
+    /// after the hold: inject the repeatable ten-gesture UI exercise again to measure settled latency
     #[arg(long)]
     settled_exercise: bool,
     /// collect: also copy the Data store (phone pull-data) and run ioslog on it (boots, checks, and health into
@@ -647,7 +647,7 @@ impl Cycle<'_> {
         println!("  analysis.md: the boot summary and performance tables");
         for phase in &self.exercise_phases {
             let file = if phase.name == "settled" { "settled-exercise.md" } else { "exercise.md" };
-            println!("  {file}: the nine gestures and the guest's response after each touch");
+            println!("  {file}: the ten gestures and the guest's response after each touch");
         }
         if !self.out.join("sums.txt").exists() && !adb.session_open().unwrap_or(true) {
             if let Ok(text) = phone::sums_text(adb) {
@@ -831,13 +831,13 @@ impl Cycle<'_> {
                 }
             }
             if self.a.exercise && on("watch") {
-                println!("== exercise\nwould: inject the repeatable nine-gesture UI exercise after the first frame");
+                println!("== exercise\nwould: inject the repeatable ten-gesture UI exercise after the first frame");
                 for (index, gesture) in exercise_gestures().iter().enumerate() {
                     println!("would: exercise {}: {}", index + 1, gesture_name(gesture));
                 }
             }
             if self.a.settled_exercise && on("hold") {
-                println!("== settled exercise\nwould: inject the repeatable nine-gesture UI exercise after the hold");
+                println!("== settled exercise\nwould: inject the repeatable ten-gesture UI exercise after the hold");
                 for (index, gesture) in exercise_gestures().iter().enumerate() {
                     println!("would: settled exercise {}: {}", index + 1, gesture_name(gesture));
                 }
@@ -1011,6 +1011,7 @@ fn exercise_gestures() -> Vec<session::Gesture> {
         Swipe { x1: 50.0, y1: 75.0, x2: 50.0, y2: 25.0, steps: 12, ms: 200 },
         Swipe { x1: 50.0, y1: 75.0, x2: 50.0, y2: 25.0, steps: 12, ms: 200 },
         Swipe { x1: 50.0, y1: 75.0, x2: 50.0, y2: 25.0, steps: 12, ms: 200 },
+        Swipe { x1: 50.0, y1: 92.0, x2: 50.0, y2: 25.0, steps: 12, ms: 200 },
     ]
 }
 
@@ -1118,9 +1119,9 @@ mod tests {
     use super::{exercise_gestures, exercise_report, gesture_name, settled_exercise_report};
 
     #[test]
-    fn exercise_is_the_repeatable_nine_gesture_fold4_workload() {
+    fn exercise_is_the_repeatable_ten_gesture_fold4_workload() {
         let names: Vec<String> = exercise_gestures().iter().map(gesture_name).collect();
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
         assert_eq!(names[0], "swipe 50 92 50 20 (12 steps, 200 ms)");
         assert_eq!(names[1], "swipe 85 50 15 50 (12 steps, 200 ms)");
         assert_eq!(names[2], "swipe 15 50 85 50 (12 steps, 200 ms)");
@@ -1130,6 +1131,7 @@ mod tests {
         assert_eq!(names[6], "swipe 50 75 50 25 (12 steps, 200 ms)");
         assert_eq!(names[7], "swipe 50 75 50 25 (12 steps, 200 ms)");
         assert_eq!(names[8], "swipe 50 75 50 25 (12 steps, 200 ms)");
+        assert_eq!(names[9], "swipe 50 92 50 25 (12 steps, 200 ms)");
     }
 
     #[test]

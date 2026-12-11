@@ -1,0 +1,32 @@
+# 0133 (2026-12-11): refresh oneios-top's process name at report time.
+#
+The oneios-top slot is claimed by the first trap in a period.  launchd's
+xpcproxy can trap before its child execs the final image, so the slot kept
+the name "xpcproxy" even though the guest PID had become backboardd,
+audiomxd, or another service by report time.  Resolve proc_best_name when
+the report is printed and keep the claimed name only as a fallback for a
+process that has already exited.
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -480,10 +480,18 @@ hosted_perf_top(const char *kind, uint64_t *n, uint64_t *t, uint64_t *n0, u
+ 		}
+ 		char line[512];
+ 		unsigned used = 0;
+ 		int cpu = hosted_top_cpu(best->pid, wall_us);
++		char name[20];
++		struct proc *p = proc_find(best->pid);
++		if (p != NULL) {
++			strlcpy(name, proc_best_name(p), sizeof(name));
++			proc_rele(p);
++		} else {
++			strlcpy(name, best->name, sizeof(name));
++		}
+ 		used += (unsigned)snprintf(line + used, sizeof(line) - used,
+-		    "%s[%d] cpu %d%%, %llu traps %llu us: vm_fault %llu (%llu us), fills %llu, own unmaps %llu; calls",
+-		    best->name, best->pid, cpu, best->traps, hosted_perf_us(best->ticks), best->vm_faults,
++		    "%s[%d] cpu %d%%, %llu traps %llu us: vm_fault %llu (%llu us), fills %llu, own unmaps %llu; calls",
++		    name, best->pid, cpu, best->traps, hosted_perf_us(best->ticks), best->vm_faults,
+ 		    hosted_perf_us(best->vm_fault_ticks), best->fills, best->unmaps);
+ 		for (unsigned k = 0; k < 6 && used < sizeof(line) - 48; k++) {
+ 			unsigned top = HOSTED_TOP_CALLS;

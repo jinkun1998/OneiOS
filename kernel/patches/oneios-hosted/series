@@ -751,3 +751,6 @@
 # 0132 (2026-12-11): batch host mappings made by bulk kernel paging. Guest PTEs, protections, object locks and page
 # accounting stay unchanged; one completed-range walk replaces the per-page host maps. README.md, "0132".
 0132-kernel-pageout-batch.patch
+# 0133 (2026-12-11): resolve oneios-top's process name when the report is printed. A slot claimed by xpcproxy before
+# the guest exec no longer makes backboardd, audiomxd, or another service appear as xpcproxy. README.md, "0133".
+0133-top-process-name-refresh.patch

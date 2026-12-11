@@ -744,6 +744,21 @@ grep -qF 'pmap_enter_check(kernel_pmap' "$p0132" ||
   fail "0132 must keep single-page kernel paging unchanged"
 ok "0132: bulk kernel paging ranges use one completed host-map walk"
 
+# 0133 refreshes oneios-top's process name at report time.  launchd's xpcproxy can trap before the
+# guest execs the final service image; keeping that claimed name made live guest services look like
+# xpcproxy in every per-process report.
+p0133=kernel/patches/oneios-hosted/0133-top-process-name-refresh.patch
+git apply --numstat "$p0133" >/dev/null 2>&1 || fail "0133: the patch must parse"
+grep -q '^0133-top-process-name-refresh\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0133 must stand in the series"
+grep -qF 'struct proc *p = proc_find(best->pid);' "$p0133" ||
+  fail "0133 must resolve the live guest process"
+grep -qF 'strlcpy(name, proc_best_name(p), sizeof(name));' "$p0133" ||
+  fail "0133 must use the live guest process name"
+grep -qF '+		    name, best->pid, cpu, best->traps' "$p0133" ||
+  fail "0133 must print the refreshed name"
+ok "0133: oneios-top resolves the post-exec guest process name"
+
 # OSMetaClass::preModLoad() takes the global class-loading lock until OSMetaClass::postModLoad() releases it.
 # Short-circuiting postModLoad behind `||` or `&&` leaves the global lock held forever on a link mismatch.
 postmodload_short_circuit() {

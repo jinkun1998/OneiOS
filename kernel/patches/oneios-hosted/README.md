@@ -3283,3 +3283,20 @@ Boot 78 paired the same kernel with the rebuilt Fold4 runtime and no mutable con
 `52,057` TLB locks, and kernel entry to first frame was `60.8 s`. iOS health was `21` hangs / `67.7 s`, `0` jetsam,
 `5` crashes, no watchdog kill and no XPC timeout. Proof is in
 `out/session-logs/2026-12-11/fold4-boot78-final-runtime-defaults/`.
+
+## 0133-top-process-name-refresh.patch (2026-12-11)
+
+`oneios-top` keeps one counter slot per guest PID and claimed it at that PID's first trap of the
+period. `launchd`'s `xpcproxy` can trap before its child execs the final service image, so the slot
+kept `xpcproxy` as its name. Boot 78 therefore attributed `backboardd[63]`, `audiomxd[111]`, and
+other live services to `xpcproxy`, hiding which guest process caused the mapping storm.
+
+The patch resolves `proc_best_name` from the live guest process when the report is printed. The name
+claimed at slot creation remains only as the fallback for a process that has already exited. Counters,
+PID attribution, CPU accounting, and every default stay unchanged. The proof must show the same PID
+with its post-exec service name in `oneios-top` and no `xpcproxy[PID]` line for that live service.
+
+Host proof on Parallels: `kernel/tests/host.sh` passed `40/40`. The hosted `24B91034` kernel compiled
+through all 216 patches; `kernel.kc` was emitted at SHA-256
+`e63505a3336f53dfeb758f466662a7b1fcafa92f63a4f29759048b4d`: audit 2,718 paired, 89 functions on the
+stub, 11 data unpaired, **0 failures**; stubs-check 666 good, 0 bad. Phone proof is pending.

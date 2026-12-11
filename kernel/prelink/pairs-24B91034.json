@@ -1255,9 +1255,9 @@
   },
   {
    "original": "0xfffffe000adda9bc",
-   "native": "___lck_rw_gate_wait_block_invoke.98",
+   "native": "___lck_rw_gate_wait_block_invoke.73",
    "leaf": true,
-   "why": "leaf: the same body as the original (Linux had ___lck_ticket_sleep_with_inheritor_block_invoke)",
+   "why": "leaf: the same body as the original (Linux had ___lck_ticket_sleep_with_inheritor_block_invoke); the clean 24B91034 hosted link renumbers this eight-byte local leaf to .73",
    "port": "review: 0xfffffe000ada44a8 -> 0xfffffe000adda9bc: order"
   },
   {

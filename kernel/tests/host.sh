@@ -693,6 +693,57 @@ grep -qF 'HPC(task_map, pmap->hosted_task, va, pages * ARM_PGBYTES, prot, pa)' \
   fail "0129 must keep 0128's contiguous host map"
 ok "0129: fault-around maps only contiguous runs of at least two pages"
 
+# 0130: a kernel allocation's host mappings must be deferred until every guest PTE is populated, then made in one
+# range walk. The guest page table and permissions stay unchanged.
+p0130=kernel/patches/oneios-hosted/0130-kernel-allocation-batch.patch
+git apply --numstat "$p0130" >/dev/null 2>&1 || fail "0130: the patch must parse"
+grep -q '^0130-kernel-allocation-batch\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0130 must stand in the series"
+grep -qF '(options & PMAP_OPTIONS_HOSTED_DEFER) == 0' "$p0130" ||
+  fail "0130 must keep the ordinary per-page host map outside a deferred population"
+grep -qF 'pe_options |= PMAP_OPTIONS_HOSTED_DEFER;' "$p0130" ||
+  fail "0130 must defer only the named kernel population"
+grep -qF 'pmap_hosted_kernel_enter_range(addr, size);' "$p0130" ||
+  fail "0130 must map the completed allocation in one range walk"
+grep -qF 'mem, prot, pe_flags, true, mapping_type);' "$p0130" ||
+  fail "0130 must defer the allocation population"
+grep -qF 'offset, mem, VM_PROT_DEFAULT, 0, false, mapping_type);' "$p0130" ||
+  fail "0130 must keep the reallocation path eager"
+ok "0130: kernel allocation host mappings are batched after population"
+
+# 0131: the kernel's global hosted TLB lock sites must be counted separately and reported permanently.
+p0131=kernel/patches/oneios-hosted/0131-kernel-lock-sites.patch
+git apply --numstat "$p0131" >/dev/null 2>&1 || fail "0131: the patch must parse"
+grep -q '^0131-kernel-lock-sites\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0131 must stand in the series"
+grep -qF 'hosted_kernel_fill_locks' "$p0131" ||
+  fail "0131 must count kernel demand-fill lock sites"
+grep -qF 'hosted_kernel_enter_locks' "$p0131" ||
+  fail "0131 must count explicit kernel host-map lock sites"
+grep -qF 'hosted_kernel_flush_locks' "$p0131" ||
+  fail "0131 must count kernel flush lock sites"
+grep -qF '0131: kernel TLB locks: fill %llu, enter %llu, flush %llu' "$p0131" ||
+  fail "0131 must report the three kernel lock sites"
+grep -qF '0131: kernel enter origins: unwired %llu, wired-nowait %llu, wired-noflush %llu, wired-altacct %llu, wired-zero %llu, wired-other %llu' "$p0131" ||
+  fail "0131 must report explicit kernel-map origins"
+ok "0131: kernel hosted TLB lock sites and map origins are counted separately"
+
+# 0132: bulk kernel paging paths must defer their per-page host mappings and map each completed range once. Single-page
+# mappings, guest PTEs, protections, object locks and page accounting stay unchanged.
+p0132=kernel/patches/oneios-hosted/0132-kernel-pageout-batch.patch
+git apply --numstat "$p0132" >/dev/null 2>&1 || fail "0132: the patch must parse"
+grep -q '^0132-kernel-pageout-batch\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0132 must stand in the series"
+grep -qF 'PMAP_OPTIONS_HOSTED_DEFER' "$p0132" ||
+  fail "0132 must defer both bulk kernel paging paths"
+grep -qF 'pmap_hosted_kernel_enter_range(*dst_addr, upl->u_mapped_size);' "$p0132" ||
+  fail "0132 must map the completed UPL range once"
+grep -qF 'pmap_hosted_kernel_enter_range(*address, mapped_size);' "$p0132" ||
+  fail "0132 must map the completed object range once"
+grep -qF 'pmap_enter_check(kernel_pmap' "$p0132" ||
+  fail "0132 must keep single-page kernel paging unchanged"
+ok "0132: bulk kernel paging ranges use one completed host-map walk"
+
 # OSMetaClass::preModLoad() takes the global class-loading lock until OSMetaClass::postModLoad() releases it.
 # Short-circuiting postModLoad behind `||` or `&&` leaves the global lock held forever on a link mismatch.
 postmodload_short_circuit() {

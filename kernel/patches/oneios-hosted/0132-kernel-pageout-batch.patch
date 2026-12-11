@@ -1,0 +1,64 @@
+# 0132 (2026-12-11): batch host mappings made by bulk kernel paging.
+#
+# Fold4's startup maps about 1.50 million internal pages into the kernel pmap through vm_pageout's bulk paging paths.
+# Boot 76 sampled options 0x8 (PMAP_OPTIONS_INTERNAL), flags 0 and the default mapping type. Each page entered one
+# guest PTE and one explicit host mapping, taking the global hosted TLB lock every time. These bulk ranges are not used
+# until their mapping call returns, so defer their host maps and walk each completed range once. Guest PTEs, protections,
+# object locks, page accounting and single-page paths stay unchanged.
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index b906678..c8a3384 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -8100,7 +8100,8 @@ process_upl_to_enter:
+ 			/* m->vmp_wpmapped = TRUE; */
+ 			assert(map->pmap == kernel_pmap);
+ 
+-			kr = pmap_enter_check(map->pmap, addr, m, prot_to_map, VM_PROT_NONE, TRUE);
++			kr = pmap_enter_options_check(map->pmap, addr, 0, m, prot_to_map,
++			    VM_PROT_NONE, TRUE, PMAP_OPTIONS_HOSTED_DEFER);
+ 
+ 			assert(kr == KERN_SUCCESS);
+ #if KASAN
+@@ -8109,6 +8110,9 @@ process_upl_to_enter:
+ 		}
+ 		offset += PAGE_SIZE_64;
+ 	}
++#if XNU_HOSTED
++	pmap_hosted_kernel_enter_range(*dst_addr, upl->u_mapped_size);
++#endif
+ 	vm_object_unlock(upl->map_object);
+ 
+ 	/*
+@@ -9851,6 +9855,7 @@ vm_paging_map_object(
+ 	 * undone by a call to vm_object_pmap_protect().
+ 	 */
+ 
++	vm_size_t mapped_size = map_size;
+ 	for (page_map_offset = 0;
+ 	    map_size != 0;
+ 	    map_size -= PAGE_SIZE_64, page_map_offset += PAGE_SIZE_64) {
+@@ -9867,17 +9872,22 @@ vm_paging_map_object(
+ 		}
+ 		page->vmp_pmapped = TRUE;
+ 
+-		kr = pmap_enter_check(kernel_pmap,
++		kr = pmap_enter_options_check(kernel_pmap,
+ 		    *address + page_map_offset,
++		    0,
+ 		    page,
+ 		    protection,
+ 		    VM_PROT_NONE,
+-		    TRUE);
++		    TRUE,
++		    PMAP_OPTIONS_HOSTED_DEFER);
+ 		assert(kr == KERN_SUCCESS);
+ #if KASAN
+ 		kasan_notify_address(*address + page_map_offset, PAGE_SIZE);
+ #endif
+ 	}
++#if XNU_HOSTED
++	pmap_hosted_kernel_enter_range(*address, mapped_size);
++#endif
+ 
+ 	vm_paging_objects_mapped_slow++;
+ 	vm_paging_pages_mapped_slow += (unsigned long) (map_size / PAGE_SIZE_64);

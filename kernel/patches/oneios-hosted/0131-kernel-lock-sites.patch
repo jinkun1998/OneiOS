@@ -1,0 +1,165 @@
+# 0131 (2026-12-11): count the kernel's hosted TLB lock sites and explicit-map origins.
+#
+# Fold4's startup takes about 1.55 million global hosted TLB locks, but the existing report cannot distinguish a
+# demand fill, an explicit kernel host map or a kernel flush. Count the three sites separately, then classify explicit
+# maps by wiring and pmap options. Print the first few uncommon option/flag/type samples. These are permanent
+# oneios-perf data.
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index b73015b..48add69 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -371,6 +371,25 @@ pmap_user_tcr(uint64_t tcr)
+ #if XNU_HOSTED
+ /* 0080: in hosted_pmap.h, which is included at the end of this file */
+ #include <arm64/hosted/hosted_protect_ranges.h>
++static uint64_t hosted_kernel_enter_unwired;
++static uint64_t hosted_kernel_enter_wired_nowait;
++static uint64_t hosted_kernel_enter_wired_noflush;
++static uint64_t hosted_kernel_enter_wired_altacct;
++static uint64_t hosted_kernel_enter_wired_zero;
++static uint64_t hosted_kernel_enter_wired_other;
++static uint64_t hosted_kernel_enter_samples;
++
++void
++hosted_pmap_kernel_enter_origins(uint64_t out[6])
++{
++	out[0] = os_atomic_load(&hosted_kernel_enter_unwired, relaxed);
++	out[1] = os_atomic_load(&hosted_kernel_enter_wired_nowait, relaxed);
++	out[2] = os_atomic_load(&hosted_kernel_enter_wired_noflush, relaxed);
++	out[3] = os_atomic_load(&hosted_kernel_enter_wired_altacct, relaxed);
++	out[4] = os_atomic_load(&hosted_kernel_enter_wired_zero, relaxed);
++	out[5] = os_atomic_load(&hosted_kernel_enter_wired_other, relaxed);
++}
++
+ static bool hosted_protect_changes(pmap_t pmap, pt_entry_t before, pt_entry_t after);
+ static bool hosted_protect_sparse(pmap_t pmap);
+ static void hosted_protect_count(unsigned runs);
+@@ -6901,6 +6920,24 @@ pmap_enter_options_addr(
+ 	 */
+ 	if (kr == KERN_SUCCESS && pmap == kernel_pmap &&
+ 	    (options & PMAP_OPTIONS_HOSTED_DEFER) == 0 && !hosted_kernel_enter_same(v, hosted_before)) {
++		if (!wired) {
++			os_atomic_inc(&hosted_kernel_enter_unwired, relaxed);
++		} else if (options & PMAP_OPTIONS_NOWAIT) {
++			os_atomic_inc(&hosted_kernel_enter_wired_nowait, relaxed);
++		} else if (options & PMAP_OPTIONS_NOFLUSH) {
++			os_atomic_inc(&hosted_kernel_enter_wired_noflush, relaxed);
++		} else if (options & PMAP_OPTIONS_ALT_ACCT) {
++			os_atomic_inc(&hosted_kernel_enter_wired_altacct, relaxed);
++		} else if (options == 0) {
++			os_atomic_inc(&hosted_kernel_enter_wired_zero, relaxed);
++		} else {
++			uint64_t sample = os_atomic_inc_orig(&hosted_kernel_enter_samples, relaxed);
++			if (sample < 8) {
++				printf("oneios-perf: 0131: kernel enter sample: options 0x%x flags 0x%x type %d\n",
++				    options, flags, (int)mapping_type);
++			}
++			os_atomic_inc(&hosted_kernel_enter_wired_other, relaxed);
++		}
+ 		hosted_kernel_enter(v, PAGE_SIZE);
+ 	}
+ #endif /* XNU_HOSTED */
+diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
+index a50d705..6d8b507 100644
+--- a/osfmk/arm64/hosted/hosted_pmap.h
++++ b/osfmk/arm64/hosted/hosted_pmap.h
+@@ -416,9 +416,12 @@ static uint64_t hosted_fault_around_maps;          /* 0046 (hosted_fill_around_l
+ static uint64_t hosted_fault_around_skipped;       /* 0050: windows done already */
+ static uint64_t hosted_fault_around_batches;       /* 0128: host map calls for fault-around runs */
+ static uint64_t hosted_kernel_enters_same;         /* 0075: kernel entries made again unchanged (hosted_kernel_enter_same) */
+-void hosted_pmap_perf(uint64_t out[18]);
++static uint64_t hosted_kernel_fill_locks;           /* 0131: global TLB lock taken by a kernel demand fill */
++static uint64_t hosted_kernel_enter_locks;          /* 0131: global TLB lock taken by an explicit kernel host map */
++static uint64_t hosted_kernel_flush_locks;          /* 0131: global TLB lock taken by a kernel flush */
++void hosted_pmap_perf(uint64_t out[21]);
+ void
+-hosted_pmap_perf(uint64_t out[18])
++hosted_pmap_perf(uint64_t out[21])
+ {
+ 	out[0] = hosted_pmap_stats.user_maps;
+ 	out[1] = hosted_pmap_stats.user_unmaps;
+@@ -438,6 +441,9 @@ hosted_pmap_perf(uint64_t out[18])
+ 	out[15] = os_atomic_load(&hosted_fault_around_maps, relaxed);      /* 0046 */
+ 	out[16] = os_atomic_load(&hosted_fault_around_skipped, relaxed);   /* 0050 */
+ 	out[17] = os_atomic_load(&hosted_kernel_enters_same, relaxed);   /* 0075 */
++	out[18] = os_atomic_load(&hosted_kernel_fill_locks, relaxed);
++	out[19] = os_atomic_load(&hosted_kernel_enter_locks, relaxed);
++	out[20] = os_atomic_load(&hosted_kernel_flush_locks, relaxed);
+ }
+ 
+ /*
+@@ -665,6 +671,7 @@ hosted_kernel_fill(uint64_t va, uint32_t access)
+ 		return false;
+ 	}
+ 	uint32_t old = hosted_tlb_lock();
++	os_atomic_inc(&hosted_kernel_fill_locks, relaxed);
+ 	filled = hosted_kernel_map_locked(va, ARM_PGBYTES, access) != 0;
+ 	hosted_tlb_unlock(old);
+ 	return filled;
+@@ -711,6 +718,7 @@ hosted_kernel_enter(uint64_t va, uint64_t size)
+ 		return;
+ 	}
+ 	uint32_t old = hosted_tlb_lock();
++	os_atomic_inc(&hosted_kernel_enter_locks, relaxed);
+ 	(void)hosted_kernel_map_locked(va, end - va, 0);
+ 	hosted_tlb_unlock(old);
+ }
+@@ -1379,6 +1387,7 @@ hosted_tlb_flush_region(pmap_t pmap, uint64_t va, uint64_t size)
+ 			return;         /* the window: always mapped, nothing cached */
+ 		}
+ 		uint32_t old = hosted_tlb_lock();
++		os_atomic_inc(&hosted_kernel_flush_locks, relaxed);
+ 		(void)HPC(kernel_unmap, va, end - va, 0, 0, 0);
+ 		hosted_pmap_stats.kernel_unmaps++;
+ 		/* Entries that are still valid (a changed protection) are wanted again at once. */
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+index 5111162..e0194cd 100644
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1067,7 +1067,8 @@ hosted_user_loop(void)
+ 
+ /* ---- 0041: the oneios-perf report --------------------------------------------------------------- */
+ 
+-extern void hosted_pmap_perf(uint64_t out[18]);
++extern void hosted_pmap_perf(uint64_t out[21]);
++extern void hosted_pmap_kernel_enter_origins(uint64_t out[6]);
+ struct hosted_copyio_stats {                    /* hosted_copyio.c's, the same layout */
+ 	uint64_t copies, faults, unresolved;
+ };
+@@ -1337,14 +1338,14 @@ static void
+ hosted_perf_report_thread(__unused void *arg, __unused wait_result_t result)
+ {
+ 	static struct hosted_user_counts user_last;
+-	static uint64_t pmap_last[18], copies_last, copy_faults_last;
++	static uint64_t pmap_last[21], copies_last, copy_faults_last;
+ 	uint64_t last = mach_absolute_time();
+ 	for (;;) {
+ 		assert_wait_timeout((event_t)&hosted_perf_every, THREAD_UNINT, hosted_perf_every * 1000, NSEC_PER_MSEC);
+ 		(void)thread_block(THREAD_CONTINUE_NULL);
+ 		uint64_t now = mach_absolute_time(), wall = now - last;
+ 		struct hosted_user_counts u = hosted_user_stats_sum();
+-		uint64_t pm[18];
++		uint64_t pm[21];
+ 		hosted_pmap_perf(pm);
+ 		static struct hosted_perf_counts c;
+ 		hosted_perf_sum(&c);
+@@ -1381,6 +1382,19 @@ hosted_perf_report_thread(__unused void *arg, __unused wait_result_t result)
+ 		 * own entries made again unchanged (no host map); the hints given to the host for its clocks */
+ 		printf("oneios-perf:   0075: fills switched out %llu (not in the fill time); kernel entries made again unchanged %llu "
+ 		    "(no host map); perf hints %llu\n", D(fills_switched), pm[17] - pmap_last[17], D(hints));
++		printf("oneios-perf:   0131: kernel TLB locks: fill %llu, enter %llu, flush %llu\n",
++		    pm[18] - pmap_last[18], pm[19] - pmap_last[19], pm[20] - pmap_last[20]);
++		{
++			static uint64_t origins_last[6];
++			uint64_t origins[6];
++			hosted_pmap_kernel_enter_origins(origins);
++			printf("oneios-perf:   0131: kernel enter origins: unwired %llu, wired-nowait %llu, wired-noflush %llu, wired-altacct %llu, wired-zero %llu, wired-other %llu\n",
++			    origins[0] - origins_last[0], origins[1] - origins_last[1], origins[2] - origins_last[2],
++			    origins[3] - origins_last[3], origins[4] - origins_last[4], origins[5] - origins_last[5]);
++			for (int i = 0; i < 6; i++) {
++				origins_last[i] = origins[i];
++			}
++		}
+ 		{
+ 			/*
+ 			 * 0101: the flushes of user, shared-region and commpage pmaps and the task unmaps they gave, by why the pmap

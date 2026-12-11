@@ -742,3 +742,12 @@
 # 0129 (2026-12-10): fault-around maps only physically contiguous runs of at least two pages. Isolated neighbours
 # return to their ordinary demand fault instead of adding a one-page host map. oneios-fault-around stays opt-in.
 0129-fault-around-runs-only.patch
+# 0130 (2026-12-11): batch the host mapping of a populated kernel allocation. The guest PTEs and protections do not
+# change; the per-page host maps are replaced by one range walk after population. README.md, "0130".
+0130-kernel-allocation-batch.patch
+# 0131 (2026-12-11): count the kernel's hosted TLB lock sites and explicit-map origins. The oneios-perf report now
+# separates demand fills, explicit kernel host maps and kernel flushes, then classifies explicit maps. README.md, "0131".
+0131-kernel-lock-sites.patch
+# 0132 (2026-12-11): batch host mappings made by bulk kernel paging. Guest PTEs, protections, object locks and page
+# accounting stay unchanged; one completed-range walk replaces the per-page host maps. README.md, "0132".
+0132-kernel-pageout-batch.patch

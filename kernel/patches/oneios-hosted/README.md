@@ -3213,3 +3213,68 @@ within `5` to `186` of guest faults and mapped only `2` to `72` fault-around pag
 extra one-page host calls, but the repeat boot's latency varied too much to enable fault-around by default. It stays
 opt-in. One UI was restored in place after every boot and the mutable config was cleared; the session folders were
 cleaned after these metrics were recorded.
+
+## 0130-kernel-allocation-batch.patch (2026-12-11)
+
+Fold4's first startup windows mapped about `3.0` million kernel pages into the host. XNU populates a kernel
+allocation one guest PTE at a time, but hosted patch 0130 previously made the host mapping for each page as it was
+entered. Every page took the hosted TLB lock and made its own host mapping, although no code used the allocation
+until its population returned. The first 30-second window held that lock for about `8.0` to `8.6 s`.
+
+0130 defers only the host mappings made during a kernel allocation's population. After all guest PTEs exist, one
+range walk maps the completed allocation, coalescing physically contiguous runs. The guest PTEs, protections,
+allocation order and kernel reallocation path do not change. The patch applies after 0129. On Parallels,
+`kernel/tests/host.sh` passed `38/38`, including the new guard for the deferred population and eager reallocation
+path.
+
+Fold4 Boot 68 used kernel `7f6d71bb9ac58565673a44f47698afcea0a516b9c8add91d27f50061b32a9808` with the same runtime
+and mutable config as Boot 67. The first 30-second pmap window reduced TLB lock acquisitions from `1,706,607` in
+Boot 63 to `1,550,601`, and lock hold time from `8,233,997 us` to `7,914,051 us`. Kernel entry to first frame was
+`72.8 s`, so the batched initial mappings alone did not improve visible startup. Boot 69 tested the first remaining
+hypothesis: skipping hosted flushes while already-valid guest PTEs were replaced. It left TLB lock acquisitions at
+`1,550,094` and lock hold time at `7,864,425 us`, so valid-PTE replacement was not the source. Boot 70 then batched
+the host maps made by early stolen kernel memory; lock acquisitions remained `1,545,420`, so that path was not the
+source either. Both rejected experiments were removed. The boots had no panic and restored One UI in place. Proof is in
+`out/session-logs/2026-12-11/fold4-boot68-kernel-batch/`.
+
+## 0131-kernel-lock-sites.patch (2026-12-11)
+
+Boots 68 through 70 showed that kernel-allocation mapping, valid-PTE replacement and early stolen-memory mapping do
+not explain the remaining `1.55` million hosted TLB lock acquisitions. The existing report cannot distinguish the three
+kernel lock sites: a demand fill, an explicit host map or a flush.
+
+0131 adds permanent counters for those three sites and reports them in `oneios-perf` as
+`kernel TLB locks: fill F, enter E, flush L`. It also classifies explicit maps by wiring and pmap options. The patch
+changes no mapping or guest PTE behavior. It applies after 0130. On Parallels, `kernel/tests/host.sh` passed `38/38`,
+including the new guards for all counters and their report.
+
+Fold4 Boot 71 used kernel `636b25506c33ef0dd3413c8b5529d4af1b8b6b4f90901ee9f67585f353e114d9`. Its first 30-second
+window reported `fill 808`, `enter 1,536,306` and `flush 9,151`. Demand faults were therefore not the cost. The
+explicit host maps came from a per-page kernel mapping path. Boot 72 tested bulk-wiring as that path; explicit maps
+stayed at `1,538,053`, so it was rejected and removed. The boot had no panic and restored One UI in place.
+
+Boot 73 refined the explicit-map origins: `unwired 17,189`, `wired-nowait 410`, `wired-other 1,509,703`. The wired
+non-NOWAIT path was tested as `IOProtectCacheMode` in Boot 74; explicit maps stayed at `1,509,503` and the
+`PMAP_OPTIONS_NOFLUSH` count was `0`, so that hypothesis was rejected and removed. The boot had no panic and restored
+One UI in place.
+
+Boot 75 refined the explicit-map origins further: `unwired 17,946`, `wired-nowait 410`, `wired-zero 5,000`,
+`wired-other 1,504,953`. Boot 76 printed the uncommon path's samples: `options 0x8`
+(`PMAP_OPTIONS_INTERNAL`), `flags 0`, default mapping type. These entries come from vm_pageout's bulk kernel-paging
+paths, which map internal pages one at a time before returning the completed range to its caller.
+
+## 0132-kernel-pageout-batch.patch (2026-12-11)
+
+0132 defers the host mappings made by the two bulk kernel-paging paths: a UPL range and a VM-object range. The guest PTEs,
+protections, object locks, page accounting and single-page mapping paths stay unchanged. Each range is mapped in the host
+once, after all its guest PTEs exist and before the caller uses the range. The patch applies after 0131. On Parallels,
+`kernel/tests/host.sh` passed `39/39`, including the new guard for both bulk paths and their completed-range walks.
+
+Fold4 Boot 77 used kernel `cb322f2807f7374afe9487da83fa8e95a1785c14e916d25d4f79f095240d2a2d`. Its first 30-second
+window took `54,024` TLB locks instead of Boot 69's `1,550,094` (`96.5%` fewer). Explicit kernel host-map locks fell
+from `1,550,094` to `41,116` (`97.3%` fewer); the remaining origins were `18,703` unwired, `410` wired-nowait and
+`5,000` wired-zero. TLB wait time fell from `2,027,755 us` to `1,568,737 us`. Kernel entry to first frame improved from
+Boot 69's `69.5 s` to `63.9 s` (`5.6 s` faster), and the cycle reported first frame in `81 s` instead of `87 s`.
+The boot ran the nine-gesture exercise, had no panic, watchdog kill or XPC timeout, restored One UI in place, and
+cleared its mutable config. iOS health was `22` hangs / `73.2 s`, `0` jetsam and `5` crashes. Proof is in
+`out/session-logs/2026-12-11/fold4-boot77-kernel-pageout-batch/`.

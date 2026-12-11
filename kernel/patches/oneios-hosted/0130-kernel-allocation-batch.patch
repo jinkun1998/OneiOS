@@ -1,0 +1,107 @@
+# 0130 (2026-12-11): batch the host mapping of a populated kernel allocation.
+#
+# Fold4's startup entered about 3 million kernel pages into the host. Each page took the hosted TLB lock and made
+# its own host mapping, although XNU had just populated the whole kernel allocation and no code used it until the
+# population returned. This patch defers only those per-page host maps, then walks the completed allocation once.
+# The guest PTEs, protections and allocation order do not change.
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -6899,7 +6899,8 @@
+ 	 * OneiOS hosted: the kernel's own entries are mapped in the host as they are made. A kernel stack must be
+ 	 * there before it is used (xnuhost writes interrupted frames onto it), and a fault per page would be slow.
+ 	 */
+-	if (kr == KERN_SUCCESS && pmap == kernel_pmap && !hosted_kernel_enter_same(v, hosted_before)) {
++	if (kr == KERN_SUCCESS && pmap == kernel_pmap &&
++	    (options & PMAP_OPTIONS_HOSTED_DEFER) == 0 && !hosted_kernel_enter_same(v, hosted_before)) {
+ 		hosted_kernel_enter(v, PAGE_SIZE);
+ 	}
+ #endif /* XNU_HOSTED */
+@@ -15624,3 +15625,11 @@
+ /* OneiOS hosted: the host's mappings as this pmap's TLB, and the walks that fill it. */
+ #include <arm64/hosted/hosted_pmap.h>
+ #endif /* XNU_HOSTED */
++#if XNU_HOSTED
++/* OneiOS hosted: map a fully populated kernel allocation in one hosted range walk. */
++void
++pmap_hosted_kernel_enter_range(vm_map_address_t addr, vm_size_t size)
++{
++	hosted_kernel_enter(addr, size);
++}
++#endif /* XNU_HOSTED */
+diff --git a/osfmk/vm/pmap.h b/osfmk/vm/pmap.h
+--- a/osfmk/vm/pmap.h
++++ b/osfmk/vm/pmap.h
+@@ -312,6 +312,9 @@
+ 	unsigned int options,
+ 	void *arg,
+ 	pmap_mapping_type_t mapping_type);
++#if XNU_HOSTED
++extern void             pmap_hosted_kernel_enter_range(vm_map_address_t addr, vm_size_t size);
++#endif
+ 
+ extern void             pmap_remove_some_phys(
+ 	pmap_t          pmap,
+@@ -842,6 +845,10 @@
+ 
+ #define PMAP_OPTIONS_MAP_TPRO 0x40000
+ 
++#if XNU_HOSTED
++#define PMAP_OPTIONS_HOSTED_DEFER 0x01000000 /* OneiOS hosted: map a kernel allocation after all its pages are entered */
++#endif
++
+ #define PMAP_OPTIONS_RESERVED_MASK 0xFF000000   /* encoding space reserved for internal pmap use */
+ 
+ #if     !defined(__LP64__)
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -1543,6 +1543,7 @@
+ 	vm_page_t               mem,
+ 	vm_prot_t               prot,
+ 	int                     pe_flags,
++	bool                    defer_hosted_map,
+ 	pmap_mapping_type_t     mapping_type)
+ {
+ 	kern_return_t   pe_result;
+@@ -1559,6 +1560,11 @@
+ 	if (mem->vmp_reusable || object->all_reusable) {
+ 		pe_options |= PMAP_OPTIONS_REUSABLE;
+ 	}
++#if XNU_HOSTED
++	if (defer_hosted_map) {
++		pe_options |= PMAP_OPTIONS_HOSTED_DEFER;
++	}
++#endif
+ 
+ 	pe_result = pmap_enter_options(kernel_pmap, addr + offset,
+ 	    VM_PAGE_GET_PHYS_PAGE(mem), prot, VM_PROT_NONE,
+@@ -1679,7 +1685,7 @@
+ 		 * for the kernel and compressor objects.
+ 		 */
+ 		kernel_memory_populate_pmap_enter(object, addr, pg_offset,
+-		    mem, prot, pe_flags, mapping_type);
++		    mem, prot, pe_flags, true, mapping_type);
+ 
+ 		if (flags & KMA_NOENCRYPT) {
+ 			pmap_set_noencrypt(VM_PAGE_GET_PHYS_PAGE(mem));
+@@ -1690,6 +1696,10 @@
+ 		panic("%s: page_list too long", __func__);
+ 	}
+ 
++#if XNU_HOSTED
++	pmap_hosted_kernel_enter_range(addr, size);
++#endif
++
+ 	vm_page_insert_flush_accounting(object, &delayed_acct);
+ 	vm_object_unlock(object);
+ 	if ((flags & (KMA_KOBJECT | KMA_COMPRESSOR)) == 0) {
+@@ -2263,7 +2273,7 @@
+ 			mem->vmp_busy = false;
+ 
+ 			kernel_memory_populate_pmap_enter(object, newaddr,
+-			    offset, mem, VM_PROT_DEFAULT, 0, mapping_type);
++			    offset, mem, VM_PROT_DEFAULT, 0, false, mapping_type);
+ 		}
+ 
+ 		kernel_memory_populate_object_and_unlock(object,

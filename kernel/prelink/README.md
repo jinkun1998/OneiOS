@@ -640,6 +640,9 @@ How the 24B156 files were made, and how to make them for a next build:
   produces `out/kernel/24B91034/kernel.kc` (`97,599,488` bytes, `sha256 297028e405d37f0c...`,
   `collection_slide: 0x1f000000000`, `pauth_lr_rewrites: 213516`): audit **0 failures** (`2719 paired, 88 functions on
   the stub, 11 data unpaired`), `oneios-tool prelink stubs-check` **666 good, 0 bad**. **Not booted.**
+- A clean hosted rebuild on 2026-12-11 renumbered the eight-byte local lock leaf
+  `___lck_rw_gate_wait_block_invoke.98` to `.73`. `pairs-24B91034.json` now carries that stable clean-build name;
+  the Fold4 kernel build audit passed with `2718 paired`, `0 failures`, and stubs-check passed `666 good, 0 bad`.
 
 ## What is not done
 

@@ -2268,6 +2268,10 @@ and the 7 unit tests on synthetic log text.
 Before replacing a staged kernel, run `oneios-tool phone pull-kernel NEW_DIR` in One UI to save
 both kernel rollback files and verify them against the staged manifest.
 
+`oneios-tool phone pull-runtime NEW_DIR` saves the staged runtime's `runtime.json` and every manifest-listed file
+to a new directory. Each file's size and SHA-256 is checked against the phone's live `runtime.sha256` before the command succeeds.
+Use it to keep the phone's exact runtime artifacts when replacing only `bin/xnuhost` for a performance test.
+
 ## phone
 
 `oneios-tool phone [--serial S] CMD`: the phone on adb. Written against a stand-in (`tests/phone/fake-adb.sh`);

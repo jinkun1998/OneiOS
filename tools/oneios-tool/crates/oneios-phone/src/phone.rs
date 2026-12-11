@@ -573,6 +573,80 @@ pub fn pull_kernel(adb: &Adb, dir: &str) -> Result<()> {
     Ok(())
 }
 
+/// Save the staged runtime's manifest-listed files to a new directory, checking every file's size and SHA-256.
+pub fn pull_runtime(adb: &Adb, dir: &str) -> Result<()> {
+    use std::path::{Component, Path};
+
+    adb.need_root()?;
+    adb.refuse_in_session()?;
+    let raw = adb.root_ok(&format!("cat {STAGE}/runtime/runtime.json\n"), "reading the staged runtime.json")?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(raw.as_bytes()).map_err(|error| anyhow!("the staged runtime.json: {error}"))?;
+    let sums = adb.root_ok(&format!("cat {STAGE}/runtime.sha256\n"), "reading the staged runtime.sha256")?;
+    let sums = parse_image_sums(&sums);
+    let files = manifest
+        .get("files")
+        .and_then(|files| files.as_array())
+        .ok_or_else(|| anyhow!("the staged runtime.json has no \"files\" list"))?;
+    let dir = Path::new(dir);
+    fs::DirBuilder::new().create(dir).with_context(|| format!("creating new runtime directory {}", dir.display()))?;
+    fs::write(dir.join("runtime.json"), &raw).context("saving runtime.json")?;
+    for file in files {
+        let path = json_word(file, "path")?;
+        let relative = Path::new(&path);
+        if relative.is_absolute()
+            || relative.components().any(|component| !matches!(component, Component::Normal(_)))
+        {
+            bail!("the staged runtime.json names an unsafe path: {path}");
+        }
+        if path == "runtime.json" {
+            continue;
+        }
+        let size = adb
+            .root_ok(
+                &format!("stat -c %s {STAGE}/runtime/{path}\n"),
+                &format!("reading the staged size for {path}"),
+            )?
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("the staged size for {path}"))?;
+        let hash = sums
+            .get(&path)
+            .ok_or_else(|| anyhow!("the staged runtime.sha256 omits {path}"))?;
+        if let Err(error) = copy_staged_runtime_file(adb, dir, &path, size, hash) {
+            let _ = fs::remove_dir_all(dir);
+            return Err(error);
+        }
+    }
+    println!("saved the verified staged runtime to {}", dir.display());
+    Ok(())
+}
+
+fn copy_staged_runtime_file(
+    adb: &Adb,
+    dir: &std::path::Path,
+    name: &str,
+    size: u64,
+    hash: &str,
+) -> Result<()> {
+    use std::io::Read;
+
+    let path = dir.join(name);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let mut output = fs::File::create_new(&path)?;
+    let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {STAGE}/runtime/{name}")))?;
+    let copied = std::io::copy(
+        &mut child.stdout.take().expect("piped stdout").take(size.saturating_add(1)),
+        &mut output,
+    );
+    if !child.wait()?.success() || copied? != size || hash_file(&path.to_string_lossy())?.1 != hash {
+        bail!("the copied {name} does not match the staged size and SHA-256");
+    }
+    Ok(())
+}
+
 /// Copy a fixed image path and check its size and hash before using it for rollback.
 fn copy_staged_file(adb: &Adb, dir: &std::path::Path, name: &str, size: u64, hash: &str) -> Result<()> {
     use std::io::Read;

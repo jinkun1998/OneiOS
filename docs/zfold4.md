@@ -321,6 +321,42 @@ the runtime ELF check reported `0` failures. The phone remains on One UI and its
 
 ---
 
+### Boot 53–62: Mapping Cost and App-Transition Proof (`2026-12-11`)
+
+Boots 53–55 phone-tested kernel patch `0129-fault-around-runs-only.patch`. It removes 0128's extra one-page host maps
+for isolated neighbours: Boot 51's old path used `1,195,939` to `2,190,107` host maps per 30 seconds against
+`432,213` to `736,785` guest faults, while Boots 54–55 kept host maps within `5` to `186` of guest faults. The touch
+result did not reproduce consistently (`118.0 ms` settled p95 in Boot 54, then `1,246.5 ms` and `1,405.0 ms` in Boot
+55), so `oneios-fault-around` remains opt-in and the Fold4 default is unchanged.
+
+Boot 60 used the existing gated UBT and CPU diagnostics. The symbolized SpringBoard main thread (`0x638`) stayed in
+`os_state_request_for_self_block_invoke` from report `+70 s` through report `+120 s`: its dispatch call waited on a
+libdispatch queue while all host paths were busy. The boot also recorded `1,705,532` guest faults, `1,705,575` host
+maps, a `14.33 s` maximum kernel-syscall interval, and a `9.80 s` maximum Mach RPC round trip. Proof:
+`out/session-logs/2026-12-11/fold4-boot60-startup-ubt/`.
+
+Boot 61 captured a real Settings transition. SpringBoard launched `com.apple.Preferences` at `02:18:55.823`; its
+scene began preparing at `02:18:56.274`, the process became foreground at `02:18:56.611`, and the scene became ready
+at `02:19:01.568`: **5.29 s from launch to ready**. Closing it took **0.42 s** (`notReady` at `02:19:13.494`,
+background at `02:19:13.914`). In the same 30-second host window, XNU made `357,373` faults and `357,366` maps;
+`maps by release` averaged `70.95 us`, and Preferences alone made `17,893` faults (`1.58 s` of VM-fault CPU). The
+host used `520%` of eight cores. Proof:
+`out/session-logs/2026-12-11/fold4-boot61-oslog-off/`.
+
+Two possible causes were tested and rejected. Disabling `oneios-oslog` in Boot 61 removed the live log stream but
+made the immediate gesture exercise worse (`8.6–22.1 s` touch response, nine gestures without a following guest
+frame, `96` hangs) and did not remove the Settings delay. Boot 62 disabled `com.apple.searchd` and
+`com.apple.spotlight.IndexAgent`; the first frame arrived at `+70.5 s`, but iOS recorded `146` hangs (`79` over one
+second) against Boot 59's `40`, with Weather, Photos and Widget Snapshot extensions dominating. Both settings remain
+off. Proof: `out/session-logs/2026-12-11/fold4-boot62-no-spotlight-index/`.
+
+The Rust cycle automation now writes `exercise.md` beside `analysis.md`: the exact nine gestures and the
+touch-to-frame answer for every touch, including the missing-frame cases and display swaps that held an answer.
+Parallels built the release tool and the focused tests passed `2/2`; `cargo fmt --check` over the pre-existing
+workspace reported unrelated formatting differences, while the changed code passed compilation and `git diff --check`.
+
+---
+
 ## Verified Device & Firmware Facts (`[F]`)
 
 Recorded in [profiles/host-galaxy-zfold4-sm8475.toml](../profiles/host-galaxy-zfold4-sm8475.toml), [runtime/bridges/hw/host_device.rs](../runtime/bridges/hw/host_device.rs), and [docs/hardware.md](hardware.md):

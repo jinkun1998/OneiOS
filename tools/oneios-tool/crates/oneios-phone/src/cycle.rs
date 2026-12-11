@@ -599,7 +599,11 @@ impl Cycle<'_> {
         let (tables, notes) = oneios_log::reports::perf(&log);
         text.push_str("\n# Performance\n\n");
         text.push_str(&oneios_log::table::render(&tables, &notes, oneios_log::table::Format::Text));
-        fs::write(self.out.join("analysis.md"), text).context("analysis.md")
+        fs::write(self.out.join("analysis.md"), text).context("analysis.md")?;
+        if self.a.exercise {
+            fs::write(self.out.join("exercise.md"), exercise_report(&log)).context("exercise.md")?;
+        }
+        Ok(())
     }
 
     fn collect(&mut self, adb: &Adb) -> Result<()> {
@@ -614,6 +618,9 @@ impl Cycle<'_> {
         }
         self.analysis()?;
         println!("  analysis.md: the boot summary and performance tables");
+        if self.a.exercise {
+            println!("  exercise.md: the nine gestures and the guest's response after each touch");
+        }
         if !self.out.join("sums.txt").exists() && !adb.session_open().unwrap_or(true) {
             if let Ok(text) = phone::sums_text(adb) {
                 fs::write(self.out.join("sums.txt"), text)?;
@@ -947,6 +954,18 @@ fn exercise_gestures() -> Vec<session::Gesture> {
     ]
 }
 
+/// The repeatable exercise and the log's touch-to-frame answers. The timeline keeps each touch's time, frame count,
+/// response time (or the missing frame), and any display swap that held the answer.
+fn exercise_report(log: &oneios_log::parse::Log) -> String {
+    let mut out = "# Fold4 UI exercise\n\n## Gestures\n\n".to_string();
+    for (index, gesture) in exercise_gestures().iter().enumerate() {
+        out.push_str(&format!("{}. {}\n", index + 1, gesture_name(gesture)));
+    }
+    out.push_str("\n## Guest response\n\n");
+    out.push_str(&oneios_log::timeline::report(log));
+    out
+}
+
 pub fn main(a: Args) -> i32 {
     let run = || -> Result<()> {
         for s in a.only.iter().chain(&a.skip) {
@@ -983,7 +1002,7 @@ pub fn main(a: Args) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{exercise_gestures, gesture_name};
+    use super::{exercise_gestures, exercise_report, gesture_name};
 
     #[test]
     fn exercise_is_the_repeatable_nine_gesture_fold4_workload() {
@@ -998,5 +1017,25 @@ mod tests {
         assert_eq!(names[6], "swipe 50 75 50 25 (12 steps, 200 ms)");
         assert_eq!(names[7], "swipe 50 75 50 25 (12 steps, 200 ms)");
         assert_eq!(names[8], "swipe 50 75 50 25 (12 steps, 200 ms)");
+    }
+
+    #[test]
+    fn exercise_report_keeps_the_touch_to_frame_answer() {
+        let log = oneios_log::parse::Log {
+            path: "test.log".to_string(),
+            lines: 1,
+            recs: vec![oneios_log::parse::Rec {
+                line: 1,
+                time: Some(1.0),
+                src: oneios_log::parse::Src::Host('I'),
+                text: "input: touch: 10 frames in 100 ms, 1 contact; the guest's next frame 12.5 ms after the touch-down".to_string(),
+                appended: false,
+                head_cut: false,
+                tail_cut: false,
+            }],
+        };
+        let report = exercise_report(&log);
+        assert!(report.contains("1. swipe 50 92 50 20 (12 steps, 200 ms)"), "{report}");
+        assert!(report.contains("the guest's next frame 12.5 ms after the touch-down"), "{report}");
     }
 }

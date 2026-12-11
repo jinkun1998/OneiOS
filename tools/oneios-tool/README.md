@@ -5,7 +5,7 @@ flow with shared caches and full available-CPU parallelism. `oneios-tool build -
 fetch, kernel, runtime, guest, image, package, and helper builder.
 `oneios-tool build kernel --profile 24B91034 --out fold4-0125` builds Fold4's iOS 27.2.1 hosted kernel and
 collection from the `24B91034` image, UniXNU, and prelink profiles.
-The rebuilt Fold4 runtime adds `oneios-disable-jobs-add=com.apple.chronod` to its host defaults; the phone status line
+The rebuilt Fold4 runtime adds `oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd` to its host defaults; the phone status line
 and the kernel's `oneios-jobs:` lines show the effective list.
 `build runtime STAGE` finds Android `d8` under the SDK root derived from `NDK` when `ANDROID_SDK_ROOT` and
 `ANDROID_HOME` are unset; the derivation keeps the SDK path lexical, so symlinked NDK installations work.

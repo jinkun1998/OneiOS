@@ -184,7 +184,37 @@ Boot 49 cleared the mutable config and booted the rebuilt profile alone. The ker
 `12` XPC timeouts, and `0` watchdog kills. The phone returned to
 One UI cleanly; its final logs are under `out/session-logs/2026-12-10/fold4-boot49-final-profile/`.
 
+### Boot 67: `promotedcontentd` A/B (`2026-12-11`)
+
+Boot 61's iOS health report showed `promotedcontentd` crashing 17 times while the advertisement daemon repeatedly
+initialized its database, keychain settings and Apple Ads signing services. The same boot had `96` hangs totaling
+`139.8 s` and `25` crashes. Boot 67 changed only the mutable session config: it added
+`com.apple.ap.promotedcontentd` to Fold4's existing additive `oneios-disable-jobs-add` switch. The staged kernel
+(`bcc14f52...`) and runtime (`0.1.57-fold4.4`) were unchanged.
+
+| Metric | Boot 61 baseline | Boot 67 disabled |
+|---|---:|---:|
+| Kernel entry to first frame | `70.4 s` | `69.2 s` |
+| iOS hangs | `96` / `139.8 s` | `25` / `60.6 s` |
+| iOS crashes | `25` | `4` |
+| `promotedcontentd` crashes | `17` | `0` |
+| Return | One UI, in place | One UI, in place |
+
+The kernel logged `oneios-disable-jobs-add: 2 labels added` and disabled
+`com.apple.ap.promotedcontentd` in `disabled.plist`. The mutable config was cleared after the test. Proof is under
+`out/session-logs/2026-12-11/fold4-boot67-promotedcontent-off/`.
+
 **Changelog:**
+
+- Runtime/profile: Fold4 now adds `com.apple.ap.promotedcontentd` beside `com.apple.chronod` in
+  [`runtime/bridges/hw/host_device.rs`](../runtime/bridges/hw/host_device.rs),
+  [`runtime/xnuhost/src/config.rs`](../runtime/xnuhost/src/config.rs), and
+  [`profiles/host-galaxy-zfold4-sm8475.toml`](../profiles/host-galaxy-zfold4-sm8475.toml).
+- Tooling: the phone's effective host row and the kernel's `oneios-jobs:` lines show the same two-label list.
+- Phone proof: `out/session-logs/2026-12-11/fold4-boot67-promotedcontent-off/`; same kernel and runtime as Boot 61,
+  mutable config as the only change.
+
+**Boot 45–48 changelog:**
 
 - Runtime/profile: Fold4 appends `oneios-disable-jobs-add=com.apple.chronod` in
   [`runtime/bridges/hw/host_device.rs`](../runtime/bridges/hw/host_device.rs) and

@@ -47,8 +47,9 @@ ONEIOS_CPU_PIN_CORE_CTL = 1
 thermal-cap-uclamp-max = 640
 thermal-cap-dwell-ms = 60000
 # Fold4 Boot 45/46 A/B (2026-12-10): chronod's widget work increased settled touch latency and SpringBoard
-# hangs. The additive kernel switch keeps the default disabled-job list intact.
-boot-args-add = "oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-disable-jobs-add=com.apple.chronod"
+# hangs. Boot 67 A/B (2026-12-11): promotedcontentd crashed 17 times and raised startup health cost. The additive
+# kernel switch keeps the default disabled-job list intact.
+boot-args-add = "oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd"
 
 [memory]
 # [F] 12 GB RAM Fold4 (SM-F936B) Boot 19-23 measurements (2026-12-06) + Wave 3 zero-copy kgsl-vbo:

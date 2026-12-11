@@ -3837,7 +3837,7 @@ mod tests_xiaomi_mi_a3 {
         // omits both for gpu=2d, always applies Fold4 `boot-args-add` (`oneios-cpufreq-classes=0x3c8`,
         // `oneios-malloc-reclaim=backboardd,SpringBoard`, `oneios-icons-generation=8`, `oneios-gpu-role=1`,
         // `oneios-protect-runs=1`, `oneios-display-trim-layers=1`, `oneios-edge-pullback=1`,
-        // `oneios-disable-jobs-add=com.apple.chronod`), defaults display-ack=send, Fold4 RAM fit terms
+        // `oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd`), defaults display-ack=send, Fold4 RAM fit terms
         // (`ram-gpu-reserve=256M`), gpu-level=hold, gpu-anim-hold-ms=1500, cpu-ui-hold-ms=20,
         // ipi-coalesce-us=64, cpu-core-ctl-unisolate=1, cpu-walt-tune=1, takeover-swappiness=10,
         // thermal-cap-uclamp-max=640, thermal-cap-dwell-ms=60000, and sensors-hz=25, and honors explicit per-key overrides.
@@ -3849,7 +3849,7 @@ mod tests_xiaomi_mi_a3 {
             "oneios-protect-runs=1",
             "oneios-display-trim-layers=1",
             "oneios-edge-pullback=1",
-            "oneios-disable-jobs-add=com.apple.chronod",
+            "oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd",
         ];
         let fold4_vbo_defaults = [
             "oneios-bb-block-mib=4",

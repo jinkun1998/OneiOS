@@ -544,7 +544,7 @@ static TABLE: [HostDevice; 11] = [
             "takeover-swappiness=10",
             "thermal-cap-uclamp-max=640",
             "thermal-cap-dwell-ms=60000",
-            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-disable-jobs-add=com.apple.chronod",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",

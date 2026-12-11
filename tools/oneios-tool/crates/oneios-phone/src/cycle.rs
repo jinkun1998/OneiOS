@@ -962,7 +962,7 @@ fn exercise_report(log: &oneios_log::parse::Log) -> String {
         out.push_str(&format!("{}. {}\n", index + 1, gesture_name(gesture)));
     }
     out.push_str("\n## Guest response\n\n");
-    out.push_str(&oneios_log::timeline::report(log));
+    out.push_str(&oneios_log::timeline::report(log).replacen(&log.path, "xnuhost.log", 1));
     out
 }
 
@@ -1037,5 +1037,6 @@ mod tests {
         let report = exercise_report(&log);
         assert!(report.contains("1. swipe 50 92 50 20 (12 steps, 200 ms)"), "{report}");
         assert!(report.contains("the guest's next frame 12.5 ms after the touch-down"), "{report}");
+        assert!(!report.contains("test.log"), "{report}");
     }
 }

@@ -824,7 +824,7 @@ impl Cycle<'_> {
                 ("watch", "read session/xnuhost.log's new lines every 2 s and print the markers (kernel, launchd, backboardd, SpringBoard, the first frame, a panic); return on a panic or after --ready-timeout without the first frame"),
                 ("hold", "keep the session for --hold seconds, or until Ctrl-C (which returns unless --stay)"),
                 ("return", "write session/return.request and wait for One UI's restore line"),
-                ("collect", "xnuhost.log, switch.log, return.log, return.outcome, sums.txt and summary.md into the session's folder (--pull-data: also the Data store and ioslog); ioslog-health.txt (iOS's hangs, kills and timeouts) from the folder's data.img or ioslog.txt; summary.md names every step that failed, and a run that did not watch reads the markers from the saved xnuhost.log"),
+                ("collect", "xnuhost.log, switch.log, return.log, return.outcome, sums.txt and summary.md into the session's folder (--pull-data: also the Data store and ioslog; --pull-log: iOS's log was pulled before the return); ioslog-health.txt (iOS's hangs, kills and timeouts) from the folder's data.img or ioslog.txt; summary.md names every step that failed, and a run that did not watch reads the markers from the saved xnuhost.log"),
             ] {
                 if on(step) {
                     println!("== {step}\nwould: {what}");

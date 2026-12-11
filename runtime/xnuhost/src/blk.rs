@@ -11,6 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -50,6 +51,7 @@ impl OpenError {
 /// much of that, and of the boot, is flush time.
 pub struct Blk {
     file: File,
+    read_map: Option<ReadMap>,
     bytes: u64,
     writable: bool,
     verify: OnceLock<Verify>,
@@ -64,6 +66,49 @@ pub struct Blk {
     slow: AtomicU64,
     /// the counters at the last report
     shown: Mutex<[u64; 6]>,
+}
+
+struct ReadMap {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: the mapping points only to the read-only file kept alive by ReadMap's owner.
+unsafe impl Send for ReadMap {}
+// SAFETY: the mapping is immutable and its file is never changed through this type.
+unsafe impl Sync for ReadMap {}
+
+impl ReadMap {
+    fn open(file: &File, len: u64) -> io::Result<Self> {
+        let len = usize::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+        if len == 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        // SAFETY: the file stays open and unchanged while the mapping lives.
+        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { ptr: NonNull::new(ptr.cast()).expect("mmap returned null"), len })
+    }
+
+    fn slice(&self, offset: u64, length: u64) -> Option<&[u8]> {
+        let start = usize::try_from(offset).ok()?;
+        let size = usize::try_from(length).ok()?;
+        let end = start.checked_add(size)?;
+        if end > self.len {
+            return None;
+        }
+        // SAFETY: the mapping covers the checked range for the map's life.
+        Some(unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(start), size) })
+    }
+}
+
+impl Drop for ReadMap {
+    fn drop(&mut self) {
+        // SAFETY: the pointer and length came from mmap and are not used afterwards.
+        unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
+    }
 }
 
 /// The open disks, for the reports.
@@ -152,8 +197,23 @@ impl Blk {
         let base = config.path.rsplit('/').next().unwrap_or(&config.path);
         let mut label = if config.data_store { "data" } else { base }.to_owned();
         xh_core::text::truncate_string(&mut label, 23); // C's char label[24]
+        let read_map = if !config.writable && config.map_reads {
+            match ReadMap::open(&file, bytes) {
+                Ok(map) => {
+                    logi!("disk {label}: read-only file mapped for guest reads");
+                    Some(map)
+                }
+                Err(error) => {
+                    logi!("disk {label}: read-only file map unavailable ({}); using pread", error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let b = Arc::new(Blk {
             file,
+            read_map,
             bytes,
             writable: config.writable,
             verify: OnceLock::new(),
@@ -211,7 +271,11 @@ impl Blk {
     pub fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<(), IoFailed> {
         let length = buffer.len() as u64;
         self.checked(offset, length)?;
-        self.file.read_exact_at(buffer, offset).map_err(|_| IoFailed)?;
+        if let Some(map) = &self.read_map {
+            buffer.copy_from_slice(map.slice(offset, length).ok_or(IoFailed)?);
+        } else {
+            self.file.read_exact_at(buffer, offset).map_err(|_| IoFailed)?;
+        }
         self.count_read(length);
         Ok(())
     }
@@ -223,9 +287,16 @@ impl Blk {
             return Err(IoFailed);
         }
         self.checked(offset, length)?;
-        // SAFETY: the part is mapped guest memory of `length` bytes the device may write (Viov's contract); pread writes
-        // only inside it.
-        unsafe { pio(self.file.as_raw_fd(), iov.as_ptr(), length, offset, false) }?;
+        if let Some(map) = &self.read_map {
+            let bytes = map.slice(offset, length).ok_or(IoFailed)?;
+            if iov.write_at(0, bytes) != length as usize {
+                return Err(IoFailed);
+            }
+        } else {
+            // SAFETY: the part is mapped guest memory of `length` bytes the device may write (Viov's contract); pread writes
+            // only inside it.
+            unsafe { pio(self.file.as_raw_fd(), iov.as_ptr(), length, offset, false) }?;
+        }
         self.count_read(length);
         Ok(())
     }
@@ -412,6 +483,7 @@ mod tests {
         let path = dir.join("os.img");
         fs::write(&path, vec![1u8; 8192]).unwrap();
         let b = Blk::open(&DiskConfig { path: path.to_str().unwrap().into(), ..Default::default() }).unwrap();
+        assert!(b.read_map.is_none());
         assert!(b.report(false, 30.0).is_none()); // nothing asked: no line
         let mut buf = [0u8; 1024];
         assert!(b.read(0, &mut buf).is_ok() && b.read(8192 - 512, &mut buf[..512]).is_ok());
@@ -426,6 +498,16 @@ mod tests {
             Some("disk os.img: since the start: reads 2 (0 MiB), writes 0 (0 MiB), flushes 0 in 0 ms")
         );
         assert!(b.flush().is_ok() && b.flushes() == 0); // a read-only disk is not flushed
+        let mapped = Blk::open(&DiskConfig { path: path.to_str().unwrap().into(), map_reads: true, ..Default::default() }).unwrap();
+        assert!(mapped.read_map.is_some());
+        let mut mapped_bytes = vec![0u8; 1024];
+        assert!(mapped.read(0, &mut mapped_bytes).is_ok());
+        assert_eq!(mapped_bytes, vec![1u8; 1024]);
+        let mut guest_bytes = vec![0u8; 1024];
+        // SAFETY: the vector owns the writable memory and stays alive for the device call.
+        let guest = unsafe { Viov::from_raw(guest_bytes.as_mut_ptr(), 1024, true) };
+        assert!(mapped.read_iov(0, &guest).is_ok());
+        assert_eq!(guest_bytes, vec![1u8; 1024]);
         let empty = dir.join("empty.img");
         fs::write(&empty, b"").unwrap();
         let e = Blk::open(&DiskConfig { path: empty.to_str().unwrap().into(), ..Default::default() }).err().unwrap();

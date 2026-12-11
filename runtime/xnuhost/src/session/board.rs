@@ -470,7 +470,8 @@ impl Session {
         );
         self.disk_identity = vec![DiskIdentity::default(); config.disks.len()];
         for i in 0..config.disks.len() {
-            let c = config.disks[i].clone();
+            let mut c = config.disks[i].clone();
+            c.map_reads = config.blk_map_reads;
             let disk = Blk::open(&c).map_err(|e| {
                 loge!("disk {}: {} ({})", c.path, e.what, xh_core::sys::error_text(&e.error));
                 BootFailed

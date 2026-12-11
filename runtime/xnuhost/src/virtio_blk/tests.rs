@@ -98,6 +98,7 @@ fn virtio_blk() {
     let rw = DiskConfig {
         path: dir.join("data.img").to_str().unwrap().into(),
         writable: true,
+        map_reads: false,
         data_store: true,
         seed: path.to_str().unwrap().into(),
     };

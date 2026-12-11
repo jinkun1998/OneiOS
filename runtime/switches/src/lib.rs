@@ -977,6 +977,7 @@ pub const KEYS: &[Key] = &[
     flag("legacy-boot-args"),
     flag("setway-skip"),
     flag("blk-late-flush"),
+    flag("blk-map-reads"),
     int("perf-log", 0, 86400),
     int("spin-host", 0, 1000),
     int("spin-task", 0, 1000),

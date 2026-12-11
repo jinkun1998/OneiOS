@@ -120,6 +120,8 @@ fn settings_and_sizes() {
     assert!(c.set("cpu-pin", "2").is_ok() && c.cpu_pin == CpuPin::Always);
     assert!(c.set("cpu-pin", "0").is_ok() && c.cpu_pin == CpuPin::Off && c.set("cpu-pin", "3").is_err());
     assert!(!c.cpu_core_ctl_unisolate && c.set("cpu-core-ctl-unisolate", "1").is_ok() && c.cpu_core_ctl_unisolate);
+    assert!(!c.blk_map_reads && c.set("blk-map-reads", "1").is_ok() && c.blk_map_reads);
+    assert!(c.set("blk-map-reads", "maybe").is_err());
     assert!(
         c.set("cpu-core-ctl-unisolate", "0").is_ok()
             && !c.cpu_core_ctl_unisolate
@@ -164,7 +166,7 @@ fn settings_and_sizes() {
     assert!(d.set("data-store", "data.img,seed.img").is_ok());
     assert_eq!(
         d.disks[1],
-        DiskConfig { path: "data.img".into(), writable: true, data_store: true, seed: "seed.img".into() }
+        DiskConfig { path: "data.img".into(), writable: true, map_reads: false, data_store: true, seed: "seed.img".into() }
     );
     for _ in 0..4 {
         assert!(d.set("disk-rw", "x").is_ok());

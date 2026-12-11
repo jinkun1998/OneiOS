@@ -327,6 +327,8 @@ pub enum RamBound {
 pub struct DiskConfig {
     pub path: String,
     pub writable: bool,
+    /// serve read-only guest reads from a file mapping instead of one pread per request
+    pub map_reads: bool,
     /// the "droidvm,data-store" window
     pub data_store: bool,
     /// a read-only image under a writable store ("" = none)
@@ -555,6 +557,7 @@ const GIVEN_KEYS: &[&str] = &[
     "haptics-native-impacts",
     "setway-skip",
     "blk-late-flush",
+    "blk-map-reads",
     "perf-log",
     "spin-host",
     "spin-task",
@@ -819,6 +822,8 @@ pub struct Config {
     pub setway_skip: bool,
     /// virtio_blk.rs: the Data store's flushes on a thread of their own, completed later (the guest driver asks): on
     pub blk_late_flush: bool,
+    /// blk.rs: serve read-only image reads from a file mapping instead of one pread per request (off by default)
+    pub blk_map_reads: bool,
     /// perf.rs: seconds between two "perf:" reports; 0 = only at the stop and on SIGQUIT; None = perf's default (30)
     pub perf_log: Option<u32>,
     /// task.rs: microseconds a vCPU (spin-host) and an iOS thread (spin-task) spin for the other side of a hand-off
@@ -1270,6 +1275,7 @@ impl Config {
             legacy_boot_args: false,
             setway_skip: true,
             blk_late_flush: true,
+            blk_map_reads: false,
             perf_log: None,
             spin_host: None,
             spin_task: None,
@@ -1529,6 +1535,7 @@ impl Config {
             "legacy-boot-args" => self.legacy_boot_args = flag(value)?,
             "setway-skip" => self.setway_skip = flag(value)?,
             "blk-late-flush" => self.blk_late_flush = flag(value)?,
+            "blk-map-reads" => self.blk_map_reads = flag(value)?,
             "perf-log" => self.perf_log = Some(number(value, 0, 86400)?),
             "spin-host" => self.spin_host = Some(number(value, 0, 1000)?),
             "spin-task" => self.spin_task = Some(number(value, 0, 1000)?),
@@ -1654,7 +1661,7 @@ impl Config {
                     Some(seed) => text(seed, 512)?,
                     None => String::new(),
                 };
-                self.disks.push(DiskConfig { path: path.to_owned(), writable, data_store: key == "data-store", seed });
+                self.disks.push(DiskConfig { path: path.to_owned(), writable, map_reads: false, data_store: key == "data-store", seed });
             }
             _ => return Err(SetError::UnknownKey),
         }
@@ -1952,6 +1959,7 @@ impl Config {
         }
         take!(self, image, "setway-skip", setway_skip);
         take!(self, image, "blk-late-flush", blk_late_flush);
+        take!(self, image, "blk-map-reads", blk_map_reads);
         take!(self, image, "perf-log", perf_log);
         take!(self, image, "spin-host", spin_host);
         take!(self, image, "gpu-level", gpu_level);
@@ -2258,6 +2266,7 @@ impl Config {
             self.disks.push(DiskConfig {
                 path,
                 writable: true,
+                map_reads: false,
                 data_store: true,
                 seed: seed.clone().unwrap_or_default(),
             });

@@ -9,7 +9,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7003,6 +7003,50 @@ oneios_sapd_inject_target(struct image_params *imgp)
+@@ -7003,6 +7003,49 @@ oneios_sapd_inject_target(struct image_params *imgp)
  }
  #endif /* XNU_HOSTED */
  
@@ -27,12 +27,11 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			end++;
 +		}
 +		size_t length = (size_t)(end - start);
-+		if (length != 0 && length < 256) {
-+			char token[256];
-+			memcpy(token, start, length);
-+			token[length] = '\0';
-+			if (strstr(path, token) != NULL) {
-+				return 1;
++		if (length != 0) {
++			for (const char *at = path; *at != '\0'; at++) {
++				if (strncmp(at, start, length) == 0) {
++					return 1;
++				}
 +			}
 +		}
 +		start = (*end == ',') ? end + 1 : end;
@@ -60,7 +59,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  /*
   * exec_extract_strings
   *
-@@ -7207,6 +7251,10 @@ exec_extract_strings(struct image_params *imgp)
+@@ -7207,6 +7250,10 @@ exec_extract_strings(struct image_params *imgp)
  	if (error) {
  		goto bad;
  	}

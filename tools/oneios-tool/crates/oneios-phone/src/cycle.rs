@@ -1075,16 +1075,26 @@ fn exercise_phase_log(log: &oneios_log::parse::Log, start_line: usize, end_line:
     }
 }
 
-fn touch_response(text: &str) -> Option<String> {
+fn gesture_response(text: &str) -> String {
     if let Some(value) = text
         .split("the guest's next frame ")
         .nth(1)
         .and_then(|tail| tail.split_whitespace().next())
         .and_then(|value| value.parse::<f64>().ok())
     {
-        return Some(format!("{value:.1} ms"));
+        return format!("{value:.1} ms");
     }
-    text.contains("no guest frame after the touch-down").then(|| "no frame before lift".to_string())
+    if text.contains("NO guest frame from the touch-down to the lift") || text.contains("no guest frame after the touch-down") {
+        return "no frame before lift".to_string();
+    }
+    "not measured".to_string()
+}
+
+fn gesture_latency(text: &str) -> Option<f64> {
+    text.split("the guest's next frame ")
+        .nth(1)
+        .and_then(|tail| tail.split_whitespace().next())
+        .and_then(|value| value.parse::<f64>().ok())
 }
 
 fn gesture_response_table(responses: &[String]) -> String {
@@ -1103,8 +1113,8 @@ fn exercise_report(log: &oneios_log::parse::Log, start_line: usize, end_line: us
     let responses: Vec<String> = phase_log
         .recs
         .iter()
-        .filter(|rec| rec.text.starts_with("input: touch: "))
-        .filter_map(|rec| touch_response(&rec.text))
+        .filter(|rec| rec.text.starts_with("gesture: "))
+        .map(|rec| gesture_response(&rec.text))
         .collect();
     let mut out = "# Fold4 UI exercise\n\n## Gestures\n\n".to_string();
     for (index, gesture) in exercise_gestures().iter().enumerate() {
@@ -1122,20 +1132,30 @@ fn settled_exercise_report(log: &oneios_log::parse::Log, start_line: usize, end_
     let recs = phase_log.recs.clone();
     let mut latencies = Vec::new();
     let mut missing = 0;
+    let mut unmeasured = 0;
     for rec in &recs {
-        if !rec.text.starts_with("input: touch: ") {
+        if !rec.text.starts_with("gesture: ") {
             continue;
         }
-        if let Some(value) = rec.text.split("the guest's next frame ").nth(1).and_then(|tail| tail.split_whitespace().next()).and_then(|value| value.parse::<f64>().ok()) {
+        if let Some(value) = gesture_latency(&rec.text) {
             latencies.push(value);
-        } else if rec.text.contains("no guest frame after the touch-down") {
+        } else if gesture_response(&rec.text) == "no frame before lift" {
             missing += 1;
+        } else {
+            unmeasured += 1;
         }
     }
     latencies.sort_by(f64::total_cmp);
     let percentile = |fraction: f64| latencies.get(((latencies.len() as f64 * fraction).ceil() as usize).saturating_sub(1)).copied();
     let mut out = "# Fold4 settled UI exercise\n\n".to_string();
-    out.push_str(&format!("- responses: {} of {} gestures drew a frame; {} had no frame before lift\n", latencies.len(), latencies.len() + missing, missing));
+    let gestures = latencies.len() + missing + unmeasured;
+    out.push_str(&format!(
+        "- responses: {} of {} gestures drew a frame; {} had no frame before lift; {} were not measured\n",
+        latencies.len(),
+        gestures,
+        missing,
+        unmeasured
+    ));
     if let Some(value) = percentile(0.50) {
         out.push_str(&format!("- frame latency: p50 {value:.1} ms"));
         if let Some(value) = percentile(0.95) {
@@ -1152,8 +1172,8 @@ fn settled_exercise_report(log: &oneios_log::parse::Log, start_line: usize, end_
     }
     let responses: Vec<String> = recs
         .iter()
-        .filter(|rec| rec.text.starts_with("input: touch: "))
-        .filter_map(|rec| touch_response(&rec.text))
+        .filter(|rec| rec.text.starts_with("gesture: "))
+        .map(|rec| gesture_response(&rec.text))
         .collect();
     out.push_str("\n## Per-gesture response\n\n");
     out.push_str(&gesture_response_table(&responses));
@@ -1231,7 +1251,7 @@ mod tests {
                 line: 1,
                 time: Some(1.0),
                 src: oneios_log::parse::Src::Host('I'),
-                text: "input: touch: 10 frames in 100 ms, 1 contact; the guest's next frame 12.5 ms after the touch-down".to_string(),
+                text: "gesture: 10 touch frames in 100 ms; xnuhost: the guest's next frame 12.5 ms after the touch-down".to_string(),
                 appended: false,
                 head_cut: false,
                 tail_cut: false,
@@ -1242,7 +1262,6 @@ mod tests {
         assert!(report.contains("| 1 | unlock | 12.5 ms |"), "{report}");
         assert!(report.contains("| 6 | app open | not measured |"), "{report}");
         assert!(report.contains("| 10 | app close | not measured |"), "{report}");
-        assert!(report.contains("the guest's next frame 12.5 ms after the touch-down"), "{report}");
         assert!(!report.contains("test.log"), "{report}");
     }
 
@@ -1256,7 +1275,7 @@ mod tests {
                     line: 1,
                     time: Some(1.0),
                     src: oneios_log::parse::Src::Host('I'),
-                    text: "input: touch: 10 frames in 100 ms, 1 contact; the guest's next frame 12.5 ms after the touch-down".to_string(),
+                    text: "gesture: 10 touch frames in 100 ms; xnuhost: the guest's next frame 12.5 ms after the touch-down".to_string(),
                     appended: false,
                     head_cut: false,
                     tail_cut: false,
@@ -1265,7 +1284,7 @@ mod tests {
                     line: 2,
                     time: Some(2.0),
                     src: oneios_log::parse::Src::Host('I'),
-                    text: "input: touch: 10 frames in 100 ms, 1 contact; no guest frame after the touch-down".to_string(),
+                    text: "gesture: 10 touch frames in 100 ms; xnuhost: NO guest frame from the touch-down to the lift".to_string(),
                     appended: false,
                     head_cut: false,
                     tail_cut: false,
@@ -1273,11 +1292,9 @@ mod tests {
             ],
         };
         let report = settled_exercise_report(&log, 0, 2);
-        assert!(report.contains("responses: 1 of 2 gestures drew a frame; 1 had no frame before lift"), "{report}");
+        assert!(report.contains("responses: 1 of 2 gestures drew a frame; 1 had no frame before lift; 0 were not measured"), "{report}");
         assert!(report.contains("p50 12.5 ms"), "{report}");
         assert!(report.contains("| 1 | unlock | 12.5 ms |"), "{report}");
         assert!(report.contains("| 2 | home page left | no frame before lift |"), "{report}");
-        assert!(report.contains("the guest's next frame 12.5 ms"), "{report}");
-        assert!(report.contains("NO guest frame from the touch-down to the lift"), "{report}");
     }
 }

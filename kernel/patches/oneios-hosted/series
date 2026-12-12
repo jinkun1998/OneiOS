@@ -754,3 +754,6 @@
 # 0133 (2026-12-11): resolve oneios-top's process name when the report is printed. A slot claimed by xpcproxy before
 # the guest exec no longer makes backboardd, audiomxd, or another service appear as xpcproxy. README.md, "0133".
 0133-top-process-name-refresh.patch
+# 0134 (2026-12-12): opt-in oneios-disable-extensions=TOKEN[,TOKEN...] refuses selected ExtensionKit executable paths
+# before their image loads. launchd's disabled.plist does not control these extensions. README.md, "0134".
+0134-disable-extension-exec.patch

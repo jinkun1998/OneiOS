@@ -759,6 +759,32 @@ grep -qF '+		    name, best->pid, cpu, best->traps' "$p0133" ||
   fail "0133 must print the refreshed name"
 ok "0133: oneios-top resolves the post-exec guest process name"
 
+# 0134 refuses selected ExtensionKit exec paths before the target image loads. launchd's disabled.plist does not
+# control ExtensionKit extensions, so Fold4 Boots 79 and 80 still launched the disabled provider bundles.
+p0134=kernel/patches/oneios-hosted/0134-disable-extension-exec.patch
+git apply --numstat "$p0134" >/dev/null 2>&1 || fail "0134: the patch must parse"
+grep -q '^0134-disable-extension-exec\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0134 must stand in the series"
+grep -qF 'PE_parse_boot_argn("oneios-disable-extensions"' "$p0134" ||
+  fail "0134 must read the opt-in extension path list"
+grep -qF 'oneios_extension_exec_refused(imgp)' "$p0134" ||
+  fail "0134 must check every hosted exec"
+grep -qF 'return EACCES;' "$p0134" ||
+  fail "0134 must refuse the selected exec"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  printf '%s\n' '#include <stddef.h>' '#include <string.h>' > "$t/deny.c"
+  awk '/^\+static int oneios_extension_path_denied\(/ { on = 1 }
+    on { sub(/^[+]/, ""); print; if (index($0, "}") == 1 && substr($0, 1, 1) == "}") exit }' "$p0134" >> "$t/deny.c"
+  cat kernel/patches/oneios-hosted/tests/test_extension_deny.c >> "$t/deny.c"
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$t/deny.c" -o "$t/test" || fail "0134: build"
+  "$t/test" || fail "0134: extension path matching"
+  rm -rf "$t"
+  ok "0134: selected ExtensionKit executable paths are refused before image load"
+else
+  echo "skipped: 0134's path matcher (no ${CC:-cc})"
+fi
+
 # OSMetaClass::preModLoad() takes the global class-loading lock until OSMetaClass::postModLoad() releases it.
 # Short-circuiting postModLoad behind `||` or `&&` leaves the global lock held forever on a link mismatch.
 postmodload_short_circuit() {

@@ -1,0 +1,73 @@
+# 0134 (2026-12-12): opt-in oneios-disable-extensions=TOKEN[,TOKEN...] refuses extension execs by path.
+#
+# launchd's disabled.plist does not control ExtensionKit extensions. Fold4 Boots 79 and 80 proved that adding
+# PhotosFileProvider and CloudDocs.iCloudDriveFileProvider to oneios-disable-jobs-add left their extensions running:
+# they still missed the five-second check-in and were killed. This switch matches whole path tokens before the target
+# image is loaded, so a selected extension never starts its crash loop or consumes the startup page-map budget.
+# Default off. Tokens are exact case-sensitive substrings of the executable path, such as
+# PhotosFileProvider.appex or com.apple.CloudDocs.iCloudDriveFileProvider.appex.
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7003,6 +7003,50 @@ oneios_sapd_inject_target(struct image_params *imgp)
+ }
+ #endif /* XNU_HOSTED */
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0134): oneios-disable-extensions=TOKEN[,TOKEN...] refuses an exec whose executable path contains
++ * a selected token. The check happens after the executable path is copied but before the target image is loaded.
++ * The default is empty: no exec is refused.
++ */
++static int oneios_extension_path_denied(const char *list, const char *path)
++{
++	for (const char *start = list; *start != '\0';) {
++		const char *end = start;
++		while (*end != '\0' && *end != ',') {
++			end++;
++		}
++		size_t length = (size_t)(end - start);
++		if (length != 0 && length < 256) {
++			char token[256];
++			memcpy(token, start, length);
++			token[length] = '\0';
++			if (strstr(path, token) != NULL) {
++				return 1;
++			}
++		}
++		start = (*end == ',') ? end + 1 : end;
++	}
++	return 0;
++}
++
++static int oneios_extension_exec_refused(struct image_params *imgp)
++{
++	char list[512];
++	const char *path;
++
++	if (!PE_parse_boot_argn("oneios-disable-extensions", list, sizeof(list)) || list[0] == '\0') {
++		return 0;
++	}
++	path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++	if (!oneios_extension_path_denied(list, path)) {
++		return 0;
++	}
++	printf("oneios-extensions: exec refused: %s (oneios-disable-extensions)\n", path);
++	return EACCES;
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  * exec_extract_strings
+  *
+@@ -7207,6 +7251,10 @@ exec_extract_strings(struct image_params *imgp)
+ 	if (error) {
+ 		goto bad;
+ 	}
++	error = oneios_extension_exec_refused(imgp);
++	if (error) {
++		goto bad;
++	}
+ #endif
+ 
+ #if XNU_HOSTED

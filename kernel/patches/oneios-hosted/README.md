@@ -3300,3 +3300,18 @@ Host proof on Parallels: `kernel/tests/host.sh` passed `40/40`. The hosted `24B9
 through all 216 patches; `kernel.kc` was emitted at SHA-256
 `e63505a3336f53dfeb758f466662a7b1fcafa92f63a4f29759048b4d`: audit 2,718 paired, 89 functions on the
 stub, 11 data unpaired, **0 failures**; stubs-check 666 good, 0 bad. Phone proof is pending.
+
+## 0134-disable-extension-exec.patch (2026-12-12)
+
+`oneios-disable-jobs-add` writes launchd's `disabled.plist`; it does not control ExtensionKit extensions.
+Fold4 Boots 79 and 80 proved this: `PhotosFileProvider` and
+`com.apple.CloudDocs.iCloudDriveFileProvider` were named in the disabled list, but both still launched and
+were killed after missing their five-second check-in.
+
+`oneios-disable-extensions=TOKEN[,TOKEN...]` refuses a hosted exec when its executable path contains a selected
+token. The check runs after the path is copied and before the target image loads. The default is empty, so no
+exec is refused. Tokens are exact case-sensitive path substrings, such as `PhotosFileProvider.appex` or
+`com.apple.CloudDocs.iCloudDriveFileProvider.appex`.
+
+Host proof on Parallels: `kernel/tests/host.sh` passed `41/41`. A hosted `24B91034` kernel and phone A/B are
+pending.

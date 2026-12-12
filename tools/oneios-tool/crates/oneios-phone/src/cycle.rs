@@ -515,7 +515,7 @@ impl Cycle<'_> {
         for (index, gesture) in gestures.iter().enumerate() {
             println!("  exercise {}: {}", index + 1, gesture_name(gesture));
             session::inject(adb, gesture)?;
-            if index + 1 < gestures.len() && sleep_or_stop(Duration::from_secs(1)) {
+            if index + 1 < gestures.len() && sleep_or_stop(Duration::from_secs(2)) {
                 bail!("exercise stopped by Ctrl-C");
             }
         }

@@ -3061,7 +3061,8 @@ oneios-tool cycle --only return,collect --name NAME
 
 - `--only A,B` / `--skip A,B` choose the steps; a word that is no step is refused.
 - `--exercise` waits for SpringBoard after the first frame, then runs the repeatable Fold4 ten-gesture workload before
-  the hold: unlock, page and Control Center swipes, app launch, three scrolls, then the app-close swipe. It needs `watch`; the cycle returns to One UI
+  the hold: unlock, page and Control Center swipes, app launch, three scrolls, then the app-close swipe. Gestures are
+  two seconds apart so the previous screen animation can settle. It needs `watch`; the cycle returns to One UI
   after it. `summary.md` records the exercise step's time and result; `collect` writes `exercise.md` with the exact
   gestures, a per-action touch-to-frame table (including unlock, app open and app close), and the phase timeline. Each
   row uses that gesture's own result, including a screen-move case where no frame could be timed.

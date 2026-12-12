@@ -1113,7 +1113,7 @@ fn exercise_report(log: &oneios_log::parse::Log, start_line: usize, end_line: us
     let responses: Vec<String> = phase_log
         .recs
         .iter()
-        .filter(|rec| rec.text.starts_with("gesture: "))
+        .filter(|rec| rec.text.contains("gesture: "))
         .map(|rec| gesture_response(&rec.text))
         .collect();
     let mut out = "# Fold4 UI exercise\n\n## Gestures\n\n".to_string();
@@ -1134,7 +1134,7 @@ fn settled_exercise_report(log: &oneios_log::parse::Log, start_line: usize, end_
     let mut missing = 0;
     let mut unmeasured = 0;
     for rec in &recs {
-        if !rec.text.starts_with("gesture: ") {
+        if !rec.text.contains("gesture: ") {
             continue;
         }
         if let Some(value) = gesture_latency(&rec.text) {
@@ -1172,7 +1172,7 @@ fn settled_exercise_report(log: &oneios_log::parse::Log, start_line: usize, end_
     }
     let responses: Vec<String> = recs
         .iter()
-        .filter(|rec| rec.text.starts_with("gesture: "))
+        .filter(|rec| rec.text.contains("gesture: "))
         .map(|rec| gesture_response(&rec.text))
         .collect();
     out.push_str("\n## Per-gesture response\n\n");
@@ -1251,7 +1251,7 @@ mod tests {
                 line: 1,
                 time: Some(1.0),
                 src: oneios_log::parse::Src::Host('I'),
-                text: "gesture: 10 touch frames in 100 ms; xnuhost: the guest's next frame 12.5 ms after the touch-down".to_string(),
+                text: "guest     gesture: 10 touch frames in 100 ms; xnuhost: the guest's next frame 12.5 ms after the touch-down".to_string(),
                 appended: false,
                 head_cut: false,
                 tail_cut: false,
@@ -1275,7 +1275,7 @@ mod tests {
                     line: 1,
                     time: Some(1.0),
                     src: oneios_log::parse::Src::Host('I'),
-                    text: "gesture: 10 touch frames in 100 ms; xnuhost: the guest's next frame 12.5 ms after the touch-down".to_string(),
+                    text: "guest     gesture: 10 touch frames in 100 ms; xnuhost: the guest's next frame 12.5 ms after the touch-down".to_string(),
                     appended: false,
                     head_cut: false,
                     tail_cut: false,
@@ -1284,7 +1284,7 @@ mod tests {
                     line: 2,
                     time: Some(2.0),
                     src: oneios_log::parse::Src::Host('I'),
-                    text: "gesture: 10 touch frames in 100 ms; xnuhost: NO guest frame from the touch-down to the lift".to_string(),
+                    text: "guest     gesture: 10 touch frames in 100 ms; xnuhost: NO guest frame from the touch-down to the lift".to_string(),
                     appended: false,
                     head_cut: false,
                     tail_cut: false,

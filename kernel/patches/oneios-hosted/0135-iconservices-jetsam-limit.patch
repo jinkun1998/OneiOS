@@ -1,0 +1,48 @@
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -3267,6 +3267,17 @@ memstat_increased_limit(int32_t limit, int32_t increase)
+ }
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++#if XNU_HOSTED
++static inline int32_t
++oneios_iconservices_limit_floor(const char *name, int32_t floor, int32_t current)
++{
++	if (floor <= 0 || name == NULL || strncmp(name, "iconservicesagent", 16) != 0) {
++		return current;
++	}
++	return current < floor ? floor : current;
++}
++#endif /* XNU_HOSTED */
++
+ static int
+ memstat_set_memlimits_locked(proc_t p, int32_t active_limit,
+     int32_t inactive_limit, memlimit_options_t options)
+@@ -3292,6 +3303,26 @@ memstat_set_memlimits_locked(proc_t p, int32_t active_limit,
+ 	if (inactive_limit <= 0) {
+ 		inactive_limit = default_inactive_limit;
+ 	}
++
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0135): iconservicesagent loads the Metal plug-in and Turnip, then fills the Home Screen
++	 * icon cache. V68's stock daemon limit kills it at about 93 MiB, launchd restarts it, and the repeat burns
++	 * CPU and page mappings while SpringBoard waits for icons. Raise only this daemon's active and inactive
++	 * floors when requested; every other process keeps launchd's limit. The default is off.
++	 */
++	int32_t iconservices_limit = 0;
++	(void)PE_parse_boot_argn("oneios-icons-jetsam-limit", &iconservices_limit, sizeof(iconservices_limit));
++	const char *process_name = proc_best_name(p);
++	const int32_t old_active_limit = active_limit;
++	const int32_t old_inactive_limit = inactive_limit;
++	active_limit = oneios_iconservices_limit_floor(process_name, iconservices_limit, active_limit);
++	inactive_limit = oneios_iconservices_limit_floor(process_name, iconservices_limit, inactive_limit);
++	if (active_limit != old_active_limit || inactive_limit != old_inactive_limit) {
++		memorystatus_log("oneios-jetsam: %s limits raised to %d MB active, %d MB inactive\n",
++		    process_name, active_limit, inactive_limit);
++	}
++#endif /* XNU_HOSTED */
+ 
+ #if DEVELOPMENT || DEBUG
+ 	if (p->p_memlimit_increase) {

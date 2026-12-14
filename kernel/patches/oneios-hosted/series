@@ -720,7 +720,8 @@
 # 0125 (2026-12-06, ported from DriftCore647/OneiOS-S25-Ultra@2c07baaf's 0116): oneios-disable-jobs-add=LABEL[,...]
 # adds labels to 0053's disable list (the default, 0096's loops-only list, or an explicit oneios-disable-jobs=) instead
 # of replacing it: the default is 0.6 KiB, too long to repeat in a boot-arg beside the others. Default off (absent or
-# empty: nothing added). README.md, "0125". Booted on Fold4 (2026-12-10): the Fold4 host row adds com.apple.chronod.
+# empty: nothing added). @chronod and @promoted expand to Fold4's full labels, saving 29 command-line bytes.
+# README.md, "0125". Booted on Fold4 (2026-12-10): the Fold4 host row adds com.apple.chronod.
 0125-disable-jobs-add.patch
 # Opt-in oneios-reusable-keep=1 preserves mappings when pages first become reusable. Keeps reusable accounting
 # and reports dirty on disconnect so reclaim saves later writes. MADV_FREE still uses 0116. README.md, "0126".
@@ -757,3 +758,7 @@
 # 0134 (2026-12-12): opt-in oneios-disable-extensions=TOKEN[,TOKEN...] refuses selected ExtensionKit executable paths
 # before their image loads. launchd's disabled.plist does not control these extensions. README.md, "0134".
 0134-disable-extension-exec.patch
+# 0135 (2026-12-13): opt-in oneios-icons-jetsam-limit=N raises iconservicesagent's active and inactive memory
+# limits so its Metal-backed icon cache is not killed and restarted. Other processes keep launchd's limits.
+# README.md, "0135".
+0135-iconservices-jetsam-limit.patch

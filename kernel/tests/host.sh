@@ -785,6 +785,30 @@ else
   echo "skipped: 0134's path matcher (no ${CC:-cc})"
 fi
 
+# 0135 raises only iconservicesagent's opt-in jetsam limit floor. launchd's V68 daemon limit kills it while it
+# fills the Home Screen icon cache, then restarts it and repeats the CPU and page-mapping storm.
+p0135=kernel/patches/oneios-hosted/0135-iconservices-jetsam-limit.patch
+git apply --numstat "$p0135" >/dev/null 2>&1 || fail "0135: the patch must parse"
+grep -q '^0135-iconservices-jetsam-limit\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0135 must stand in the series"
+grep -qF 'oneios-icons-jetsam-limit' "$p0135" ||
+  fail "0135 must read the opt-in iconservices limit"
+grep -qF 'strncmp(name, "iconservicesagent", 16)' "$p0135" ||
+  fail "0135 must match only iconservicesagent"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  printf '%s\n' '#include <stdint.h>' '#include <string.h>' > "$t/limit.c"
+  awk '/^\+static inline int32_t$/ { on = 1 }
+    on { sub(/^[+]/, ""); print; if (index($0, "}") == 1 && substr($0, 1, 1) == "}") exit }' "$p0135" >> "$t/limit.c"
+  cat kernel/patches/oneios-hosted/tests/test_iconservices_limit.c >> "$t/limit.c"
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$t/limit.c" -o "$t/test" || fail "0135: build"
+  "$t/test" || fail "0135: iconservices limit floor"
+  rm -rf "$t"
+  ok "0135: iconservicesagent alone receives the opt-in jetsam limit floor"
+else
+  echo "skipped: 0135's limit matcher (no ${CC:-cc})"
+fi
+
 # OSMetaClass::preModLoad() takes the global class-loading lock until OSMetaClass::postModLoad() releases it.
 # Short-circuiting postModLoad behind `||` or `&&` leaves the global lock held forever on a link mismatch.
 postmodload_short_circuit() {

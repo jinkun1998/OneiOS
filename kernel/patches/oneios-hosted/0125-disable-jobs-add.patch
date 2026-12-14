@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9640,6 +9640,42 @@ oneios_jobs_telemetry(void)
+@@ -9640,6 +9640,54 @@ oneios_jobs_telemetry(void)
  	}
  	return oneios_jobs_disable_default + n + 1;
  }
@@ -10,7 +10,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + * 0096's loops-only list, or an explicit oneios-disable-jobs=) instead of replacing it. The default is 0.6 KiB, too long
 + * to repeat in a boot-arg beside the others, so a phone's host row (the S25 Ultra's: the jobs that used CPU there for
 + * features that cannot work on it) names only what it adds. An empty list or "-" (none) takes the added labels alone.
-+ * A label that would not fit whole is left out with the rest. Pure: kernel/tests/host.sh builds it from this patch.
++ * A label that would not fit whole is left out with the rest. @chronod and @promoted expand to their full Fold4
++ * labels, saving 29 bytes in the 1024-byte command line. Pure: kernel/tests/host.sh builds it from this patch.
 + * Returns how many labels were added.
 + */
 +static unsigned
@@ -25,7 +26,18 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		while (*end != '\0' && *end != ',') {
 +			end++;
 +		}
++		const char *next = (*end == ',') ? end + 1 : end;
 +		size_t n = (size_t)(end - s), used = strlen(labels), comma = used ? 1 : 0;
++		char alias[64];
++		if (n == sizeof("@chronod") - 1 && memcmp(s, "@chronod", n) == 0) {
++			memcpy(alias, "com.apple.chronod", sizeof("com.apple.chronod"));
++			s = alias;
++			n = strlen(s);
++		} else if (n == sizeof("@promoted") - 1 && memcmp(s, "@promoted", n) == 0) {
++			memcpy(alias, "com.apple.ap.promotedcontentd", sizeof("com.apple.ap.promotedcontentd"));
++			s = alias;
++			n = strlen(s);
++		}
 +		if (n > 0) {
 +			if (used + comma + n + 1 > size) {
 +				break;
@@ -37,14 +49,14 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			labels[used + n] = '\0';
 +			added++;
 +		}
-+		s = (*end == ',') ? end + 1 : end;
++		s = next;
 +	}
 +	return added;
 +}
  static void
  oneios_jobs_disable(void)
  {
-@@ -9655,6 +9691,14 @@ oneios_jobs_disable(void)
+@@ -9655,6 +9703,14 @@ oneios_jobs_disable(void)
  	}
  	vfs_context_t ctx = vfs_context_current();
  	(void)PE_parse_boot_argn("oneios-disable-jobs", labels, sizeof(labels));

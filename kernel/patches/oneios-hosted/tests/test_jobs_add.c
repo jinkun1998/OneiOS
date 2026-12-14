@@ -2,7 +2,7 @@
  * Host test of hosted 0125 (kernel/tests/host.sh builds it): oneios_jobs_list_add, taken from
  * 0125-disable-jobs-add.patch's own lines into add.c. Checks: labels appended after a comma; "-" and an empty list take
  * the added labels alone; empty names skipped; a label that would not fit whole is left out with the rest (the list
- * stays a list of whole labels, NUL-terminated); the count of labels added.
+ * stays a list of whole labels, NUL-terminated); the count of labels added; the @chronod and @promoted aliases.
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -37,8 +37,15 @@ main(void)
 	strcpy(small, "aaaa");
 	CHECK(oneios_jobs_list_add(small, sizeof(small), "bbbbbbb") == 0 && strcmp(small, "aaaa") == 0);
 
+	strcpy(l, "-");
+	CHECK(oneios_jobs_list_add(l, sizeof(l), "@chronod,@promoted") == 2);
+	CHECK(strcmp(l, "com.apple.chronod,com.apple.ap.promotedcontentd") == 0);
+
+	strcpy(l, "-");
+	CHECK(oneios_jobs_list_add(l, sizeof(l), "@other") == 1 && strcmp(l, "@other") == 0);
+
 	if (failures == 0) {
-		printf("0125: oneios_jobs_list_add: 7 cases\n");
+		printf("0125: oneios_jobs_list_add: 9 cases\n");
 	}
 	return failures != 0;
 }

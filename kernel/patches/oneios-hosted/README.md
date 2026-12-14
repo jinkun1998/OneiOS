@@ -38,7 +38,7 @@ structures, older comments; replace it with the booter's when the patch is next 
 qemu-aarch64 -cpu cortex-a710 STAGE/bin/xnuhost --mode bench --image IMG --kernel out/kernel/current-hosted/xnu.macho \
   --data DATA --cpus 1 --ram 1G --display none --no-input --no-tasks --width 64 --height 64 \
   --boot-args "debug=0x14e serial=3 -v kt_fixed_zones=120 -no_slto_panic ml-timeout-lock-panic-scale=40 tlto_us=0 \
-armcpu-self-ipi=1 armcpu-spi-ipi=1 use_contiguous_hint=0 interrupt-masked-debug-mode=0 sched_preemption_disable_debug_mode=0 wdt=-1"
+armcpu-self-ipi=1 armcpu-spi-ipi=1 use_contiguous_hint=0 wdt=-1"
 ```
 
 `-cpu cortex-a710`, not qemu's default `max`: `max` has a 512-byte `DC ZVA` block and XNU's `bzero` assumes
@@ -3086,7 +3086,9 @@ a job of its own without turning the default's back on.
 names are skipped; a label that would not fit whole is left out with the rest (`oneios_jobs_list_add`). Absent or empty
 (the default): nothing is added. One console line: `oneios-jobs: oneios-disable-jobs-add: N labels added to the disable
 list (...)`, then 0053's usual `oneios-jobs: LABEL: disabled in disabled.plist` lines. The S25 Ultra's host row adds
-mediaanalysisd (and its service), intelligenceflowd and PerfPowerServices. The Fold4 host row adds `com.apple.chronod`.
+mediaanalysisd (and its service), intelligenceflowd and PerfPowerServices. The Fold4 host row adds `@chronod` and
+`@promoted`; 0125 expands them to `com.apple.chronod` and `com.apple.ap.promotedcontentd`, saving 29 bytes in the
+1024-byte command line so the rest of iOS's identity and haptics arguments still fit.
 
 **Tested:** `kernel/tests/host.sh` builds `oneios_jobs_list_add` from the patch with `tests/test_jobs_add.c` (7 cases)
 and `git apply --check` applies cleanly on top of 0001-0124. Phone-booted on Fold4 (2026-12-10): Boots 45–47 used the
@@ -3313,5 +3315,36 @@ token. The check runs after the path is copied and before the target image loads
 exec is refused. Tokens are exact case-sensitive path substrings, such as `PhotosFileProvider.appex` or
 `com.apple.CloudDocs.iCloudDriveFileProvider.appex`.
 
-Host proof on Parallels: `kernel/tests/host.sh` passed `41/41`. A hosted `24B91034` kernel and phone A/B are
-pending.
+Host proof on Parallels: `kernel/tests/host.sh` passed `41/41`. The hosted `24B91034` kernel compiled through
+all 220 patches. `kernel.kc` was emitted at SHA-256
+`f72a24713d3a388ec4db26385ca7630dd4836202b2c4aa989928ea03cccef006`: audit 2,718 paired, 89 functions on the
+stub, 11 data unpaired, **0 failures**; stubs-check 666 good, 0 bad.
+
+Fold4 Boot 88 phone-booted the kernel with
+`oneios-disable-extensions=PhotosFileProvider.appex,com.apple.CloudDocs.iCloudDriveFileProvider.appex`.
+The log refused both provider execs before their images loaded. iOS health changed from Boot 87's three
+`PhotosFileProvider` check-in timeouts, one jetsam kill and five crashes to **0 extension timeouts, 0 jetsam
+kills and 1 crash**. The settled app-open touch-to-frame answer was `49.9 ms`, versus Boot 87's `62.1 ms`.
+One UI was restored in place and the mutable config was cleared.
+
+Boot 89 showed why poster extensions are not in the default deny list: refusing all poster extension paths
+prevented the first frame. Boot 94 tried only `MercuryPosterExtension.appex` and `CollectionsPoster.appex`;
+RunningBoard retried the refusals in a tight loop, the host reached `771%` CPU, and xnuhost was killed with
+SIGKILL. Both poster-denial variants are rejected. Provider denial remains opt-in because it removes the
+Photos and CloudDocs file-provider capabilities.
+
+## 0135-iconservices-jetsam-limit.patch (2026-12-13)
+
+`oneios-icons-jetsam-limit=N` raises only `iconservicesagent`'s active and inactive memory-status limits to at least
+N MiB. The default is `0`, which leaves every process at launchd's limit. The Fold4 host row requests `256` MiB.
+
+Fold4 Boot 169 showed the cause behind the remaining unlock and app-open stalls. `iconservicesagent` loaded the Metal
+plug-in and Turnip, used `85-97%` of a CPU, made `47,567` `madvise` calls and `13,379` virtual-memory faults in one
+30-second window, then memorystatus killed it at `93,486 KB`. launchd restarted it, repeating the icon-cache work while
+SpringBoard waited for icons. Disabling the daemon was tested in Boot 170: it removed the jetsam kill but produced a
+large `Failed to open store index` / `Failed to generate image` storm in SpringBoard, `47` hangs / `80.7 s`, and only
+`3/10` settled gestures drew a frame. The daemon stays enabled.
+
+The patch raises the limit where XNU writes launchd's values to the task ledger (`memstat_set_memlimits_locked`). It
+does not change other daemons, global jetsam thresholds, the compressor, or memory-status priorities. Host proof on
+Parallels: `kernel/tests/host.sh` passed `42/42`, including six matcher/floor cases. Phone proof is pending.

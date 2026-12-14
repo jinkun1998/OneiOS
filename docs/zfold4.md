@@ -576,6 +576,19 @@ Boot 182 started with `MemAvailable 6738 MiB` and a live fit of `4062 MiB`, so i
 
 Boot 183 rebuilt the same source with the no-`/proc/meminfo` fallback also honoring the cap. It selected `4608 MiB` from a `4684 MiB` fit and kept host `MemAvailable` at `2093 MiB` minimum. It had no OOM, no panic, `0` guest jetsam and `0` XPC timeouts. The settled exercise recovered to `7/10` frames with `p50 100.9 ms` (Boot 178 baseline: `7/10`, `p50 106.1 ms`); one scroll reached `476.7 ms`, so p95 remained `476.7 ms`. One UI returned in place after `71.9 s`. The mutable config was cleared after both cycles.
 
+### Boots 184–187: Trim and CPU-Pin A/B (`2026-12-14`, phone-booted)
+
+Boot 186 kept the Fold4 defaults and enabled the lasting `frame-gap-probe=1` diagnostic. It was the best daily-use result: `7/10` settled responses, `p50 97.7 ms`, `p95 239.6 ms`, `27` hangs / `61.2 s`, `0` guest jetsam and `0` XPC timeouts. The probe attributed the remaining long frames to the interval before the render server's first GPU submission, while host runqueue wait occupied roughly `30–50%` of vCPU wall during the gesture window.
+
+| Boot | Change | Result |
+|---|---|---|
+| 184 | `task-trim-keep-awake=200` | **Rejected:** `4/10`, `p50 99.1 ms`, `p95 346.3 ms`; trimming still began after 200 live tasks and host `MemAvailable` fell to `1651 MiB` |
+| 185 | `task-trim=0` | **Rejected:** `6/10`, `p50 96.3 ms`, `p95 346.1 ms`; `62` hangs / `109.0 s`, one guest jetsam kill and `753 MiB` of host page tables |
+| 186 | defaults + `frame-gap-probe=1` | **Best:** `7/10`, `p50 97.7 ms`, `p95 239.6 ms`; `27` hangs, `0` jetsam |
+| 187 | `cpu-pin=0` + probe | **Rejected:** p95 fell to `211.0 ms`, but hangs rose to `72` / `115.8 s`, one guest jetsam kill appeared and scheduling became variable |
+
+Boots 184–187 all returned One UI in place and cleared the mutable config. The pinned default remains: it gives the better hang and jetsam behavior even though unpinned vCPUs remove some runqueue wait.
+
 ---
 
 ## Verified Device & Firmware Facts (`[F]`)

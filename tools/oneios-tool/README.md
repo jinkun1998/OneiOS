@@ -20,6 +20,10 @@ by default and still validate the artifacts they produce. `build image` and `ima
 The sapd option enables the boot service without editing the OS launchd cache; on the addon path the store/AMS
 daemons load the Mescal hook from hosted patch 0124 (exec-time `DYLD_INSERT_LIBRARIES`, gated on the sapd
 enabled marker), not from the launchd cache. See docs/sapd.md.
+Run `oneios-tool build guest metal-rt test` for the pinned Metal RT host tests and the large
+render-constant shader regression. The regression requires `llvm-as` (LLVM with opaque-pointer
+IR support) and `spirv-val` (SPIRV-Tools with Vulkan 1.3 validation). This command does not
+require a handset or iOS SDK.
 See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
 
 One binary, `oneios-tool`, with a subcommand per tool. Each tool that replaces a Python script is compared with that

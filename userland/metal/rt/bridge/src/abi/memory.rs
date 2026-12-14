@@ -112,9 +112,7 @@ impl SmallPools {
         for class in pools.iter_mut() {
             for pool in class.iter_mut() {
                 let before = pool.len();
-                pool.retain(|_, s| {
-                    s.free.len() as u32 != s.slots || !slab_is_idle_enough(s.empty_since, now, idle_ms)
-                });
+                pool.retain(|_, s| s.free.len() as u32 != s.slots || !slab_is_idle_enough(s.empty_since, now, idle_ms));
                 n += before - pool.len();
             }
         }
@@ -183,11 +181,18 @@ impl Drop for NmbBuffer {
 impl NmbBuffer {
     pub(crate) fn new(buffer: rt::Buffer, device: DeviceRef, hold: Hold, options: u64) -> NmbBuffer {
         let start = buffer.offset();
-        let key = MemoryKey::Block { block: buffer.block().get() as u64, start, end: start.saturating_add(buffer.length()) };
+        let key =
+            MemoryKey::Block { block: buffer.block().get() as u64, start, end: start.saturating_add(buffer.length()) };
         NmbBuffer { buffer, device, key, hold: Some(hold), options, purgeable: AtomicU64::new(2) }
     }
 
-    pub(crate) fn new_with_key(buffer: rt::Buffer, device: DeviceRef, key: MemoryKey, hold: Hold, options: u64) -> NmbBuffer {
+    pub(crate) fn new_with_key(
+        buffer: rt::Buffer,
+        device: DeviceRef,
+        key: MemoryKey,
+        hold: Hold,
+        options: u64,
+    ) -> NmbBuffer {
         NmbBuffer { buffer, device, key, hold: Some(hold), options, purgeable: AtomicU64::new(2) }
     }
 }
@@ -220,11 +225,17 @@ pub(crate) fn new_buffer(d: &NmbDevice, length: u64, options: u64, bytes: Option
 /// # Safety
 /// `bytes` is null or holds `length` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_buffer_new(device: *mut NmbDevice, length: u64, options: u64, bytes: *const c_void) -> *mut NmbBuffer {
+pub unsafe extern "C" fn nmb_buffer_new(
+    device: *mut NmbDevice,
+    length: u64,
+    options: u64,
+    bytes: *const c_void,
+) -> *mut NmbBuffer {
     guard(std::ptr::null_mut(), || {
         let d = get(device)?;
         // SAFETY: the caller's contract.
-        let bytes = (!bytes.is_null()).then(|| unsafe { std::slice::from_raw_parts(bytes as *const u8, length as usize) });
+        let bytes =
+            (!bytes.is_null()).then(|| unsafe { std::slice::from_raw_parts(bytes as *const u8, length as usize) });
         Ok(boxed(new_buffer(d, length, options, bytes)?))
     })
 }
@@ -240,8 +251,13 @@ unsafe impl Send for SendPtr {}
 /// `pointer` lies in mapped host pages holding `length` bytes that stay mapped until `release` runs (or the buffer is released,
 /// without one). The Vulkan host-memory import rounds `[pointer, pointer + length)` out to 4096-byte boundaries, which divides
 /// both Linux's 4 KiB and iOS's 16 KiB pages and stays strictly inside the OS pages `[pointer, pointer + length)` already touches.
-unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options: u64, release: Option<(NmbRelease, *mut c_void)>)
-                  -> *mut NmbBuffer {
+unsafe fn no_copy(
+    device: *mut NmbDevice,
+    pointer: *mut c_void,
+    length: u64,
+    options: u64,
+    release: Option<(NmbRelease, *mut c_void)>,
+) -> *mut NmbBuffer {
     guard(std::ptr::null_mut(), || {
         let d = get(device)?;
         if pointer.is_null() {
@@ -254,7 +270,10 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
         let addr = pointer as u64;
         let start = addr & !(ALIGN - 1);
         let offset = addr - start;
-        let import_len = offset.checked_add(length).and_then(|end| end.checked_next_multiple_of(ALIGN)).ok_or("no-copy buffer: length overflow")?;
+        let import_len = offset
+            .checked_add(length)
+            .and_then(|end| end.checked_next_multiple_of(ALIGN))
+            .ok_or("no-copy buffer: length overflow")?;
         let base = NonNull::new(start as *mut u8).ok_or("null memory")?;
         let release = release.map(|(f, context)| {
             let (context, pointer) = (SendPtr(context), SendPtr(pointer));
@@ -265,7 +284,8 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
             }) as Box<dyn FnOnce() + Send>
         });
         // SAFETY: the caller's contract: the OS pages covering `[pointer, pointer + length)` are mapped readable and writable until `release` runs.
-        let (block, _) = unsafe { d.device.import_host_memory(base, import_len, release) }.map_err(e("no-copy buffer"))?;
+        let (block, _) =
+            unsafe { d.device.import_host_memory(base, import_len, release) }.map_err(e("no-copy buffer"))?;
         let buffer = d.device.new_buffer(block.id, offset, length, None).map_err(e("no-copy buffer"))?;
         let key = MemoryKey::Host { start: addr, end: addr.saturating_add(length) };
         Ok(boxed(NmbBuffer::new_with_key(buffer, d as *const NmbDevice, key, Hold::Block(block), options)))
@@ -275,7 +295,12 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
 /// # Safety
 /// `pointer` is page aligned, holds `length` bytes and stays mapped until the buffer is released.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_buffer_new_no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options: u64) -> *mut NmbBuffer {
+pub unsafe extern "C" fn nmb_buffer_new_no_copy(
+    device: *mut NmbDevice,
+    pointer: *mut c_void,
+    length: u64,
+    options: u64,
+) -> *mut NmbBuffer {
     // SAFETY: the caller's contract.
     unsafe { no_copy(device, pointer, length, options, None) }
 }
@@ -286,8 +311,14 @@ pub unsafe extern "C" fn nmb_buffer_new_no_copy(device: *mut NmbDevice, pointer:
 /// # Safety
 /// `pointer` is page aligned, holds `length` bytes and stays mapped until `release` runs.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_buffer_new_no_copy_releasing(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options: u64,
-                                                          release: Option<NmbRelease>, context: *mut c_void) -> *mut NmbBuffer {
+pub unsafe extern "C" fn nmb_buffer_new_no_copy_releasing(
+    device: *mut NmbDevice,
+    pointer: *mut c_void,
+    length: u64,
+    options: u64,
+    release: Option<NmbRelease>,
+    context: *mut c_void,
+) -> *mut NmbBuffer {
     // SAFETY: the caller's contract.
     unsafe { no_copy(device, pointer, length, options, release.map(|f| (f, context))) }
 }
@@ -299,7 +330,9 @@ pub extern "C" fn nmb_buffer_release(buffer: *mut NmbBuffer) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_buffer_contents(buffer: *const NmbBuffer) -> *mut c_void {
-    guard(std::ptr::null_mut(), || Ok(get(buffer)?.buffer.contents().map_or(std::ptr::null_mut(), |p| p.as_ptr() as *mut c_void)))
+    guard(std::ptr::null_mut(), || {
+        Ok(get(buffer)?.buffer.contents().map_or(std::ptr::null_mut(), |p| p.as_ptr() as *mut c_void))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -315,7 +348,11 @@ pub extern "C" fn nmb_buffer_gpu_address(buffer: *const NmbBuffer) -> u64 {
 /// `setPurgeableState:`: rt makes nothing purgeable, so the state is kept and answered as Metal does (the earlier state;
 /// KeepCurrent, 1, asks it).
 pub(crate) fn purgeable(cell: &AtomicU64, state: u64) -> u64 {
-    if state == 1 { cell.load(Relaxed) } else { cell.swap(state, Relaxed) }
+    if state == 1 {
+        cell.load(Relaxed)
+    } else {
+        cell.swap(state, Relaxed)
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -454,7 +491,11 @@ pub extern "C" fn nmb_heap_new_buffer(heap: *const NmbHeap, length: u64, options
         };
         match d.device.new_heap_buffer(h.inner.range(), at, length) {
             Ok(buffer) => {
-                let key = MemoryKey::Block { block: h.inner.block.id.get() as u64, start: at, end: at.saturating_add(length) };
+                let key = MemoryKey::Block {
+                    block: h.inner.block.id.get() as u64,
+                    start: at,
+                    end: at.saturating_add(length),
+                };
                 Ok(boxed(NmbBuffer::new_with_key(buffer, h.device, key, Hold::Heap(h.inner.clone(), placed), options)))
             }
             Err(why) => {
@@ -469,7 +510,12 @@ pub extern "C" fn nmb_heap_new_buffer(heap: *const NmbHeap, length: u64, options
 
 /// `heapBufferSizeAndAlignWithLength:options:`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_device_heap_buffer_size_and_align(device: *const NmbDevice, length: u64, options: u64, out: *mut u64) -> bool {
+pub extern "C" fn nmb_device_heap_buffer_size_and_align(
+    device: *const NmbDevice,
+    length: u64,
+    options: u64,
+    out: *mut u64,
+) -> bool {
     guard(false, || {
         let sa = super::device::heap_buffer(get(device)?, length, options);
         let out = super::words(out as *const u64, 2, "answer")?.as_ptr() as *mut u64;

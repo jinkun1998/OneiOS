@@ -116,9 +116,7 @@ mod tests {
         let threads: Vec<_> = (0..8)
             .map(|_| {
                 let indices = Arc::clone(&indices);
-                std::thread::spawn(move || {
-                    indices.sampler_ids(&[rt::NumberedSampler::Constexpr(words)]).unwrap()[0]
-                })
+                std::thread::spawn(move || indices.sampler_ids(&[rt::NumberedSampler::Constexpr(words)]).unwrap()[0])
             })
             .collect();
         let ids: Vec<u32> = threads.into_iter().map(|t| t.join().unwrap()).collect();

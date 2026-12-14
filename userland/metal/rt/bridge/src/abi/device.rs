@@ -2,7 +2,7 @@
 //! The device: Turnip opened with no loader (crate::driver), rt's device on it, the bridge's index grants, its retire gate
 //! and small-buffer pools; the device answers the frontend installs as methods; the counts of its telemetry rows.
 
-use super::{copy_out, e, get, guard, release, boxed};
+use super::{boxed, copy_out, e, get, guard, release};
 use crate::indices::Indices;
 use metal2vulkan_runtime as rt;
 use std::collections::BTreeSet;
@@ -215,7 +215,12 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_release(device: *mut NmbDevice) {
-    let _ = CURRENT.compare_exchange(device, std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire);
+    let _ = CURRENT.compare_exchange(
+        device,
+        std::ptr::null_mut(),
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    );
     release(device)
 }
 
@@ -235,7 +240,10 @@ pub extern "C" fn nmb_device_name(device: *const NmbDevice, out: *mut c_char, si
 pub extern "C" fn nmb_device_max_buffer_length(device: *const NmbDevice) -> u64 {
     guard(0, || {
         let d = get(device)?;
-        Ok(rt::MAX_BUFFER_LENGTH.min(d.limits.max_storage_buffer_range as u64).max(256 << 20).min(rt::MAX_BUFFER_LENGTH))
+        Ok(rt::MAX_BUFFER_LENGTH
+            .min(d.limits.max_storage_buffer_range as u64)
+            .max(256 << 20)
+            .min(rt::MAX_BUFFER_LENGTH))
     })
 }
 
@@ -248,7 +256,11 @@ pub extern "C" fn nmb_device_max_threads_per_threadgroup(device: *const NmbDevic
         let l = &get(device)?.limits;
         let s = l.max_compute_work_group_size;
         // SAFETY: the header's three words.
-        unsafe { std::slice::from_raw_parts_mut(out, 3) }.copy_from_slice(&[s[0].min(1024) as u64, s[1].min(1024) as u64, s[2].min(1024) as u64]);
+        unsafe { std::slice::from_raw_parts_mut(out, 3) }.copy_from_slice(&[
+            s[0].min(1024) as u64,
+            s[1].min(1024) as u64,
+            s[2].min(1024) as u64,
+        ]);
         Ok(true)
     })
 }
@@ -307,7 +319,10 @@ fn fill(out: *mut u64, values: &[u64]) -> bool {
 pub extern "C" fn nmb_device_work_stats(device: *const NmbDevice, out: *mut u64) -> bool {
     guard(false, || {
         let m = get(device)?.device.counters().metrics();
-        Ok(fill(out, &[m.pipelines_created, m.pipeline_creation_nanos / 1000, 0, 0, 0, 0, 0, m.translations_loaded, 0, 0]))
+        Ok(fill(
+            out,
+            &[m.pipelines_created, m.pipeline_creation_nanos / 1000, 0, 0, 0, 0, 0, m.translations_loaded, 0, 0],
+        ))
     })
 }
 
@@ -378,8 +393,21 @@ pub extern "C" fn nmb_device_memory_counts(device: *const NmbDevice, out: *mut u
         let allocations = g.shared_allocation_bytes + g.private_allocation_bytes;
         let placed = g.shared_placed_bytes + g.private_placed_bytes + g.texture_block_bytes;
         let idle = g.shared_idle_bytes + g.private_idle_bytes;
-        Ok(fill(out, &[allocations, placed, idle, g.texture_own_bytes, g.import_bytes, allocations + g.texture_own_bytes + g.import_bytes,
-                       g.blocks, 0, m.consumer_allocations, m.allocations_freed]))
+        Ok(fill(
+            out,
+            &[
+                allocations,
+                placed,
+                idle,
+                g.texture_own_bytes,
+                g.import_bytes,
+                allocations + g.texture_own_bytes + g.import_bytes,
+                g.blocks,
+                0,
+                m.consumer_allocations,
+                m.allocations_freed,
+            ],
+        ))
     })
 }
 
@@ -610,7 +638,8 @@ fn device_answer(d: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String>
         "maxThreadgroupMemoryLength" => l.max_compute_shared_memory_size as u64,
         "argumentBuffersSupport" => d.device.argument_buffers_support().as_raw() as u64,
         "readWriteTextureSupport" => d.device.read_write_texture_support().as_raw() as u64,
-        "maxColorAttachments" => (rt::MAX_COLOR_ATTACHMENTS as u64).min(l.max_color_attachments.min(l.max_fragment_output_attachments) as u64),
+        "maxColorAttachments" => (rt::MAX_COLOR_ATTACHMENTS as u64)
+            .min(l.max_color_attachments.min(l.max_fragment_output_attachments) as u64),
         // rt binds a buffer at any offset a scalar's alignment allows.
         "minConstantBufferAlignmentBytes" => 4,
         // Metal's 2048 of a tier 2 device, held to rt's sampler indices (1..3999).
@@ -619,9 +648,13 @@ fn device_answer(d: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String>
         "areRasterOrderGroupsSupported" | "supportsRasterOrderGroups" => {
             d.device.extensions().iter().any(|x| x.as_c_str() == ash::ext::fragment_shader_interlock::NAME) as u64
         }
-        "isDepth24Stencil8PixelFormatSupported" => format_has(d, Format::D24_UNORM_S8_UINT, F::DEPTH_STENCIL_ATTACHMENT) as u64,
+        "isDepth24Stencil8PixelFormatSupported" => {
+            format_has(d, Format::D24_UNORM_S8_UINT, F::DEPTH_STENCIL_ATTACHMENT) as u64
+        }
         "areProgrammableSamplePositionsSupported" => 1,
-        "supports32BitFloatFiltering" => format_has(d, Format::R32G32B32A32_SFLOAT, F::SAMPLED_IMAGE_FILTER_LINEAR) as u64,
+        "supports32BitFloatFiltering" => {
+            format_has(d, Format::R32G32B32A32_SFLOAT, F::SAMPLED_IMAGE_FILTER_LINEAR) as u64
+        }
         // A Memoryless texture is a Private one here (super::Options::storage_mode).
         "supportsMemorylessRenderTargets" => 1,
         // The old runtime answered false on the Adreno 750.
@@ -652,7 +685,12 @@ fn device_answer(d: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String>
 /// # Safety
 /// `selector` is a C string; `out` is writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_device_answer(device: *const NmbDevice, selector: *const c_char, arg: u64, out: *mut u64) -> bool {
+pub unsafe extern "C" fn nmb_device_answer(
+    device: *const NmbDevice,
+    selector: *const c_char,
+    arg: u64,
+    out: *mut u64,
+) -> bool {
     guard(false, || {
         if selector.is_null() || out.is_null() {
             return Err("null selector or answer".into());
@@ -697,10 +735,19 @@ pub extern "C" fn nmb_device_family_waivers(device: *const NmbDevice, out: *mut 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_device_family_blockers(device: *const NmbDevice, family: i64, out: *mut c_char, size: usize) -> usize {
+pub extern "C" fn nmb_device_family_blockers(
+    device: *const NmbDevice,
+    family: i64,
+    out: *mut c_char,
+    size: usize,
+) -> usize {
     guard(0, || {
         get(device)?;
-        let text = if TARGET_FAMILIES.contains(&family) { String::new() } else { format!("{family}: metal2vulkan-rt states no family rows\n") };
+        let text = if TARGET_FAMILIES.contains(&family) {
+            String::new()
+        } else {
+            format!("{family}: metal2vulkan-rt states no family rows\n")
+        };
         Ok(copy_out(&text, out, size))
     })
 }

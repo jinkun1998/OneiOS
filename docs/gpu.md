@@ -1115,10 +1115,13 @@ the pageout and the unmap storm on every core) and UniXNU-zizhan's measured chan
 
 - **The animation rate.** The in-process animation manager (AnimationKit's in iOS 27, `oneios-tool sym cstr`) asks its
   CADisplayLink for 20..120 a second, 30 preferred, and the guest's display offered 24..120 Hz: light animations ran
-  at 24-40 Hz on a panel that refreshes at 120 whatever is drawn. Two fixes: `userland/metal/DisplayLinks.inc` (in
-  every process that loads the Metal plug-in but backboardd) gives that manager's links the display's own rate, ported
-  from zizhan 42629e5 (their moving fps 56.7-58.4 -> 95.3), switch `oneios-dl-full=0`; and the kernel's display
-  reports a 60..120 Hz range (`sheng-vsync-min`, default 60, `kernel/patches/oneios-hosted/display/README.md`).
+  at 24-40 Hz on a panel that refreshes at 120 whatever is drawn. `userland/metal/DisplayLinks.inc` matches AnimationKit's
+  animation manager through its class hierarchy and gives SpringBoard a fallback for unclassified interactive ranges
+  (`min >= 20`, `30 <= preferred < 120`, `min < max`, `preferred <= max`) and legacy 40..119 fps requests (keeping idle
+  links untouched unless opt-in `oneios-idle-dl-fps=N` clamps them), ported from zizhan 42629e5 (their moving fps
+  56.7-58.4 -> 95.3), switch `oneios-dl-full=0`; and the kernel's display reports a 60..120 Hz range (`sheng-vsync-min`,
+  default 60, `kernel/patches/oneios-hosted/display/README.md`). Opt-in `oneios-blur-render-pass=1` requests QuartzCore's
+  render-pass blur path (`CA_DISABLE_COMPUTE_BLUR=1`) in `backboardd` for A/B comparison (off by default).
 - **ASTC.** xnuhost's `astc=1` (default) keeps APPLE2 and MTL2,2 in `/product graphics-featureset-fallbacks`, so
   MobileGestalt answers DeviceSupportsASTC and CoreUI and Core Animation give ASTC images to the GPU instead of
   decoding them with ImageIO on the CPU (zizhan 46.9 -> 88.6 moving fps). NativeMetal's frontend lays the blocks out
@@ -2422,6 +2425,10 @@ Ported onto `NativeMetal b0d6a07` and `metal2vulkan-rt` from `YumikoHayamato/One
   before `confstr` cache/temp when the temp directory is emptied at boot (`/private/var/mobile/tmp/`, `/var/tmp/`, `/tmp/`)
   or empty/unwritable under a sandbox, leaving writable app-container temp directories untouched. Clients that open this
   persistent path report `oneios-gpu-text: <proc>[pid] cache Library/Caches/<folder>/m2v`.
+- **Vulkan pipeline cache checkpoint (`0037`)**: the RT reaper also checkpoints small observed Vulkan cache growth after
+  a size-scaled idle delay, so a guest process that exits without device teardown can reuse more of its driver cache next
+  time. Unchanged or read-only caches do not schedule writes; driver keys, corruption fallback, and cache limits are
+  unchanged (`userland/metal/rt/README.md`).
 - **Non-arm64e `_MTLDevice` ABI size (`NoNameBuilder 6f875ea6`)**: `native_bridge_metal_open` accepts any non-null
   `_MTLDevice` class on non-`__arm64e__` builds as it already did on `__arm64e__`, unblocking iOS 16.5 (`20F66`,
   528-byte `_MTLDevice` vs iPadOS 17.7.11's 536 bytes) with zero effect on arm64e iOS 27.

@@ -43,9 +43,19 @@ pub fn open(path: &str) -> Result<Driver, String> {
             }
             // SAFETY: the symbol is the driver's vkGetInstanceProcAddr-shaped entry.
             let entry: vk::PFN_vkGetInstanceProcAddr = unsafe {
-                std::mem::transmute::<*mut c_void, unsafe extern "system" fn(vk::Instance, *const c_char) -> vk::PFN_vkVoidFunction>(found)
+                std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "system" fn(vk::Instance, *const c_char) -> vk::PFN_vkVoidFunction,
+                >(found)
             };
-            return Ok(Driver { entry, entry_name: if name.starts_with("vk_icd") { "vk_icdGetInstanceProcAddr" } else { "vkGetInstanceProcAddr" } });
+            return Ok(Driver {
+                entry,
+                entry_name: if name.starts_with("vk_icd") {
+                    "vk_icdGetInstanceProcAddr"
+                } else {
+                    "vkGetInstanceProcAddr"
+                },
+            });
         }
     }
     Err(format!("{path} exports neither vk_icdGetInstanceProcAddr nor vkGetInstanceProcAddr"))

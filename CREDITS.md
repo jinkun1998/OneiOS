@@ -92,3 +92,14 @@ The Galaxy S25 Ultra fork (branch `s25-ultra-sm8750`). Author: **YumikoHayamato*
 | [Droid-VM/UniXNU-droidvm](https://github.com/Droid-VM/UniXNU-droidvm) f9121cd `package/DroidVMMotionHid.inc`, `DroidVMSensorProcessor.cpp`, `DroidVMMotion.c` | Droid-VM, BSD-2-Clause-Patent | the motion sensors as an iPad's SPU HID devices and their command channel, proven on iPadOS 27 24A446 | staged into the HID archive (`kernel/patches/oneios-hosted/hid`, `oneios-tool kernel gen hid`) |
 | [UniXNU/ShengHidInput](https://github.com/UniXNU/ShengHidInput) 24f1f3f `NativeHidInput.cpp` | UniXNU, BSD-2-Clause-Patent | the event driver's vtable copy (dispatch wrapped, every slot's discriminator checked) | `kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp` |
 | [jesvi-eulah/Jesvi-iOS](https://github.com/jesvi-eulah/Jesvi-iOS) a13e406 `userland/src/inject_sensors.c` | Jesvi-iOS (HakiOS), MIT (`userland/`) | what CoreBrightness checks on an ALS service: Built-In, VendorID 0x5ac, `ALSCurveInfo`, the illuminance field 0xC000B | `drivers/brightness/OneiOSALSDevice.cpp` |
+
+## iDroid: display handoff and Metal compatibility
+
+The [iDroid project by tiann and contributors](https://github.com/tiann/iDroid) inspired OneiOS's
+[idle display-worker wake coalescing](https://github.com/tiann/iDroid/blob/e9d1ed20b7f54574c7f93b26e57e27ce1be28477/gpu/patches/reims-vgpu.patch#L35-L52)
+and the follow-on work to avoid copying stale or unchanged pixels. Their
+[Core Animation blur comparison](https://github.com/tiann/iDroid/blob/main/scripts/boot-gpu.sh#L33-L47)
+also motivated the optional render-pass blur test (`oneios-blur-render-pass=1`). The OneiOS changes are independent
+implementations. Separately, [suiyuan (FollowVocal)’s compressed texture fix in iDroid #374](https://github.com/tiann/iDroid/pull/374)
+informed the Metal RT patch that accepts a harmless render-target hint for sampled compressed textures
+without allowing them to become actual color attachments.

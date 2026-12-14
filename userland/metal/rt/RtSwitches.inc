@@ -1,6 +1,7 @@
 // OneiOS: the switches of the bridge on metal2vulkan-rt (userland/metal/rt, docs/switches.md), read once as the plug-in
 // loads, before any device is made. Appended to the staged NativeAdrenoMetalPlugin.mm by userland/metal/build.sh `stage`
 // with METAL_RUNTIME=rt only (the 624bab3 build has none of these).
+//   boot-args-add=oneios-blur-render-pass=1  A/B: use QuartzCore render-pass blur in backboardd only.
 //   boot-args-add=oneios-dont-care=1      Metal's DontCare stores as DONT_CARE (rt 0005 on, an A/B of the speed only: it
 //                                         loses the draws before a split pass's split; the bridge reads
 //                                         METAL2VULKAN_DONT_CARE_STORES=1). Without it they store, the default.
@@ -108,14 +109,38 @@ static unsigned disableAppleCompression(bool renderServer, char *names, size_t s
     return found;
 }
 
+// iDroid found that a full-screen emulated imageblock made compute blur expensive on Adreno.
+// Select QuartzCore's alternate implementation, not a different resolution or a disabled effect.
+static void useRenderPassBlur() {
+    static const char key[] = "CA_DISABLE_COMPUTE_BLUR";
+    // Honor an explicit environment choice. Also set the live option when QuartzCore has initialized early.
+    if (setenv(key, "1", 0) != 0) return;
+    const char *value = getenv(key);
+    if (!value || strcmp(value, "1")) return;
+    auto nameFn = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+    auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+    if (nameFn && setOption) {
+        for (unsigned option = 0; option < 1024; ++option) {
+            const char *name = nameFn(option);
+            if (name && !strcmp(name, key)) {
+                setOption(option, true);
+                os_log(OS_LOG_DEFAULT, "OneiOS rt: Core Animation render-pass blur option set");
+                return;
+            }
+        }
+    }
+    os_log(OS_LOG_DEFAULT, "OneiOS rt: Core Animation render-pass blur requested in environment only");
+}
+
 __attribute__((constructor)) static void rtSwitches() {
     const char *name = getprogname();
     const bool renderServer = name && !strcmp(name, "backboardd");
     char compression[160];
     const unsigned disabled = disableAppleCompression(renderServer, compression, sizeof compression);
-    char args[1024] = {};
+    char args[4096] = {};
     size_t size = sizeof(args) - 1;
     const bool haveArgs = (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0);
+    if (renderServer && haveArgs && bootWord(args, "oneios-blur-render-pass=1")) useRenderPassBlur();
     if (haveArgs && bootWord(args, "oneios-dont-care=1")) setenv("METAL2VULKAN_DONT_CARE_STORES", "1", 1);
     // The plug-in sets "high" later in the render server without overwriting: "default" set here first stays.
     if (haveArgs && bootWord(args, "oneios-queue-priority=0")) setenv("METAL2VULKAN_QUEUE_PRIORITY", "default", 1);

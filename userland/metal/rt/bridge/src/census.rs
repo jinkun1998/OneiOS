@@ -42,8 +42,13 @@ pub fn census(device: &rt::Device, indices: &crate::indices::Indices, bytes: &[u
         match stage {
             FunctionStage::Kernel => {
                 let made = library.function(&name).map_err(|e| first_line(e)).and_then(|function| {
-                    let descriptor = rt::ComputePipelineDescriptor::new(rt::StageSource::Function(rt::FunctionDescriptor::new(function)));
-                    device.new_compute_pipeline_state(&descriptor, |s| indices.sampler_ids(s)).map(|_| ()).map_err(first_line)
+                    let descriptor = rt::ComputePipelineDescriptor::new(rt::StageSource::Function(
+                        rt::FunctionDescriptor::new(function),
+                    ));
+                    device
+                        .new_compute_pipeline_state(&descriptor, |s| indices.sampler_ids(s))
+                        .map(|_| ())
+                        .map_err(first_line)
                 });
                 match made {
                     Ok(()) => out.kernels_ok += 1,
@@ -69,7 +74,8 @@ pub fn census(device: &rt::Device, indices: &crate::indices::Indices, bytes: &[u
         let made = (|| -> Result<(), String> {
             let v = library.function(vname).map_err(first_line)?;
             let f = library.function(&fname).map_err(first_line)?;
-            let mut descriptor = rt::RenderPipelineDescriptor::new(rt::StageSource::Function(rt::FunctionDescriptor::new(v)));
+            let mut descriptor =
+                rt::RenderPipelineDescriptor::new(rt::StageSource::Function(rt::FunctionDescriptor::new(v)));
             descriptor.fragment = Some(rt::StageSource::Function(rt::FunctionDescriptor::new(f)));
             descriptor.color_attachments[0] = Some(rt::ColorAttachmentDescriptor::new(rt::PixelFormat::BGRA8Unorm));
             device.new_render_pipeline_state(&descriptor, |s| indices.sampler_ids(s)).map(|_| ()).map_err(first_line)
@@ -119,7 +125,8 @@ pub fn pair(
                 let v = library.function(vertex).map_err(|e| format!("{e}"))?;
                 let f = library.function(fragment).map_err(|e| format!("{e}"))?;
                 let layout = stage_in_layout(&v)?;
-                let mut descriptor = rt::RenderPipelineDescriptor::new(rt::StageSource::Function(rt::FunctionDescriptor::new(v)));
+                let mut descriptor =
+                    rt::RenderPipelineDescriptor::new(rt::StageSource::Function(rt::FunctionDescriptor::new(v)));
                 descriptor.vertex_descriptor = layout;
                 descriptor.fragment = Some(rt::StageSource::Function(rt::FunctionDescriptor::new(f)));
                 // as the plug-in holds it (`abi::stored`), unless the runtime's own answer is asked for
@@ -132,7 +139,10 @@ pub fn pair(
                     color.destination_alpha_blend_factor = BlendFactor::OneMinusSourceAlpha;
                 }
                 descriptor.color_attachments[0] = Some(color);
-                device.new_render_pipeline_state(&descriptor, |s| indices.sampler_ids(s)).map(|_| ()).map_err(|e| format!("{e}"))
+                device
+                    .new_render_pipeline_state(&descriptor, |s| indices.sampler_ids(s))
+                    .map(|_| ())
+                    .map_err(|e| format!("{e}"))
             })();
             out.push((format, variant, made));
         }

@@ -9,7 +9,13 @@ builds `METAL_RUNTIME=rt` by default and refuses publishing legacy `624bab3` wit
 the old add-on (624bab3, standalone `userland/metal/build.sh` with `METAL_RUNTIME` unset) stays as the fallback
 (docs/switches.md, the add-on row).
 
-Pin of this port: `development` **89fb42079** (2026-11-27; bumped 2026-11-28 from `6462199fa`, +494 upstream commits: unattached trailing color attachments, lock-free arena block take, host-confirmed event values, Managed texture `synchronizeResource:`, float/half function-constant predicates, barrier-cause metrics, undefined-layout copy-in).
+Pin of this port: `development` **d8735b75** (2026-12-02). It includes upstream’s fixed
+uniform-array range sizing, high-word carry for biased buffer offsets, and its general render
+offset/push-delta fast path. Patch 0024 now carries only the word-bound shader variant integration
+and its regression assertion; the generic offset code comes from upstream. Patch 0038, based on
+[iDroid #374](https://github.com/tiann/iDroid/pull/374), preserves compressed texture sampling when
+a Metal descriptor also supplies a render-target hint; an actual color attachment still fails
+validation. This is a targeted upgrade, not a switch to iDroid’s newer runtime or GPU service.
 
 **Build entry point:** `oneios-tool build guest metal-rt source|check|test` and
 `oneios-tool build guest metal-rt ios --out OUT.a`. The full plug-in is `oneios-tool build guest metal`.
@@ -26,6 +32,23 @@ What is here:
 | `bridge/src/indices.rs` | The texture and sampler indices rt asks the consumer to number (rt's "Set 1 and index grants") |
 | `bridge/src/census.rs` | A library's census: every kernel and the library's vertex/fragment pairs made into pipeline states |
 | `bridge/src/bin/m2v-rt-check.rs` | A lasting tool for the build laptop: the floor check, one compute dispatch, the census |
+
+## Large render constants (Flocon wallpapers)
+
+Patch 0010 routes large indexed tables to the constant blob. In identity render stages, however,
+the old backing was a shader-private array limited to 64 KiB. Flocon has tables around 192 KiB.
+Patch 0036 uses one immutable Vulkan buffer per affected vertex or fragment stage and retains
+it with the render pipeline until queued work retires. The shader checks offsets against the
+padded buffer size; the buffer is uploaded at pipeline creation, not per draw or per invocation.
+The 64 KiB private limit and existing compute behavior are unchanged. The separate render buffer
+path is capped at 1 MiB per stage. No wallpaper or watchdog settings are changed.
+
+`oneios-tool build guest metal-rt test` runs the runtime unit tests and the targeted translator
+regression. The latter requires `llvm-as` and `spirv-val` and fails if they are missing.
+It assembles Flocon-sized tables for both stages, verifies descriptor-free SPIR-V, and
+round-trips the pipeline cache. The runtime test checks allocation sizes and padding.
+On device, verify that Flocon compiles and draws through lock/wake before attributing any temperature or
+frame-rate improvement to the change.
 
 ## Milestone 2: no Vulkan loader on iOS (done, tested on the laptop)
 
@@ -211,6 +234,21 @@ The owner, 2026-11-24: the two metal2vulkan efforts are one stack on rt; the 624
 | The GPU memory row (`CommandPoolRow.inc`'s `GM` line, weak `m2v_memory_census`) | rt has the figures in its gauges | the bridge answers `m2v_memory_census` from rt's gauges (`abi/device.rs`; words in its comment); `s` (spares) is 0 on rt |
 | The render-pass split counters (the `RP` line) | rt counted no splits | **rt 0008**: `Metrics::render_pass_splits` and `render_pass_barrier_splits`; the bridge counts the render encoders |
 
+### Vulkan pipeline cache checkpoints
+
+The pinned runtime already stores validated, driver-specific pipeline cache blobs and writes on device
+drop. An iOS guest process can exit without that drop. Previously, growth below the normal one-eighth
+write threshold would stay unwritten indefinitely unless a later compilation made the blob large enough.
+Patch 0037 lets the existing reaper save observed small growth once it is quiet, at least five seconds
+later. The delay scales with the whole blob size (2 MiB/s budget for small-growth writes); substantial
+growth follows the existing policy. Unchanged, read-only, or unavailable caches do not schedule writes.
+This keeps the same cache directory, driver header, checksum, and atomic replacement. Drivers that do not
+report Vulkan pipeline cache growth are unaffected. This does not enable a new driver disk cache.
+
+The shutdown-loss case was highlighted by [iDroid #22](https://github.com/tiann/iDroid/pull/22);
+OneiOS checkpoints in its existing guest Vulkan runtime rather than using iDroid's Android GPU-host
+shutdown hook.
+
 Its findings that hold for rt too: the pipeline cache and preprocess-pool commits do not matter on Turnip (no
 `VK_EXT_device_generated_commands`, so rt refuses indirect command buffers there). The posters'
 `OutOfMemory(Device)` it saw on the old runtime is to be checked on the phone with the rt add-on.
@@ -235,7 +273,7 @@ Its findings that hold for rt too: the pipeline cache and preprocess-pool commit
 | 0012 xr-extended-range-textures | GPU compute decode/encode of Apple's extended-range forms (`BGR10_XR`, `BGRA10_XR`, two-plane `RGB10A8_2P_XR10`, `_sRGB` twins) over buffers/surfaces into optimal `RGBA16Float` images, with `new_xr_texture_view` updating `encoding.srgb` on views | rt unit tests (`xr::tests`) + `abi_smoke` on Intel Vulkan (`BGR10_XR` decode/encode, `BGRA10_XR` CPU bytes, `BGR10_XR` -> `_sRGB` view decode, `RGB10A8_2P_XR10` two-plane decode) |
 | 0013 undef-poison-pointer-phis | Lower `undef`/`poison` pointer operands in arena, blob, and handle phis (ported from ios-on-switch-lmao `33168dc2` onto `89fb42079`, preserving null-word thread arenas) | `metal2vulkan` `lower::access` unit tests (3 passed) + rt unit tests |
 | 0014 identity-texture-swizzle | Fast path in `with_border` and `reads_unswizzled` for default identity texture swizzle (Droid-VM/macOS-DroidVM `3d247c4`) | `metal2vulkan` `metal::texel_format` unit tests (8 passed) |
-| 0015 compute-storage-texture-format-variants | Resolve `NeedsInput(StorageTextureFormat)` for compute imageblock-slice kernels (e.g. `cameracaptured` `rwppCornerResponseShort`) with formatless `Sint` default at pipeline creation and cached `Uint` variant selection at dispatch time, and admit `RuntimeFact::StorageTextureNumericType` in `lower::select::identity_unsourced()` | rt + `metal2vulkan` `lower::select` / `identity` unit tests |
+| 0015 compute-storage-texture-format-variants | Resolve `NeedsInput(StorageTextureFormat)` for compute imageblock-slice kernels (e.g. `cameracaptured` `rwppCornerResponseShort`) with formatless `Sint` default at pipeline creation and cached `Uint` variant selection at dispatch time, and admit `RuntimeFact::StorageTextureNumericType` in `lower::select::identity_unsourced()`, and accept it at the kernel interface only for valid kernel texture slots | rt (`interface_tests`) + `metal2vulkan` `lower::select` / `identity` unit tests |
 | 0016 render-pass-1d-attachments | Allow `Type1D` / `Type1DArray` attachments in `texture.rs::attachment_view` (`TYPE_1D` / `TYPE_1D_ARRAY` image views), fixing `cameracaptured` `RenderPassKind::TextureType` | rt unit tests + `abi_smoke` 1D render target clear + readback |
 | 0017 over-view-conversion-key | Key `OverCopy`/`Overs`/`Batch` by conversion parameters (`ycbcr.flags` and `xr.encoding`) rather than texture id / `VkImage` alone, so parent + `_sRGB` view uses of a shared YCbCr or XR10 image flush/re-decode instead of aliasing stale pixels | rt unit tests + `abi_smoke` `BGR10_XR` + `BGR10_XR_sRGB` view read in the same CB (`linear=0x3800`, `srgb=0x32d9`) |
 | 0018 render-word-bound-buffers | On-demand `word_bound_buffers` render pipeline variants for 4-byte-aligned buffer offsets below declared 8/16-byte alignment (fixes the 62 live `v0.1.48` `backboardd` buffer-index-9 refusals); `draw_reaches`, `draw_aliases`, `ends_rendering`, and `overs_after` read the active variant's `draws` (`self.facts.variant.as_deref().unwrap_or(&state.inner.compiled).draws`) | rt unit tests + `abi_smoke` |

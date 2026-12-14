@@ -1453,7 +1453,7 @@ scripts/bg.sh metal272 env ONEIOS_METAL_TARGET="iPhone18,2 24B156" userland/meta
 rustup toolchain install nightly-2026-11-03 && rustup component add rust-src --toolchain nightly-2026-11-03
 scripts/bg.sh metal-rt env METAL_RUNTIME=rt userland/metal/build.sh    # bg.sh passes no METAL_RUNTIME of its own
 userland/metal/rt/build.sh check       # laptop tools: m2v-rt-check, abi_smoke (out/m2v-rt/target/release)
-userland/metal/rt/build.sh test        # rt's unit tests on the pin with userland/metal/rt/patches
+userland/metal/rt/build.sh test        # wrapper for the Metal RT test action in section 10
 ```
 
 Then rebuild the image set (section 1): the hook places the bundle and lists its CDHashes. For the S24 Ultra
@@ -1623,6 +1623,16 @@ network that delivers short ranges but throttles long responses (from Clysmic590
 cargo build --release --manifest-path tools/oneios-tool/Cargo.toml     # -> tools/oneios-tool/target/release/oneios-tool
 cargo test  --release --manifest-path tools/oneios-tool/Cargo.toml     # unit tests, no Apple file
 ```
+
+To test the patched Metal RT host runtime and the large shader-constant regression:
+
+```sh
+oneios-tool build guest metal-rt test
+```
+
+Use the Metal reference checkout and pinned nightly in section 9. Install `llvm-as` (LLVM with opaque-pointer IR
+support) and `spirv-val` (SPIRV-Tools with Vulkan 1.3 validation), and ensure both are available to the test runner.
+Missing tools fail the regression instead of skipping it. No iOS SDK or phone is needed for this test action.
 
 Since 2026-11-25 also `switches` and `conf`, which the OneOS app's Switches screen runs as root from the staged
 runtime's `bin/oneios-tool` (the app parses no conf file and keeps no switch list of its own). The catalog is one

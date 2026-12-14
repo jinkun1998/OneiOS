@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use super::{build_jobs, checked, output_checked, output_text, IosEnv, Result};
 
-const RT_PIN: &str = "89fb4207967f7a354d3ae96b9d5f09d3ba852ad4";
+const RT_PIN: &str = "d8735b75f08b42544c610bf86999dafd00c3c54d";
 const MESA_PATCHES: &[&str] = &[
     "trace-turnip-init",
     "turnip-idle-bo-cache",
@@ -1005,6 +1005,25 @@ fn rt_test(work: &Path, source: &Path, jobs: usize) -> Result<()> {
             .args(["test", "-p", "metal2vulkan-runtime", "--lib", "--jobs"])
             .arg(jobs.to_string()),
         "metal2vulkan-rt unit tests",
+    )?;
+    job::step("Metal RT compressed-texture usage regression");
+    checked(
+        Command::new("cargo")
+            .current_dir(source)
+            .env("CARGO_TARGET_DIR", work.join("target"))
+            .args(["test", "-p", "metal2vulkan", "--test", "compressed_usage", "--jobs"])
+            .arg(jobs.to_string()),
+        "metal2vulkan-rt compressed-texture usage regression",
+    )?;
+    job::step("Metal RT render-constant regression");
+    checked(
+        Command::new("cargo")
+            .current_dir(source)
+            .env("CARGO_TARGET_DIR", work.join("target"))
+            .env("ONEIOS_REQUIRE_RENDER_TEST_TOOLS", "1")
+            .args(["test", "-p", "metal2vulkan", "--test", "render_constants", "--jobs"])
+            .arg(jobs.to_string()),
+        "metal2vulkan-rt render-constant regression",
     )
 }
 

@@ -65,7 +65,7 @@ index ce2a2a2..5d6b14b 100644
  
  /// What one content compiles to.
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 810b539..4069d7f 100644
+index 810b539..e469ee8 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
 @@ -76,15 +76,18 @@ use crate::times::host_time;
@@ -203,8 +203,80 @@ index 810b539..4069d7f 100644
                  let plain = translating(&core, || {
                      translator.kernel_inputs_read(function, &inputs, &budget, entries)
                  })
-@@ -2391,7 +2448,8 @@ impl ComputePipelineState {
-             inner: Arc::new(PipelineInner {
+@@ -1726,29 +1783,7 @@ pub(crate) fn interface(
+                     per_simdgroup: bytes_per_simdgroup,
+                 }
+             }
+-            RuntimeFact::EmulatedSimdgroups
+-            | RuntimeFact::ThreadsPerThreadgroup
+-            | RuntimeFact::ThreadgroupMemoryLength { .. }
+-            | RuntimeFact::LocalSizeLimits
+-            | RuntimeFact::DispatchGrid
+-            | RuntimeFact::IndirectGroupCount
+-            | RuntimeFact::PartialThreadgroups
+-            | RuntimeFact::GridTiles
+-            | RuntimeFact::DeviceAddresses { .. } => {}
+-            // Every kernel's pipeline on a device that binds its buffers is made with robust
+-            // buffer access 2 for its storage buffers (`kernel_robustness`), and each binding of
+-            // set 0 is its slot's buffer (`crate::bound`).
+-            RuntimeFact::RobustStorageBuffers => {}
+-            // The stage-in region, which the encoder pushes (`FieldValue::StageInRegion`).
+-            RuntimeFact::StageInRegion => {}
+-            // What the translator checks against the descriptor when it compiles, and nothing on
+-            // the device reads.
+-            RuntimeFact::CallStackDepth { .. } | RuntimeFact::OpenClMode => {}
+-            // `RuntimeFact` is non-exhaustive: a fact this match does not name is one the encoder
+-            // does not supply, and the refusal names it.
+-            fact => {
+-                return Err(KernelInputKind::RuntimeFact { fact: fact.name() });
+-            }
++            fact => check_passthrough_runtime_fact(&fact)?,
+         }
+     }
+     let mut buffers = Vec::new();
+@@ -2013,6 +2048,41 @@ pub(crate) fn interface(
+     })
+ }
+
++/// Validates a bind/compile-time [`RuntimeFact`] that `interface` needs no extra per-slot state
++/// to accept, returning [`KernelInputKind::RuntimeFact`] for unsupported stages, classes or slots.
++fn check_passthrough_runtime_fact(fact: &RuntimeFact) -> Result<(), KernelInputKind> {
++    match *fact {
++        RuntimeFact::EmulatedSimdgroups
++        | RuntimeFact::ThreadsPerThreadgroup
++        | RuntimeFact::ThreadgroupMemoryLength { .. }
++        | RuntimeFact::LocalSizeLimits
++        | RuntimeFact::DispatchGrid
++        | RuntimeFact::IndirectGroupCount
++        | RuntimeFact::PartialThreadgroups
++        | RuntimeFact::GridTiles
++        | RuntimeFact::DeviceAddresses { .. }
++        // Every kernel's pipeline on a device that binds its buffers is made with robust
++        // buffer access 2 for its storage buffers (`kernel_robustness`), and each binding of
++        // set 0 is its slot's buffer (`crate::bound`).
++        | RuntimeFact::RobustStorageBuffers
++        // The stage-in region, which the encoder pushes (`FieldValue::StageInRegion`).
++        | RuntimeFact::StageInRegion
++        // What the translator checks against the descriptor when it compiles, and nothing on
++        // the device reads.
++        | RuntimeFact::CallStackDepth { .. }
++        | RuntimeFact::OpenClMode => Ok(()),
++        // Integer storage-texture numeric type (`Sint` / `Uint`), resolved into variant
++        // pipelines by `Compiled::of` and bound on demand by the compute encoder.
++        RuntimeFact::StorageTextureNumericType { slot }
++            if slot.stage == Stage::Kernel
++                && slot.class == SlotClass::Texture
++                && slot.index < TEXTURE_SLOTS => Ok(()),
++        // `RuntimeFact` is non-exhaustive: a fact this match does not name is one the encoder
++        // does not supply, and the refusal names it.
++        fact => Err(KernelInputKind::RuntimeFact { fact: fact.name() }),
++    }
++}
++
+ /// The refusal of a kernel that reads what the compute encoder does not supply, of `kind`.
+ pub(crate) fn gap(kind: KernelInputKind) -> Error {
+     Error::Unsupported(Gap::KernelInput { kind })
+@@ -2392,6 +2462,7 @@ impl ComputePipelineState {
                  compiled: Arc::new(compiled),
                  numbered: Numbered::default(),
                  source: None,
@@ -212,7 +284,7 @@ index 810b539..4069d7f 100644
              }),
          })
      }
-@@ -2419,19 +2477,31 @@ impl PipelineInner {
+@@ -2419,19 +2490,31 @@ impl PipelineInner {
      /// Err: the translator's errors of its lowering, as the state's creation reports them;
      /// [`Gap::KernelInput`] of a constexpr sampler where it samples one the state's module does
      /// not.
@@ -247,6 +319,55 @@ index 810b539..4069d7f 100644
                  match covers(&self.compiled.whole.interface, &compiled.whole.interface) {
                      true => Ok(core.kernels.keep(key, Arc::new(compiled), &core.counters)),
                      false => Err(gap(KernelInputKind::ConstexprSampler)),
+@@ -2910,3 +2993,48 @@ impl crate::kept::Handle for ComputePipelineState {
+         Arc::as_ptr(&object.inner) as *const () as usize
+     }
+ }
++
++#[cfg(test)]
++mod interface_tests {
++    use super::*;
++
++    #[test]
++    fn storage_texture_numeric_type_accepts_kernel_texture_slots_only() {
++        for index in [0, TEXTURE_SLOTS - 1] {
++            let fact = RuntimeFact::StorageTextureNumericType {
++                slot: SlotRef {
++                    stage: Stage::Kernel,
++                    class: SlotClass::Texture,
++                    index,
++                },
++            };
++            assert_eq!(check_passthrough_runtime_fact(&fact), Ok(()));
++        }
++
++        for slot in [
++            SlotRef {
++                stage: Stage::Kernel,
++                class: SlotClass::Texture,
++                index: TEXTURE_SLOTS,
++            },
++            SlotRef {
++                stage: Stage::Fragment,
++                class: SlotClass::Texture,
++                index: 0,
++            },
++            SlotRef {
++                stage: Stage::Kernel,
++                class: SlotClass::Buffer,
++                index: 0,
++            },
++        ] {
++            let fact = RuntimeFact::StorageTextureNumericType { slot };
++            assert_eq!(
++                check_passthrough_runtime_fact(&fact),
++                Err(KernelInputKind::RuntimeFact {
++                    fact: "StorageTextureNumericType",
++                })
++            );
++        }
++    }
++}
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
 index 8d9480c..f485d8e 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs

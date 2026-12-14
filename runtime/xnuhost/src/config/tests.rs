@@ -2285,8 +2285,12 @@ fn the_switches() {
     // takeover-ram (2026-11-23): the takeover's memory steps and option C, in the line after stop-loop and ram-fit-terms.
     let mut m = Config::default();
     assert!(m.switches_line().contains(
-        " stop-loop=wait takeover-reclaim=1 takeover-swappiness=keep task-trim=1 timer-coalesce=1 ram-fit-terms=tasks ram-ondemand=0 "
+        " stop-loop=wait takeover-reclaim=1 takeover-swappiness=keep oneios-blur-render-pass=0 task-trim=1 timer-coalesce=1 ram-fit-terms=tasks ram-ondemand=0 "
     ));
+    let blur = Config { boot_args: "oneios-blur-render-pass=1".into(), ..Config::default() };
+    let line = blur.switches_line();
+    assert!(line[..line.len().min(xh_core::log::LINE_MAX)].contains(" oneios-blur-render-pass=1 "));
+    assert!(line.ends_with("not at the default: oneios-blur-render-pass"), "{line}");
     for (k, v) in [("takeover-reclaim", "0"), ("takeover-swappiness", "20"), ("ram-ondemand", "1")] {
         assert!(m.set(k, v).is_ok(), "{k}={v}");
     }

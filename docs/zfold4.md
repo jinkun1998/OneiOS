@@ -548,6 +548,15 @@ All four boots ran on `SM-F936B` (`RFCT813G9SR`, iOS 27.2.1 `24B91034`, `hz=60`)
 
 **Proof state:** host-tested on Parallels and built into `out/runtime-boot179`; **not yet phone-booted** (`RFCT813G9SR` disconnected from ADB). Passing host tests on Parallels: `xh-core virtio::` (`18/18`), `xnuhost virtio_gpu::` (`25/25`), `xnuhost gpu3d_kgsl` (`-- --test-threads=1`, `120/120`, `1` ignored), `xnuhost input::` (`11/11`), `xnuhost task::` (`17/17`), `xnuhost frame_path::` (`4/4`), `xnuhost config::` (`41/41`), and `oneios-display` (`-- --test-threads=1`, `60/60`, `1` ignored, plus `24` `displayctl` checks and `java_modes` `1/1`). `oneios-tool build runtime out/runtime-boot179` exited `0` (`xnuhost` `3,795,592` bytes, `elf-check`: `6` dynamic ELFs + `11` static, `0` failures).
 
+### Upstream GPU, Wi-Fi, Boot-Args, Auto-Cleanup, and Metal RT Refresh (`2026-12-14`, host-tested only — not yet phone-booted)
+
+Remaining upstream `akshaynexus/OneiOS` improvements were ported cleanly onto the Fold4 branch without flipping any S24 Ultra or Fold4 defaults:
+- **GPU & prewarm (`#180`, `#259`, `#263`, `#267`):** Cold-miss governor backoff (`gpu3d_kgsl/policy.rs`), `drm2kgsl-sys` `set_guest_blob` fast path, `StatCtx` non-`Copy` / `context_exists` lookup cleanup (`gpu3d_kgsl.rs`), and 256-entry specialized `MTLFunction` prewarm cache (`oneios-ios/src/metal.rs`).
+- **Wi-Fi (`#229`, `#239`):** TX fairness turn pacing (`wlan.rs`, `uplink.rs`), 64-frame `RxBatch` (`virtio_net.rs`), queued input (`OneiOSWifi.cpp`), and 256-entry NAPI guest net rings (`staged/net_transport.rs`).
+- **Auto-cleanup:** `clean.sh` adds `metal` and broader `tests`/`release` cleanup while protecting persistent local toolchains/inputs; `scripts/release/release.sh` auto-cleans intermediates, stale kernel downloads, and published archives (`--keep-out` opts out); `oneios-tool cycle` cleans cycle-owned `out/cycle/*` scratch after `stage` and pulled `data.img` after `ioslog-health.txt` (`--keep-data` opts out).
+- **4096-byte hosted boot line (hosted `0136`, upstream `e3978fb6` + `1507a7f9`):** `BOOT_LINE_LENGTH 4096` + `_oneios_boot_line_length`, `BootRequest::long_boot_args`, 4096-byte switch/config caps, and `config::fit_old_kernel` compatibility fallback for pre-0136 kernels.
+- **Guest Metal RT refresh (`#170`, `#192`, `#193`, `#233`, `#238`, `#262`, `#264`, `#266`):** `RT_PIN` updated to `d8735b75` with `0001..0043` patches, `DisplayLinks.inc` superclass `AnimationManager` match + `display_links_policy.cpp` preserving Fold4 `oneios-idle-dl-fps`, and opt-in `oneios-blur-render-pass=1` in `RtSwitches.inc` (default `0`). `out/runtime-boot179` was rebuilt cleanly for Android AArch64 (`elf-check`: `0` failures); awaiting phone reconnect for A/B boot verification.
+
 ---
 
 ## Verified Device & Firmware Facts (`[F]`)

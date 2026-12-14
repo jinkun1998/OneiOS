@@ -74,7 +74,8 @@ fn shared(d: &NmbDevice, bytes: &[u8]) -> Result<(rt::Block, rt::Buffer), String
 fn compute(d: &NmbDevice, library: &rt::Library) -> Result<u32, String> {
     const COUNT: usize = 1000;
     let function = library.function("scale_and_offset").map_err(s)?;
-    let descriptor = rt::ComputePipelineDescriptor::new(rt::StageSource::Function(rt::FunctionDescriptor::new(function)));
+    let descriptor =
+        rt::ComputePipelineDescriptor::new(rt::StageSource::Function(rt::FunctionDescriptor::new(function)));
     let state = crate::abi::shader::make_compute(d, &descriptor)?;
     let input: Vec<u8> = (0..COUNT).flat_map(|i| (i as f32).to_le_bytes()).collect();
     let (_ib, input) = shared(d, &input)?;
@@ -91,15 +92,22 @@ fn compute(d: &NmbDevice, library: &rt::Library) -> Result<u32, String> {
     encoder.end_encoding();
     finish(&cb)?;
     // SAFETY: COUNT floats, the work completed.
-    let values = unsafe { std::slice::from_raw_parts(output.contents().ok_or("no contents")?.cast::<f32>().as_ptr(), COUNT) };
+    let values =
+        unsafe { std::slice::from_raw_parts(output.contents().ok_or("no contents")?.cast::<f32>().as_ptr(), COUNT) };
     Ok(values.iter().enumerate().filter(|(i, v)| **v != 3.0 * *i as f32).count() as u32)
 }
 
 /// Draws the fixture's top-left-quarter quad into `target` (cleared blue); with `readback`, copies it into that buffer.
-fn draw_quad(d: &NmbDevice, library: &rt::Library, target: &rt::Texture, readback: Option<(&rt::Buffer, u64, u32)>) -> Result<(), String> {
+fn draw_quad(
+    d: &NmbDevice,
+    library: &rt::Library,
+    target: &rt::Texture,
+    readback: Option<(&rt::Buffer, u64, u32)>,
+) -> Result<(), String> {
     let vertex = library.function("colored_vertex").map_err(s)?;
     let fragment = library.function("colored_fragment").map_err(s)?;
-    let mut descriptor = rt::RenderPipelineDescriptor::new(rt::StageSource::Function(rt::FunctionDescriptor::new(vertex)));
+    let mut descriptor =
+        rt::RenderPipelineDescriptor::new(rt::StageSource::Function(rt::FunctionDescriptor::new(vertex)));
     descriptor.fragment = Some(rt::StageSource::Function(rt::FunctionDescriptor::new(fragment)));
     descriptor.color_attachments[0] = Some(rt::ColorAttachmentDescriptor::new(rt::PixelFormat::RGBA8Unorm));
     let state = crate::abi::shader::make_render(d, &descriptor)?;
@@ -158,7 +166,9 @@ fn render(d: &NmbDevice, library: &rt::Library) -> Result<u32, String> {
     let (_rb, readback) = shared(d, &vec![0; (SIDE * 4 * SIDE) as usize])?;
     draw_quad(d, library, &target, Some((&readback, (SIDE * 4) as u64, SIDE)))?;
     // SAFETY: SIDE rows of SIDE * 4 bytes, no longer written.
-    let bytes = unsafe { std::slice::from_raw_parts(readback.contents().ok_or("no contents")?.as_ptr(), (SIDE * 4 * SIDE) as usize) };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(readback.contents().ok_or("no contents")?.as_ptr(), (SIDE * 4 * SIDE) as usize)
+    };
     Ok(wrong_texels(bytes, (SIDE * 4) as usize, SIDE as usize))
 }
 
@@ -185,7 +195,16 @@ fn import(d: &NmbDevice, library: &rt::Library) -> Result<u32, String> {
     // driver seen (4 KiB on Turnip, 4 KiB on ANV).
     let len = bytes.div_ceil(65536) * 65536;
     // SAFETY: an anonymous private mapping, unmapped by the import's release once rt freed it.
-    let pages = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    let pages = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
     if pages == libc::MAP_FAILED {
         return Err("mmap".into());
     }
@@ -197,8 +216,10 @@ fn import(d: &NmbDevice, library: &rt::Library) -> Result<u32, String> {
         unsafe { libc::munmap(addr as *mut libc::c_void, len) };
     });
     // SAFETY: the mapping is readable and writable and stays mapped until the release runs.
-    let (block, _) = unsafe { d.device.import_host_memory(NonNull::new(pages as *mut u8).ok_or("null")?, len as u64, Some(release)) }
-        .map_err(|e| format!("import: {e}"))?;
+    let (block, _) = unsafe {
+        d.device.import_host_memory(NonNull::new(pages as *mut u8).ok_or("null")?, len as u64, Some(release))
+    }
+    .map_err(|e| format!("import: {e}"))?;
     let buffer = d.device.new_buffer(block.id, 0, len as u64, None).map_err(s)?;
     let mut desc = rt::TextureDescriptor::new(rt::TextureType::Type2D, rt::PixelFormat::RGBA8Unorm, SIDE, SIDE);
     desc.usage = rt::TextureUsage::RENDER_TARGET | rt::TextureUsage::SHADER_READ;
@@ -254,8 +275,14 @@ pub fn run_all(run_: &mut NmbSelftest, mark: Mark, d: &NmbDevice, qc: &[u8]) -> 
 /// # Safety
 /// `loader` and `cache` are C strings; `qc` points at `qc_len` bytes (or is null with 0); `out` is writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_selftest(loader: *const c_char, cache: *const c_char, qc: *const u8, qc_len: usize, mark: Mark,
-                                      out: *mut NmbSelftest) -> u32 {
+pub unsafe extern "C" fn nmb_selftest(
+    loader: *const c_char,
+    cache: *const c_char,
+    qc: *const u8,
+    qc_len: usize,
+    mark: Mark,
+    out: *mut NmbSelftest,
+) -> u32 {
     if loader.is_null() || cache.is_null() || out.is_null() {
         return 0x65ff;
     }

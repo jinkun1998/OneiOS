@@ -83,10 +83,17 @@ fn swizzle_channels(swizzle: u32) -> Result<TextureSwizzleChannels, String> {
     Ok(TextureSwizzleChannels { red: ch(0)?, green: ch(8)?, blue: ch(16)?, alpha: ch(24)? })
 }
 
-fn descriptor(d: *const NmbTextureDescriptor, swizzle: u32) -> Result<(rt::TextureDescriptor, &'static NmbTextureDescriptor), String> {
+fn descriptor(
+    d: *const NmbTextureDescriptor,
+    swizzle: u32,
+) -> Result<(rt::TextureDescriptor, &'static NmbTextureDescriptor), String> {
     let d: &'static NmbTextureDescriptor = get(d)?;
-    let mut out = rt::TextureDescriptor::new(raw::<TextureType>(d.kind, "texture type")?, super::pixel_format(d.format, "pixel format")?,
-                                             u32_of(d.width, "width")?, u32_of(d.height.max(1), "height")?);
+    let mut out = rt::TextureDescriptor::new(
+        raw::<TextureType>(d.kind, "texture type")?,
+        super::pixel_format(d.format, "pixel format")?,
+        u32_of(d.width, "width")?,
+        u32_of(d.height.max(1), "height")?,
+    );
     out.depth = u32_of(d.depth.max(1), "depth")?;
     out.mipmap_level_count = u32_of(d.levels.max(1), "levels")?;
     out.sample_count = u32_of(d.samples.max(1), "samples")?;
@@ -107,7 +114,13 @@ fn reached(pf: rt::PixelFormat, usage: TextureUsage) -> bool {
 }
 
 impl NmbTexture {
-    fn new(texture: rt::Texture, d: &NmbDevice, index: Option<u32>, source: &NmbTextureDescriptor, key: MemoryKey) -> NmbTexture {
+    fn new(
+        texture: rt::Texture,
+        d: &NmbDevice,
+        index: Option<u32>,
+        source: &NmbTextureDescriptor,
+        key: MemoryKey,
+    ) -> NmbTexture {
         NmbTexture {
             texture,
             key,
@@ -126,9 +139,17 @@ impl NmbTexture {
 }
 
 /// Makes a texture at a new index where a shader may reach it; the index goes back where the make fails.
-fn at_index(d: &NmbDevice, pf: rt::PixelFormat, usage: TextureUsage,
-            make: impl FnOnce(Option<u32>) -> Result<rt::Texture, rt::Error>) -> Result<(rt::Texture, Option<u32>), String> {
-    let index = if reached(pf, usage) { Some(d.indices.take(rt::IndexClass::Texture).ok_or("no texture index is free")?) } else { None };
+fn at_index(
+    d: &NmbDevice,
+    pf: rt::PixelFormat,
+    usage: TextureUsage,
+    make: impl FnOnce(Option<u32>) -> Result<rt::Texture, rt::Error>,
+) -> Result<(rt::Texture, Option<u32>), String> {
+    let index = if reached(pf, usage) {
+        Some(d.indices.take(rt::IndexClass::Texture).ok_or("no texture index is free")?)
+    } else {
+        None
+    };
     match make(index) {
         Ok(t) => Ok((t, index)),
         Err(why) => {
@@ -141,12 +162,16 @@ fn at_index(d: &NmbDevice, pf: rt::PixelFormat, usage: TextureUsage,
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_texture_new_swizzle(device: *mut NmbDevice, descriptor_: *const NmbTextureDescriptor, swizzle: u32)
-                                          -> *mut NmbTexture {
+pub extern "C" fn nmb_texture_new_swizzle(
+    device: *mut NmbDevice,
+    descriptor_: *const NmbTextureDescriptor,
+    swizzle: u32,
+) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
         let d = get(device)?;
         let (desc, source) = descriptor(descriptor_, swizzle)?;
-        let (t, index) = at_index(d, desc.pixel_format, desc.usage, |i| d.device.new_texture(&desc, i)).map_err(|w| format!("texture: {w}"))?;
+        let (t, index) = at_index(d, desc.pixel_format, desc.usage, |i| d.device.new_texture(&desc, i))
+            .map_err(|w| format!("texture: {w}"))?;
         Ok(boxed(NmbTexture::new(t, d, index, source, next_root_key())))
     })
 }
@@ -156,8 +181,13 @@ pub extern "C" fn nmb_texture_new(device: *mut NmbDevice, descriptor_: *const Nm
     nmb_texture_new_swizzle(device, descriptor_, 0)
 }
 
-fn over_buffer(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor, offset: u64, bytes_per_row: u64, swizzle: u32)
-               -> Result<*mut NmbTexture, String> {
+fn over_buffer(
+    buffer: *mut NmbBuffer,
+    descriptor_: *const NmbTextureDescriptor,
+    offset: u64,
+    bytes_per_row: u64,
+    swizzle: u32,
+) -> Result<*mut NmbTexture, String> {
     let asked = raw::<rt::PixelFormat>(get(descriptor_)?.format, "pixel format")?;
     if rt::XrEncoding::of(asked).is_some() {
         return over_buffer_xr(buffer, descriptor_, asked, offset, bytes_per_row, None, swizzle);
@@ -165,8 +195,9 @@ fn over_buffer(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor,
     let b = get(buffer)?;
     let d = device_of(b.device);
     let (desc, source) = descriptor(descriptor_, swizzle)?;
-    let (t, index) = at_index(d, desc.pixel_format, desc.usage, |i| b.buffer.new_texture(&desc, i, offset, bytes_per_row))
-        .map_err(|w| format!("texture over a buffer: {w}"))?;
+    let (t, index) =
+        at_index(d, desc.pixel_format, desc.usage, |i| b.buffer.new_texture(&desc, i, offset, bytes_per_row))
+            .map_err(|w| format!("texture over a buffer: {w}"))?;
     Ok(boxed(NmbTexture::new(t, d, index, source, b.key)))
 }
 
@@ -175,15 +206,23 @@ fn over_buffer(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor,
 /// (`Buffer::new_xr_texture`), whose float image the submissions decode Apple's bytes into and encode back, so the CPU,
 /// CoreGraphics and every other process read and write the surface in Apple's encoding. It takes the index of a texture
 /// shaders write: the conversion reaches its image through its storage element.
-fn over_buffer_xr(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor, asked: rt::PixelFormat, offset: u64,
-                  bytes_per_row: u64, planes: Option<rt::XrPlanes>, swizzle: u32) -> Result<*mut NmbTexture, String> {
+fn over_buffer_xr(
+    buffer: *mut NmbBuffer,
+    descriptor_: *const NmbTextureDescriptor,
+    asked: rt::PixelFormat,
+    offset: u64,
+    bytes_per_row: u64,
+    planes: Option<rt::XrPlanes>,
+    swizzle: u32,
+) -> Result<*mut NmbTexture, String> {
     let b = get(buffer)?;
     let d = device_of(b.device);
     let (mut desc, source) = descriptor(descriptor_, swizzle)?;
     desc.pixel_format = asked;
     let usage = desc.usage | TextureUsage::SHADER_WRITE;
-    let (t, index) = at_index(d, super::stored(asked), usage, |i| b.buffer.new_xr_texture(&desc, i, offset, bytes_per_row, planes))
-        .map_err(|w| format!("extended-range texture over a buffer: {w}"))?;
+    let (t, index) =
+        at_index(d, super::stored(asked), usage, |i| b.buffer.new_xr_texture(&desc, i, offset, bytes_per_row, planes))
+            .map_err(|w| format!("extended-range texture over a buffer: {w}"))?;
     let mut texture = NmbTexture::new(t, d, index, source, b.key);
     // (the two-plane form's CPU access is refused: `xr_rows`)
     texture.xr_over = Some(XrOver { buffer: b.buffer.clone(), offset, bytes_per_row });
@@ -191,14 +230,25 @@ fn over_buffer_xr(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescript
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_texture_new_on_buffer_swizzle(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor, offset: u64,
-                                                    bytes_per_row: u64, _iosurface: bool, swizzle: u32) -> *mut NmbTexture {
+pub extern "C" fn nmb_texture_new_on_buffer_swizzle(
+    buffer: *mut NmbBuffer,
+    descriptor_: *const NmbTextureDescriptor,
+    offset: u64,
+    bytes_per_row: u64,
+    _iosurface: bool,
+    swizzle: u32,
+) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || over_buffer(buffer, descriptor_, offset, bytes_per_row, swizzle))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_texture_new_on_buffer(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor, offset: u64,
-                                            bytes_per_row: u64, iosurface: bool) -> *mut NmbTexture {
+pub extern "C" fn nmb_texture_new_on_buffer(
+    buffer: *mut NmbBuffer,
+    descriptor_: *const NmbTextureDescriptor,
+    offset: u64,
+    bytes_per_row: u64,
+    iosurface: bool,
+) -> *mut NmbTexture {
     nmb_texture_new_on_buffer_swizzle(buffer, descriptor_, offset, bytes_per_row, iosurface, 0)
 }
 
@@ -207,12 +257,24 @@ pub extern "C" fn nmb_texture_new_on_buffer(buffer: *mut NmbBuffer, descriptor_:
 /// single-plane views of a multi-plane surface (such as plane 0 `R8Unorm` / plane 1 `RG8Unorm` of NV12 video) go straight to
 /// `over_buffer`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_texture_new_on_surface_swizzle(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor, offset: u64,
-                                                     bytes_per_row: u64, pixel_format: u32, _plane: u64, _width: u64, _height: u64,
-                                                     chroma_offset: u64, chroma_bytes_per_row: u64, swizzle: u32) -> *mut NmbTexture {
+pub extern "C" fn nmb_texture_new_on_surface_swizzle(
+    buffer: *mut NmbBuffer,
+    descriptor_: *const NmbTextureDescriptor,
+    offset: u64,
+    bytes_per_row: u64,
+    pixel_format: u32,
+    _plane: u64,
+    _width: u64,
+    _height: u64,
+    chroma_offset: u64,
+    chroma_bytes_per_row: u64,
+    swizzle: u32,
+) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
         let asked = raw::<rt::PixelFormat>(get(descriptor_)?.format, "pixel format")?;
-        if chroma_bytes_per_row != 0 && matches!(asked, rt::PixelFormat::RGB10A82PXR10 | rt::PixelFormat::RGB10A82PXR10SRGB) {
+        if chroma_bytes_per_row != 0
+            && matches!(asked, rt::PixelFormat::RGB10A82PXR10 | rt::PixelFormat::RGB10A82PXR10SRGB)
+        {
             // Plane 0 of BGR10_XR words, plane 1 of alpha bytes (the frontend's b3a8Planes).
             let planes = rt::XrPlanes { alpha_offset: chroma_offset, alpha_bytes_per_row: chroma_bytes_per_row };
             return over_buffer_xr(buffer, descriptor_, asked, offset, bytes_per_row, Some(planes), swizzle);
@@ -238,28 +300,65 @@ pub extern "C" fn nmb_texture_new_on_surface_swizzle(buffer: *mut NmbBuffer, des
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_texture_new_on_surface(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor, offset: u64,
-                                             bytes_per_row: u64, pixel_format: u32, plane: u64, width: u64, height: u64,
-                                             chroma_offset: u64, chroma_bytes_per_row: u64) -> *mut NmbTexture {
-    nmb_texture_new_on_surface_swizzle(buffer, descriptor_, offset, bytes_per_row, pixel_format, plane, width, height,
-                                       chroma_offset, chroma_bytes_per_row, 0)
+pub extern "C" fn nmb_texture_new_on_surface(
+    buffer: *mut NmbBuffer,
+    descriptor_: *const NmbTextureDescriptor,
+    offset: u64,
+    bytes_per_row: u64,
+    pixel_format: u32,
+    plane: u64,
+    width: u64,
+    height: u64,
+    chroma_offset: u64,
+    chroma_bytes_per_row: u64,
+) -> *mut NmbTexture {
+    nmb_texture_new_on_surface_swizzle(
+        buffer,
+        descriptor_,
+        offset,
+        bytes_per_row,
+        pixel_format,
+        plane,
+        width,
+        height,
+        chroma_offset,
+        chroma_bytes_per_row,
+        0,
+    )
 }
 
 /// `newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:` (Apple SPI): as over a buffer, of one image.
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_texture_new_linear_swizzle(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor, offset: u64,
-                                                 bytes_per_row: u64, _bytes_per_image: u64, swizzle: u32) -> *mut NmbTexture {
+pub extern "C" fn nmb_texture_new_linear_swizzle(
+    buffer: *mut NmbBuffer,
+    descriptor_: *const NmbTextureDescriptor,
+    offset: u64,
+    bytes_per_row: u64,
+    _bytes_per_image: u64,
+    swizzle: u32,
+) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || over_buffer(buffer, descriptor_, offset, bytes_per_row, swizzle))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_texture_new_linear(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor, offset: u64, bytes_per_row: u64,
-                                         bytes_per_image: u64) -> *mut NmbTexture {
+pub extern "C" fn nmb_texture_new_linear(
+    buffer: *mut NmbBuffer,
+    descriptor_: *const NmbTextureDescriptor,
+    offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+) -> *mut NmbTexture {
     nmb_texture_new_linear_swizzle(buffer, descriptor_, offset, bytes_per_row, bytes_per_image, 0)
 }
 
-fn view(texture: *mut NmbTexture, format: u64, kind: Option<u64>, levels: *const u64, slices: *const u64, swizzle: Option<u32>)
-        -> Result<*mut NmbTexture, String> {
+fn view(
+    texture: *mut NmbTexture,
+    format: u64,
+    kind: Option<u64>,
+    levels: *const u64,
+    slices: *const u64,
+    swizzle: Option<u32>,
+) -> Result<*mut NmbTexture, String> {
     let t = get(texture)?;
     let d = device_of(t.device);
     let parent = t.texture.descriptor();
@@ -267,11 +366,7 @@ fn view(texture: *mut NmbTexture, format: u64, kind: Option<u64>, levels: *const
     let raw_fmt = raw::<rt::PixelFormat>(format, "pixel format")?;
     let is_ycbcr = metal2vulkan::metal::format::ycbcr_format(raw_fmt).is_some();
     let is_xr = rt::XrEncoding::of(raw_fmt).is_some();
-    let format = if is_ycbcr {
-        rt::PixelFormat::RGBA16Float
-    } else {
-        super::stored(raw_fmt)
-    };
+    let format = if is_ycbcr { rt::PixelFormat::RGBA16Float } else { super::stored(raw_fmt) };
     let (kind, l, s) = match kind {
         None => {
             let slices = match parent.texture_type {
@@ -288,7 +383,8 @@ fn view(texture: *mut NmbTexture, format: u64, kind: Option<u64>, levels: *const
         }
     };
     let swizzle_channels = swizzle.map(|w| {
-        let channel = |shift: u32| raw::<TextureSwizzle>(((w >> shift) & 0xff) as u64, "texture swizzle").expect("a swizzle");
+        let channel =
+            |shift: u32| raw::<TextureSwizzle>(((w >> shift) & 0xff) as u64, "texture swizzle").expect("a swizzle");
         TextureSwizzleChannels { red: channel(0), green: channel(8), blue: channel(16), alpha: channel(24) }
     });
     let (v, index) = at_index(d, format, parent.usage, |i| {
@@ -304,10 +400,27 @@ fn view(texture: *mut NmbTexture, format: u64, kind: Option<u64>, levels: *const
         }
     })
     .map_err(|w| format!("texture view: {w}"))?;
-    let mut out = NmbTexture::new(v, d, index, &NmbTextureDescriptor {
-        kind: 0, format: 0, width: 0, height: 0, depth: 0, levels: 0, samples: 0, array_length: 0, usage: 0,
-        options: t.options, rotation: t.rotation, framebuffer_only: t.framebuffer_only as u64, is_drawable: 0,
-    }, t.key);
+    let mut out = NmbTexture::new(
+        v,
+        d,
+        index,
+        &NmbTextureDescriptor {
+            kind: 0,
+            format: 0,
+            width: 0,
+            height: 0,
+            depth: 0,
+            levels: 0,
+            samples: 0,
+            array_length: 0,
+            usage: 0,
+            options: t.options,
+            rotation: t.rotation,
+            framebuffer_only: t.framebuffer_only as u64,
+            is_drawable: 0,
+        },
+        t.key,
+    );
     out.framebuffer_only = t.framebuffer_only;
     out.asked = asked;
     if is_xr {
@@ -319,14 +432,26 @@ fn view(texture: *mut NmbTexture, format: u64, kind: Option<u64>, levels: *const
 /// A view of `texture`: of the whole texture as `format` where `whole`, else of `levels` and `slices` (start, count) as `format`
 /// and `kind`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_texture_new_view(texture: *mut NmbTexture, format: u64, kind: u64, levels: *const u64, slices: *const u64, whole: bool)
-                                       -> *mut NmbTexture {
+pub extern "C" fn nmb_texture_new_view(
+    texture: *mut NmbTexture,
+    format: u64,
+    kind: u64,
+    levels: *const u64,
+    slices: *const u64,
+    whole: bool,
+) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || view(texture, format, (!whole).then_some(kind), levels, slices, None))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_texture_new_view_swizzle(texture: *mut NmbTexture, format: u64, kind: u64, levels: *const u64, slices: *const u64,
-                                               swizzle: u32) -> *mut NmbTexture {
+pub extern "C" fn nmb_texture_new_view_swizzle(
+    texture: *mut NmbTexture,
+    format: u64,
+    kind: u64,
+    levels: *const u64,
+    slices: *const u64,
+    swizzle: u32,
+) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
         for shift in [0, 8, 16, 24] {
             raw::<TextureSwizzle>(((swizzle >> shift) & 0xff) as u64, "texture swizzle")?;
@@ -409,8 +534,15 @@ fn xr_at(row: usize, height: usize, bytes_per_row: u64, bytes_per_image: u64) ->
 
 /// `replaceRegion` of Apple's extended-range bytes: over a buffer, into the buffer itself (its image is decoded from it at
 /// its next use); else decoded into the `RGBA16Float` rt holds the texture in.
-fn xr_replace(t: &NmbTexture, r: rt::Region, level: u64, slice: u64, src: &[u8], bytes_per_row: u64, bytes_per_image: u64)
-              -> Result<(), String> {
+fn xr_replace(
+    t: &NmbTexture,
+    r: rt::Region,
+    level: u64,
+    slice: u64,
+    src: &[u8],
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+) -> Result<(), String> {
     let (w, rows, height) = xr_rows(t, &r, level, slice)?;
     let enc = xr_form(t).ok_or("not an extended-range form")?;
     let texel = enc.texel_bytes() as usize;
@@ -453,8 +585,15 @@ fn xr_replace(t: &NmbTexture, r: rt::Region, level: u64, slice: u64, src: &[u8],
 
 /// `getBytes` of an extended-range texture in Apple's bytes: over a buffer, from the buffer (the copy back of each command
 /// that wrote its image encodes into it); else encoded from the `RGBA16Float` rt holds.
-fn xr_get(t: &NmbTexture, r: rt::Region, level: u64, slice: u64, out: &mut [u8], bytes_per_row: u64, bytes_per_image: u64)
-          -> Result<(), String> {
+fn xr_get(
+    t: &NmbTexture,
+    r: rt::Region,
+    level: u64,
+    slice: u64,
+    out: &mut [u8],
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+) -> Result<(), String> {
     let (w, rows, height) = xr_rows(t, &r, level, slice)?;
     let enc = xr_form(t).ok_or("not an extended-range form")?;
     let texel = enc.texel_bytes() as usize;
@@ -472,7 +611,10 @@ fn xr_get(t: &NmbTexture, r: rt::Region, level: u64, slice: u64, out: &mut [u8],
         for row in 0..rows {
             // SAFETY: the row lies in the buffer (checked above), whose contents live while it does.
             let bytes = unsafe {
-                std::slice::from_raw_parts(host.as_ptr().add((start + row as u64 * over.bytes_per_row) as usize), w * texel)
+                std::slice::from_raw_parts(
+                    host.as_ptr().add((start + row as u64 * over.bytes_per_row) as usize),
+                    w * texel,
+                )
             };
             row_out(row, bytes)?;
         }
@@ -515,8 +657,16 @@ fn effective_length(t: &NmbTexture, r: &rt::Region, bytes_per_row: u64, length: 
 /// # Safety
 /// `bytes` holds `length` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_texture_replace(texture: *mut NmbTexture, region_words: *const u64, level: u64, slice: u64,
-                                             bytes: *const c_void, bytes_per_row: u64, bytes_per_image: u64, length: u64) -> bool {
+pub unsafe extern "C" fn nmb_texture_replace(
+    texture: *mut NmbTexture,
+    region_words: *const u64,
+    level: u64,
+    slice: u64,
+    bytes: *const c_void,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    length: u64,
+) -> bool {
     guard(false, || {
         if bytes.is_null() {
             return Err("null bytes".into());
@@ -542,8 +692,16 @@ pub unsafe extern "C" fn nmb_texture_replace(texture: *mut NmbTexture, region_wo
 /// # Safety
 /// `bytes` holds `length` writable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_texture_get_bytes(texture: *const NmbTexture, bytes: *mut c_void, bytes_per_row: u64, bytes_per_image: u64,
-                                               length: u64, region_words: *const u64, level: u64, slice: u64) -> bool {
+pub unsafe extern "C" fn nmb_texture_get_bytes(
+    texture: *const NmbTexture,
+    bytes: *mut c_void,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    length: u64,
+    region_words: *const u64,
+    level: u64,
+    slice: u64,
+) -> bool {
     guard(false, || {
         if bytes.is_null() {
             return Err("null bytes".into());
@@ -566,8 +724,12 @@ pub unsafe extern "C" fn nmb_texture_get_bytes(texture: *const NmbTexture, bytes
 
 /// A texture in the heap, placed as `nmb_heap_new_buffer` places a buffer (`u64::MAX`: the heap places it).
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_heap_new_texture_swizzle(heap: *const NmbHeap, descriptor_: *const NmbTextureDescriptor, offset: u64,
-                                               swizzle: u32) -> *mut NmbTexture {
+pub extern "C" fn nmb_heap_new_texture_swizzle(
+    heap: *const NmbHeap,
+    descriptor_: *const NmbTextureDescriptor,
+    offset: u64,
+    swizzle: u32,
+) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
         let h = get(heap)?;
         let d = device_of(h.device);
@@ -601,14 +763,22 @@ pub extern "C" fn nmb_heap_new_texture_swizzle(heap: *const NmbHeap, descriptor_
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_heap_new_texture(heap: *const NmbHeap, descriptor_: *const NmbTextureDescriptor, offset: u64) -> *mut NmbTexture {
+pub extern "C" fn nmb_heap_new_texture(
+    heap: *const NmbHeap,
+    descriptor_: *const NmbTextureDescriptor,
+    offset: u64,
+) -> *mut NmbTexture {
     nmb_heap_new_texture_swizzle(heap, descriptor_, offset, 0)
 }
 
 /// `heapTextureSizeAndAlignWithDescriptor:`: the size rounded up to a multiple of the alignment, as Metal's answers are (a heap
 /// sized as the sum of its textures' answers then holds them; NativeMetal 0017).
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_device_heap_texture_size_and_align(device: *const NmbDevice, descriptor_: *const NmbTextureDescriptor, out: *mut u64) -> bool {
+pub extern "C" fn nmb_device_heap_texture_size_and_align(
+    device: *const NmbDevice,
+    descriptor_: *const NmbTextureDescriptor,
+    out: *mut u64,
+) -> bool {
     guard(false, || {
         let (desc, _) = descriptor(descriptor_, 0)?;
         let sa = get(device)?.device.heap_texture_size_and_align(&desc).map_err(e("heap texture size"))?;

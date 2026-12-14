@@ -77,7 +77,10 @@ pub(crate) fn copy_out(text: &str, out: *mut c_char, size: usize) -> usize {
 
 /// A raw Metal value through the translator's checked conversion; a value it does not know fails the call.
 pub(crate) fn raw<T: TryFrom<u32>>(value: u64, what: &str) -> Result<T, String> {
-    u32::try_from(value).ok().and_then(|v| T::try_from(v).ok()).ok_or_else(|| format!("{what} {value} is not a Metal value"))
+    u32::try_from(value)
+        .ok()
+        .and_then(|v| T::try_from(v).ok())
+        .ok_or_else(|| format!("{what} {value} is not a Metal value"))
 }
 
 /// The format the runtime holds a texture or a color attachment of Metal format `pf` in. rt makes no texture of Apple's
@@ -128,7 +131,11 @@ pub(crate) fn words<'a, T>(p: *const T, n: usize, what: &str) -> Result<&'a [T],
 pub extern "C" fn nmb_last_error() -> *const c_char {
     LAST.with(|last| {
         let last = last.borrow();
-        if last.is_empty() { c"".as_ptr() } else { last.as_ptr() as *const c_char }
+        if last.is_empty() {
+            c"".as_ptr()
+        } else {
+            last.as_ptr() as *const c_char
+        }
     })
 }
 
@@ -144,7 +151,11 @@ impl Options {
         self.storage() == 2
     }
     pub fn class(self) -> metal2vulkan_runtime::MemoryClass {
-        if self.is_private() { metal2vulkan_runtime::MemoryClass::Private } else { metal2vulkan_runtime::MemoryClass::Shared }
+        if self.is_private() {
+            metal2vulkan_runtime::MemoryClass::Private
+        } else {
+            metal2vulkan_runtime::MemoryClass::Shared
+        }
     }
     pub fn storage_mode(self) -> metal2vulkan_runtime::StorageMode {
         use metal2vulkan_runtime::StorageMode;
@@ -181,9 +192,16 @@ mod tests {
             assert_eq!(stored(p), P::RGBA16Float, "{p:?}");
         }
         for p in [
-            P::RGB10A82PXR10, P::RGB10A82PXR10SRGB,
-            P::RGB10A2UnormSRGB, P::R10UnormX6, P::R10UnormX6SRGB, P::RG10UnormX12, P::RG10UnormX12SRGB,
-            P::R16Bfloat, P::RG16Bfloat, P::RGBA16Bfloat,
+            P::RGB10A82PXR10,
+            P::RGB10A82PXR10SRGB,
+            P::RGB10A2UnormSRGB,
+            P::R10UnormX6,
+            P::R10UnormX6SRGB,
+            P::RG10UnormX12,
+            P::RG10UnormX12SRGB,
+            P::R16Bfloat,
+            P::RG16Bfloat,
+            P::RGBA16Bfloat,
         ] {
             assert_ne!(stored(p), p, "{p:?}");
             assert_eq!(size(stored(p)), size(p), "{p:?}");

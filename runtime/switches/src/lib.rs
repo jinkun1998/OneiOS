@@ -212,6 +212,16 @@ pub const SWITCHES: &[Switch] = &[
             "Takeover only: vm.swappiness for the session (One UI's is put back on the way back); keep: not touched.",
         )
     },
+    Switch {
+        part: "metal",
+        warning: Some("Experimental; requires a rebuilt Metal RT add-on and has not been tested on a phone."),
+        ..text(
+            arg("oneios-blur-render-pass", BOOL, "0", None),
+            "Display",
+            "QuartzCore render-pass blur",
+            "1: request QuartzCore's alternate blur path in backboardd. 0: leave the default blur path unchanged.",
+        )
+    },
     text(
         conf("task-trim", BOOL, "1", Some("0")),
         "Memory",
@@ -1327,6 +1337,18 @@ mod tests {
         let w = switch("oneios-disable-allowed").unwrap().rule();
         assert!(check(&w, "iPhone18,2").is_ok() && check(&w, "0").is_ok());
         assert!(check(&w, "a b").is_err());
+    }
+
+    #[test]
+    fn render_pass_blur_is_an_opt_in_metal_boot_arg() {
+        let s = switch("oneios-blur-render-pass").unwrap();
+        assert_eq!(s.place, Place::BootArg);
+        assert_eq!(s.part, "metal");
+        assert_eq!(s.phone, Phone::NotBooted);
+        assert_eq!(s.default, "0");
+        assert!(s.line);
+        assert!(check(&s.rule(), "0").is_ok() && check(&s.rule(), "1").is_ok());
+        assert!(check(&s.rule(), "2").is_err() && check(&s.rule(), "yes").is_err());
     }
 
     #[test]

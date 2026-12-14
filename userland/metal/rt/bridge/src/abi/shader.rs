@@ -11,16 +11,17 @@ use super::texture::NmbTexture;
 use super::{boxed, copy_out, e, get, get_mut, guard, raw, release};
 use metal2vulkan::bind::{ArgumentBufferLayout, ArgumentDescriptor, ArgumentType};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues, Library};
-use metal2vulkan::metal::{
-    BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, DataType, PixelFormat, PrimitiveTopologyClass,
-    SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TessellationControlPointIndexType,
-    TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureType, VertexFormat, VertexStepFunction,
-    Winding,
-};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
+use metal2vulkan::metal::{
+    BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, DataType, PixelFormat,
+    PrimitiveTopologyClass, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter,
+    StencilOperation, TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction,
+    TessellationPartitionMode, TextureType, VertexFormat, VertexStepFunction, Winding,
+};
 use metal2vulkan::pipeline::{
-    ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, FunctionDescriptor, LinkedFunction, LinkedFunctions,
-    RenderPipelineDescriptor, StageSource, TessellationDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
+    ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, FunctionDescriptor, LinkedFunction,
+    LinkedFunctions, RenderPipelineDescriptor, StageSource, TessellationDescriptor, VertexAttributeDescriptor,
+    VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime as rt;
 use std::ffi::{c_char, c_void, CStr};
@@ -52,7 +53,12 @@ pub struct NmbLibrary(pub(crate) Library, Vec<String>);
 /// # Safety
 /// `bytes` holds `length` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_library_new(device: *mut NmbDevice, bytes: *const c_void, length: usize, air: bool) -> *mut NmbLibrary {
+pub unsafe extern "C" fn nmb_library_new(
+    device: *mut NmbDevice,
+    bytes: *const c_void,
+    length: usize,
+    air: bool,
+) -> *mut NmbLibrary {
     guard(std::ptr::null_mut(), || {
         get(device)?;
         if bytes.is_null() || length == 0 {
@@ -60,7 +66,11 @@ pub unsafe extern "C" fn nmb_library_new(device: *mut NmbDevice, bytes: *const c
         }
         // SAFETY: the caller's contract.
         let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length) };
-        let library = if air { Library::from_air(bytes).map_err(e("AIR"))? } else { Library::parse(bytes).map_err(e("metallib"))? };
+        let library = if air {
+            Library::from_air(bytes).map_err(e("AIR"))?
+        } else {
+            Library::parse(bytes).map_err(e("metallib"))?
+        };
         let names = library.functions().map(|f| f.name.to_string()).collect();
         Ok(boxed(NmbLibrary(library, names)))
     })
@@ -77,7 +87,12 @@ pub extern "C" fn nmb_library_function_count(library: *const NmbLibrary) -> u32 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_library_function_name(library: *const NmbLibrary, index: u32, out: *mut c_char, size: usize) -> usize {
+pub extern "C" fn nmb_library_function_name(
+    library: *const NmbLibrary,
+    index: u32,
+    out: *mut c_char,
+    size: usize,
+) -> usize {
     guard(0, || Ok(copy_out(get(library)?.1.get(index as usize).ok_or("function index")?, out, size)))
 }
 
@@ -90,7 +105,11 @@ pub struct NmbFunction {
 }
 
 impl NmbFunction {
-    fn new(function: metal2vulkan::library::Function, constants: FunctionConstantValues, specialized: bool) -> NmbFunction {
+    fn new(
+        function: metal2vulkan::library::Function,
+        constants: FunctionConstantValues,
+        specialized: bool,
+    ) -> NmbFunction {
         NmbFunction { function, constants, specialized, specialized_name: None }
     }
 
@@ -166,14 +185,21 @@ fn zero_rest(function: &metal2vulkan::library::Function, values: &mut FunctionCo
     Ok(())
 }
 
-unsafe fn specialized(library: *mut NmbLibrary, name: *const c_char, constants: *const NmbConstant, count: u32, zero: bool) -> *mut NmbFunction {
+unsafe fn specialized(
+    library: *mut NmbLibrary,
+    name: *const c_char,
+    constants: *const NmbConstant,
+    count: u32,
+    zero: bool,
+) -> *mut NmbFunction {
     guard(std::ptr::null_mut(), || {
         if constants.is_null() && count > 0 {
             return Err("null constants".into());
         }
         let function = get(library)?.0.function(name_of(name)?).map_err(e("function"))?;
         // SAFETY: the caller's contract.
-        let constants = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(constants, count as usize) } };
+        let constants =
+            if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(constants, count as usize) } };
         let mut values = FunctionConstantValues::defaults();
         for c in constants {
             if c.bytes.is_null() {
@@ -198,8 +224,12 @@ unsafe fn specialized(library: *mut NmbLibrary, name: *const c_char, constants: 
 /// # Safety
 /// `name` is a C string; `constants` holds `count` entries.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_function_new_specialized(library: *mut NmbLibrary, name: *const c_char, constants: *const NmbConstant,
-                                                      count: u32) -> *mut NmbFunction {
+pub unsafe extern "C" fn nmb_function_new_specialized(
+    library: *mut NmbLibrary,
+    name: *const c_char,
+    constants: *const NmbConstant,
+    count: u32,
+) -> *mut NmbFunction {
     // SAFETY: the caller's contract.
     unsafe { specialized(library, name, constants, count, false) }
 }
@@ -207,8 +237,12 @@ pub unsafe extern "C" fn nmb_function_new_specialized(library: *mut NmbLibrary, 
 /// # Safety
 /// As for `nmb_function_new_specialized`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_function_new_specialized_zero_rest(library: *mut NmbLibrary, name: *const c_char,
-                                                                constants: *const NmbConstant, count: u32) -> *mut NmbFunction {
+pub unsafe extern "C" fn nmb_function_new_specialized_zero_rest(
+    library: *mut NmbLibrary,
+    name: *const c_char,
+    constants: *const NmbConstant,
+    count: u32,
+) -> *mut NmbFunction {
     // SAFETY: the caller's contract.
     unsafe { specialized(library, name, constants, count, true) }
 }
@@ -217,7 +251,10 @@ pub unsafe extern "C" fn nmb_function_new_specialized_zero_rest(library: *mut Nm
 /// # Safety
 /// `name` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_function_new_zero_constants(library: *mut NmbLibrary, name: *const c_char) -> *mut NmbFunction {
+pub unsafe extern "C" fn nmb_function_new_zero_constants(
+    library: *mut NmbLibrary,
+    name: *const c_char,
+) -> *mut NmbFunction {
     // SAFETY: no constants are read.
     unsafe { specialized(library, name, std::ptr::null(), 0, true) }
 }
@@ -241,12 +278,17 @@ pub unsafe extern "C" fn nmb_function_set_specialized_name(function: *mut NmbFun
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_function_type(function: *const NmbFunction) -> u64 {
-    guard(0, || Ok(get(function)?.function.properties(&budget()).map_err(e("function type"))?.function_type().as_raw() as u64))
+    guard(0, || {
+        Ok(get(function)?.function.properties(&budget()).map_err(e("function type"))?.function_type().as_raw() as u64)
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_function_patch_type(function: *const NmbFunction) -> u64 {
-    guard(0, || Ok(get(function)?.function.properties(&budget()).map_err(e("patch type"))?.patch_type().as_raw() as u64))
+    guard(
+        0,
+        || Ok(get(function)?.function.properties(&budget()).map_err(e("patch type"))?.patch_type().as_raw() as u64),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -265,27 +307,40 @@ pub struct NmbDynamicLibrary(metal2vulkan::library::DynamicLibrary);
 /// # Safety
 /// `path` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_dynamic_library_new_with_url(device: *const NmbDevice, path: *const c_char) -> *mut NmbDynamicLibrary {
+pub unsafe extern "C" fn nmb_dynamic_library_new_with_url(
+    device: *const NmbDevice,
+    path: *const c_char,
+) -> *mut NmbDynamicLibrary {
     guard(std::ptr::null_mut(), || {
         get(device)?;
         let bytes = std::fs::read(name_of(path)?).map_err(e("dynamic library"))?;
         let library = Library::parse(&bytes).map_err(e("dynamic library"))?;
-        Ok(boxed(NmbDynamicLibrary(metal2vulkan::library::DynamicLibrary::loaded(library).map_err(e("dynamic library"))?)))
+        Ok(boxed(NmbDynamicLibrary(
+            metal2vulkan::library::DynamicLibrary::loaded(library).map_err(e("dynamic library"))?,
+        )))
     })
 }
 
 /// `newDynamicLibrary:error:`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_dynamic_library_new(device: *const NmbDevice, library: *const NmbLibrary) -> *mut NmbDynamicLibrary {
+pub extern "C" fn nmb_dynamic_library_new(
+    device: *const NmbDevice,
+    library: *const NmbLibrary,
+) -> *mut NmbDynamicLibrary {
     guard(std::ptr::null_mut(), || {
         get(device)?;
-        let library = metal2vulkan::library::DynamicLibrary::new(get(library)?.0.clone(), &budget()).map_err(e("dynamic library"))?;
+        let library = metal2vulkan::library::DynamicLibrary::new(get(library)?.0.clone(), &budget())
+            .map_err(e("dynamic library"))?;
         Ok(boxed(NmbDynamicLibrary(library)))
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_dynamic_library_install_name(library: *const NmbDynamicLibrary, out: *mut c_char, size: usize) -> usize {
+pub extern "C" fn nmb_dynamic_library_install_name(
+    library: *const NmbDynamicLibrary,
+    out: *mut c_char,
+    size: usize,
+) -> usize {
     guard(0, || Ok(copy_out(get(library)?.0.install_name(), out, size)))
 }
 
@@ -313,12 +368,21 @@ fn preloaded(p: *const *mut NmbDynamicLibrary, count: u64) -> Result<DynamicLibr
     Ok(out)
 }
 
-fn linked(functions: *const *mut NmbFunction, count: u64, private: *const *mut NmbFunction, private_count: u64)
-          -> Result<LinkedFunctions, String> {
+fn linked(
+    functions: *const *mut NmbFunction,
+    count: u64,
+    private: *const *mut NmbFunction,
+    private_count: u64,
+) -> Result<LinkedFunctions, String> {
     let mut out = LinkedFunctions::new();
-    out.functions = handles(functions, count, "linked functions")?.iter().map(|&f| Ok(get(f)?.linked())).collect::<Result<_, String>>()?;
-    out.private_functions =
-        handles(private, private_count, "private linked functions")?.iter().map(|&f| Ok(get(f)?.linked())).collect::<Result<_, String>>()?;
+    out.functions = handles(functions, count, "linked functions")?
+        .iter()
+        .map(|&f| Ok(get(f)?.linked()))
+        .collect::<Result<_, String>>()?;
+    out.private_functions = handles(private, private_count, "private linked functions")?
+        .iter()
+        .map(|&f| Ok(get(f)?.linked()))
+        .collect::<Result<_, String>>()?;
     Ok(out)
 }
 
@@ -358,7 +422,8 @@ fn compute_descriptor(descriptor: *const NmbComputePipelineDescriptor) -> Result
         .with_linked(linked(d.linked, d.linked_count, d.private_linked, d.private_linked_count)?)
         .with_libraries(preloaded(d.preloaded, d.preloaded_count)?);
     let mut out = ComputePipelineDescriptor::new(StageSource::Function(kernel));
-    out.max_total_threads_per_threadgroup = if d.max_threads == 0 { None } else { Some(u32::try_from(d.max_threads).map_err(e("max threads"))?) };
+    out.max_total_threads_per_threadgroup =
+        if d.max_threads == 0 { None } else { Some(u32::try_from(d.max_threads).map_err(e("max threads"))?) };
     out.threadgroup_size_is_multiple_of_execution_width = d.multiple_of_execution_width != 0;
     out.support_indirect_command_buffers = d.indirect != 0;
     out.max_call_stack_depth = u32::try_from(d.max_call_stack_depth).map_err(e("stack depth"))?;
@@ -371,18 +436,27 @@ fn compute_descriptor(descriptor: *const NmbComputePipelineDescriptor) -> Result
     Ok(out)
 }
 
-pub(crate) fn make_compute(d: &NmbDevice, descriptor: &ComputePipelineDescriptor) -> Result<rt::ComputePipelineState, String> {
+pub(crate) fn make_compute(
+    d: &NmbDevice,
+    descriptor: &ComputePipelineDescriptor,
+) -> Result<rt::ComputePipelineState, String> {
     let indices = d.indices.clone();
     d.device.new_compute_pipeline_state(descriptor, |s| indices.sampler_ids(s)).map_err(e("compute pipeline"))
 }
 
-pub(crate) fn make_render(d: &NmbDevice, descriptor: &RenderPipelineDescriptor) -> Result<rt::RenderPipelineState, String> {
+pub(crate) fn make_render(
+    d: &NmbDevice,
+    descriptor: &RenderPipelineDescriptor,
+) -> Result<rt::RenderPipelineState, String> {
     let indices = d.indices.clone();
     d.device.new_render_pipeline_state(descriptor, |s| indices.sampler_ids(s)).map_err(e("render pipeline"))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_compute_pipeline_new(device: *mut NmbDevice, function: *mut NmbFunction) -> *mut NmbComputePipeline {
+pub extern "C" fn nmb_compute_pipeline_new(
+    device: *mut NmbDevice,
+    function: *mut NmbFunction,
+) -> *mut NmbComputePipeline {
     // SAFETY: null options.
     unsafe { nmb_compute_pipeline_new_with_options(device, function, std::ptr::null()) }
 }
@@ -390,8 +464,11 @@ pub extern "C" fn nmb_compute_pipeline_new(device: *mut NmbDevice, function: *mu
 /// # Safety
 /// `options` is null or a valid record (its archives are not read: rt keeps its own pipeline cache).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_compute_pipeline_new_with_options(device: *mut NmbDevice, function: *mut NmbFunction,
-                                                              _options: *const NmbPipelineOptions) -> *mut NmbComputePipeline {
+pub unsafe extern "C" fn nmb_compute_pipeline_new_with_options(
+    device: *mut NmbDevice,
+    function: *mut NmbFunction,
+    _options: *const NmbPipelineOptions,
+) -> *mut NmbComputePipeline {
     guard(std::ptr::null_mut(), || {
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(get(function)?.descriptor()));
         Ok(boxed(NmbComputePipeline(make_compute(get(device)?, &descriptor)?)))
@@ -401,9 +478,14 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new_with_options(device: *mut NmbD
 /// # Safety
 /// As above.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_compute_pipeline_new_with_descriptor(device: *mut NmbDevice, descriptor: *const NmbComputePipelineDescriptor,
-                                                                 _options: *const NmbPipelineOptions) -> *mut NmbComputePipeline {
-    guard(std::ptr::null_mut(), || Ok(boxed(NmbComputePipeline(make_compute(get(device)?, &compute_descriptor(descriptor)?)?))))
+pub unsafe extern "C" fn nmb_compute_pipeline_new_with_descriptor(
+    device: *mut NmbDevice,
+    descriptor: *const NmbComputePipelineDescriptor,
+    _options: *const NmbPipelineOptions,
+) -> *mut NmbComputePipeline {
+    guard(std::ptr::null_mut(), || {
+        Ok(boxed(NmbComputePipeline(make_compute(get(device)?, &compute_descriptor(descriptor)?)?)))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -489,20 +571,34 @@ pub struct NmbRenderPipelineDescriptor {
 }
 
 fn optional_format(value: u64) -> Result<Option<PixelFormat>, String> {
-    if value == 0 { Ok(None) } else { raw::<PixelFormat>(value, "pixel format").map(Some) }
+    if value == 0 {
+        Ok(None)
+    } else {
+        raw::<PixelFormat>(value, "pixel format").map(Some)
+    }
 }
 
 fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<RenderPipelineDescriptor, String> {
     let d = get(descriptor)?;
     let vertex = get(d.vertex)?
         .descriptor()
-        .with_linked(linked(d.vertex_linked, d.vertex_linked_count, d.vertex_private_linked, d.vertex_private_linked_count)?)
+        .with_linked(linked(
+            d.vertex_linked,
+            d.vertex_linked_count,
+            d.vertex_private_linked,
+            d.vertex_private_linked_count,
+        )?)
         .with_libraries(preloaded(d.vertex_preloaded, d.vertex_preloaded_count)?);
     let mut out = RenderPipelineDescriptor::new(StageSource::Function(vertex));
     if !d.fragment.is_null() {
         let fragment = get(d.fragment)?
             .descriptor()
-            .with_linked(linked(d.fragment_linked, d.fragment_linked_count, d.fragment_private_linked, d.fragment_private_linked_count)?)
+            .with_linked(linked(
+                d.fragment_linked,
+                d.fragment_linked_count,
+                d.fragment_private_linked,
+                d.fragment_private_linked_count,
+            )?)
             .with_libraries(preloaded(d.fragment_preloaded, d.fragment_preloaded_count)?);
         out.fragment = Some(StageSource::Function(fragment));
     }
@@ -532,8 +628,14 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
             if a.format == 0 {
                 continue;
             }
-            inputs.attributes.insert(i as u32, VertexAttributeDescriptor::new(raw::<VertexFormat>(a.format, "vertex format")?,
-                                                                                a.offset as u32, a.buffer as u32));
+            inputs.attributes.insert(
+                i as u32,
+                VertexAttributeDescriptor::new(
+                    raw::<VertexFormat>(a.format, "vertex format")?,
+                    a.offset as u32,
+                    a.buffer as u32,
+                ),
+            );
             if let Some(l) = d.layouts.get(a.buffer as usize) {
                 // MTLBufferLayoutStrideDynamic is NSUIntegerMax (u64::MAX): pass None so metal2vulkan lowers a dynamic
                 // stride instead of truncating to Some(u32::MAX).
@@ -549,10 +651,12 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
     let t = &d.tessellation;
     if t.tessellates != 0 {
         let mut tessellation = TessellationDescriptor::default();
-        tessellation.max_tessellation_factor = u32::try_from(t.max_factor).map_err(|_| "tessellation factor".to_string())?;
+        tessellation.max_tessellation_factor =
+            u32::try_from(t.max_factor).map_err(|_| "tessellation factor".to_string())?;
         tessellation.partition_mode = raw::<TessellationPartitionMode>(t.partition_mode, "partition mode")?;
         tessellation.factor_format = raw::<TessellationFactorFormat>(t.factor_format, "factor format")?;
-        tessellation.factor_step_function = raw::<TessellationFactorStepFunction>(t.factor_step_function, "factor step function")?;
+        tessellation.factor_step_function =
+            raw::<TessellationFactorStepFunction>(t.factor_step_function, "factor step function")?;
         tessellation.output_winding_order = raw::<Winding>(t.output_winding, "output winding")?;
         tessellation.control_point_index_type =
             raw::<TessellationControlPointIndexType>(t.control_point_index_type, "control point index type")?;
@@ -563,7 +667,10 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_render_pipeline_new(device: *mut NmbDevice, descriptor: *const NmbRenderPipelineDescriptor) -> *mut NmbRenderPipeline {
+pub extern "C" fn nmb_render_pipeline_new(
+    device: *mut NmbDevice,
+    descriptor: *const NmbRenderPipelineDescriptor,
+) -> *mut NmbRenderPipeline {
     // SAFETY: null options.
     unsafe { nmb_render_pipeline_new_with_options(device, descriptor, std::ptr::null()) }
 }
@@ -571,9 +678,14 @@ pub extern "C" fn nmb_render_pipeline_new(device: *mut NmbDevice, descriptor: *c
 /// # Safety
 /// As for the compute pipelines.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_render_pipeline_new_with_options(device: *mut NmbDevice, descriptor: *const NmbRenderPipelineDescriptor,
-                                                              _options: *const NmbPipelineOptions) -> *mut NmbRenderPipeline {
-    guard(std::ptr::null_mut(), || Ok(boxed(NmbRenderPipeline(make_render(get(device)?, &render_descriptor(descriptor)?)?))))
+pub unsafe extern "C" fn nmb_render_pipeline_new_with_options(
+    device: *mut NmbDevice,
+    descriptor: *const NmbRenderPipelineDescriptor,
+    _options: *const NmbPipelineOptions,
+) -> *mut NmbRenderPipeline {
+    guard(std::ptr::null_mut(), || {
+        Ok(boxed(NmbRenderPipeline(make_render(get(device)?, &render_descriptor(descriptor)?)?)))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -623,7 +735,13 @@ mod reflection_json {
             }
             out.push_str("{\"name\":");
             string(out, m.name());
-            let _ = write!(out, ",\"offset\":{},\"dataType\":{},\"argumentIndex\":{}", m.offset(), m.data_type().as_raw(), m.argument_index());
+            let _ = write!(
+                out,
+                ",\"offset\":{},\"dataType\":{},\"argumentIndex\":{}",
+                m.offset(),
+                m.data_type().as_raw(),
+                m.argument_index()
+            );
             if let Some(t) = m.struct_type() {
                 out.push_str(",\"struct\":");
                 structure(out, t);
@@ -646,8 +764,14 @@ mod reflection_json {
     }
 
     fn array(out: &mut String, a: &ArrayType) {
-        let _ = write!(out, "{{\"elementType\":{},\"length\":{},\"stride\":{},\"argumentIndexStride\":{}", a.element_type().as_raw(),
-                       a.array_length(), a.stride(), a.argument_index_stride());
+        let _ = write!(
+            out,
+            "{{\"elementType\":{},\"length\":{},\"stride\":{},\"argumentIndexStride\":{}",
+            a.element_type().as_raw(),
+            a.array_length(),
+            a.stride(),
+            a.argument_index_stride()
+        );
         if let Some(t) = a.element_struct_type() {
             out.push_str(",\"struct\":");
             structure(out, t);
@@ -668,8 +792,15 @@ mod reflection_json {
     }
 
     fn pointer(out: &mut String, p: &PointerType) {
-        let _ = write!(out, "{{\"elementType\":{},\"access\":{},\"alignment\":{},\"size\":{},\"argumentBuffer\":{}", p.element_type().as_raw(),
-                       p.access().as_raw(), p.alignment(), p.data_size(), p.element_is_argument_buffer());
+        let _ = write!(
+            out,
+            "{{\"elementType\":{},\"access\":{},\"alignment\":{},\"size\":{},\"argumentBuffer\":{}",
+            p.element_type().as_raw(),
+            p.access().as_raw(),
+            p.alignment(),
+            p.data_size(),
+            p.element_is_argument_buffer()
+        );
         if let Some(t) = p.element_struct_type() {
             out.push_str(",\"struct\":");
             structure(out, t);
@@ -682,18 +813,36 @@ mod reflection_json {
     }
 
     fn texture_reference(out: &mut String, t: &TextureReferenceType) {
-        let _ = write!(out, "{{\"dataType\":{},\"textureType\":{},\"access\":{},\"depth\":{}}}", t.texture_data_type().as_raw(),
-                       t.texture_type().as_raw(), t.access().as_raw(), t.is_depth_texture());
+        let _ = write!(
+            out,
+            "{{\"dataType\":{},\"textureType\":{},\"access\":{},\"depth\":{}}}",
+            t.texture_data_type().as_raw(),
+            t.texture_type().as_raw(),
+            t.access().as_raw(),
+            t.is_depth_texture()
+        );
     }
 
     fn binding(out: &mut String, b: &Binding) {
         out.push_str("{\"name\":");
         string(out, b.name());
-        let _ = write!(out, ",\"type\":{},\"access\":{},\"index\":{},\"used\":{},\"argument\":{}", b.binding_type().as_raw(), b.access().as_raw(),
-                       b.index(), b.is_used(), b.is_argument());
+        let _ = write!(
+            out,
+            ",\"type\":{},\"access\":{},\"index\":{},\"used\":{},\"argument\":{}",
+            b.binding_type().as_raw(),
+            b.access().as_raw(),
+            b.index(),
+            b.is_used(),
+            b.is_argument()
+        );
         if let Some(buffer) = b.buffer() {
-            let _ = write!(out, ",\"buffer\":{{\"alignment\":{},\"size\":{},\"dataType\":{}", buffer.buffer_alignment(), buffer.buffer_data_size(),
-                           buffer.buffer_data_type().as_raw());
+            let _ = write!(
+                out,
+                ",\"buffer\":{{\"alignment\":{},\"size\":{},\"dataType\":{}",
+                buffer.buffer_alignment(),
+                buffer.buffer_data_size(),
+                buffer.buffer_data_type().as_raw()
+            );
             if let Some(t) = buffer.buffer_struct_type() {
                 out.push_str(",\"struct\":");
                 structure(out, t);
@@ -705,11 +854,22 @@ mod reflection_json {
             out.push('}');
         }
         if let Some(t) = b.threadgroup() {
-            let _ = write!(out, ",\"threadgroup\":{{\"alignment\":{},\"size\":{}}}", t.threadgroup_memory_alignment(), t.threadgroup_memory_data_size());
+            let _ = write!(
+                out,
+                ",\"threadgroup\":{{\"alignment\":{},\"size\":{}}}",
+                t.threadgroup_memory_alignment(),
+                t.threadgroup_memory_data_size()
+            );
         }
         if let Some(t) = b.texture() {
-            let _ = write!(out, ",\"texture\":{{\"textureType\":{},\"dataType\":{},\"depth\":{},\"arrayLength\":{}}}", t.texture_type().as_raw(),
-                           t.texture_data_type().as_raw(), t.is_depth_texture(), t.array_length());
+            let _ = write!(
+                out,
+                ",\"texture\":{{\"textureType\":{},\"dataType\":{},\"depth\":{},\"arrayLength\":{}}}",
+                t.texture_type().as_raw(),
+                t.texture_data_type().as_raw(),
+                t.is_depth_texture(),
+                t.array_length()
+            );
         }
         out.push('}');
     }
@@ -733,7 +893,8 @@ fn reflection_handle(json: String) -> Result<*mut NmbReflection, String> {
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_pipeline_reflection(descriptor: *const NmbRenderPipelineDescriptor) -> *mut NmbReflection {
     guard(std::ptr::null_mut(), || {
-        let reflection = render_descriptor(descriptor)?.reflection(&budget()).map_err(e("render pipeline reflection"))?;
+        let reflection =
+            render_descriptor(descriptor)?.reflection(&budget()).map_err(e("render pipeline reflection"))?;
         let mut json = String::from("{");
         reflection_json::stage(&mut json, "vertex", reflection.vertex_bindings());
         json.push(',');
@@ -744,9 +905,12 @@ pub extern "C" fn nmb_render_pipeline_reflection(descriptor: *const NmbRenderPip
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_compute_pipeline_reflection(descriptor: *const NmbComputePipelineDescriptor) -> *mut NmbReflection {
+pub extern "C" fn nmb_compute_pipeline_reflection(
+    descriptor: *const NmbComputePipelineDescriptor,
+) -> *mut NmbReflection {
     guard(std::ptr::null_mut(), || {
-        let reflection = compute_descriptor(descriptor)?.reflection(&budget()).map_err(e("compute pipeline reflection"))?;
+        let reflection =
+            compute_descriptor(descriptor)?.reflection(&budget()).map_err(e("compute pipeline reflection"))?;
         let mut json = String::from("{");
         reflection_json::stage(&mut json, "bindings", reflection.bindings());
         json.push('}');
@@ -783,7 +947,10 @@ pub extern "C" fn nmb_binary_archive_release(archive: *mut NmbBinaryArchive) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_binary_archive_add_render(archive: *mut NmbBinaryArchive, descriptor: *const NmbRenderPipelineDescriptor) -> bool {
+pub extern "C" fn nmb_binary_archive_add_render(
+    archive: *mut NmbBinaryArchive,
+    descriptor: *const NmbRenderPipelineDescriptor,
+) -> bool {
     guard(false, || {
         make_render(device_of(get(archive)?.0), &render_descriptor(descriptor)?)?;
         Ok(true)
@@ -800,7 +967,10 @@ pub extern "C" fn nmb_binary_archive_add_compute(archive: *mut NmbBinaryArchive,
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_binary_archive_add_compute_descriptor(archive: *mut NmbBinaryArchive, descriptor: *const NmbComputePipelineDescriptor) -> bool {
+pub extern "C" fn nmb_binary_archive_add_compute_descriptor(
+    archive: *mut NmbBinaryArchive,
+    descriptor: *const NmbComputePipelineDescriptor,
+) -> bool {
     guard(false, || {
         make_compute(device_of(get(archive)?.0), &compute_descriptor(descriptor)?)?;
         Ok(true)
@@ -928,12 +1098,7 @@ fn stencil(s: &NmbStencil) -> Result<StencilDescriptor, String> {
     // turns a disabled face into `VK_COMPARE_OP_NEVER` and discards every fragment on that
     // face whenever the render pass has a stencil attachment (breaking `RenderBox`
     // `path_interior_fragment` +/-1 winding cancellation on back-facing triangles).
-    if s.compare == 0
-        && s.failure == 0
-        && s.depth_failure == 0
-        && s.pass == 0
-        && s.read_mask == 0
-        && s.write_mask == 0
+    if s.compare == 0 && s.failure == 0 && s.depth_failure == 0 && s.pass == 0 && s.read_mask == 0 && s.write_mask == 0
     {
         return Ok(StencilDescriptor::default());
     }
@@ -948,7 +1113,10 @@ fn stencil(s: &NmbStencil) -> Result<StencilDescriptor, String> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_depth_stencil_new(device: *mut NmbDevice, descriptor: *const NmbDepthStencilDescriptor) -> *mut NmbDepthStencil {
+pub extern "C" fn nmb_depth_stencil_new(
+    device: *mut NmbDevice,
+    descriptor: *const NmbDepthStencilDescriptor,
+) -> *mut NmbDepthStencil {
     guard(std::ptr::null_mut(), || {
         let d = get(descriptor)?;
         let mut out = DepthStencilDescriptor::default();
@@ -987,12 +1155,19 @@ pub struct NmbArgumentDescriptor {
 /// # Safety
 /// `arguments` holds `count` descriptors.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_argument_encoder_new(device: *const NmbDevice, arguments: *const NmbArgumentDescriptor, count: usize)
-                                                  -> *mut NmbArgumentEncoder {
+pub unsafe extern "C" fn nmb_argument_encoder_new(
+    device: *const NmbDevice,
+    arguments: *const NmbArgumentDescriptor,
+    count: usize,
+) -> *mut NmbArgumentEncoder {
     guard(std::ptr::null_mut(), || {
         get(device)?;
         // SAFETY: the caller's contract.
-        let list = if count == 0 || arguments.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(arguments, count) } };
+        let list = if count == 0 || arguments.is_null() {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(arguments, count) }
+        };
         let mut descriptors = Vec::with_capacity(list.len());
         for a in list {
             let mut d = ArgumentDescriptor::new(raw::<DataType>(a.data_type as u64, "argument data type")?, a.index);
@@ -1002,7 +1177,8 @@ pub unsafe extern "C" fn nmb_argument_encoder_new(device: *const NmbDevice, argu
             d.constant_block_alignment = a.constant_block_alignment;
             descriptors.push(d);
         }
-        let layout = ArgumentBufferLayout::from_descriptors(&descriptors).map_err(|w| format!("argument encoder: {w:?}"))?;
+        let layout =
+            ArgumentBufferLayout::from_descriptors(&descriptors).map_err(|w| format!("argument encoder: {w:?}"))?;
         Ok(boxed(NmbArgumentEncoder { layout: Arc::new(layout), target: None }))
     })
 }
@@ -1011,7 +1187,10 @@ pub unsafe extern "C" fn nmb_argument_encoder_new(device: *const NmbDevice, argu
 pub extern "C" fn nmb_function_argument_encoder(function: *const NmbFunction, index: u32) -> *mut NmbArgumentEncoder {
     guard(std::ptr::null_mut(), || {
         let f = get(function)?;
-        let layout = f.function.argument_buffer_layout(index, &f.constants, &budget()).map_err(|w| format!("function argument encoder: {w:?}"))?;
+        let layout = f
+            .function
+            .argument_buffer_layout(index, &f.constants, &budget())
+            .map_err(|w| format!("function argument encoder: {w:?}"))?;
         Ok(boxed(NmbArgumentEncoder { layout: Arc::new(layout), target: None }))
     })
 }
@@ -1035,7 +1214,10 @@ fn member(layout: &ArgumentBufferLayout, index: u32) -> Option<(&metal2vulkan::b
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_nested(encoder: *const NmbArgumentEncoder, index: u32) -> *mut NmbArgumentEncoder {
+pub extern "C" fn nmb_argument_encoder_nested(
+    encoder: *const NmbArgumentEncoder,
+    index: u32,
+) -> *mut NmbArgumentEncoder {
     guard(std::ptr::null_mut(), || {
         let (m, _) = member(&get(encoder)?.layout, index).ok_or("no argument at the index")?;
         let layout = m.layout.clone().ok_or("the argument points to no argument buffer")?;
@@ -1060,8 +1242,12 @@ pub extern "C" fn nmb_argument_encoder_alignment(encoder: *const NmbArgumentEnco
 
 /// `setArgumentBuffer:startOffset:arrayElement:`; a null buffer clears it.
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_set_argument_buffer(encoder: *mut NmbArgumentEncoder, buffer: *const NmbBuffer, offset: u64,
-                                                           element: u64) -> bool {
+pub extern "C" fn nmb_argument_encoder_set_argument_buffer(
+    encoder: *mut NmbArgumentEncoder,
+    buffer: *const NmbBuffer,
+    offset: u64,
+    element: u64,
+) -> bool {
     guard(false, || {
         let enc = get_mut(encoder)?;
         enc.target = if buffer.is_null() {
@@ -1089,7 +1275,12 @@ fn write_word(encoder: *const NmbArgumentEncoder, index: u32, word: u64) -> Resu
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_set_buffer(encoder: *const NmbArgumentEncoder, buffer: *const NmbBuffer, offset: u64, index: u32) -> bool {
+pub extern "C" fn nmb_argument_encoder_set_buffer(
+    encoder: *const NmbArgumentEncoder,
+    buffer: *const NmbBuffer,
+    offset: u64,
+    index: u32,
+) -> bool {
     guard(false, || {
         let word = if buffer.is_null() { 0 } else { get(buffer)?.buffer.gpu_address() + offset };
         write_word(encoder, index, word)
@@ -1097,7 +1288,11 @@ pub extern "C" fn nmb_argument_encoder_set_buffer(encoder: *const NmbArgumentEnc
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_set_texture(encoder: *const NmbArgumentEncoder, texture: *const NmbTexture, index: u32) -> bool {
+pub extern "C" fn nmb_argument_encoder_set_texture(
+    encoder: *const NmbArgumentEncoder,
+    texture: *const NmbTexture,
+    index: u32,
+) -> bool {
     guard(false, || {
         let word = if texture.is_null() { 0 } else { get(texture)?.texture.gpu_resource_id().to_bits() };
         write_word(encoder, index, word)
@@ -1105,7 +1300,11 @@ pub extern "C" fn nmb_argument_encoder_set_texture(encoder: *const NmbArgumentEn
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_set_sampler(encoder: *const NmbArgumentEncoder, sampler: *const NmbSampler, index: u32) -> bool {
+pub extern "C" fn nmb_argument_encoder_set_sampler(
+    encoder: *const NmbArgumentEncoder,
+    sampler: *const NmbSampler,
+    index: u32,
+) -> bool {
     guard(false, || {
         let word = if sampler.is_null() { 0 } else { get(sampler)?.state.gpu_resource_id().to_bits() };
         write_word(encoder, index, word)
@@ -1113,12 +1312,20 @@ pub extern "C" fn nmb_argument_encoder_set_sampler(encoder: *const NmbArgumentEn
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_set_render_pipeline(encoder: *const NmbArgumentEncoder, _pipeline: *const NmbRenderPipeline, index: u32) -> bool {
+pub extern "C" fn nmb_argument_encoder_set_render_pipeline(
+    encoder: *const NmbArgumentEncoder,
+    _pipeline: *const NmbRenderPipeline,
+    index: u32,
+) -> bool {
     guard(false, || write_word(encoder, index, 0))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_argument_encoder_set_compute_pipeline(encoder: *const NmbArgumentEncoder, _pipeline: *const NmbComputePipeline, index: u32) -> bool {
+pub extern "C" fn nmb_argument_encoder_set_compute_pipeline(
+    encoder: *const NmbArgumentEncoder,
+    _pipeline: *const NmbComputePipeline,
+    index: u32,
+) -> bool {
     guard(false, || write_word(encoder, index, 0))
 }
 
@@ -1141,14 +1348,7 @@ mod tests {
     #[test]
     fn nil_stencil_descriptor_maps_to_disabled_default() {
         // Sending ObjC getters to a `nil` MTLStencilDescriptor * yields all zeros.
-        let nil_face = NmbStencil {
-            compare: 0,
-            failure: 0,
-            depth_failure: 0,
-            pass: 0,
-            read_mask: 0,
-            write_mask: 0,
-        };
+        let nil_face = NmbStencil { compare: 0, failure: 0, depth_failure: 0, pass: 0, read_mask: 0, write_mask: 0 };
         let out = stencil(&nil_face).expect("nil stencil maps to default");
         let default = StencilDescriptor::default();
         assert_eq!(out.stencil_compare_function, CompareFunction::Always);

@@ -84,6 +84,9 @@ pub struct Args {
     /// The OneOS checkout, for the app's version and --force app (else as `oneios-tool app` finds it)
     #[arg(long)]
     oneos: Option<String>,
+    /// Keep cycle scratch folders (out/cycle/*) and pulled data.img after the run
+    #[arg(long)]
+    keep_data: bool,
 }
 
 // ---------------------------------------------------------------- where things are
@@ -182,8 +185,32 @@ struct Cycle<'a> {
     switch_epoch: Option<u64>,
     runtime_dir: Option<PathBuf>,
     image_dir: Option<PathBuf>,
+    owned_runtime_dir: Option<PathBuf>,
+    owned_image_dir: Option<PathBuf>,
     way_back: String,
     exercise_phases: Vec<ExercisePhase>,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cleanup_owned_dirs(root: &Path, runtime_dir: Option<&Path>, image_dir: Option<&Path>) {
+    for dir in [runtime_dir, image_dir].into_iter().flatten() {
+        if dir.exists() && fs::remove_dir_all(dir).is_ok() {
+            println!("  cleanup: removed {} (--keep-data to keep)", dir.display());
+        }
+    }
+    let cycle_dir = root.join("out/cycle");
+    if cycle_dir.is_dir()
+        && fs::read_dir(&cycle_dir).map(|mut entries| entries.next().is_none()).unwrap_or(false)
+    {
+        let _ = fs::remove_dir(&cycle_dir);
+    }
 }
 
 struct ExercisePhase {
@@ -308,6 +335,7 @@ impl Cycle<'_> {
                 if !status.success() || !dir.join("runtime.json").is_file() {
                     bail!("unpacking {} gave no runtime.json", pack.display());
                 }
+                self.owned_runtime_dir = Some(dir.clone());
             }
             self.runtime_dir = Some(dir);
         } else if let Some(dir) = &self.a.runtime {
@@ -338,6 +366,7 @@ impl Cycle<'_> {
                         fs::copy(src, &dst).with_context(|| dst.display().to_string())?;
                     }
                 }
+                self.owned_image_dir = Some(dir.clone());
                 self.image_dir = Some(dir);
             }
         }
@@ -440,6 +469,7 @@ impl Cycle<'_> {
             // only the files that differ, at their paths
             let part = self.root.join(format!("out/cycle/stage-{}", self.name));
             let _ = fs::remove_dir_all(&part);
+            let _part_guard = TempDirGuard(part.clone());
             for rel in &image {
                 let dst = part.join(rel);
                 fs::create_dir_all(dst.parent().expect("a file's folder"))?;
@@ -688,7 +718,11 @@ impl Cycle<'_> {
         }
         if self.a.pull_data {
             // with ioslog: boots, checks, and health into this folder's ioslog-health.txt
-            pull::pull_data(adb, &self.out.join("data.img").display().to_string(), &pull::Options { ioslog: true, ..Default::default() })?;
+            let data_img = self.out.join("data.img");
+            pull::pull_data(adb, &data_img.display().to_string(), &pull::Options { ioslog: true, ..Default::default() })?;
+            if !self.a.keep_data && data_img.exists() && fs::remove_file(&data_img).is_ok() {
+                println!("  cleanup: removed data.img after writing ioslog-health.txt (--keep-data to keep)");
+            }
         } else {
             // no copy in this run: the Data store's copy an earlier run of this name left here, else iOS's log as
             // text (`ioslog show -o`)
@@ -885,7 +919,7 @@ impl Cycle<'_> {
         let adb = Adb::connect(self.a.serial.as_deref())?;
         println!("phone: {} (the lock is taken); the logs go to {}", adb.serial, self.out.display());
         let result = self.phone_steps(&adb, steps);
-        if on("collect") {
+        let outcome = if on("collect") {
             println!("== collect");
             let start = Instant::now();
             let r = self.collect(&adb);
@@ -896,9 +930,14 @@ impl Cycle<'_> {
             self.summary(&result, Some(&adb))?;
             println!("  summary.md in {}", self.out.display());
             // a collect that failed fails the cycle, as any other step does
-            return result.and(r.map_err(|e| anyhow!("collect: {e:#}")));
+            result.and(r.map_err(|e| anyhow!("collect: {e:#}")))
+        } else {
+            result
+        };
+        if on("stage") && !self.dry && !self.a.keep_data {
+            cleanup_owned_dirs(&self.root, self.owned_runtime_dir.as_deref(), self.owned_image_dir.as_deref());
         }
-        result
+        outcome
     }
 
     fn phone_steps(&mut self, adb: &Adb, steps: &[&str]) -> Result<()> {
@@ -1206,7 +1245,7 @@ pub fn main(a: Args) -> i32 {
         let out = root.join("out/session-logs").join(date).join(&name);
         catch_stop();
         println!("cycle {name}: {}{}", steps.join(", "), if a.dry_run { " (dry run: nothing is built, the phone is not touched)" } else { "" });
-        let mut c = Cycle { a: &a, root, name, out, dry: a.dry_run, times: Vec::new(), notes: Vec::new(), markers: Markers::default(), marker_times: Vec::new(), watched: false, lines_seen: 0, switched: None, switch_epoch: None, runtime_dir: None, image_dir: None, way_back: String::new(), exercise_phases: Vec::new() };
+        let mut c = Cycle { a: &a, root, name, out, dry: a.dry_run, times: Vec::new(), notes: Vec::new(), markers: Markers::default(), marker_times: Vec::new(), watched: false, lines_seen: 0, switched: None, switch_epoch: None, runtime_dir: None, image_dir: None, owned_runtime_dir: None, owned_image_dir: None, way_back: String::new(), exercise_phases: Vec::new() };
         let result = c.run(&steps);
         if stopped() && result.is_ok() {
             println!("cycle: ended by Ctrl-C");
@@ -1225,6 +1264,7 @@ pub fn main(a: Args) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{exercise_gestures, exercise_report, gesture_name, settled_exercise_report};
+    use std::fs;
 
     #[test]
     fn exercise_is_the_repeatable_ten_gesture_fold4_workload() {
@@ -1316,5 +1356,41 @@ mod tests {
         assert!(report.contains("| 2 | home page left | no frame before lift |"), "{report}");
         assert!(report.contains("| 3 | home page right | not measured |"), "{report}");
         assert!(report.contains("| 4 | Control Center open | 20.0 ms |"), "{report}");
+    }
+
+    #[test]
+    fn cleanup_owned_dirs_removes_cycle_scratch_and_empty_parent_without_touching_external() {
+        let root = std::env::temp_dir().join(format!("oneios-cycle-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let runtime_dir = root.join("out/cycle/runtime-0.1.7");
+        let image_dir = root.join("out/cycle/image");
+        let external_dir = root.join("custom-runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::create_dir_all(&image_dir).unwrap();
+        fs::create_dir_all(&external_dir).unwrap();
+        fs::write(runtime_dir.join("runtime.json"), "{}").unwrap();
+        fs::write(image_dir.join("kernel.kc"), "kc").unwrap();
+        fs::write(external_dir.join("keep.txt"), "keep").unwrap();
+
+        super::cleanup_owned_dirs(&root, Some(&runtime_dir), Some(&image_dir));
+
+        assert!(!runtime_dir.exists());
+        assert!(!image_dir.exists());
+        assert!(!root.join("out/cycle").exists());
+        assert!(external_dir.join("keep.txt").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn temp_dir_guard_removes_partial_staging_dir_on_drop() {
+        let dir = std::env::temp_dir().join(format!("oneios-cycle-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("kernel.kc"), "kc").unwrap();
+        {
+            let _guard = super::TempDirGuard(dir.clone());
+            assert!(dir.is_dir());
+        }
+        assert!(!dir.exists());
     }
 }

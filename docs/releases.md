@@ -718,7 +718,7 @@ already exists (plan job), so it builds and tests again and uploads nothing.
 ```sh
 git pull --rebase origin main            # HEAD must be on origin/main, and app/'s commit on the fork's origin/oneios
 scripts/bg.sh release scripts/release/release.sh 0.1.14 --build-only   # build and check only: out/release-local/0.1.14/files
-scripts/bg.sh release scripts/release/release.sh 0.1.14                # build, check and publish v0.1.14
+scripts/bg.sh release scripts/release/release.sh 0.1.14                # build, check and publish v0.1.14 (auto-cleans intermediates)
 scripts/bg.sh -s release                                               # its state and log (logs/release.log)
 ```
 
@@ -732,6 +732,7 @@ Options:
 - `--runtime-only` and `--apk-only` are CI's "runtime only" and "apk only"; an APK-only release is not marked
   latest.
 - `--skip-tests` leaves out the tests lane.
+- By default, `release.sh` automatically cleans up temporary staging data after a run (`out/release-local/VERSION/{guest*,kernel*,runtime-unpacked,no-kernel}`, stale kernel downloads in `out/release-local/kernel/dl/` not pinned in `kernel/release-kernel.txt`, and only the newest 2 builds per plug-in in `out/release-cache/`). After a verified publish, it also removes `out/release-local/VERSION/files/` and older sibling `out/release-local/*` directories (keeping `logs/` and `notes.md`). On `--build-only`, `files/` is kept so you can inspect or stage the built archive. Pass `--keep-out` to retain all outputs.
 - By default the runtime lane builds the Metal plug-in on `metal2vulkan-rt` (`METAL_RUNTIME=rt`, the release default
   since v0.1.38; `--metal-rt` is accepted as an explicit no-op). `--metal-legacy` builds the legacy `624bab3` fallback
   instead. A release with the legacy `624bab3` runtime says so in a line of its notes. `runtime.json` names the Metal

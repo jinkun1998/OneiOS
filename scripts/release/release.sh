@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build, check and publish a OneiOS release from this machine, without waiting for GitHub Actions: the runtime
 # package, the phone's oneios-tool and the OneOS APK, the same files and checks as .github/workflows/release.yml.
-#   scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal]
+#   scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--keep-out] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal]
 #            [--metal-amd-dir DIR | --no-metal-amd]
 #   scripts/bg.sh release scripts/release/release.sh 0.1.14     (it takes 10-20 minutes: run it in tmux)
 # VERSION is N.N.N or N.N.N-suffix; the release is the tag vVERSION, made at HEAD (which must be on origin/main).
@@ -29,7 +29,11 @@
 # then made public, which creates the tag. The tag's own CI run builds and tests again, and its release job leaves a
 # release that exists alone (the plan job's "published from a machine" check), so nothing is uploaded twice.
 # --build-only builds and checks, and publishes nothing. --runtime-only and --apk-only are CI's "runtime only" and
-# "apk only" (an APK-only release is not marked latest). --skip-tests leaves out the tests lane. By default the Metal
+# "apk only" (an APK-only release is not marked latest). --skip-tests leaves out the tests lane. After a verified
+# publish, intermediates ($OUT/guest*, $OUT/kernel*, $OUT/runtime-unpacked, $OUT/files), stale kernel downloads in
+# out/release-local/kernel/dl/, and older sibling out/release-local/* folders are automatically removed (logs and
+# notes.md stay); --build-only keeps $OUT/files and removes only intermediates and stale kernel downloads. Pass
+# --keep-out to retain everything. By default the Metal
 # plug-in is built on metal2vulkan-rt (METAL_RUNTIME=rt, userland/metal/rt; release default since v0.1.38, with real
 # XR10/YCbCr conversion in rt 0011/0012); --metal-rt is accepted as an explicit no-op. --metal-legacy selects the old
 # 624bab3 fallback; publishing a legacy 624bab3 release (via --metal-legacy or a 624bab3 --metal-dir) is refused unless
@@ -57,7 +61,7 @@ FORK_REPO=akshaynexus/OneOS
 KEYSTORE=$ROOT/secrets/oneios-debug.keystore
 die() { echo "release: $*" >&2; exit 1; }
 
-VERSION= PUBLISH=1 RUNTIME=1 APK=1 TESTS=1 METAL=build METAL_RT=rt METAL_FROM= METAL_MORE_FROM= METAL_AMD=build METAL_AMD_FROM=
+VERSION= PUBLISH=1 RUNTIME=1 APK=1 TESTS=1 KEEP_OUT=0 METAL=build METAL_RT=rt METAL_FROM= METAL_MORE_FROM= METAL_AMD=build METAL_AMD_FROM=
 # The iOS builds the Metal plug-in is built for: the default first (lib/guest/), then each other (lib/guest/<build>/;
 # userland/metal/hooks/<device>-<build>.json).
 METAL_TARGETS=("iPhone18,2 24A446" "iPhone18,2 24B156")
@@ -78,6 +82,7 @@ for a in "$@"; do
   --runtime-only) APK=0 ;;
   --apk-only) RUNTIME=0 ;;
   --skip-tests) TESTS=0 ;;
+  --keep-out) KEEP_OUT=1 ;;
   -*) die "unknown option $a" ;;
   *) [ -z "$VERSION" ] || die "one VERSION only"; VERSION=${a#v} ;;
   esac
@@ -102,7 +107,7 @@ if [ "$METAL" = dir ]; then
   [ -f "$METAL_FROM/NativeAdrenoMetal.bundle/NativeAdrenoMetal" ] || die "--metal-dir $METAL_FROM holds no NativeAdrenoMetal.bundle"
 fi
 [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?$ ]] \
-  || die "usage: scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal] [--metal-amd-dir DIR | --no-metal-amd]"
+  || die "usage: scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--keep-out] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal] [--metal-amd-dir DIR | --no-metal-amd]"
 [ "$RUNTIME$APK" != 00 ] || die "--runtime-only and --apk-only together build nothing"
 # Refuse silent downgrades from metal2vulkan-rt back to legacy 624bab3 (default since v0.1.38; v0.1.37 downgraded by mistake).
 METAL_RUNTIME_KIND=none
@@ -183,7 +188,7 @@ echo "release: $TAG at $SHA${FORK_COMMIT:+, app/ $FORK_COMMIT}; logs in $LOGS"
 # --- The lanes.
 # The plug-ins' build cache (2026-11-25): a release whose plug-in inputs are those of an earlier build takes that build
 # (a reflink copy on btrfs: no time, no space) instead of building it again; each built one is kept in
-# out/release-cache/NAME/KEY/ (the newest 3 of each NAME). The key (plugin_key WHAT...): the git tree of HEAD at each
+# out/release-cache/NAME/KEY/ (the newest 2 of each NAME). The key (plugin_key WHAT...): the git tree of HEAD at each
 # path, each `ext:NAME` reference checkout's commit and its count of changed files, and the toolchain (rustc 1.98,
 # clang, the iOS SDKs). Before it every release built the Metal plug-in twice (27.0.1, 27.2.1): 10-20 minutes for a
 # runtime change that did not touch them. --metal-dir and --metal-amd-dir still take a folder as they are.
@@ -214,7 +219,7 @@ cached_build() { # NAME KEY OUT COMMAND...
   "$@"
   rm -rf "$c.part"; mkdir -p "$(dirname "$c")"
   cp -a --reflink=auto "$out" "$c.part" && mv "$c.part" "$c"
-  ls -dt "$ROOT/out/release-cache/$name"/*/ 2>/dev/null | tail -n +4 | while read -r old; do rm -rf "$old"; done
+  ls -dt "$ROOT/out/release-cache/$name"/*/ 2>/dev/null | tail -n +3 | while read -r old; do rm -rf "$old"; done
   echo "$name: built; kept as out/release-cache/$name/$key"
 }
 a56_build() { # OUT
@@ -438,7 +443,41 @@ done
 } > "$OUT/notes.md"
 cat "$OUT/notes.md"
 
+cleanup_release_outputs() { # build|publish
+  local mode=$1 p d tag base
+  if [ "$KEEP_OUT" = 1 ]; then
+    echo "release: keeping $OUT outputs (--keep-out)"
+    return 0
+  fi
+  for p in "$OUT/runtime-unpacked" "$OUT/guest" "$OUT"/guest-* "$OUT/kernel" "$OUT"/kernel-* "$OUT/no-kernel"; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    rm -rf -- "$p"
+  done
+  if [ -d "$ROOT/out/release-local/kernel/dl" ]; then
+    for d in "$ROOT/out/release-local/kernel/dl"/*/; do
+      [ -d "$d" ] || continue
+      tag=$(basename "$d")
+      if [ ! -s "$ROOT/kernel/release-kernel.txt" ] || ! awk -v t="$tag" '$1 == t { found = 1 } END { exit !found }' "$ROOT/kernel/release-kernel.txt"; then
+        rm -rf -- "$d"
+      fi
+    done
+  fi
+  if [ "$mode" = publish ]; then
+    rm -rf -- "$OUT/files"
+    for d in "$ROOT/out/release-local"/*/; do
+      [ -d "$d" ] || continue
+      base=$(basename "$d")
+      case "$base" in kernel|"$VERSION") continue ;; esac
+      rm -rf -- "$d"
+    done
+    echo "release: auto-cleaned $OUT/files, intermediates, and older release-local dirs (pass --keep-out to keep)"
+  else
+    echo "release: auto-cleaned intermediates in $OUT (kept $OUT/files; pass --keep-out to keep)"
+  fi
+}
+
 if [ "$PUBLISH" = 0 ]; then
+  cleanup_release_outputs build
   echo "release: built and checked in $OUT/files (--build-only: nothing published)"
   exit 0
 fi
@@ -461,4 +500,5 @@ done
 git fetch -q origin "refs/tags/$TAG:refs/tags/$TAG"
 [ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$SHA" ] || die "tag $TAG is not at $SHA"
 gh release view "$TAG" --repo "$REPO" --json url,assets --jq '.url, (.assets[] | "  \(.name) \(.size)")'
+cleanup_release_outputs publish
 echo "release: $TAG published; its CI run builds and tests again and uploads nothing"

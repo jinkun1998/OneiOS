@@ -7,14 +7,18 @@
 #   build      cargo target/ dirs (runtime, tools, testkernel, stub, sapd, keystore-tee, the GUI's target-*), the
 #              runtime's and the app's CMake/Gradle build/ dirs and .gradle caches
 #   kernel     the hosted kernel build trees: out/kernel*, out/hosted-*, out/prelink*
-#   tests      host-test scratch: out/host-tests, out/test*, runtime/target/host-tests-*
-#   release    packages and release scratch: out/release, out/package*, out/stage*
+#   metal      Metal plug-in and metal2vulkan-rt worktrees/build dirs: out/m2v-rt, out/metal, out/metal-*, out/userland, out/userland-*
+#   tests      host-test and cycle scratch: out/host-tests, out/test*, out/cycle, out/rustport-*, out/boot*, out/*.log,
+#              runtime/target/host-tests-*
+#   release    packages, release caches, and staging dirs: out/release, out/release-local, out/release-cache,
+#              out/package*, out/stage*, out/runtime-*, out/rollback-*, out/pull-runtime-*
 #   logs       logs/ and out/session-logs (iOS logs pulled from the phone: keep them while you still need them)
 #   images     out/image* (the image sets: rebuilt from inputs/ by scripts/image/build.sh, which takes long)
 #   worktrees  git worktrees of this repo whose branch is merged into origin/main and that have no changes
 #   all        every category above except images and worktrees
 #
-# Never touched: inputs/, secrets/, external/, Firmware/, tracked files, and any directory that holds a tracked
+# Never touched: inputs/, secrets/, external/, Firmware/, out/kernel-inputs/, out/dsc-*, out/dsc-index/,
+# out/android-sdk/, out/jdk21/, out/toolchain/, out/tools/, tracked files, and any directory that holds a tracked
 # file (tools/oneios-tool/tests/kernelgen/golden/build/ is tracked on purpose). A worktree with uncommitted changes
 # is reported, never removed (CLAUDE.md: preserve uncommitted patches).
 set -euo pipefail
@@ -27,8 +31,8 @@ for arg in "$@"; do
   case $arg in
     --yes|-y) yes=1 ;;
     -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    build|kernel|tests|release|logs|images|worktrees) cats+=("$arg") ;;
-    all) cats+=(build kernel tests release logs) ;;
+    build|kernel|metal|tests|release|logs|images|worktrees) cats+=("$arg") ;;
+    all) cats+=(build kernel metal tests release logs) ;;
     *) echo "clean.sh: unknown argument '$arg' (./clean.sh --help)" >&2; exit 2 ;;
   esac
 done
@@ -40,7 +44,10 @@ consider() {
   local p=$1
   [ -e "$p" ] || [ -L "$p" ] || return 0
   case "$p" in
-    inputs|inputs/*|secrets|secrets/*|external|external/*|Firmware|Firmware/*|.git|.git/*) return 0 ;;
+    inputs|inputs/*|secrets|secrets/*|external|external/*|Firmware|Firmware/*|.git|.git/*|\
+    out/kernel-inputs|out/kernel-inputs/*|out/dsc-*|out/dsc-index|out/dsc-index/*|\
+    out/android-sdk|out/android-sdk/*|out/jdk21|out/jdk21/*|out/toolchain|out/toolchain/*|\
+    out/tools|out/tools/*) return 0 ;;
   esac
   # A path in a submodule (app/) is checked by that submodule's own git.
   local repo=. rel=$p sub
@@ -74,7 +81,7 @@ out_glob() {
   local g
   for g in "$@"; do
     # out/ may be a symlink to the main checkout's out/ (a worktree): its entries still count.
-    for p in out/$g; do [ -e "$p" ] && echo "$p"; done
+    for p in out/$g; do [ -e "$p" ] || [ -L "$p" ] && echo "$p"; done
   done
 }
 
@@ -85,11 +92,12 @@ for cat in "${cats[@]}"; do
       while read -r p; do [ -n "$p" ] && consider "$p"; done < <(build_dirs ./runtime ./tools ./kernel ./userland ./scripts ./app)
       ;;
     kernel) while read -r p; do consider "$p"; done < <(out_glob 'kernel*' 'hosted-*' 'prelink*') ;;
+    metal) while read -r p; do consider "$p"; done < <(out_glob 'm2v-rt' 'metal' 'metal-*' 'userland' 'userland-*') ;;
     tests)
-      while read -r p; do consider "$p"; done < <(out_glob 'host-tests' 'test*')
+      while read -r p; do consider "$p"; done < <(out_glob 'host-tests' 'test*' 'cycle' 'rustport-*' 'boot*' '*.log')
       for p in runtime/target/host-tests-*; do [ -e "$p" ] && consider "$p"; done
       ;;
-    release) while read -r p; do consider "$p"; done < <(out_glob 'release' 'package*' 'stage*') ;;
+    release) while read -r p; do consider "$p"; done < <(out_glob 'release' 'release-local' 'release-cache' 'package*' 'stage*' 'runtime-*' 'rollback-*' 'pull-runtime-*') ;;
     logs) consider logs; while read -r p; do consider "$p"; done < <(out_glob 'session-logs') ;;
     images) while read -r p; do consider "$p"; done < <(out_glob 'image*') ;;
     worktrees)

@@ -948,6 +948,7 @@ pub const KEYS: &[Key] = &[
     int("cpus", 1, 8),
     // (xnuhost takes up to 2^64 - 1; JSON readers that keep a long stop at 2^63 - 1)
     Key { also: &["auto"], ..key("ram", Kind::Size { min: 1, max: i64::MAX as u64 }) },
+    Key { also: &["0", "off"], ..key("ram-max", Kind::Size { min: MIB, max: TIB - 1 }) },
     Key { also: &["off", "auto"], ..sized("ram-view") },
     int("ram-percent", 10, 100),
     headroom("ram-host-floor"),
@@ -1292,6 +1293,13 @@ mod tests {
             for good in ["0", "1M", "2048M", "2G", "1048576"] {
                 assert_eq!(check(&rule, good), Ok(()), "{name}={good}");
             }
+        }
+        let max_rule = key_named("ram-max").unwrap().rule();
+        for bad in ["2048", "1023K", "lots", "1T"] {
+            assert!(check(&max_rule, bad).is_err(), "ram-max={bad}");
+        }
+        for good in ["0", "off", "1M", "5376M", "4G"] {
+            assert_eq!(check(&max_rule, good), Ok(()), "ram-max={good}");
         }
     }
 

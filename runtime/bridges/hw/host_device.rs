@@ -516,7 +516,10 @@ static TABLE: [HostDevice; 11] = [
     // seven cut settled p95 from 383 ms to 207 ms and hangs from 69 to 20; six regressed p95 to 327 ms
     // and hangs to 43, while lowering the host's lowest MemAvailable from 1725 MiB to 1537 MiB.
     // Fold4 Boot 110 let ram=auto choose 5888 MiB and fell to 1576 MiB host MemAvailable with 492.9 ms settled
-    // p95; Boot 111 fixed the guest at 5376 MiB, kept 2138 MiB host headroom, and cut settled p95 to 98.8 ms.
+    // p95; Boot 111 capped the guest at 5376 MiB, kept 2138 MiB host headroom, and cut settled p95 to 98.8 ms.
+    // Boot 179 (2026-12-14) showed hardcoding `ram=5376M` triggers a Linux global_oom kill on warmer starts
+    // (MemAvailable 7068 -> 4610 MiB fit); `ram-max=5376M` keeps the 5376 MiB ceiling while letting `ram=auto`
+    // step down to what fits beside Android when headroom is lower.
     HostDevice {
         name: "galaxy-zfold4",
         label: "Galaxy Z Fold4 (SM-F936, SM8475)",
@@ -534,7 +537,7 @@ static TABLE: [HostDevice; 11] = [
             "pen=auto",
             "encoder=auto",
             "encoder-10bit=8bit",
-            "ram=5376M",
+            "ram-max=5376M",
             "ram-gpu-reserve=256M",
             "ram-tasks=360",
             "ram-tasks-awake=240",

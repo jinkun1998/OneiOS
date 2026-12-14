@@ -534,7 +534,7 @@ All four boots ran on `SM-F936B` (`RFCT813G9SR`, iOS 27.2.1 `24B91034`, `hz=60`)
   - Added 5 s calm `task-trim` touch-quiet deferral ([`input.rs`](../runtime/xnuhost/src/input.rs), [`task.rs`](../runtime/xnuhost/src/task.rs)), dropping settled trims from `+41` (`1,293 ms`) to `+4` (`79 ms`, max `22 ms`, `+0` pressure).
   - Settled exercise reached `7/10` (`p50 106.1 ms`, `p95/max 128.8 ms`). Remaining latency spikes traced in logs to: (1) `virtio_gpu::worker` running inline `CREATE_BLOB` and stalling flushes (`retired -> flush` up to `346.0 ms`), (2) `kgsl-vbo` `unbind_worker` running `115` unbinds (`725 ms`) during settled gestures and `Class::Default` sleeping on `render_in_flight`, and (3) `37–40 MiB` `RGBA16F` targets bypassing `oneios-bb-block-mib=32` into standalone `long` blobs (`227,121` `BIND_RANGES` ops / `2,561 ms`).
 
-### Boot 179 & Upstream Runtime Picks (`2026-12-14`, host-tested only — not yet phone-booted)
+### Boots 179–181 & Upstream Runtime Picks (`2026-12-14`, phone-booted)
 
 - **Boot 179 Fold4 host runtime & pool fixes (Galaxy S24 Ultra defaults unchanged):**
   - [`runtime/xnuhost/src/virtio_gpu.rs`](../runtime/xnuhost/src/virtio_gpu.rs): Dedicated `virtio-gpu-r` (`fast_worker`) thread when `concurrent_submit()` is enabled so `worker()` keeps popping virtqueue 0 and serving `CMD_RESOURCE_FLUSH` / `CMD_SET_SCANOUT_BLOB` / slow-lane dispatch without blocking on fast-lane `CREATE_BLOB` / `SUBMIT_3D`.
@@ -546,16 +546,35 @@ All four boots ran on `SM-F936B` (`RFCT813G9SR`, iOS 27.2.1 `24B91034`, `hz=60`)
   - [`runtime/xnuhost/src/gpu3d_kgsl.rs`](../runtime/xnuhost/src/gpu3d_kgsl.rs), [`gpu3d_kgsl_svm.rs`](../runtime/xnuhost/src/gpu3d_kgsl_svm.rs): PR #179 `MidWatch` generation-tracked idle-clock watchdog (shared with Fold4 `kgsl-vbo`), plus top-level `walk.record_va` fix in `collect_pm4_referenced_bos_from_spans`.
   - [`input.rs`](../runtime/xnuhost/src/input.rs), [`task.rs`](../runtime/xnuhost/src/task.rs), [`frame_path.rs`](../runtime/xnuhost/src/frame_path.rs): PR #268 `eventfd` input stop + dead evdev unwatch (keeping `devices.lid` hinge support), PR #269 `task::destroy` `generation` + `exited` condvar teardown, and PR #271 `frame-slow:` wait-phase breakdown under `frame-gap-probe=1`.
 
-**Proof state:** host-tested on Parallels and built into `out/runtime-boot179`; **not yet phone-booted** (`RFCT813G9SR` disconnected from ADB). Passing host tests on Parallels: `xh-core virtio::` (`18/18`), `xnuhost virtio_gpu::` (`25/25`), `xnuhost gpu3d_kgsl` (`-- --test-threads=1`, `120/120`, `1` ignored), `xnuhost input::` (`11/11`), `xnuhost task::` (`17/17`), `xnuhost frame_path::` (`4/4`), `xnuhost config::` (`41/41`), and `oneios-display` (`-- --test-threads=1`, `60/60`, `1` ignored, plus `24` `displayctl` checks and `java_modes` `1/1`). `oneios-tool build runtime out/runtime-boot179` exited `0` (`xnuhost` `3,795,592` bytes, `elf-check`: `6` dynamic ELFs + `11` static, `0` failures).
+**Proof state:** host-tested on Parallels and phone-booted on `SM-F936B`. Passing host tests on Parallels: `xh-core virtio::` (`18/18`), `xnuhost virtio_gpu::` (`25/25`), `xnuhost gpu3d_kgsl` (`-- --test-threads=1`, `120/120`, `1` ignored), `xnuhost input::` (`11/11`), `xnuhost task::` (`17/17`), `xnuhost frame_path::` (`4/4`), `xnuhost config::` (`41/41`), and `oneios-display` (`-- --test-threads=1`, `60/60`, `1` ignored, plus `24` `displayctl` checks and `java_modes` `1/1`). `oneios-tool build runtime out/runtime-boot179` exited `0` (`xnuhost` `3,795,592` bytes, `elf-check`: `6` dynamic ELFs + `11` static, `0` failures).
 
-### Upstream GPU, Wi-Fi, Boot-Args, Auto-Cleanup, and Metal RT Refresh (`2026-12-14`, host-tested only — not yet phone-booted)
+The single-axis phone A/B found one memory bug and two regressions:
+
+| Boot | Change | Result |
+|---|---|---|
+| 179 | runtime `36e1a52e`, default fixed `ram=5376M` | **Linux `global_oom` killed `xnuhost` at `+168.3 s`.** The host's live fit was `4610 MiB`, below the fixed `5376 MiB` request |
+| 179b | same runtime, explicit `ram=4608M` | Clean return in `68.7 s`; settled `7/10`, but `p50 284.0 ms`, `p95 465.1 ms` |
+| 180 | add Metal RT `d8735b75` | Clean return in `74.2 s`; settled `4/10`, `p50 238.2 ms`, `p95 378.9 ms` |
+| 181 | add kernel `0136` and NAPI rings `#239` | Fastest start (`78.5 s` watch-to-ready), `0` guest jetsam; settled `6/11`, `p50 152.2 ms` despite a warm chassis |
+
+All boots restored One UI in place and cleared the mutable config.
+
+### Upstream GPU, Wi-Fi, Boot-Args, Auto-Cleanup, and Metal RT Refresh (`2026-12-14`, phone-booted)
 
 Remaining upstream `akshaynexus/OneiOS` improvements were ported cleanly onto the Fold4 branch without flipping any S24 Ultra or Fold4 defaults:
 - **GPU & prewarm (`#180`, `#259`, `#263`, `#267`):** Cold-miss governor backoff (`gpu3d_kgsl/policy.rs`), `drm2kgsl-sys` `set_guest_blob` fast path, `StatCtx` non-`Copy` / `context_exists` lookup cleanup (`gpu3d_kgsl.rs`), and 256-entry specialized `MTLFunction` prewarm cache (`oneios-ios/src/metal.rs`).
 - **Wi-Fi (`#229`, `#239`):** TX fairness turn pacing (`wlan.rs`, `uplink.rs`), 64-frame `RxBatch` (`virtio_net.rs`), queued input (`OneiOSWifi.cpp`), and 256-entry NAPI guest net rings (`staged/net_transport.rs`).
 - **Auto-cleanup:** `clean.sh` adds `metal` and broader `tests`/`release` cleanup while protecting persistent local toolchains/inputs; `scripts/release/release.sh` auto-cleans intermediates, stale kernel downloads, and published archives (`--keep-out` opts out); `oneios-tool cycle` cleans cycle-owned `out/cycle/*` scratch after `stage` and pulled `data.img` after `ioslog-health.txt` (`--keep-data` opts out).
-- **4096-byte hosted boot line (hosted `0136`, upstream `e3978fb6` + `1507a7f9`):** `BOOT_LINE_LENGTH 4096` + `_oneios_boot_line_length`, `BootRequest::long_boot_args`, 4096-byte switch/config caps, and `config::fit_old_kernel` compatibility fallback for pre-0136 kernels.
-- **Guest Metal RT refresh (`#170`, `#192`, `#193`, `#233`, `#238`, `#262`, `#264`, `#266`):** `RT_PIN` updated to `d8735b75` with `0001..0043` patches, `DisplayLinks.inc` superclass `AnimationManager` match + `display_links_policy.cpp` preserving Fold4 `oneios-idle-dl-fps`, and opt-in `oneios-blur-render-pass=1` in `RtSwitches.inc` (default `0`). `out/runtime-boot179` was rebuilt cleanly for Android AArch64 (`elf-check`: `0` failures); awaiting phone reconnect for A/B boot verification.
+- **4096-byte hosted boot line (hosted `0136`, upstream `e3978fb6` + `1507a7f9`):** `BOOT_LINE_LENGTH 4096` + `_oneios_boot_line_length`, `BootRequest::long_boot_args`, 4096-byte switch/config caps, and `config::fit_old_kernel` compatibility fallback for pre-0136 kernels. Phone-booted in Boot 181.
+- **Guest Metal RT refresh (`#170`, `#192`, `#193`, `#233`, `#238`, `#262`, `#264`, `#266`):** `RT_PIN` updated to `d8735b75` with `0001..0043` patches, `DisplayLinks.inc` superclass `AnimationManager` match + `display_links_policy.cpp` preserving Fold4 `oneios-idle-dl-fps`, and opt-in `oneios-blur-render-pass=1` in `RtSwitches.inc` (default `0`). Phone-booted in Boot 180; it booted and returned cleanly but did not improve the warm-start latency over Boot 179b.
+
+### Boots 182–183: RAM Auto-Fit Ceiling (`2026-12-14`, phone-booted)
+
+`ram-max=SIZE|off` now caps `ram=auto` without forcing that size. Fold4's default changed from fixed `ram=5376M` to `ram-max=5376M`; the Galaxy S24 Ultra default is unchanged. The initial fit still respects the host's available memory, the session reserve, GPU reserve, task tables and holding share, then rounds down to 256 MiB steps. The display-connect refresh may grow the guest only up to the same cap.
+
+Boot 182 started with `MemAvailable 6738 MiB` and a live fit of `4062 MiB`, so it selected `3840 MiB`, not `5376 MiB`. The guest held all `3840 MiB`; host `MemAvailable` stayed at `3282 MiB` minimum, with no Linux `global_oom`, no XNU panic, `0` guest jetsam kills and `0` XPC timeouts. The settled exercise drew `5/10` frames (`p50 233.1 ms`, `p95 271.1 ms`), and One UI returned in place after `73.7 s`.
+
+Boot 183 rebuilt the same source with the no-`/proc/meminfo` fallback also honoring the cap. It selected `4608 MiB` from a `4684 MiB` fit and kept host `MemAvailable` at `2093 MiB` minimum. It had no OOM, no panic, `0` guest jetsam and `0` XPC timeouts. The settled exercise recovered to `7/10` frames with `p50 100.9 ms` (Boot 178 baseline: `7/10`, `p50 106.1 ms`); one scroll reached `476.7 ms`, so p95 remained `476.7 ms`. One UI returned in place after `71.9 s`. The mutable config was cleared after both cycles.
 
 ---
 

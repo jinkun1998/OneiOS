@@ -327,6 +327,7 @@ pub enum RamBound {
     Share = 1,
     Floor = 2,
     Available = 3,
+    Max = 4,
 }
 
 /// One disk: disk=FILE (read-only), disk-rw=FILE[,SEED], data-store=FILE[,SEED].
@@ -503,6 +504,7 @@ const GIVEN_KEYS: &[&str] = &[
     "gpu-kgsl",
     "gpu-priority",
     "ram",
+    "ram-max",
     "ram-backing",
     "ram-view",
     "ram-percent",
@@ -646,6 +648,9 @@ pub struct Config {
     /// ram=SIZE or ram=auto (0, the default). The finish resolves auto from ram_meminfo: ram_bytes is then the guest's
     /// size and ram_auto_total/available what was read (both 0: not auto).
     pub ram_bytes: u64,
+    /// ram-max=SIZE|off (0 = unlimited): upper cap on ram=auto (both initial sizing and display-connect refresh),
+    /// rounded down to 256 MiB steps; an explicit ram=SIZE still wins.
+    pub ram_max: u64,
     /// ram-view=SIZE|auto|off (off; auto = 12 GiB): the DRAM iOS is told it has (hw.memsize_physical, the per-process
     /// limits of /defaults) and the compressor's room for it, over the same locked RAM (docs/booter.md 2.2, "The memory
     /// view"). 0 = off.
@@ -1207,6 +1212,7 @@ impl Config {
             boot_args_add: String::new(),
             ncpu,
             ram_bytes: 0, // ram=auto
+            ram_max: 0,
             ram_view: 0,
             ram_percent: RAM_AUTO_PERCENT,
             ram_host_floor: RAM_AUTO_FLOOR,
@@ -1433,6 +1439,9 @@ impl Config {
                         _ => return Err(SetError::BadValue),
                     }
                 };
+            }
+            "ram-max" => {
+                self.ram_max = if value == "off" { 0 } else { headroom_size(value)? };
             }
             "ram-view" => {
                 self.ram_view = match value {
@@ -2319,6 +2328,10 @@ impl Config {
         if !self.given("ram") && !image.given("ram") && device.given("ram") {
             self.ram_bytes = device.ram_bytes;
         }
+        take!(self, image, "ram-max", ram_max);
+        if !self.given("ram-max") && !image.given("ram-max") && device.given("ram-max") {
+            self.ram_max = device.ram_max;
+        }
         take!(self, image, "ram-view", ram_view); // docs/booter.md 2.2 "The memory view"
         take!(self, image, "ram-percent", ram_percent);
         take!(self, image, "ram-host-floor", ram_host_floor);
@@ -2447,13 +2460,25 @@ impl Config {
                 // Not Linux, or no /proc: the size of the time before ram=auto.
                 eprintln!("xnuhost: ram=auto: no MemTotal in {}: the guest gets 4 GiB", self.ram_meminfo);
                 self.ram_bytes = 4 << 30;
+                if self.ram_max != 0 {
+                    let cap = (self.ram_max & !(STEP_256M - 1)).min(RAM_MAX);
+                    if cap < self.ram_bytes {
+                        self.ram_bytes = cap;
+                    }
+                }
             } else {
                 let fit = if self.ram_fit_on { Some(self.ram_fit) } else { None };
-                let (ram, bound) = ram_fit_auto(total, self.ram_percent, self.ram_host_floor, fit);
+                let cap = (self.ram_max != 0).then_some(self.ram_max);
+                let (ram, bound) = ram_fit_auto_capped(total, self.ram_percent, self.ram_host_floor, fit, cap);
                 if ram == 0 {
+                    let cap_note = if self.ram_max != 0 {
+                        format!(", or the cap of {} MiB", self.ram_max >> 20)
+                    } else {
+                        String::new()
+                    };
                     return Err(ConfigError::new(format!(
                         "ram=auto: this host has {} MiB, {} MiB of it available; {}% of it, all but {} MiB, or what fits \
-                         beside the session's needs ({} MiB), is less than the guest's 1 GiB: give --ram SIZE",
+                         beside the session's needs ({} MiB){cap_note}, is less than the guest's 1 GiB: give --ram SIZE",
                         total >> 20,
                         available >> 20,
                         self.ram_percent,
@@ -2488,7 +2513,8 @@ impl Config {
         let (total, available) = meminfo(&self.ram_meminfo)?;
         let new_fit = ram_fit(available, &self.fit_terms());
         let fit = if self.ram_fit_on { Some(new_fit) } else { None };
-        let (new_ram, new_bound) = ram_fit_auto(total, self.ram_percent, self.ram_host_floor, fit);
+        let cap = (self.ram_max != 0).then_some(self.ram_max);
+        let (new_ram, new_bound) = ram_fit_auto_capped(total, self.ram_percent, self.ram_host_floor, fit, cap);
         if new_ram <= self.ram_bytes || new_ram & 0x1fffff != 0 || !(STEP_256M..=RAM_MAX).contains(&new_ram) {
             return None;
         }
@@ -2663,6 +2689,7 @@ impl Config {
             | "wifi"
             | "gpu-level"
             | "ram"
+            | "ram-max"
             | "ram-gpu-reserve"
             | "ram-tasks"
             | "ram-tasks-awake"
@@ -2797,6 +2824,7 @@ fn device_key(key: &str) -> bool {
             | "wifi"
             | "gpu-level"
             | "ram"
+            | "ram-max"
             | "ram-gpu-reserve"
             | "ram-tasks"
             | "ram-tasks-awake"
@@ -3724,6 +3752,18 @@ pub fn host_change_text(before: &[(&str, u64)], free_before: u64, after: &[(&str
 /// xh_ram_fit_auto, ram=auto: ram_auto and, unless `fit` is None (ram-fit=0), no more than `fit`, in 256 MiB steps; 0
 /// under 1 GiB. The bound says which of the three decided (None with 0).
 pub fn ram_fit_auto(total: u64, percent: u32, floor: u64, fit: Option<u64>) -> (u64, Option<RamBound>) {
+    ram_fit_auto_capped(total, percent, floor, fit, None)
+}
+
+/// ram=auto with an optional ceiling `max` (ram-max=): min(ram_auto, fit, max), rounded down to 256 MiB steps;
+/// 0 under 1 GiB.
+pub fn ram_fit_auto_capped(
+    total: u64,
+    percent: u32,
+    floor: u64,
+    fit: Option<u64>,
+    max: Option<u64>,
+) -> (u64, Option<RamBound>) {
     let mut ram = ram_auto(total, percent, floor);
     let (share, left) = share_and_left(total, percent, floor);
     let mut why = if share <= left { RamBound::Share } else { RamBound::Floor };
@@ -3734,9 +3774,16 @@ pub fn ram_fit_auto(total: u64, percent: u32, floor: u64, fit: Option<u64>) -> (
             ram = fits;
             why = RamBound::Available;
         }
-        if ram < GIB {
-            ram = 0;
+    }
+    if let Some(cap) = max.filter(|_| ram != 0) {
+        let capped = (cap & !(STEP_256M - 1)).min(RAM_MAX);
+        if capped < ram {
+            ram = capped;
+            why = RamBound::Max;
         }
+    }
+    if ram < GIB {
+        ram = 0;
     }
     (ram, (ram != 0).then_some(why))
 }
@@ -4190,25 +4237,66 @@ mod tests_xiaomi_mi_a3 {
             c.finish_with(&|| true).unwrap();
             c
         };
-        let fixed = finish_ram_auto(&["--host-device", "galaxy-zfold4"]);
-        assert_eq!(fixed.ram_bytes, 5376 << 20);
-        let auto_vbo = finish_ram_auto(&["--host-device", "galaxy-zfold4", "--set", "ram=auto"]);
+        let capped = finish_ram_auto(&["--host-device", "galaxy-zfold4"]);
+        assert_eq!(capped.ram_max, 5376 << 20);
+        assert_eq!(capped.ram_bytes, 5376 << 20);
+        assert_eq!(capped.ram_auto_bound, Some(RamBound::Max));
+        assert_ne!(capped.ram_auto_total, 0);
+        assert_eq!(capped.ram_lock_fit, 5888 << 20);
+
+        let auto_vbo = finish_ram_auto(&["--host-device", "galaxy-zfold4", "--set", "ram-max=off"]);
+        assert_eq!(auto_vbo.ram_max, 0);
         assert_eq!(auto_vbo.ram_gpu_reserve, 256 << 20);
         assert_eq!(auto_vbo.ram_session_reserve, 1536 << 20);
         assert_eq!(auto_vbo.ram_auto_bound, Some(RamBound::Available));
         assert_eq!(auto_vbo.ram_bytes, 5888 << 20);
         assert_eq!(auto_vbo.ram_lock_fit, 5888 << 20);
-        let auto_svm_reserve = finish_ram_auto(&[
-            "--host-device",
-            "galaxy-zfold4",
-            "--set",
-            "ram=auto",
-            "--set",
-            "ram-gpu-reserve=1536M",
-        ]);
+
+        let auto_svm_reserve = finish_ram_auto(&["--host-device", "galaxy-zfold4", "--set", "ram-gpu-reserve=1536M"]);
         assert_eq!(auto_svm_reserve.ram_gpu_reserve, 1536 << 20);
+        assert_eq!(auto_svm_reserve.ram_auto_bound, Some(RamBound::Available));
         assert_eq!(auto_svm_reserve.ram_bytes, 4608 << 20);
         assert_eq!(auto_vbo.ram_bytes - auto_svm_reserve.ram_bytes, 1280 << 20);
+
+        // Boot 179 low-MemAvailable scenario (7068 MiB): default ram-max=5376M steps down instead of OOMing.
+        fs::write(&meminfo, "MemTotal:       11521024 kB\nMemAvailable:    7237632 kB\n").unwrap();
+        let mut low = finish_ram_auto(&["--host-device", "galaxy-zfold4"]);
+        assert_eq!(low.ram_bytes, 4352 << 20);
+        assert_eq!(low.ram_auto_bound, Some(RamBound::Available));
+        let low_1280 = finish_ram_auto(&["--host-device", "galaxy-zfold4", "--set", "ram-session-reserve=1280M"]);
+        assert_eq!(low_1280.ram_bytes, 4608 << 20);
+        assert_eq!(low_1280.ram_auto_bound, Some(RamBound::Available));
+        // Display-connect refresh grows toward ram-max=5376M and stops at the cap.
+        fs::write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9004032 kB\n").unwrap();
+        assert_eq!(low.refresh_ram_auto(), Some((7068 << 20, 8793 << 20, 4352 << 20, 5376 << 20)));
+        assert_eq!(low.ram_auto_bound, Some(RamBound::Max));
+        fs::write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9500000 kB\n").unwrap();
+        assert_eq!(low.refresh_ram_auto(), None);
+
+        let explicit = finish_ram_auto(&["--host-device", "galaxy-zfold4", "--ram", "6G"]);
+        assert_eq!(explicit.ram_bytes, 6 << 30);
+        assert_eq!(explicit.ram_auto_total, 0);
+
+        let mut no_meminfo = Config::new();
+        let no_meminfo_args = vec![
+            "xnuhost".to_owned(),
+            "--image".to_owned(),
+            img.clone(),
+            "--set".to_owned(),
+            root_arg.clone(),
+            "--set".to_owned(),
+            "ram-meminfo=/nonexistent/oneios-meminfo".to_owned(),
+            "--set".to_owned(),
+            "ram-max=2G".to_owned(),
+        ];
+        no_meminfo
+            .args_with_env(&no_meminfo_args, |_| None)
+            .unwrap();
+        no_meminfo.finish_with(&|| true).unwrap();
+        assert_eq!(no_meminfo.ram_bytes, 2 << 30);
+
+        let s24u = finish_ram_auto(&["--host-device", "galaxy-s24-ultra"]);
+        assert_eq!(s24u.ram_max, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

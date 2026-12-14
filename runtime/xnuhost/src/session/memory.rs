@@ -754,7 +754,7 @@ pub fn ram_choice_log(config: &Config) {
         logi!(
             "memory: the guest gets {} MiB (ram={}){}{}",
             config.ram_bytes >> 20,
-            if config.given("ram") { "SIZE" } else { "auto: no MemTotal, 4 GiB" },
+            if config.given("ram") || config.ram_fit_available != 0 { "SIZE" } else { "auto: no MemTotal, 4 GiB" },
             if fits.is_empty() { "" } else { "; " },
             fits
         );
@@ -784,10 +784,12 @@ pub fn ram_choice_log(config: &Config) {
         Some(RamBound::Share) => "the share",
         Some(RamBound::Floor) => "the floor",
         Some(RamBound::Available) => "what fits",
+        Some(RamBound::Max) => "the cap",
         None => "?",
     };
+    let cap = if config.ram_max != 0 { format!(", the cap of {} MiB", config.ram_max >> 20) } else { String::new() };
     logi!(
-        "memory: ram=auto: host MemTotal {} MiB, MemAvailable {} MiB; the guest gets {} MiB: the least of {}% ({} MiB), MemTotal less the host's floor of {} MiB ({} MiB) and {}, in 256 MiB steps ({} decides)",
+        "memory: ram=auto: host MemTotal {} MiB, MemAvailable {} MiB; the guest gets {} MiB: the least of {}% ({} MiB), MemTotal less the host's floor of {} MiB ({} MiB){} and {}, in 256 MiB steps ({} decides)",
         total >> 20,
         config.ram_auto_available >> 20,
         config.ram_bytes >> 20,
@@ -795,6 +797,7 @@ pub fn ram_choice_log(config: &Config) {
         (total / 100 * config.ram_percent as u64) >> 20,
         floor >> 20,
         total.saturating_sub(floor) >> 20,
+        cap,
         if config.ram_fit_on { fits.as_str() } else { "nothing else (ram-fit=0)" },
         bound
     );

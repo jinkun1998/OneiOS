@@ -74,8 +74,10 @@ boot-args-add = "oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,S
 #     page-table headroom instead of letting Android reclaim xnuhost.
 #     Boot 110 (2026-12-12) let ram=auto choose 5888 MiB; host MemAvailable fell to 1576 MiB and settled p95 was
 #     492.9 ms. Boot 111 capped the guest at 5376 MiB: settled p50/p95 were 93.0/98.8 ms and the host kept
-#     2138 MiB available, with no xnuhost kill. Fold4 now uses the fixed, locked 5376 MiB default.
-ram = "5376M"
+#     2138 MiB available, with no xnuhost kill. Boot 179 (2026-12-14) showed hardcoding ram=5376M can trigger a
+#     Linux global_oom kill on warmer starts (MemAvailable 7068 -> 4610 MiB fit); Fold4 now defaults to ram=auto
+#     with ram-max=5376M so low-headroom starts step down cleanly while high-headroom starts stay capped at 5376 MiB.
+ram-max = "5376M"
 ram-gpu-reserve = "256M"
 ram-tasks = 360
 ram-tasks-awake = 240

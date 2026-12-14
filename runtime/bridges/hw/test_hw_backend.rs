@@ -85,6 +85,7 @@ fn host_device() {
                     | "wifi"
                     | "gpu-level"
                     | "ram"
+                    | "ram-max"
                     | "ram-gpu-reserve"
                     | "ram-tasks"
                     | "ram-tasks-awake"
@@ -243,7 +244,7 @@ fn host_device() {
                 "pen=auto",
                 "encoder=auto",
                 "encoder-10bit=8bit",
-                "ram=5376M",
+                "ram-max=5376M",
                 "ram-gpu-reserve=256M",
                 "ram-tasks=360",
                 "ram-tasks-awake=240",

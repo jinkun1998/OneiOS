@@ -80,6 +80,15 @@ fn settings_and_sizes() {
         assert!(c.set(key, "2048").is_err() && c.set(key, "1023K").is_err(), "{key}");
         assert!(c.set(key, "0").is_ok() && c.set(key, "1M").is_ok() && c.set(key, "1048576").is_ok(), "{key}");
     }
+    assert!(
+        c.set("ram-max", "2048").is_err()
+            && c.set("ram-max", "1023K").is_err()
+            && c.set("ram-max", "lots").is_err()
+            && c.set("ram-max", "1T").is_err()
+    );
+    assert!(c.set("ram-max", "0").is_ok() && c.ram_max == 0);
+    assert!(c.set("ram-max", "5376M").is_ok() && c.ram_max == 5376 << 20);
+    assert!(c.set("ram-max", "off").is_ok() && c.ram_max == 0);
     assert!(c.set("ram-session-reserve", "2048M").is_ok() && c.ram_session_reserve == 2048 << 20);
     assert!(c.set("ram-fit", "x").is_err() && c.set("ram-pagetable-percent", "51").is_err());
     assert!(c.set("ram-ondemand", "2").is_err() && c.set("ram-ondemand", "1").is_ok());
@@ -540,6 +549,20 @@ fn ram_arithmetic() {
     assert_eq!(ram_fit_auto(PHONE, 50, floor, Some(10000 * M)), (5632 * M, Some(RamBound::Share)));
     assert_eq!(ram_fit_auto(PHONE, 90, floor, Some(1279 * M)).0, G);
     assert_eq!(ram_fit_auto(PHONE, 90, floor, Some(1023 * M)), (0, None));
+    assert_eq!(ram_fit_auto_capped(PHONE, 90, floor, Some(10000 * M), Some(5376 * M)), (5376 * M, Some(RamBound::Max)));
+    assert_eq!(
+        ram_fit_auto_capped(PHONE, 90, floor, Some(ram_fit(7 * G, &old(r))), Some(6 * G)),
+        (5376 * M, Some(RamBound::Available))
+    );
+    assert_eq!(
+        ram_fit_auto_capped(PHONE, 90, floor, Some(10000 * M), Some(10000 * M)),
+        (9728 * M, Some(RamBound::Floor))
+    );
+    assert_eq!(
+        ram_fit_auto_capped(PHONE, 50, floor, Some(10000 * M), Some(10000 * M)),
+        (5632 * M, Some(RamBound::Share))
+    );
+    assert_eq!(ram_fit_auto_capped(PHONE, 90, floor, Some(10000 * M), Some(512 * M)), (0, None));
     // The phone of 2026-11-14 (MemTotal 11,084 MiB): the old ram=auto gave 9472 MiB and Linux swapped 2126 MiB of it.
     // What fits for a start MemAvailable of 8.5 GiB [assumed: that session's start line is not in the notes] is 6656.
     assert_eq!(ram_auto(11084 * M, 90, floor), 9472 * M);

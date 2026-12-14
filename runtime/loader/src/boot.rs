@@ -26,6 +26,10 @@ const fn align(v: u64, a: u64) -> u64 {
 pub const BOOT_LINE_LENGTH: usize = 1024;
 /// Darwin 22 and older.
 pub const BOOT_LINE_LENGTH_LEGACY: usize = 608;
+/// OneiOS hosted kernels with patch 0136 (upstream 0130, 4x Apple's 1024), which export `_oneios_boot_line_length`.
+pub const BOOT_LINE_LENGTH_HOSTED: usize = 4096;
+/// The symbol a hosted kernel with a [`BOOT_LINE_LENGTH_HOSTED`] command line exports (hosted patch 0136 / upstream 0130).
+pub const BOOT_LINE_LENGTH_SYMBOL: &str = "_oneios_boot_line_length";
 
 /// The fields of boot_args (all little-endian) at their offsets: `revision`, `version` u16 at 0 and 2, then u64s:
 /// virt_base 0x8, phys_base 0x10, mem_size 0x18, top_of_kernel_data 0x20, video[6] 0x28 (baseAddr, display,
@@ -49,7 +53,7 @@ pub mod args {
         (COMMAND_LINE + line + 7) & !7
     }
 
-    /// sizeof the boot_args of that layout (0x480, 736).
+    /// sizeof the boot_args of that layout (0x480, 736, 0x1080 for 4096).
     pub const fn size(line: usize) -> usize {
         boot_flags(line) + 16
     }
@@ -58,6 +62,7 @@ pub mod args {
 const _: () = assert!(args::boot_flags(BOOT_LINE_LENGTH) + 8 == 0x478, "memory ABI");
 const _: () = assert!(args::size(BOOT_LINE_LENGTH) == 0x480, "boot_args ABI");
 const _: () = assert!(args::size(BOOT_LINE_LENGTH_LEGACY) == 736, "legacy boot_args ABI");
+const _: () = assert!(args::size(BOOT_LINE_LENGTH_HOSTED) == 0x1080, "hosted 0136 boot_args ABI");
 
 /// True for a well-formed trust cache sidecar: u32 count, u32 offsets[count], then version 2 modules (version,
 /// uuid[16], entry count, sorted 24-byte entries).
@@ -171,6 +176,9 @@ pub struct BootRequest<'a> {
     pub mem_size_actual: u64,
     /// 608-byte command line
     pub legacy_boot_args: bool,
+    /// 4096-byte command line ([`BOOT_LINE_LENGTH_HOSTED`]): a kernel that exports [`BOOT_LINE_LENGTH_SYMBOL`].
+    /// `legacy_boot_args` wins over it.
+    pub long_boot_args: bool,
     /// Optional sidecars. A present sidecar needs its /chosen/memory-map property in the tree (RAMDisk or
     /// PackedRAMDisk, TrustCache, GpuAddon, RootPolicies), 16 zero bytes; a tree that names one whose sidecar is
     /// absent is refused, as DarwinBoot refuses it.
@@ -221,6 +229,17 @@ fn len(blob: Option<&[u8]>) -> u64 {
 }
 
 impl BootRequest<'_> {
+    /// The command line's length in this request's boot_args layout (608, 1024 or 4096 bytes, its NUL included).
+    pub fn line_length(&self) -> usize {
+        if self.legacy_boot_args {
+            BOOT_LINE_LENGTH_LEGACY
+        } else if self.long_boot_args {
+            BOOT_LINE_LENGTH_HOSTED
+        } else {
+            BOOT_LINE_LENGTH
+        }
+    }
+
     /// Copies the kernel's segments, the device tree and the sidecars into the window `ram` (zeroed, writable; the
     /// kernel's window is all of it) and writes boot_args. The tree's memory map is filled in before it is flattened.
     /// On failure the window's content is unspecified.
@@ -240,7 +259,7 @@ impl BootRequest<'_> {
             return Err(Error("the kernel does not fit the window"));
         }
 
-        let line = if self.legacy_boot_args { BOOT_LINE_LENGTH_LEGACY } else { BOOT_LINE_LENGTH };
+        let line = self.line_length();
         let command = self.command_line.split('\0').next().unwrap_or("").as_bytes();
         if command.len() >= line {
             return Err(Error("boot arguments too long"));
@@ -295,7 +314,7 @@ impl BootRequest<'_> {
         // addon, root policies.
         let tree_size = tree.flat_size() as u64;
         let args = align(k.end - k.base, SIZE_16K);
-        let tree_at = args + SIZE_4K;
+        let tree_at = args + align(args::size(line) as u64, SIZE_4K);
         let ramdisk_at = align(tree_at + tree_size, SIZE_4K);
         let ramdisk_bytes = align(if keep_packed { len(self.ramdisk) } else { expanded }, SIZE_4K);
         if ramdisk_bytes > window {

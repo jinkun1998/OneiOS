@@ -3348,3 +3348,23 @@ large `Failed to open store index` / `Failed to generate image` storm in SpringB
 The patch raises the limit where XNU writes launchd's values to the task ledger (`memstat_set_memlimits_locked`). It
 does not change other daemons, global jetsam thresholds, the compressor, or memory-status priorities. Host proof on
 Parallels: `kernel/tests/host.sh` passed `42/42`, including six matcher/floor cases. Phone proof is pending.
+
+## 0136-boot-line-4096.patch (a 4096-byte boot-args line, 2026-12-14; upstream 0130)
+
+**Why.** Apple's arm64 `boot_args` carries a 1024-byte command line. Combined host rows and `boot-args-add` switches
+approach the 1023-byte limit and leave little room for extra daemon-disable or debug words. Ported from upstream
+`akshaynexus/OneiOS@e3978fb6` (numbered `0130` upstream; renumbered `0136` here after local `0130..0135`).
+
+**What it changes.** Under `XNU_HOSTED`, `BOOT_LINE_LENGTH` in `pexpert/pexpert/arm64/boot.h` is 4096. `struct
+boot_args` grows to `0x1080` bytes, with `bootFlags` at `0x1070` and `memSizeActual` at `0x1078`. genassym's
+`BA_BOOT_FLAGS`/`BA_MEM_SIZE` (`start.s`), `PE_boot_args()`, `kern.bootargs` (a 4 KiB buffer on the sysctl's stack),
+stackshot's copy and IONVRAM's size check all take the new size from the header. `static_if_init` and
+`PE_parse_boot_argn` read the line up to its NUL. `pexpert/arm/pe_bootargs.c` exports `const uint32_t
+oneios_boot_line_length = BOOT_LINE_LENGTH`, which nothing in the kernel reads. `xnuhost`
+(`runtime/xnuhost/src/session/board.rs`) looks the symbol up in the collection and asks the loader for the 4096-byte
+layout (`BootRequest::long_boot_args`). Without the symbol (an older kernel) it keeps the 1024-byte layout and
+`config::fit_old_kernel` drops labels from the end of the last `oneios-disable-jobs-add=` list until the line fits
+(`docs/booter.md` 1). `0125`'s `more[512]` and `0093`'s `labels[1024]` still bound that list.
+
+**Tested:** `kernel/tests/host.sh` (including `0136` patch check) and runtime host tests (`xnuloader`, `xnuhost`,
+`oneios-conf`). **Host-tested only, not yet built into a kernel or phone-booted.**

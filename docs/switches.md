@@ -207,7 +207,7 @@ haptic-min-intensity=0
 # (oneios-motion and oneios-als-spu are not written here: xnuhost adds them when the hub gives the parts; a value
 # written here is kept as it is, so oneios-motion=0 would turn the motion devices off)
 # kernel and plug-in switches (boot-args-add appends to boot-args; set only the words you change — xnuhost takes at most
-# 511 bytes on one boot-args-add= line; all thirty-six defaults listed here for reference):
+# 4095 bytes on one boot-args-add= line; all thirty-six defaults listed here for reference):
 # boot-args-add=oneios-wifi-rssi=1 oneios-telemetry-jobs=0 oneios-pool-cut=1 oneios-pressure-big=512 oneios-disable-allowed=1 oneios-nested-exact=1 oneios-upgrade-flush=0 oneios-fill-fast-fault=1 oneios-audio-rt=1 oneios-audio-curve=1 oneios-codec-irq=1 oneios-idle-spares=1 oneios-bo-cache-idle=1 oneios-keep-room=8 oneios-dl-full=1 sheng-vsync-min=60 sheng-vsync-fixed=1 oneios-compile-s=120 oneios-snapshot-astc=0 oneios-camera-notify=1 oneios-m2v-shader-fix=1 oneios-dont-care=0 oneios-queue-priority=1 oneios-complete-on-post=0 oneios-audio-zero-step=0 oneios-gpu-role=0 oneios-display-trim-layers=0 oneios-screenrec=0 oneios-prewarm=0 oneios-prewarm-archive=0 oneios-client-cache=persistent oneios-hid-lock-key-delay=0 oneios-awdl=1 oneios-protect-runs=0 oneios-errno-summary=0 oneios-cpu-diag=0
 ```
 

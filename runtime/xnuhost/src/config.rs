@@ -29,8 +29,12 @@ pub const MAX_CPUS: usize = 8;
 /// XH_MAX_DISKS.
 pub const MAX_DISKS: usize = 6;
 
-/// boot-args holds at most this many bytes with its NUL (xnuhost.h's `char boot_args[1024]`).
-pub const BOOT_ARGS_SIZE: usize = 1024;
+/// boot-args holds at most this many bytes with its NUL: the command line of a hosted kernel with patch 0136
+/// (`xnuloader::boot::BOOT_LINE_LENGTH_HOSTED`, 4x Apple's 1024; upstream 0130). An older kernel takes
+/// [`BOOT_ARGS_SIZE_OLD_KERNEL`]; [`fit_old_kernel`] makes the line fit it.
+pub const BOOT_ARGS_SIZE: usize = 4096;
+/// The command line of a kernel without hosted patch 0136 (`xnuloader::boot::BOOT_LINE_LENGTH`), its NUL included.
+pub const BOOT_ARGS_SIZE_OLD_KERNEL: usize = 1024;
 /// The text fixups' list at most, the NULs included (`char text_fixups[1024]`).
 pub const TEXT_FIXUPS_SIZE: usize = 1024;
 
@@ -1397,7 +1401,7 @@ impl Config {
             "kernel" => self.kernel = text(value, 512)?,
             "identity" => self.identity = text(value, 512)?,
             "boot-args" => self.boot_args = text(value, BOOT_ARGS_SIZE)?,
-            "boot-args-add" => self.boot_args_add = text(value, 512)?,
+            "boot-args-add" => self.boot_args_add = text(value, BOOT_ARGS_SIZE)?,
             "display" => {
                 text(value, 16)?;
                 match DisplayBackend::parse(value) {
@@ -1799,7 +1803,7 @@ impl Config {
                             return Err(e);
                         }
                     } else if a == "--set" {
-                        let Some((key, value)) = v.split_once('=').filter(|_| v.len() < 1200) else {
+                        let Some((key, value)) = v.split_once('=').filter(|_| v.len() < BOOT_ARGS_SIZE + 176) else {
                             return Err(ConfigError::new("--set takes KEY=VALUE"));
                         };
                         if self.set(key, value).is_err() {
@@ -3760,6 +3764,42 @@ pub fn meminfo(path: impl AsRef<Path>) -> Option<(u64, u64)> {
     }
 }
 
+/// The boot arguments for a kernel without hosted patch 0136 (upstream 0130), whose command line holds `size` bytes
+/// with its NUL (1024): when `args` is too long, labels are dropped from the end of its last
+/// `oneios-disable-jobs-add=` list, and the word itself once it is empty; the guest then runs those jobs, as it did
+/// before. Returns the labels dropped; Err when the line still does not fit (the session must not boot with a cut
+/// line).
+pub fn fit_old_kernel(args: &mut String, size: usize) -> Result<Vec<String>, NoRoom> {
+    const ADD: &str = "oneios-disable-jobs-add=";
+    let mut dropped = Vec::new();
+    if args.len() < size {
+        return Ok(dropped);
+    }
+    let mut list: Vec<String> = args.split(' ').map(str::to_string).collect();
+    if let Some(at) = list.iter().rposition(|w| w.starts_with(ADD)) {
+        let mut labels: Vec<String> = list[at][ADD.len()..].split(',').map(str::to_string).collect();
+        let mut len = args.len();
+        while len >= size {
+            let Some(label) = labels.pop() else { break };
+            // the label and its comma; the last one takes the word and its space with it
+            len -=
+                if labels.is_empty() { ADD.len() + label.len() + usize::from(list.len() > 1) } else { label.len() + 1 };
+            dropped.push(label);
+        }
+        if labels.is_empty() {
+            list.remove(at);
+        } else {
+            list[at] = format!("{ADD}{}", labels.join(","));
+        }
+        *args = list.join(" ");
+    }
+    dropped.reverse();
+    if args.len() >= size {
+        return Err(NoRoom);
+    }
+    Ok(dropped)
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -3964,6 +4004,7 @@ mod tests_xiaomi_mi_a3 {
                 ),
             )
             .unwrap();
+            assert!(boot.len() < BOOT_ARGS_SIZE_OLD_KERNEL, "fold4 full boot_args overflow pre-0136 limit: {}", boot.len());
             assert!(boot.len() < BOOT_ARGS_SIZE, "fold4 full boot_args overflow: {}", boot.len());
             for want in fold4_boot_args.iter().chain(fold4_vbo_defaults.iter()).copied() {
                 assert!(words(&c.boot_args).any(|w| w == want), "missing {want} in {}", c.boot_args);

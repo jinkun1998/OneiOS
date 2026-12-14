@@ -394,9 +394,9 @@ fn image_set_settings() {
     let c = run(&["--image", &image]).unwrap();
     assert!(c.boot_args.contains("vgpu-3d=1 ") && c.boot_args.ends_with(" oneios-disable-jobs=a,b")); // after the default
     assert!(c.boot_args.starts_with(DEFAULT_BOOT_ARGS));
-    let long = format!("boot-args=-{}", "a".repeat(999));
-    let e = run(&["--image", &image, "--set", &long]).unwrap_err(); // 1000 + 24 do not fit
-    assert_eq!(e.lines, ["boot-args-add does not fit beside the guest boot args (1023 bytes at most)"]);
+    let long = format!("boot-args=-{}", "a".repeat(4071));
+    let e = run(&["--image", &image, "--set", &long]).unwrap_err(); // 4072 + 24 do not fit
+    assert_eq!(e.lines, ["boot-args-add does not fit beside the guest boot args (4095 bytes at most)"]);
     // display=, display-present=, touch-exclusive= in image/xnuhost.conf and overlay/userland/xnuhost.conf apply when
     // the command line has none (until 2026-11-27 display= and display-present= were dropped and touch-exclusive=0 was
     // overwritten in takeover).
@@ -3520,4 +3520,30 @@ fn wifi_and_gpu_level_device_defaults() {
     let s24_deadline = rig.finish(Some(&props), None, Some("gpu-level=deadline")).unwrap();
     assert_eq!(s24_deadline.gpu_level, GpuLevel::Deadline);
     let _ = fs::remove_dir_all(&dir);
+}
+
+// Hosted kernel patch 0136 (upstream 0130): a kernel without it takes 1023 bytes; labels go from the end of the last
+// oneios-disable-jobs-add= list until the line fits, then the word; a line that still does not fit is refused.
+#[test]
+fn old_kernel_line() {
+    assert_eq!(BOOT_ARGS_SIZE, 4 * BOOT_ARGS_SIZE_OLD_KERNEL);
+    let mut short = "-v oneios-disable-jobs-add=a,b".to_string();
+    assert_eq!(fit_old_kernel(&mut short, 1024), Ok(vec![]));
+    assert_eq!(short, "-v oneios-disable-jobs-add=a,b");
+    // 34 bytes: "-v oneios-disable-jobs-add=aa,bb x"
+    let mut args = "-v oneios-disable-jobs-add=aa,bb x".to_string();
+    assert_eq!(fit_old_kernel(&mut args, 34), Ok(vec!["bb".to_string()]));
+    assert_eq!(args, "-v oneios-disable-jobs-add=aa x");
+    let mut args = "-v oneios-disable-jobs-add=aa,bb x".to_string();
+    assert_eq!(fit_old_kernel(&mut args, 30), Ok(vec!["aa".to_string(), "bb".to_string()]));
+    assert_eq!(args, "-v x");
+    let mut args = "-v oneios-disable-jobs-add=aa,bb x".to_string();
+    assert_eq!(fit_old_kernel(&mut args, 4), Err(NoRoom));
+    let mut none = "x".repeat(1024);
+    assert_eq!(fit_old_kernel(&mut none, 1024), Err(NoRoom));
+    // a host row's extra added jobs go first, never another switch
+    let mut long = format!("{} oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.biomed", "y".repeat(990));
+    let dropped = fit_old_kernel(&mut long, 1024).unwrap();
+    assert_eq!(dropped, ["com.apple.PerfPowerServices", "com.apple.biomed"]);
+    assert_eq!(long, "y".repeat(990));
 }

@@ -809,6 +809,17 @@ else
   echo "skipped: 0135's limit matcher (no ${CC:-cc})"
 fi
 
+# 0136 widens hosted BOOT_LINE_LENGTH to 4096 bytes and exports oneios_boot_line_length for loader layout detection.
+p0136=kernel/patches/oneios-hosted/0136-boot-line-4096.patch
+git apply --numstat "$p0136" >/dev/null 2>&1 || fail "0136: the patch must parse"
+grep -q '^0136-boot-line-4096\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0136 must stand in the series"
+grep -qF '#define BOOT_LINE_LENGTH 4096' "$p0136" ||
+  fail "0136 must define 4096-byte BOOT_LINE_LENGTH under XNU_HOSTED"
+grep -qF 'oneios_boot_line_length = BOOT_LINE_LENGTH' "$p0136" ||
+  fail "0136 must export oneios_boot_line_length"
+ok "0136: 4096-byte hosted boot line and oneios_boot_line_length export"
+
 # OSMetaClass::preModLoad() takes the global class-loading lock until OSMetaClass::postModLoad() releases it.
 # Short-circuiting postModLoad behind `||` or `&&` leaves the global lock held forever on a link mismatch.
 postmodload_short_circuit() {

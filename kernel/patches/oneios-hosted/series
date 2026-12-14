@@ -762,3 +762,7 @@
 # limits so its Metal-backed icon cache is not killed and restarted. Other processes keep launchd's limits.
 # README.md, "0135".
 0135-iconservices-jetsam-limit.patch
+# 0136 (2026-12-14, upstream 0130): 4096-byte BOOT_LINE_LENGTH under XNU_HOSTED and exported oneios_boot_line_length
+# so xnuhost's loader picks the 4096-byte boot_args layout on kernels with this patch and fits to 1023 without it.
+# README.md, "0136".
+0136-boot-line-4096.patch

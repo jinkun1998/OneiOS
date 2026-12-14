@@ -11,8 +11,8 @@ use crate::catalog::{Catalog, Known};
 use oneios_common::json::Value;
 use oneios_switches::{check, Place, C_SPACE};
 
-/// xnuhost's limit of boot-args-add= (config.rs `text(value, 512)`).
-pub const BOOT_ARGS_ADD_MAX: usize = 511;
+/// xnuhost's limit of boot-args-add= (config.rs `text(value, BOOT_ARGS_SIZE)`).
+pub const BOOT_ARGS_ADD_MAX: usize = 4095;
 
 /// One finding, at a line (1-based; 0: the file as a whole).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -547,8 +547,8 @@ mod tests {
             .is_err(),
             "all or nothing"
         );
-        // boot-args-add= stays within xnuhost's 511 bytes
-        let long = format!("boot-args-add=x={}\n", "a".repeat(495));
+        // boot-args-add= stays within xnuhost's 4095 bytes
+        let long = format!("boot-args-add=x={}\n", "a".repeat(4080));
         assert!(edit(&c, &long, &[ch("oneios-pool-cut", "0")]).is_err());
         assert!(edit(&c, &long, &[ch("astc", "0")]).is_ok());
     }

@@ -623,6 +623,7 @@ fn place() {
         boot_flags: 0,
         mem_size_actual: 0,
         legacy_boot_args: false,
+        long_boot_args: false,
         ramdisk: Some(&disk),
         trustcache: Some(&tc),
         gpu_addon: None,
@@ -630,12 +631,13 @@ fn place() {
     };
 
     for hosted in [false, true] {
-        for legacy in [false, true] {
+        for (legacy, long) in [(false, false), (true, false), (false, true)] {
             let mut tree = m.tree().unwrap();
             let r = BootRequest {
                 virt_base: if hosted { 0x20_0000_4000 } else { BASE },
                 command_line: "debug=0x8 -v",
                 legacy_boot_args: legacy,
+                long_boot_args: long,
                 video: [0x9_0000_0000, 1, 4 * 1080, 1080, 2340, 32],
                 mem_size_actual: if hosted { 12 << 30 } else { 0 }, // ram-view: memSizeActual only, memSize stays the window
                 ..request
@@ -644,7 +646,7 @@ fn place() {
             assert!(l.slide == r.virt_base.wrapping_sub(BASE) && l.entry_va == r.virt_base + 0x1000);
             assert_eq!(l.entry_pa, r.phys_base + 0x1000);
             assert_eq!(ram[0x1000..0x1008], CODE); // __TEXT copied
-            assert!(l.args_pa == r.phys_base + 0x8000 && l.tree_pa == l.args_pa + 0x1000); // 16 KiB after the kernel's end
+            assert!(l.args_pa == r.phys_base + 0x8000 && l.tree_pa == l.args_pa + if long { 0x2000 } else { 0x1000 }); // 16 KiB after the kernel's end; 0136's 0x1080 bytes take 8 KiB
             let args = &ram[(l.args_pa - r.phys_base) as usize..];
             let f = words(&args[8..40]);
             assert!(args[0] == 2 && args[2] == 2);
@@ -653,7 +655,16 @@ fn place() {
             assert_eq!(word(0x28), 0x9_0000_0000);
             assert_eq!(word(0x60), r.virt_base + (l.tree_pa - r.phys_base));
             assert_eq!(u32::from_le_bytes(args[0x68..0x6c].try_into().unwrap()) as u64, l.tree_size);
-            assert_eq!(word(if legacy { 728 } else { 0x478 }), if hosted { 12 << 30 } else { WINDOW as u64 });
+            assert_eq!(
+                word(if legacy {
+                    728
+                } else if long {
+                    0x1078
+                } else {
+                    0x478
+                }),
+                if hosted { 12 << 30 } else { WINDOW as u64 }
+            );
             assert_eq!(&args[0x6c..0x6c + 13], b"debug=0x8 -v\0");
             // the tree in the window parses and its memory-map names the copies
             let at = (l.tree_pa - r.phys_base) as usize;
@@ -698,6 +709,16 @@ fn place() {
     assert!(refused(BootRequest { command_line: "caf\u{e9}", ..request }, &mut tree, &mut ram));
     let long = "a".repeat(1099);
     assert!(refused(BootRequest { command_line: &long, ..request }, &mut tree, &mut ram));
+    // a 0136 (upstream 0130) kernel takes it (4096 bytes with the NUL), not one more
+    assert!(BootRequest { command_line: &long, long_boot_args: true, ..request }
+        .place(&mut ram, &mut m.tree().unwrap())
+        .is_ok());
+    let longest = "a".repeat(4095);
+    assert!(BootRequest { command_line: &longest, long_boot_args: true, ..request }
+        .place(&mut ram, &mut m.tree().unwrap())
+        .is_ok());
+    let too_long = "a".repeat(4096);
+    assert!(refused(BootRequest { command_line: &too_long, long_boot_args: true, ..request }, &mut tree, &mut ram));
     let mut bad_tc = tc.clone();
     bad_tc[8] = 9;
     assert!(refused(BootRequest { trustcache: Some(&bad_tc), ..request }, &mut tree, &mut ram)); // bad trust cache

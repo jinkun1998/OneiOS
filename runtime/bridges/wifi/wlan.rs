@@ -107,7 +107,8 @@ const PACKET_ADD_MEMBERSHIP: i32 = 1;
 const PACKET_VNET_HDR: i32 = 15;
 const PACKET_QDISC_BYPASS: i32 = 20;
 const PACKET_IGNORE_OUTGOING: i32 = 23;
-const RX_BATCH: usize = 32;
+const RX_BATCH: usize = 64;
+const MAX_RX_BATCHES_PER_TURN: usize = 8;
 const RX_SLOT_LEN: usize = VNET_HDR + 65536;
 const PACKET_MR_ALLMULTI: u16 = 2;
 const VNET_HDR: usize = 10; // struct virtio_net_hdr
@@ -137,13 +138,13 @@ const TRAFFIC_REPORT_S: u64 = 60; // the `wifi: 60 s:` line
 /// The AF_PACKET socket's receive buffer: what comes from wlan0 while the guest's ring is full waits here
 /// (devices::virtio_net waits for the guest's buffers). The default (rmem_default, about 200 KiB) holds about 80
 /// coalesced-and-cut frames; 4 MiB holds a TCP window of a fast link.
-const PACKET_RCVBUF: i32 = 4 << 20;
+const PACKET_RCVBUF: i32 = 8 << 20;
 /// Its send buffer: the guest's frames that wlan0's driver has not sent yet count against it (each about 1-2 KiB
 /// of the kernel's memory, a TCP ACK too: an estimate), and a send past it is EAGAIN. The default (wmem_default,
 /// about 200 KiB) held about 100 of them: the phone's session of 2026-11-23 19:40 had 1624 such sends a minute while
-/// a download ran. 1 MiB asked (the kernel doubles it) holds about 1000; a frame that still finds it full waits
+/// a download ran. 4 MiB asked (the kernel doubles it) holds bursts cleanly; a frame that still finds it full waits
 /// (wifi::uplink).
-const PACKET_SNDBUF: i32 = 2 << 20;
+const PACKET_SNDBUF: i32 = 4 << 20;
 /// Scans iOS asks while joined are answered from the last scan's networks for this long after it (station.rs,
 /// [`Radio::joined_scan_reuse`]): wifid asks one about every 35 s while joined, and each takes the radio off the
 /// network's channel for about 5 s on this phone, whose driver takes neither low-priority flag (2026-11-23 19:40:
@@ -178,6 +179,81 @@ fn recv(fd: RawFd, buf: &mut [u8], flags: i32) -> Result<usize, i32> {
     } else {
         Ok(n as usize)
     }
+}
+
+/// One nonblocking socket batch. Derive the iovecs from a mutable borrow
+/// for the syscall; only read the packet slots once the kernel has returned.
+fn recv_packet_batch(fd: RawFd, buffers: &mut [u8]) -> Result<(usize, impl Iterator<Item = &[u8]>), i32> {
+    let (slots, _) = buffers.as_chunks_mut::<RX_SLOT_LEN>();
+    let mut slots = slots.iter_mut();
+    let mut iovecs: [libc::iovec; RX_BATCH] = std::array::from_fn(|_| {
+        let buffer = slots.next().expect("RX_BATCH packet slots");
+        libc::iovec { iov_base: buffer.as_mut_ptr().cast(), iov_len: buffer.len() }
+    });
+    // SAFETY: zeroed mmsghdr fields represent an empty message. Each message
+    // gets one distinct writable slot, vlen is the full array's length, and
+    // MSG_DONTWAIT keeps the frames thread responsive.
+    let mut msgs: [libc::mmsghdr; RX_BATCH] = unsafe { std::mem::zeroed() };
+    for (msg, iovec) in msgs.iter_mut().zip(&mut iovecs) {
+        msg.msg_hdr.msg_iov = iovec;
+        msg.msg_hdr.msg_iovlen = 1;
+    }
+    // SAFETY: all messages and their writable iovecs stay valid until return,
+    // and the packet storage is not accessed through any other reference here.
+    let n = unsafe {
+        libc::recvmmsg(fd, msgs.as_mut_ptr(), RX_BATCH as libc::c_uint, libc::MSG_DONTWAIT, std::ptr::null_mut())
+    };
+    if n < 0 {
+        return Err(last_errno());
+    }
+    let count = n as usize;
+    Ok((
+        count,
+        buffers.as_chunks::<RX_SLOT_LEN>().0.iter().zip(msgs).take(count).filter_map(|(slot, msg)| {
+            if msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+                return None;
+            }
+            slot.get(..msg.msg_len as usize)
+        }),
+    ))
+}
+
+/// Service one level-triggered poll turn. Stop wins over all I/O; a queue kick
+/// gets a send attempt before RX even if there was no deadline at poll entry.
+fn poll_frame_turn(
+    packet: RawFd,
+    stop: RawFd,
+    kick: RawFd,
+    deadline: Option<Instant>,
+    flush: impl FnOnce(Instant),
+    receive_batch: impl FnOnce(),
+) -> std::io::Result<bool> {
+    let out = if deadline.is_some() { libc::POLLOUT } else { 0 };
+    let mut fds = [
+        libc::pollfd { fd: packet, events: libc::POLLIN | out, revents: 0 },
+        libc::pollfd { fd: stop, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: kick, events: libc::POLLIN, revents: 0 },
+    ];
+    xh_core::fd::poll_slice(&mut fds, uplink::poll_ms(Instant::now(), deadline), false)?;
+    if fds[1].revents != 0 {
+        return Ok(false);
+    }
+    let kicked = fds[2].revents & libc::POLLIN != 0;
+    if kicked {
+        let mut v = [0u8; 8];
+        // SAFETY: kick is the caller's eventfd and the buffer fits its count.
+        let _ = unsafe { libc::read(kick, v.as_mut_ptr().cast(), v.len()) };
+    }
+    let now = Instant::now();
+    if kicked || fds[0].revents & libc::POLLOUT != 0 || deadline.is_some_and(|d| now >= d) {
+        flush(now);
+    }
+    // Remaining packets keep the socket readable for the next turn. A read
+    // on POLLERR consumes the pending socket error.
+    if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
+        receive_batch();
+    }
+    Ok(true)
 }
 
 /// Each netlink message of a datagram: (type, flags, seq, the message).
@@ -796,99 +872,74 @@ impl Wlan {
         br_info!("wifi: DHCP: {line}");
     }
 
-    /// wlan0's frames to the guest, and the guest's frames that wait for the socket's send buffer (wifi::uplink):
-    /// while any waits, the poll also watches POLLOUT and ends at the oldest one's bound.
+    /// wlan0's frames to the guest, and the guest's frames that wait for the socket's send buffer.
     fn frames_loop(&self) {
         let mut buffers = vec![0u8; RX_BATCH * RX_SLOT_LEN];
-        let mut iovecs: [libc::iovec; RX_BATCH] = std::array::from_fn(|i| libc::iovec {
-            // SAFETY: i < RX_BATCH, so the offset stays inside `buffers` (RX_BATCH * RX_SLOT_LEN bytes).
-            iov_base: unsafe { buffers.as_mut_ptr().add(i * RX_SLOT_LEN).cast() },
-            iov_len: RX_SLOT_LEN,
-        });
-        // SAFETY: zeroed mmsghdr array populated with each slot's iovec below.
-        let mut msgs: [libc::mmsghdr; RX_BATCH] = unsafe { std::mem::zeroed() };
-        for i in 0..RX_BATCH {
-            msgs[i].msg_hdr.msg_iov = &mut iovecs[i];
-            msgs[i].msg_hdr.msg_iovlen = 1;
-        }
         while self.running.load(Ordering::Acquire) {
-            let deadline = self.uplink.deadline();
-            let out = if deadline.is_some() { libc::POLLOUT } else { 0 };
-            let mut fds = [
-                libc::pollfd { fd: self.packet.as_raw_fd(), events: libc::POLLIN | out, revents: 0 },
-                libc::pollfd { fd: self.wake.0.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: self.kick.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            ];
-            match xh_core::fd::poll_slice(&mut fds, uplink::poll_ms(Instant::now(), deadline), false) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-            if fds[1].revents != 0 {
-                break;
-            }
-            if fds[2].revents & libc::POLLIN != 0 {
-                let mut v = [0u8; 8];
-                // SAFETY: our eventfd and an 8-byte buffer (its count, reset by the read).
-                let _ = unsafe { libc::read(self.kick.as_raw_fd(), v.as_mut_ptr().cast(), 8) };
-            }
-            if let Some(d) = deadline {
-                let now = Instant::now();
-                if fds[0].revents & libc::POLLOUT != 0 || now >= d {
+            match poll_frame_turn(
+                self.packet.as_raw_fd(),
+                self.wake.0.as_raw_fd(),
+                self.kick.as_raw_fd(),
+                self.uplink.deadline(),
+                |now| {
                     self.uplink.flush(now, VNET_HDR, &self.traffic, |p| self.packet_send(p));
-                }
-            }
-            // POLLERR too: a recv takes the socket's error (ENETDOWN when wlan0 went down), or poll would answer at
-            // once again and again
-            if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
-                self.receive(&buffers, &mut msgs);
+                },
+                || self.receive_turn(&mut buffers),
+            ) {
+                Ok(true) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                _ => break,
             }
         }
     }
 
-    /// Drains wlan0's AF_PACKET socket in batches of up to `RX_BATCH` frames via `recvmmsg` (up to 32x fewer host
-    /// syscalls on 5 GHz bursts), continuing past non-guest frames and single-frame `EINVAL` FISA UDP errors instead
-    /// of exiting the drain loop prematurely.
-    fn receive(&self, buffers: &[u8], msgs: &mut [libc::mmsghdr; RX_BATCH]) {
-        loop {
-            // SAFETY: msgs points into `buffers` (fixed for the thread's lifetime) with RX_SLOT_LEN per slot.
-            let got_msgs = unsafe {
-                libc::recvmmsg(
-                    self.packet.as_raw_fd(),
-                    msgs.as_mut_ptr(),
-                    RX_BATCH as libc::c_uint,
-                    libc::MSG_DONTWAIT,
-                    std::ptr::null_mut(),
-                )
-            };
-            if got_msgs < 0 {
-                let rc = last_errno();
-                if rc == -libc::EAGAIN || rc == -libc::EINTR {
-                    return;
-                }
-                // EINVAL: the kernel could not describe a coalesced frame in a virtio_net_hdr (Linux 6.1 FISA UDP
-                // aggregation; UDP_L4 came in 6.2). Count it and keep draining queued frames instead of stopping.
-                Traffic::add(&self.traffic.rx_errors, 1);
-                self.traffic.rx_last_errno.store(-rc, Ordering::Relaxed);
-                if rc == -libc::EINVAL {
-                    continue;
-                }
+    /// Drains up to `MAX_RX_BATCHES_PER_TURN` AF_PACKET batches per poll turn without extra `poll()` syscalls,
+    /// coalescing virtio-net RX interrupts to one per batch while checking stop and flushing queued sends between
+    /// batches so outgoing ACKs never starve under high-rate downloads.
+    fn receive_turn(&self, buffers: &mut [u8]) {
+        let mut einval_skips = 0usize;
+        for _ in 0..MAX_RX_BATCHES_PER_TURN {
+            if !self.running.load(Ordering::Acquire) {
                 return;
             }
-            if got_msgs == 0 {
-                return;
+            if self.uplink.has_pending() {
+                self.uplink.flush(Instant::now(), VNET_HDR, &self.traffic, |p| self.packet_send(p));
             }
-            let count = (got_msgs as usize).min(RX_BATCH);
-            let t = &self.traffic;
-            let (mut total_taken, mut total_bytes, mut total_full) = (0u64, 0u64, 0u64);
-            for i in 0..count {
-                let got = msgs[i].msg_len as usize;
-                if !(VNET_HDR + 14..=RX_SLOT_LEN).contains(&got) {
+            let got = self.receive_batch(buffers);
+            match got {
+                Ok(n) if n >= RX_BATCH => continue,
+                Ok(_) => return,
+                Err(rc) if rc == -libc::EINVAL && einval_skips < RX_BATCH => {
+                    // Linux 6.1 Qualcomm FISA UDP aggregation error: count it and keep draining queued frames.
+                    einval_skips += 1;
                     continue;
                 }
-                let buffer = &buffers[i * RX_SLOT_LEN..i * RX_SLOT_LEN + got];
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn receive_batch(&self, buffers: &mut [u8]) -> Result<usize, i32> {
+        let (raw_count, packets) = match recv_packet_batch(self.packet.as_raw_fd(), buffers) {
+            Ok(packets) => packets,
+            Err(rc) => {
+                if rc != -libc::EAGAIN && rc != -libc::EINTR {
+                    Traffic::add(&self.traffic.rx_errors, 1);
+                    self.traffic.rx_last_errno.store(-rc, Ordering::Relaxed);
+                }
+                return Err(rc);
+            }
+        };
+        let t = &self.traffic;
+        let (mut total_taken, mut total_bytes, mut total_full) = (0u64, 0u64, 0u64);
+        {
+            let _irq_batch = crate::devices::virtio_net::RxBatch::new();
+            for buffer in packets {
+                if buffer.len() < VNET_HDR + 14 {
+                    continue;
+                }
                 let (flags, gso_type, gso_size) = (buffer[0], buffer[1], u16::from_ne_bytes([buffer[4], buffer[5]]));
-                let frame = &buffer[VNET_HDR..got];
+                let frame = &buffer[VNET_HDR..];
                 if !frames::to_guest(frame, &self.mac) {
                     continue;
                 }
@@ -920,17 +971,15 @@ impl Wlan {
                     }
                 }
             }
-            if total_taken > 0 {
-                Traffic::add(&t.rx_frames, total_taken);
-                Traffic::add(&t.rx_bytes, total_bytes);
-            }
-            if total_full > 0 {
-                Traffic::add(&t.rx_ring_full, total_full);
-            }
-            if count < RX_BATCH {
-                return;
-            }
         }
+        if total_taken > 0 {
+            Traffic::add(&t.rx_frames, total_taken);
+            Traffic::add(&t.rx_bytes, total_bytes);
+        }
+        if total_full > 0 {
+            Traffic::add(&t.rx_ring_full, total_full);
+        }
+        Ok(raw_count)
     }
 
     /// A frame for iOS that could not be handed on: counted by kind (frames::RxDrop, the `wifi: 60 s:` line), and the
@@ -1034,7 +1083,10 @@ impl Radio for WlanRadio {
             if w.joined_scan_flags.swap(at, Ordering::Relaxed) != at
                 || w.traffic.joined_scans.load(Ordering::Relaxed) == 0
             {
-                br_info!("wifi: scans while joined: flags 0x{:x} (low priority 0x1, low span 0x100; the ones the driver takes)", JOINED_SCAN_FLAGS[at]);
+                br_info!(
+                    "wifi: scans while joined: flags 0x{:x} (low priority 0x1, low span 0x100; the ones the driver takes)",
+                    JOINED_SCAN_FLAGS[at]
+                );
             }
             Traffic::add(&w.traffic.joined_scans, 1);
             w.traffic.joined_scan_flags.store(u64::from(JOINED_SCAN_FLAGS[at]), Ordering::Relaxed);
@@ -1630,7 +1682,11 @@ fn close_session(s: Session) {
         t.rx_udp_cut,
         t.rx_ring_full,
         t.rx_errors,
-        frames::RxDrop::ALL.iter().map(|k| format!("{} {}", t.rx_drops[*k as usize], k.name())).collect::<Vec<_>>().join(", "),
+        frames::RxDrop::ALL
+            .iter()
+            .map(|k| format!("{} {}", t.rx_drops[*k as usize], k.name()))
+            .collect::<Vec<_>>()
+            .join(", "),
         t.tx_refused,
         t.tx_failed,
         t.tx_waited,
@@ -1845,6 +1901,59 @@ impl WonderOps for PhoneWonder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_turn_services_the_first_tx_kick_and_stops_during_an_rx_burst() {
+        use std::cell::RefCell;
+        use std::os::unix::net::UnixDatagram;
+
+        let (tx, rx) = UnixDatagram::pair().unwrap();
+        let (stop_tx, stop_rx) = UnixDatagram::pair().unwrap();
+        // SAFETY: creates a new eventfd; checked and owned below.
+        let fd = unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(fd >= 0);
+        // SAFETY: fd is a newly owned descriptor from eventfd.
+        let kick = unsafe { OwnedFd::from_raw_fd(fd) };
+        for n in 0..RX_BATCH as u8 + 2 {
+            tx.send(&[n]).unwrap();
+        }
+
+        let mut storage = vec![0; RX_BATCH * RX_SLOT_LEN];
+        let actions = RefCell::new(Vec::new());
+        let mut first = Vec::new();
+        assert!(poll_frame_turn(
+            rx.as_raw_fd(),
+            stop_rx.as_raw_fd(),
+            kick.as_raw_fd(),
+            None,
+            |_| actions.borrow_mut().push("tx"),
+            || {
+                actions.borrow_mut().push("rx");
+                first.extend(recv_packet_batch(rx.as_raw_fd(), &mut storage).unwrap().1.map(|packet| packet[0]));
+            },
+        )
+        .unwrap());
+        assert_eq!(actions.into_inner(), ["tx", "rx"]);
+        assert_eq!(first, (0..RX_BATCH as u8).collect::<Vec<_>>());
+        assert_eq!(poll([rx.as_raw_fd(), kick.as_raw_fd()], 0).unwrap(), [libc::POLLIN, 0]);
+
+        stop_tx.send(&[1]).unwrap();
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: kick is a live eventfd and one has exactly the eight bytes it reads.
+        assert_eq!(unsafe { libc::write(kick.as_raw_fd(), one.as_ptr().cast(), one.len()) }, 8);
+        assert!(!poll_frame_turn(
+            rx.as_raw_fd(),
+            stop_rx.as_raw_fd(),
+            kick.as_raw_fd(),
+            None,
+            |_| panic!("stop must preempt send"),
+            || panic!("stop must preempt the next receive batch"),
+        )
+        .unwrap());
+        let remaining: Vec<u8> =
+            recv_packet_batch(rx.as_raw_fd(), &mut storage).unwrap().1.map(|packet| packet[0]).collect();
+        assert_eq!(remaining, [RX_BATCH as u8, RX_BATCH as u8 + 1]);
+    }
 
     /// nl80211's, netlink's and AF_PACKET's numbers above against the build host's headers.
     #[test]

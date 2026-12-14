@@ -445,5 +445,9 @@ fn the_net_transport_edit_fits_the_pinned_source() {
     let staged = build_oneios_net::staged_text(std::fs::read_to_string(&source).unwrap()).unwrap();
     assert!(staged.contains("if (broadcast || ours || (dst[0] & 1))"));
     assert!(staged.contains("raw[12] == 0x88 && raw[13] == 0xb5) ? (DROIDVM_NET_BUFFER - DROIDVM_NET_HDR) : DROIDVM_NET_FRAME"));
+    assert!(staged.contains("DROIDVM_NET_QUEUE = 256"));
+    assert!(staged.contains("DROIDVM_NET_RING = 8192"));
+    assert!(staged.contains("droidvm_net_if_flush();"));
+    assert!(staged.contains("precedence = {.importance = 0}"));
     assert!(build_oneios_net::staged_text(staged).is_err()); // applied twice: anchors are gone
 }

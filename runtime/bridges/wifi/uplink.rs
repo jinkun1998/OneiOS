@@ -10,7 +10,7 @@
 
 use super::traffic::Traffic;
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ struct Held {
 /// The frames waiting for the socket.
 pub struct Uplink {
     held: Mutex<VecDeque<Held>>,
+    pending: AtomicBool,
     /// wifi-send-wait (docs/switches.md): false: a frame that gets EAGAIN fails at once, as before b704922
     wait: bool,
 }
@@ -92,7 +93,12 @@ fn step(
 impl Uplink {
     /// `wait`: frames that find the send buffer full wait (wifi-send-wait=on, the default), else they fail at once.
     pub fn new(wait: bool) -> Uplink {
-        Uplink { held: Mutex::new(VecDeque::new()), wait }
+        Uplink { held: Mutex::new(VecDeque::new()), pending: AtomicBool::new(false), wait }
+    }
+
+    /// Lock-free hint of whether any frame is waiting to be sent (checked between RX batches).
+    pub fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
     }
 
     fn lock(&self) -> MutexGuard<'_, VecDeque<Held>> {
@@ -116,6 +122,7 @@ impl Uplink {
         let mut q = self.lock();
         while let Step::Gone = step(&mut q, now, hdr, t, &mut send) {}
         if q.is_empty() {
+            self.pending.store(false, Ordering::Release);
             match send(packet) {
                 Ok(()) => {
                     Traffic::add(&t.tx_frames, 1);
@@ -136,6 +143,7 @@ impl Uplink {
         }
         let first = q.is_empty();
         q.push_back(Held { at: now, packet: packet.to_vec() });
+        self.pending.store(true, Ordering::Release);
         Traffic::add(&t.tx_waited, 1);
         Ok(Sent::Held { first })
     }
@@ -152,10 +160,21 @@ impl Uplink {
         mut send: impl FnMut(&[u8]) -> Result<(), i32>,
     ) -> Option<Instant> {
         loop {
-            match step(&mut self.lock(), now, hdr, t, &mut send) {
-                Step::Empty => return None,
-                Step::Full(at) => return Some(at),
-                Step::Gone => {}
+            let mut q = self.lock();
+            match step(&mut q, now, hdr, t, &mut send) {
+                Step::Empty => {
+                    self.pending.store(false, Ordering::Release);
+                    return None;
+                }
+                Step::Full(at) => {
+                    self.pending.store(true, Ordering::Release);
+                    return Some(at);
+                }
+                Step::Gone => {
+                    if q.is_empty() {
+                        self.pending.store(false, Ordering::Release);
+                    }
+                }
             }
         }
     }

@@ -1193,6 +1193,19 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "  id<MTLDevice> device=gDeviceObject;if(!device)return;\n",
                 "  std::vector<id<MTLLibrary>> loaded;\n",
                 "  for(const std::string &file:libraries){NSError *e=nil;id<MTLLibrary> l=[device newLibraryWithFile:[NSString stringWithUTF8String:file.c_str()] error:&e];if(l)loaded.push_back(l);}\n",
+                "  // This cache is private to replay; foreground/archive callers and pipeline keys are unchanged.\n",
+                "  using FunctionCache=std::unordered_map<std::string,id<MTLFunction>>;\n",
+                "  std::vector<FunctionCache> functions(loaded.size());\n",
+                "  const size_t maxFunctions=256;size_t cached=0,resolved=0,reused=0;\n",
+                "  auto resolve=[&](size_t i,const std::string &token,const std::string &constants,MTLFunctionConstantValues *values) {\n",
+                "   // token includes SOURCE@SPECIALIZED, and library slot is part of the identity.\n",
+                "   std::string key=token;key.push_back('\\0');key+=constants;\n",
+                "   auto &cache=functions[i];auto it=cache.find(key);\n",
+                "   if(it!=cache.end()){reused++;return it->second;}\n",
+                "   resolved++;id<MTLFunction> function=oneiosPrewarmFunction(loaded[i],token,values);\n",
+                "   if(function && cached<maxFunctions){cache.emplace(std::move(key),function);cached++;}\n",
+                "   return function;  // preserve lookup order, and retry every miss as before\n",
+                "  };\n",
                 "  unsigned made=0,refused=0,kept=0;size_t done=0;\n",
                 "  for(const std::string &text:lines) {\n",
                 "   if(++done>oneiosKeptMost())break;\n",
@@ -1203,12 +1216,12 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "    MTLFunctionConstantValues *vc=nil,*fc=nil;\n",
                 "    if(!oneiosPrewarmConstants(p.vertexConstants,&vc) || !oneiosPrewarmConstants(p.fragmentConstants,&fc)){refused++;continue;}\n",
                 "    bool found=false;\n",
-                "    for(id<MTLLibrary> library:loaded) {\n",
-                "     id<MTLFunction> vf=oneiosPrewarmFunction(library,p.vertex,vc);\n",
+                "    for(size_t i=0;i<loaded.size();i++) {\n",
+                "     id<MTLFunction> vf=resolve(i,p.vertex,p.vertexConstants,vc);\n",
                 "     if(!vf)continue;\n",
                 "     id<MTLFunction> ff=nil;\n",
                 "     if(p.fragment!=\"-\" && !p.fragment.empty()) {\n",
-                "      ff=oneiosPrewarmFunction(library,p.fragment,fc);\n",
+                "      ff=resolve(i,p.fragment,p.fragmentConstants,fc);\n",
                 "      if(!ff)continue;\n",
                 "     }\n",
                 "     d.vertexFunction=vf;d.fragmentFunction=ff;found=true;break;\n",
@@ -1224,6 +1237,7 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "  }\n",
                 "  NBLOG(@\"native-metal: prewarm: %u of %zu descriptors made in %llu ms (%u refused, %u already kept)\",made,lines.size(),\n",
                 "        (unsigned long long)((nowUs()-began)/1000),refused,kept);\n",
+                "  NBLOG(@\"native-metal: prewarm functions: %zu resolved, %zu reused, %zu retained\",resolved,reused,cached);\n",
                 "  if(oneiosArchiveOn())oneiosArchiveSay(\"at the boot pass's end\");\n",
                 "  oneiosCacheSay(\"at the boot pass's end\");\n",
                 " });\n",
@@ -1942,6 +1956,12 @@ mod tests {
         assert!(text.contains("nmb_heap_new_texture_swizzle("));
         assert!(text.contains("@property(nonatomic,copy) NSString *sourceName;"));
         assert!(text.contains("prewarm2.log"));
+        assert!(text.contains("std::vector<FunctionCache> functions(loaded.size())"));
+        assert!(text.contains("if(function && cached<maxFunctions)"));
+        assert!(text.contains("resolve(i,p.vertex,p.vertexConstants,vc)"));
+        assert!(text.contains("resolve(i,p.fragment,p.fragmentConstants,fc)"));
+        assert!(text.contains("native-metal: prewarm functions:"));
+
         assert!(text.contains("getenv(\"ONEIOS_PREWARM\");return v && !strcmp(v,\"1\")"));
         assert!(text.contains("getenv(\"ONEIOS_PREWARM_ARCHIVE\");return v && !strcmp(v,\"1\")"));
         assert!(text.contains("native-metal: shader cache (%s):"));

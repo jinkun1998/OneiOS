@@ -107,6 +107,10 @@ fn settings_and_sizes() {
             && c.set("task-trim", "0").is_ok()
             && !c.task_trim
     );
+    assert_eq!(c.task_trim_keep_awake, 0);
+    assert!(c.set("task-trim-keep-awake", "200").is_ok() && c.task_trim_keep_awake == 200);
+    assert!(c.set("task-trim-keep-awake", "1024").is_ok() && c.task_trim_keep_awake == 1024);
+    assert!(c.set("task-trim-keep-awake", "1025").is_err() && c.set("task-trim-keep-awake", "x").is_err());
     assert!(c.set("ram-percent", "5").is_err() && c.set("ram-percent", "101").is_err() && c.set("ram", "0").is_err());
     assert!(
         c.set("ram", "lots").is_err() && c.set("ram-host-floor", "x").is_err() && c.set("host-mem-log", "-1").is_err()
@@ -769,6 +773,25 @@ fn task_trim_pressure_hysteresis() {
     // Log phrasing omits any "and 0 MiB" suffix when TRIM_PRESSURE_MARGIN is 0.
     assert_eq!(trim_pressure_limit_text(Some(r)), "under the headroom (1536 MiB)");
     assert_eq!(trim_pressure_limit_text(None), "under the headroom");
+}
+
+#[test]
+fn trim_severe_step_hysteresis_and_zero_floor() {
+    let r = RAM_SESSION_RESERVE_LOCKED; // 1536 MiB -> limit 1280 MiB
+    assert_eq!(TRIM_SEVERE_BELOW, 256 * M);
+    assert_eq!(PRESSURE_CALM_MARGIN, 128 * M);
+    // Mild pressure (1280..1535 MiB) does not engage severe trim.
+    assert!(!trim_severe_step(false, 1526 * M, r));
+    assert!(!trim_severe_step(false, 1280 * M, r));
+    // Dropping under limit engages severe trim; hysteresis holds until 1280 + 128 = 1408 MiB.
+    assert!(trim_severe_step(false, 1279 * M, r));
+    assert!(trim_severe_step(true, 1280 * M, r));
+    assert!(trim_severe_step(true, 1407 * M, r));
+    assert!(!trim_severe_step(true, 1408 * M, r));
+    // Never active when reserve <= TRIM_SEVERE_BELOW.
+    assert!(!trim_severe_step(false, 0, 256 * M));
+    assert!(!trim_severe_step(true, 0, 256 * M));
+    assert!(!trim_severe_step(false, 0, 128 * M));
 }
 
 #[test]
@@ -2016,6 +2039,17 @@ fn session_mode() {
     write(&conf, "session-mode=takeover\ntakeover-stops=vold\n");
     assert!(mode_finish(&rig, &s24, &[]).is_err());
 
+    // takeover-cpus=: the switch applies and validates the CPU list; xnuhost checks the text's length.
+    let mut c = Config::new();
+    assert_eq!(c.takeover_cpus, "keep");
+    for ok in ["keep", "none", "3", "0-3", "0,2-4,7"] {
+        assert!(c.set("takeover-cpus", ok).is_ok() && c.takeover_cpus == ok, "{ok}");
+    }
+    assert!(c.set("takeover-cpus", &"a".repeat(64)).is_err());
+    write(&conf, "session-mode=takeover\ntakeover-cpus=3\n");
+    let c = mode_finish(&rig, &s24, &[]).unwrap();
+    assert_eq!(c.takeover_cpus, "3");
+
     // takeover-reclaim= and takeover-swappiness= (2026-11-23): the switch's memory steps, checked here, named in the
     // takeover line only when not the default (takeover-reclaim=1, keep); words xnuhost does not take are refused.
     let mut c = Config::new();
@@ -2685,7 +2719,9 @@ fn separate_user_config_precedence_and_fallback() {
     assert_eq!(c.thermal_cap_dwell_ms, 120_000);
     assert_eq!(c.thermal_cap_uclamp_max, Some(448));
     let switches = c.switches_line();
-    assert!(switches[..switches.len().min(xh_core::log::LINE_MAX)].contains("cpu-ui-hold-ms=250 frame-gap-probe=1"));
+    let switches = &switches[..switches.len().min(xh_core::log::LINE_MAX)];
+    assert!(switches.contains("cpu-ui-hold-ms=250"), "{switches}");
+    assert!(switches.contains("frame-gap-probe=1"), "{switches}");
 
     // CLI `--set` still wins over `<stage>/config/xnuhost.conf`.
     let c = run(&[
@@ -3389,6 +3425,7 @@ fn ram_backing_and_gpu_kgsl_parse_and_merge() {
     let data = dir.join("data");
     fs::create_dir_all(&img).unwrap();
     fs::create_dir_all(&data).unwrap();
+    write(img.join("kernel.kc"), "x");
     write(img.join("xnuhost.conf"), "ram-backing=dma-heap\ngpu-kgsl=vbo\n");
     let image = img.to_str().unwrap().to_owned();
     let data_str = data.to_str().unwrap().to_owned();

@@ -169,6 +169,19 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
+        also: &["keep", "none"],
+        phone: Phone::NotBooted,
+        part: "fork",
+        line: false,
+        ..text(
+            conf("takeover-cpus", Kind::Text { max_len: 64 }, "keep", None),
+            "Session",
+            "Session: Android CPUs",
+            "The CPU numbers or ranges Android's cpusets may use during the iOS session. keep: Android's own \
+             cpusets; none: no change. One UI's values are restored on the way back.",
+        )
+    },
+    Switch {
         phone: Phone::Tested,
         part: "fork",
         ..text(
@@ -206,6 +219,16 @@ pub const SWITCHES: &[Switch] = &[
         "An idle iOS task's host mappings are dropped, so ram=auto can give iOS more RAM. Off: no trim, every task \
          keeps its mappings (the sizing before).",
     ),
+    Switch {
+        line: false,
+        ..text(
+            conf("task-trim-keep-awake", Kind::Int { min: 0, max: 1024 }, "0", None),
+            "Memory",
+            "Keep recent tasks untrimmed",
+            "Least-recently-used trim budget: when host MemAvailable is healthy, keep up to this many \
+             most-recently-released tasks untrimmed. 0 trims every task idle for task-trim-idle seconds.",
+        )
+    },
     text(
         conf("timer-coalesce", BOOL, "1", Some("0")),
         "CPU",

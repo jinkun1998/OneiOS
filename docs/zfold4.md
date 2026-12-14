@@ -206,11 +206,12 @@ The kernel logged `oneios-disable-jobs-add: 2 labels added` and disabled
 
 **Changelog:**
 
-- Runtime/profile: Fold4 now adds `com.apple.ap.promotedcontentd` beside `com.apple.chronod` in
+- Runtime/profile: Fold4 now adds `@promoted` beside `@chronod` in
   [`runtime/bridges/hw/host_device.rs`](../runtime/bridges/hw/host_device.rs),
   [`runtime/xnuhost/src/config.rs`](../runtime/xnuhost/src/config.rs), and
   [`profiles/host-galaxy-zfold4-sm8475.toml`](../profiles/host-galaxy-zfold4-sm8475.toml).
-- Tooling: the phone's effective host row and the kernel's `oneios-jobs:` lines show the same two-label list.
+- Tooling: hosted 0125 expands `@chronod` and `@promoted` to their full labels; the kernel's `oneios-jobs:` lines
+  show both full names.
 - Phone proof: `out/session-logs/2026-12-11/fold4-boot67-promotedcontent-off/`; same kernel and runtime as Boot 61,
   mutable config as the only change.
 
@@ -427,10 +428,125 @@ The first 30-second window took `52,057` TLB locks and kernel entry to first fra
 hangs / `67.7 s`, `0` jetsam and `5` crashes, with no watchdog kill or XPC timeout. Proof:
 `out/session-logs/2026-12-11/fold4-boot78-final-runtime-defaults/`.
 
+### Boots 79–95: Extension Exec Denial and Per-Action Latency (`2026-12-12`)
+
+The cycle tool now reports each gesture's own touch-to-frame result, waits for SpringBoard before the startup
+exercise, and spaces gestures two seconds apart. Boots 79 and 80 first proved that
+`oneios-disable-jobs-add` does **not** control ExtensionKit providers: both named providers still launched,
+missed their five-second check-in and were killed. `oneios-disable-jobs` writes launchd's `disabled.plist`;
+ExtensionKit uses RunningBoard instead.
+
+Hosted patch `0134` adds opt-in `oneios-disable-extensions=TOKEN[,TOKEN...]`, which refuses matching executable
+paths after the path is copied but before the target image loads. The Fold4 `24B91034` kernel was built on
+Parallels through all 220 patches. `kernel.kc` SHA-256 is
+`f72a24713d3a388ec4db26385ca7630dd4836202b2c4aa989928ea03cccef006`; audit is 2,718 paired with **0 failures**,
+and stubs-check is 666 good, 0 bad. `kernel/tests/host.sh` passed `41/41`.
+
+| Boot | Configuration | Result |
+|---|---|---|
+| 87 | `0134` control, mapped reads | Settled app open `62.1 ms`; p50/p95 `99.0/478.4 ms`; health `3` provider timeouts, `1` jetsam, `5` crashes |
+| 88 | deny `PhotosFileProvider.appex` and `com.apple.CloudDocs.iCloudDriveFileProvider.appex` | Both execs refused; app open `49.9 ms`; health **`0` extension timeouts, `0` jetsam, `1` crash** |
+| 89 | deny every observed poster extension | **Rejected:** no first frame within `300 s` |
+| 90 | provider deny + `oneios-fault-around=4` | App open `47.2 ms`; p50/p95 `47.2/140.7 ms`; `32` hangs / `54.1 s` |
+| 91 | provider deny + `oneios-fault-around=8` | Unlock `501.8 ms`; p50/p95 `99.5/501.8 ms`; `60` hangs / `104.3 s`; rejected over `4` |
+| 92 | repeat provider deny + fault-around `4` | App open `65.0 ms`; p50/p95 `101.4/474.8 ms`; fault-around `4` remains variable and off by default |
+| 94 | provider deny + Mercury/Collections poster deny | **Rejected:** repeated refusals caused a retry storm, `771%` host CPU, `85.2 C` SoC and xnuhost SIGKILL |
+| 95 | provider deny repeat after the hot boots | xnuhost was SIGKILLed during the hold while Android reclaimed processes under low-memory pressure; the next A/B must reserve page-table headroom rather than run another hot boot immediately |
+
+Every successful boot restored One UI in place and cleared its mutable config. Provider denial is effective but
+opt-in because it removes the Photos and CloudDocs file-provider capabilities. Fault-around `4` needs another
+repeat before it can replace the current opt-in state. The remaining measured bottleneck is host pressure from
+roughly `4.8–5.5` million user task maps, `600–700 MiB` of host page tables and background extension/GPU work;
+the next A/B raises Fold4's awake-task RAM estimate so `ram=auto` leaves enough host headroom for those tables.
+
+### Boots 96-100: RAM Headroom and vCPU Count (`2026-12-12`)
+
+The next A/B changed one axis at a time on the same `0134` kernel. Boots 96 and 97 used
+`ram-tasks-awake=240` with eight guest vCPUs; Boot 98 tried disabling `com.apple.PosterBoard`; Boots 99 and 100
+then compared seven and six guest vCPUs with the same RAM headroom. Provider exec denial stayed enabled in these
+boots because Boot 88 proved it removes extension timeouts and jetsam pressure; it remains opt-in because the
+Photos and CloudDocs file-provider capabilities disappear.
+
+| Boot | Configuration | Result |
+|---|---|---|
+| 96 | eight vCPUs, `ram-tasks-awake=240` | Guest RAM `5376 MiB`; app open `52.0 ms`; p50/p95 `92.0/398.0 ms`; lowest host `MemAvailable` `1702 MiB`; no xnuhost kill |
+| 97 | repeat of Boot 96 | Unlock `338.0 ms`; app open `49.3 ms`; app close `383.2 ms`; p50/p95 `105.8/383.2 ms`; `69` hangs; lowest host `MemAvailable` `1853 MiB` |
+| 98 | add `com.apple.PosterBoard` to the disabled-job list | **Rejected:** `MercuryPosterExtension` still launched, host CPU saturated, and xnuhost was SIGKILLed |
+| 99 | seven vCPUs, `ram-tasks-awake=240` | **Best:** `8/10` settled gestures drew a frame; Control Center open `23.6 ms`, dismiss `181.9 ms`, app close `136.1 ms`; p50/p95 `136.1/207.3 ms`; `20` hangs; lowest host `MemAvailable` `1725 MiB`; no xnuhost kill |
+| 100 | six vCPUs, `ram-tasks-awake=240` | **Rejected:** p50/p95 `159.9/327.3 ms`; `43` hangs; lowest host `MemAvailable` `1537 MiB`; guest RAM briefly grew to `5888 MiB` |
+
+Seven guest vCPUs leave one Cortex-A510 for Android while preserving all four performance-class guest CPUs and
+three little guest CPUs. Eight vCPUs occupied every little core as well; six removed another guest performance CPU
+and reduced headroom. The Fold4 defaults therefore become `ram-tasks-awake=240` and `cpus=7`. The S24 Ultra default
+is unchanged.
+
+**Changelog:**
+
+- Per-action cycle report: [`6e9858ff`](https://github.com/jinkun1998/OneiOS/commit/6e9858ff), [`58a6da38`](https://github.com/jinkun1998/OneiOS/commit/58a6da38), [`df16ad61`](https://github.com/jinkun1998/OneiOS/commit/df16ad61).
+- SpringBoard-aware exercise and gesture settle: [`c25680e6`](https://github.com/jinkun1998/OneiOS/commit/c25680e6), [`9a97ec02`](https://github.com/jinkun1998/OneiOS/commit/9a97ec02).
+- Extension exec denial: [`8afd724d`](https://github.com/jinkun1998/OneiOS/commit/8afd724d), [`0604b63e`](https://github.com/jinkun1998/OneiOS/commit/0604b63e).
+
 **Changelog:**
 
 - Bulk kernel paging host-map batching: [`b7f04117`](https://github.com/jinkun1998/OneiOS/commit/b7f04117).
 - Fold4 promoted-content default: [`4d858e0d`](https://github.com/jinkun1998/OneiOS/commit/4d858e0d).
+
+### Boots 146-170: Remaining UI-Stall A/B (2026-12-13)
+
+The repeatable ten-gesture exercise continued to expose variable unlock, swipe and app-open latency. The useful
+results separated real fixes from noise:
+
+| Boot | Change | Result |
+|---|---|---|
+| 146 | baseline | `5/10` responses; p95 `102.3/481.2 ms` |
+| 150 | provider exec denial + 60 Hz | `7/10`; p95 `106.4/154.7 ms` |
+| 157 | deferred malloc reclaim only | `9/10`; p95 `458.9 ms`; app open missed |
+| 165 | reclaim repeat | `6/10`; p95 `364.8 ms`; unlock `301.7 ms`; app open `68.7 ms` |
+| 167 | `cpu-pin=0` | **Rejected:** `8/10`, p95 `288.9 ms`, but hangs reached `156.6 s` |
+| 169 | cpufreq class `0x388` | **Rejected:** `5/10`, p95 `410.9 ms` |
+| 170 | disable `iconservicesagent` | **Rejected:** no jetsam kill, but SpringBoard icon errors, `47` hangs / `80.7 s`, only `3/10` settled responses |
+
+`SYS_bsdthread_ctl` was not the bottleneck: syscall number `478` averaged about `9 us`, not `478 us`. Boot 169 instead
+showed `iconservicesagent` at `85-97%` CPU, `47,567` `madvise` calls and `13,379` virtual-memory faults in one window,
+then a `93,486 KB` per-process jetsam kill and restart. Hosted patch `0135` raises only that daemon's memory limit; the Fold4 host row requests `256 MiB`.
+
+### Boots 172-174: GPU Background Bind Yield & HIDL 1.4 Wi-Fi Attach (2026-12-13)
+
+All three boots ran on `SM-F936B` (`RFCT813G9SR`, iOS 27.2.1 `24B91034`) with the same temporary mutable session config (`hz=60`, `cpu-pin=1`, `cpu-ui-hold-ms=20`, `oneios-cpufreq-classes=0x3c8`, `oneios-malloc-reclaim=backboardd,SpringBoard,lsd`, `oneios-icons-jetsam-limit=256`, `oneios-disable-extensions=PhotosFileProvider.appex,com.apple.CloudDocs.iCloudDriveFileProvider.appex`; cleared back to defaults after Boot 174) and the ten-gesture startup + settled exercises:
+
+| Boot | Change | Startup Exercise | Settled Exercise | Peak `BIND_RANGES` Window (`frame: 10 s`) | Wi-Fi Supplicant (`xnuhost.log`) | Return & Health |
+|---|---|---|---|---|---|---|
+| 172 | Baseline (`0135` + `malloc-reclaim=lsd`) | `2/10` (`150.7`, `362.4 ms`) | `4/10` (`p50 69.6`, `p95/max 148.7 ms`; unlock/CC missed) | `87,078` binds (`202` calls, `506.6 ms`): `first sub -> flush` `5.2/167.8/422.7 ms`, `GPU` `5.2/67.1/93.9 ms` | `no ISupplicant/default ... -ENOENT` (HIDL only probed at `waited == 0`) | `69 s` `inplace` (`pull-log` failed open checkpoint) |
+| 173 | [`gpu3d_kgsl_vbo.rs`](../runtime/xnuhost/src/gpu3d_kgsl_vbo.rs) (`BG_BIND_BATCH=64`, 50 ms render-flight yield in `SmmuBindGate`) + [`supplicant.rs`](../runtime/bridges/wifi/supplicant.rs) / [`chip.rs`](../runtime/bridges/wifi/chip.rs) HIDL `-ENOENT` retry | **`5/10`** (`82.8–524.0 ms`) | **`5/10`** (`p50 149.3`, `p95/max 362.4 ms`; unlock `362.4 ms`) | `86,646` binds (`259` calls, `627.1 ms`) + `47,719` (`117` calls, `374.2 ms`): `first sub -> flush` `5.2/`**`67.1`**`/578.9 ms`, `GPU` `7.3/67.1/107.1 ms` | Added `wlan0`, then `@1.0` `registerCallback` failed: `unknown failure` (`"deprecated"` on `@1.4`) | `73 s` `inplace`; `0` jetsam/timeouts, `1` crash (`spotlightknowledged.updater`), `44` hangs (`59.6 s`) |
+| 174 | Same `kgsl-vbo` + HIDL `@1.1..@1.4` `registerCallback_1_x` (code `58`), `set{Pairwise,Group}Cipher_1_4`, `@1.3`/`@1.4` callbacks & status desc log | `1/10` (`58.9 ms`; 1 helper copy fallback at line 2053) | `4/10` (`p50 158.7`, `p95/max 383.3 ms`) | `76,542` binds (`256` calls, `561.5 ms`) + `77,522` (`161` calls, `413.3 ms`): `first sub -> flush` `4.2/`**`67.1`**`/401.5 ms`, `GPU` `7.3/67.1/119.1 ms` | **`android.hardware.wifi.supplicant@1.4::ISupplicant/default (HIDL) (wlan0)`**, `0` errors | `67 s` `inplace`; `0` jetsam/timeouts, `1` crash (`spotlightknowledged.updater`), `43` hangs (`92.7 s`) |
+
+Host tests passed before Boot 174 build: `onebridges` `wifi::supplicant` (`6/6`) and `wifi::chip` (`4/4`), `xnuhost` `gpu3d_kgsl_vbo::tests` (`18/18` before Boot 173, `gpu3d_kgsl_vbo.rs` unchanged for Boot 174), and `elf-check` (`0` failures). Live HIDL `@1.4` join/DHCP and `onAssociationRejected_1_4` / `onStateChanged_1_3` runtime callbacks remain host-tested (no interactive join ran in Boot 174).
+
+### Boots 175–178: Lazy Release Sync, Direct-AHB RGBX Fix & Calm Trim Deferral (`2026-12-13`, phone-booted)
+
+All four boots ran on `SM-F936B` (`RFCT813G9SR`, iOS 27.2.1 `24B91034`, `hz=60`):
+
+- **Boot 175:** Added lazy map-only release sync (`ops_wake_host` in [`runtime/abi/src/stub.rs`](../runtime/abi/src/stub.rs), [`runtime/xnuhost/stub/src/main.rs`](../runtime/xnuhost/stub/src/main.rs), [`runtime/xnuhost/src/task.rs`](../runtime/xnuhost/src/task.rs)), cutting `maps by release` mean from `69.43` to `36.36 us`, and preserved `oneios-display`'s direct-AHB path across transient `ESTALE` errors ([`runtime/display/src/xhd/run.rs`](../runtime/display/src/xhd/run.rs), `0` copy fallbacks).
+- **Boot 176:** Added graduated mild/severe `task-trim-keep-awake` hysteresis (`TRIM_SEVERE_BELOW = 256 MiB`) and `oneios-bb-block-mib=32`, cutting `BIND_RANGES` ops by `57%` and bind time by `42%` (settled exercise `7/10`, `p50 166.0 ms`).
+- **Boot 177:** Proved `ram-session-reserve=1280M` + `task-trim-keep-awake=200` gives `+0` under-pressure trims; exposed a SurfaceFlinger Skia Ganesh GL `SIGABRT` on `BGRA_8888` write-only AHB; `MAX_BIND_BATCH=4096` / `16 MiB` unbind slice regressed `retired -> flush max` (`7.7 -> 256.4 ms`) and was reverted to `512 / 128 / 4 MiB`.
+- **Boot 178 (`out/session-logs/2026-12-13/fold4-boot178-sf-rgbx-vbo512-trim-quiet-60hz/`):**
+  - Switched write-only AHB buffers to `RGBX_8888`/`RGBA_8888` ([`OneiOSDisplay.java`](../runtime/display/java/OneiOSDisplay.java), [`runtime/display/src/xhd/{mod.rs,run.rs,snapshot.rs,present.rs}`](../runtime/display/src/xhd/present.rs)) — `0` SurfaceFlinger crashes, `0` new tombstones, live `direct-ahb single-pass` presentation (`4.1–8.8 ms` post mean) throughout the session.
+  - Added 5 s calm `task-trim` touch-quiet deferral ([`input.rs`](../runtime/xnuhost/src/input.rs), [`task.rs`](../runtime/xnuhost/src/task.rs)), dropping settled trims from `+41` (`1,293 ms`) to `+4` (`79 ms`, max `22 ms`, `+0` pressure).
+  - Settled exercise reached `7/10` (`p50 106.1 ms`, `p95/max 128.8 ms`). Remaining latency spikes traced in logs to: (1) `virtio_gpu::worker` running inline `CREATE_BLOB` and stalling flushes (`retired -> flush` up to `346.0 ms`), (2) `kgsl-vbo` `unbind_worker` running `115` unbinds (`725 ms`) during settled gestures and `Class::Default` sleeping on `render_in_flight`, and (3) `37–40 MiB` `RGBA16F` targets bypassing `oneios-bb-block-mib=32` into standalone `long` blobs (`227,121` `BIND_RANGES` ops / `2,561 ms`).
+
+### Boot 179 & Upstream Runtime Picks (`2026-12-14`, host-tested only — not yet phone-booted)
+
+- **Boot 179 Fold4 host runtime & pool fixes (Galaxy S24 Ultra defaults unchanged):**
+  - [`runtime/xnuhost/src/virtio_gpu.rs`](../runtime/xnuhost/src/virtio_gpu.rs): Dedicated `virtio-gpu-r` (`fast_worker`) thread when `concurrent_submit()` is enabled so `worker()` keeps popping virtqueue 0 and serving `CMD_RESOURCE_FLUSH` / `CMD_SET_SCANOUT_BLOB` / slow-lane dispatch without blocking on fast-lane `CREATE_BLOB` / `SUBMIT_3D`.
+  - [`runtime/xnuhost/src/gpu3d_kgsl_vbo.rs`](../runtime/xnuhost/src/gpu3d_kgsl_vbo.rs): 3-tier `SmmuBindGate` (`bind_class_policy`: `Render`/`Front` urgent `512`, `Default` `128` yielding only to urgent waiters, `Background` + `unbind_worker` `128` yielding to both), `BG_UNBIND_TOUCH_QUIET_NS = 2 s` unbind deferral below `BG_UNBIND_HIGH_WATER`, lock-free `ArenaChild::DmaHeapSlices` (`Box<[AtomicU32]>` + `import_lock`), and `unbind_worker` `drop(vbo)` ordering fix before `idle_cv.notify_all()`.
+  - [`runtime/xnuhost/src/config.rs`](../runtime/xnuhost/src/config.rs): Updated Fold4 `kgsl-vbo` (`gpu-kgsl != svm`) boot args to `oneios-bb-block-mib=48 oneios-bb-idle-ms=60000 oneios-bb-idle-max-mib=512 oneios-bb-bo-cache-mb=128 oneios-bo-cache-idle=0 oneios-idle-dl-fps=1` so `37–40 MiB` targets fit in the `Places` pool without idle eviction.
+- **Upstream `akshaynexus/OneiOS` runtime picks (`v0.1.62`–`v0.1.83+`):**
+  - [`runtime/core/src/virtio.rs`](../runtime/core/src/virtio.rs), [`virtio_gpu.rs`](../runtime/xnuhost/src/virtio_gpu.rs): PR #176 per-`(ctx, ring)` `PendingFences`, PR #193 `Guard::push_batch` single-IRQ multi-fence publish, and PR #235 dedicated `fast_wait_cv` dependency wakeups.
+  - [`runtime/display/src/xhd/present.rs`](../runtime/display/src/xhd/present.rs): PR #173 + PR #193 `Option<Arc<OwnedFd>>` release fences, multi-slot bypass around fenced slots, and `eventfd`-backed `wait_for_fence`.
+  - [`runtime/xnuhost/src/gpu3d_kgsl.rs`](../runtime/xnuhost/src/gpu3d_kgsl.rs), [`gpu3d_kgsl_svm.rs`](../runtime/xnuhost/src/gpu3d_kgsl_svm.rs): PR #179 `MidWatch` generation-tracked idle-clock watchdog (shared with Fold4 `kgsl-vbo`), plus top-level `walk.record_va` fix in `collect_pm4_referenced_bos_from_spans`.
+  - [`input.rs`](../runtime/xnuhost/src/input.rs), [`task.rs`](../runtime/xnuhost/src/task.rs), [`frame_path.rs`](../runtime/xnuhost/src/frame_path.rs): PR #268 `eventfd` input stop + dead evdev unwatch (keeping `devices.lid` hinge support), PR #269 `task::destroy` `generation` + `exited` condvar teardown, and PR #271 `frame-slow:` wait-phase breakdown under `frame-gap-probe=1`.
+
+**Proof state:** host-tested on Parallels and built into `out/runtime-boot179`; **not yet phone-booted** (`RFCT813G9SR` disconnected from ADB). Passing host tests on Parallels: `xh-core virtio::` (`18/18`), `xnuhost virtio_gpu::` (`25/25`), `xnuhost gpu3d_kgsl` (`-- --test-threads=1`, `120/120`, `1` ignored), `xnuhost input::` (`11/11`), `xnuhost task::` (`17/17`), `xnuhost frame_path::` (`4/4`), `xnuhost config::` (`41/41`), and `oneios-display` (`-- --test-threads=1`, `60/60`, `1` ignored, plus `24` `displayctl` checks and `java_modes` `1/1`). `oneios-tool build runtime out/runtime-boot179` exited `0` (`xnuhost` `3,795,592` bytes, `elf-check`: `6` dynamic ELFs + `11` static, `0` failures).
 
 ---
 
@@ -442,5 +558,5 @@ Recorded in [profiles/host-galaxy-zfold4-sm8475.toml](../profiles/host-galaxy-zf
 - **Firmware & Kernel:** Android 16 (`BP2A.250605.031.A3.F936BXXUCIZJC`), Linux `5.10.252-android12-9-31998796-abF936BXXUCIZJC` (`4 KiB` pages, **39-bit user VA**, KernelSU, SELinux enforcing, `# CONFIG_UDMABUF is not set`).
 - **CPU:** 4× Cortex-A510 + 3× Cortex-A710 + 1× Cortex-X2 (`core_ctl` isolates cluster `4..6` & `7` unless un-isolated by `cpu-core-ctl-unisolate=1`).
 - **GPU:** Adreno 730 (`0x7030002`, Adreno730v3) on `/dev/kgsl-3d0`; `dma_heap` (`/dev/dma_heap/system`) and `KGSL_MEMFLAGS_VBO` available despite no `/dev/udmabuf`.
-- **RAM:** 12 GB (`11251 MiB` total reported by Linux; zero-copy `kgsl-vbo` default `ram-gpu-reserve=256M` -> `4864 MiB` `ram=auto` guest RAM in Boot 29; `ram-tasks=360`, `ram-tasks-awake=160`, `ram-task-cost=2M`, `ram-session-reserve=1536M`).
+- **RAM:** 12 GB (`11251 MiB` total reported by Linux; zero-copy `kgsl-vbo` default `ram-gpu-reserve=256M`; `ram-tasks=360`, `ram-tasks-awake=240`, `ram-task-cost=2M`, `ram-session-reserve=1536M`). Boots 96-100 used `5376 MiB` guest RAM with the higher awake-task estimate and kept host `MemAvailable` above `1537 MiB`.
 - **Displays:** Inner panel `1812x2176@120` (`card0-DSI-1`); cover panel `904x2316@120` (`card0-DSI-2`).

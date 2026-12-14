@@ -107,6 +107,9 @@ pub const TASK_TRIM_IDLE: u32 = 30;
 /// (1536 + 512 = 2048 MiB) engaged pressure mode immediately and the 2 s idle timeout caused a trim/refault storm.
 pub const TRIM_PRESSURE_MARGIN: u64 = 0;
 pub const TASK_TRIM_IDLE_PRESSED: u32 = 10;
+/// Severe task-trim pressure margin below `ram-session-reserve` (256 MiB): only below `reserve - TRIM_SEVERE_BELOW`
+/// is `task-trim-keep-awake`'s mild-pressure half-floor dropped to 0 and per-tick pacing lifted.
+pub const TRIM_SEVERE_BELOW: u64 = 256 << 20;
 /// The host's pressure line (docs/booter.md 2.2, "The host's pressure"): swap-ins at or over this many bytes a second
 /// over 5 s start an event (the phone, 2026-11-23: 31-42 MB/s at the end, 0.1-2.5 MB/s before).
 pub const PRESSURE_SWAP_IN: u64 = 4 << 20;
@@ -530,6 +533,7 @@ const GIVEN_KEYS: &[&str] = &[
     "touch-exclusive",
     "session-mode",
     "takeover-stops",
+    "takeover-cpus",
     "takeover-reclaim",
     "takeover-swappiness",
     "pen",
@@ -594,12 +598,14 @@ const GIVEN_KEYS: &[&str] = &[
     "gpu-off-level",
     "gpu-anim-hold-ms",
     "cpu-ui-hold-ms",
+    "cpus",
     "ipi-coalesce-us",
     "frame-gap-probe",
     "stop-loop",
     "uclamp-rule",
     "task-trim",
     "task-trim-idle",
+    "task-trim-keep-awake",
     "timer-coalesce",
     "non-pac-emu",
     "a64-table",
@@ -760,6 +766,10 @@ pub struct Config {
     /// names it in the takeover line; the switch reads it from the image's xnuhost.conf and does the stops. "" = not
     /// given (the switch's default list)
     pub takeover_stops: String,
+    /// takeover-cpus=keep|none|CPU[-CPU][,...]: the CPUs Android's cpusets may use during the iOS session.
+    /// xnuhost only checks the text's length; the OneOS switch validates the CPU list, applies it before xnuhost
+    /// starts and restores One UI's values on the way back.
+    pub takeover_cpus: String,
     /// takeover-reclaim=0|1 (1) and takeover-swappiness=N|keep (keep; N 0-200): the OneOS switch's memory steps in
     /// session-mode=takeover, after its stops and before xnuhost (docs/booter.md 2.9d, "More RAM in the takeover";
     /// oneos/interface.md 4a): the caches dropped and zram compacted; vm.swappiness for the session, put back by the
@@ -926,6 +936,8 @@ pub struct Config {
     pub task_trim: bool,
     /// task-trim-idle=SECONDS (30): no release for this long and a task is trimmed
     pub task_trim_idle: u32,
+    /// task-trim-keep-awake=N (0): keep at least N most-recently-released tasks untrimmed unless pressed
+    pub task_trim_keep_awake: u32,
     /// timer-coalesce (on): a later deadline or a cancel leaves the vCPU's host timer armed (cpu::TIMER_COALESCE)
     pub timer_coalesce: bool,
     /// non-pac-emu (auto): ARMv8.0 software PAC/LSE/RCpc SIGILL emulation (arm64_emu.rs); inactive when XH_FEATURE_PAC != 0
@@ -1246,6 +1258,7 @@ impl Config {
             touch_exclusive: false, // the touchscreen grab: a bench preview, or session-mode=takeover (which turns it on)
             session_mode: SessionMode::Hosted, // the default session, byte for byte as before session-mode existed
             takeover_stops: String::new(),
+            takeover_cpus: "keep".to_owned(),
             takeover_reclaim: true,
             takeover_swappiness: None,
             host_info: false,
@@ -1318,6 +1331,7 @@ impl Config {
             uclamp_rule: UclampRule::Work,
             task_trim: true,
             task_trim_idle: TASK_TRIM_IDLE,
+            task_trim_keep_awake: 0,
             timer_coalesce: true,
             non_pac_emu: NonPacEmu::Auto,
             a64_table: String::new(),
@@ -1490,6 +1504,7 @@ impl Config {
             // the switch's stop list in session-mode=takeover: checked here, done by the switch
             "takeover-stops" if takeover_stops_ok(value) => self.takeover_stops = value.to_owned(),
             "takeover-stops" => return Err(SetError::BadValue),
+            "takeover-cpus" => self.takeover_cpus = text(value, 64)?,
             "takeover-reclaim" => self.takeover_reclaim = flag(value)?,
             "takeover-swappiness" if value == "keep" => self.takeover_swappiness = None,
             "takeover-swappiness" => self.takeover_swappiness = Some(number(value, 0, 200)?),
@@ -1614,6 +1629,7 @@ impl Config {
             "uclamp-rule" => self.uclamp_rule = named(UclampRule::parse(value))?,
             "task-trim" => self.task_trim = flag(value)?,
             "task-trim-idle" => self.task_trim_idle = number(value, 1, 86400)?,
+            "task-trim-keep-awake" => self.task_trim_keep_awake = number(value, 0, 1024)?,
             "timer-coalesce" => self.timer_coalesce = flag(value)?,
             "non-pac-emu" => self.non_pac_emu = named(NonPacEmu::parse(value))?,
             "a64-table" => self.a64_table = text(value, 512)?,
@@ -1870,6 +1886,7 @@ impl Config {
         take!(self, image, "identity-ecid", identity_ecid);
         take!(self, image, "identity-udid-version", identity_udid_version);
         take!(self, image, "takeover-stops", takeover_stops);
+        take!(self, image, "takeover-cpus", takeover_cpus);
         take!(self, image, "takeover-reclaim", takeover_reclaim);
         take!(self, image, "takeover-swappiness", takeover_swappiness);
         // display= of the image set (image/xnuhost.conf or overlay/userland/xnuhost.conf): until 2026-11-27 it was
@@ -1996,6 +2013,15 @@ impl Config {
         if !self.given("cpu-ui-hold-ms") && !image.given("cpu-ui-hold-ms") && device.given("cpu-ui-hold-ms") {
             self.cpu_ui_hold_ms = device.cpu_ui_hold_ms;
         }
+        if !self.given("cpus") {
+            self.ncpu = if image.given("cpus") {
+                image.ncpu
+            } else if device.given("cpus") {
+                device.ncpu
+            } else {
+                self.ncpu
+            };
+        }
         take!(self, image, "ipi-coalesce-us", ipi_coalesce_us);
         if !self.given("ipi-coalesce-us") && !image.given("ipi-coalesce-us") && device.given("ipi-coalesce-us") {
             self.ipi_coalesce_us = device.ipi_coalesce_us;
@@ -2005,6 +2031,7 @@ impl Config {
         take!(self, image, "uclamp-rule", uclamp_rule);
         take!(self, image, "task-trim", task_trim);
         take!(self, image, "task-trim-idle", task_trim_idle);
+        take!(self, image, "task-trim-keep-awake", task_trim_keep_awake);
         take!(self, image, "timer-coalesce", timer_coalesce);
         take!(self, image, "non-pac-emu", non_pac_emu);
         take!(self, image, "a64-table", a64_table);
@@ -2196,14 +2223,16 @@ impl Config {
         // 18 GB/10s forever. Under forced `gpu-kgsl=svm`, bound backboardd's pooled block size, reserve window, and
         // BO cache (`oneios-bb-*`, read by RtSwitches.inc) so non-PM4-narrowable Shared/Staging host pools shrink 4x
         // (cutting per-submit kgsl-svm upload/download scan bytes); under zero-copy `kgsl-vbo` (`gpu-kgsl=auto|vbo`),
-        // use 4 MiB blocks with a 45 s reserve / 45 s idle trim (384 MiB idle cap) and 128 MiB BO cache so warm BOs stay
-        // bound across frames without thrashing. Added after user/image boot-args and boot-args-add so any explicit
-        // override wins individually.
+        // use 48 MiB blocks (tuned up from Boot 176's 32 MiB blocks, which cut bind ops -57% and bind time -42% on
+        // 4 KiB guest pages), a 60 s idle trim (512 MiB idle cap), 128 MiB BO cache, and `oneios-bo-cache-idle=0`
+        // (no idle trim of Turnip's freed-BO cache; `oneios-bb-reserve-ms` left unset) so warm BOs stay bound across
+        // frames without thrashing. Added after user/image boot-args and boot-args-add so any explicit override wins
+        // individually.
         if self.host.is_some_and(|h| h.0.name == "galaxy-zfold4") && self.gpu != Gpu::TwoD {
             let fold4_gpu_args = if self.gpu_kgsl == GpuKgsl::Svm {
                 "oneios-bb-block-mib=4 oneios-bb-reserve-ms=5000 oneios-bb-bo-cache-mb=16 oneios-idle-dl-fps=1"
             } else {
-                "oneios-bb-block-mib=4 oneios-bb-reserve-ms=45000 oneios-bb-idle-ms=45000 oneios-bb-idle-max-mib=384 oneios-bb-bo-cache-mb=128 oneios-idle-dl-fps=1"
+                "oneios-bb-block-mib=48 oneios-bb-idle-ms=60000 oneios-bb-idle-max-mib=512 oneios-bb-bo-cache-mb=128 oneios-bo-cache-idle=0 oneios-idle-dl-fps=1"
             };
             if add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, fold4_gpu_args).is_err() {
                 return Err(ConfigError::new(format!(
@@ -2283,6 +2312,9 @@ impl Config {
     /// The guest's RAM: the command line's ram=, else the image set's, else auto; the lock, the valve, what fits.
     fn finish_ram(&mut self, image: &Config, device: &Config, can_lock: &dyn Fn() -> bool) -> Result<(), ConfigError> {
         take!(self, image, "ram", ram_bytes);
+        if !self.given("ram") && !image.given("ram") && device.given("ram") {
+            self.ram_bytes = device.ram_bytes;
+        }
         take!(self, image, "ram-view", ram_view); // docs/booter.md 2.2 "The memory view"
         take!(self, image, "ram-percent", ram_percent);
         take!(self, image, "ram-host-floor", ram_host_floor);
@@ -2618,6 +2650,7 @@ impl Config {
             | "thermal-cap-dwell-ms"
             | "thermal-cap-uclamp-max"
             | "cpu-ui-hold-ms"
+            | "cpus"
             | "ipi-coalesce-us"
             | "pen"
             | "encoder"
@@ -2625,6 +2658,7 @@ impl Config {
             | "session-mode"
             | "wifi"
             | "gpu-level"
+            | "ram"
             | "ram-gpu-reserve"
             | "ram-tasks"
             | "ram-tasks-awake"
@@ -2721,8 +2755,8 @@ impl Config {
 /// The boot arguments when neither the command line nor the image set gives any.
 pub const DEFAULT_BOOT_ARGS: &str =
     "debug=0x14e serial=3 -v kt_fixed_zones=120 -no_slto_panic ml-timeout-lock-panic-scale=40 tlto_us=0 \
-sheng-smp=1 armcpu-self-ipi=1 armcpu-spi-ipi=1 use_contiguous_hint=0 interrupt-masked-debug-mode=0 \
-sched_preemption_disable_debug_mode=0 wdt=-1 native-source-storage=1 vgpu-3d=1 droidvm-gpu-metal=1";
+sheng-smp=1 armcpu-self-ipi=1 armcpu-spi-ipi=1 use_contiguous_hint=0 wdt=-1 native-source-storage=1 \
+vgpu-3d=1 droidvm-gpu-metal=1";
 
 /// The keys a host table entry may give as device defaults.
 /// The Xiaomi Mi A3's DroidVMCpufreq class mask (hosted 0115, `oneios-cpufreq-classes=`): bit N is perfcontrol class N;
@@ -2744,6 +2778,7 @@ fn device_key(key: &str) -> bool {
             | "display-ack"
             | "gpu-anim-hold-ms"
             | "cpu-ui-hold-ms"
+            | "cpus"
             | "ipi-coalesce-us"
             | "hz"
             | "width"
@@ -2757,6 +2792,7 @@ fn device_key(key: &str) -> bool {
             | "session-mode"
             | "wifi"
             | "gpu-level"
+            | "ram"
             | "ram-gpu-reserve"
             | "ram-tasks"
             | "ram-tasks-awake"
@@ -3394,10 +3430,12 @@ impl Config {
             "session-mode" => self.session_mode.as_str().to_string(),
             "takeover-stops" if self.takeover_stops.is_empty() => "default".to_string(),
             "takeover-stops" => self.takeover_stops.clone(),
+            "takeover-cpus" => self.takeover_cpus.clone(),
             "stop-loop" => self.stop_loop.as_str().to_string(),
             "takeover-reclaim" => on(self.takeover_reclaim),
             "takeover-swappiness" => self.takeover_swappiness.map_or("keep".to_string(), |n| n.to_string()),
             "task-trim" => on(self.task_trim),
+            "task-trim-keep-awake" => self.task_trim_keep_awake.to_string(),
             "timer-coalesce" => on(self.timer_coalesce),
             "non-pac-emu" => self.non_pac_emu.as_str().to_string(),
             "ram-fit-terms" => (if self.ram_fit_terms_old { "old" } else { "tasks" }).to_string(),
@@ -3566,6 +3604,14 @@ impl Pressure {
 pub fn trim_pressure_step(was_pressed: bool, available: u64, reserve: u64) -> bool {
     let near = reserve + TRIM_PRESSURE_MARGIN;
     available < if was_pressed { near + PRESSURE_CALM_MARGIN } else { near }
+}
+
+/// Next state of severe task-trim pressure: turns on when host MemAvailable falls under
+/// `reserve - TRIM_SEVERE_BELOW` (never active when `reserve <= TRIM_SEVERE_BELOW`), and stays on until MemAvailable
+/// recovers to `PRESSURE_CALM_MARGIN` (128 MiB) above that threshold.
+pub fn trim_severe_step(was_severe: bool, available: u64, reserve: u64) -> bool {
+    let limit = reserve.saturating_sub(TRIM_SEVERE_BELOW);
+    limit > 0 && available < if was_severe { limit + PRESSURE_CALM_MARGIN } else { limit }
 }
 
 /// Log phrasing for the task-trim pressure threshold (`reserve` included when known at runtime).
@@ -3833,18 +3879,18 @@ mod tests_xiaomi_mi_a3 {
             for key in mi_a3_keys {
                 assert!(!boot_arg_named(&c.boot_args, key), "unexpected {key} on s24-ultra: {}", c.boot_args);
             }
-            assert!(
-                !boot_arg_named(&c.boot_args, "oneios-idle-dl-fps"),
-                "unexpected oneios-idle-dl-fps on s24-ultra: {}",
-                c.boot_args
-            );
+            for key in ["oneios-idle-dl-fps", "oneios-bb-idle-ms", "oneios-bb-idle-max-mib", "oneios-bo-cache-idle"] {
+                assert!(!boot_arg_named(&c.boot_args, key), "unexpected {key} on s24-ultra: {}", c.boot_args);
+            }
         }
 
         // 8. Galaxy Z Fold4: adds 1 Hz idle link clamp (`oneios-idle-dl-fps=1`) for gpu=auto|3d, injects
-        // `oneios-bb-*` BO pool bounds tuned per KGSL mode (4 MiB blocks, 45 s reserve / 45 s idle / 384 MiB idle cap /
-        // 128 MiB BO cache on zero-copy `gpu-kgsl=auto|vbo`; tighter 5 s reserve / 16 MiB BO cache on `gpu-kgsl=svm`),
+        // `oneios-bb-*` and `oneios-bo-cache-idle` BO pool bounds tuned per KGSL mode (48 MiB blocks, 60 s idle /
+        // 512 MiB idle cap / 128 MiB BO cache / `oneios-bo-cache-idle=0` on zero-copy `gpu-kgsl=auto|vbo`; tighter
+        // 4 MiB blocks / 5 s reserve / 16 MiB BO cache on `gpu-kgsl=svm`),
         // omits both for gpu=2d, always applies Fold4 `boot-args-add` (`oneios-cpufreq-classes=0x3c8`,
-        // `oneios-malloc-reclaim=backboardd,SpringBoard`, `oneios-icons-generation=8`, `oneios-gpu-role=1`,
+        // `oneios-malloc-reclaim=backboardd,SpringBoard`, `oneios-icons-generation=8`,
+        // `oneios-icons-jetsam-limit=256`, `oneios-gpu-role=1`,
         // `oneios-protect-runs=1`, `oneios-display-trim-layers=1`, `oneios-edge-pullback=1`,
         // `oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd`), defaults display-ack=send, Fold4 RAM fit terms
         // (`ram-gpu-reserve=256M`), gpu-level=hold, gpu-anim-hold-ms=1500, cpu-ui-hold-ms=20,
@@ -3854,18 +3900,19 @@ mod tests_xiaomi_mi_a3 {
             "oneios-cpufreq-classes=0x3c8",
             "oneios-malloc-reclaim=backboardd,SpringBoard",
             "oneios-icons-generation=8",
+            "oneios-icons-jetsam-limit=256",
             "oneios-gpu-role=1",
             "oneios-protect-runs=1",
             "oneios-display-trim-layers=1",
             "oneios-edge-pullback=1",
-            "oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd",
+            "oneios-disable-jobs-add=@chronod,@promoted",
         ];
         let fold4_vbo_defaults = [
-            "oneios-bb-block-mib=4",
-            "oneios-bb-reserve-ms=45000",
-            "oneios-bb-idle-ms=45000",
-            "oneios-bb-idle-max-mib=384",
+            "oneios-bb-block-mib=48",
+            "oneios-bb-idle-ms=60000",
+            "oneios-bb-idle-max-mib=512",
             "oneios-bb-bo-cache-mb=128",
+            "oneios-bo-cache-idle=0",
         ];
         let fold4_svm_defaults = ["oneios-bb-block-mib=4", "oneios-bb-reserve-ms=5000", "oneios-bb-bo-cache-mb=16"];
         let fold4_bb_keys = [
@@ -3874,6 +3921,7 @@ mod tests_xiaomi_mi_a3 {
             "oneios-bb-idle-ms",
             "oneios-bb-idle-max-mib",
             "oneios-bb-bo-cache-mb",
+            "oneios-bo-cache-idle",
         ];
         for extra in [
             &["--host-device", "galaxy-zfold4"][..],
@@ -3885,7 +3933,7 @@ mod tests_xiaomi_mi_a3 {
             assert_eq!(c.host.map(|h| h.0.name), Some("galaxy-zfold4"));
             assert!(c.display_ack_send, "fold4 defaults display-ack=send: {}", c.host_line);
             assert_eq!(c.ram_tasks, 360);
-            assert_eq!(c.ram_tasks_awake, 160);
+            assert_eq!(c.ram_tasks_awake, 240);
             assert_eq!(c.ram_task_cost, 2 << 20);
             assert_eq!(c.ram_session_reserve, 1536 << 20);
             assert_eq!(c.ram_gpu_reserve, 256 << 20);
@@ -3893,6 +3941,7 @@ mod tests_xiaomi_mi_a3 {
             assert_eq!(c.gpu_level, GpuLevel::Hold);
             assert_eq!(c.gpu_anim_hold_ms, 1500);
             assert_eq!(c.cpu_ui_hold_ms, 20);
+            assert_eq!(c.ncpu, 7);
             assert_eq!(c.ipi_coalesce_us, 64);
             assert!(c.cpu_core_ctl_unisolate, "fold4 defaults cpu-core-ctl-unisolate=1: {}", c.host_line);
             assert!(c.cpu_walt_tune, "fold4 defaults cpu-walt-tune=1: {}", c.host_line);
@@ -3911,7 +3960,7 @@ mod tests_xiaomi_mi_a3 {
                 concat!(
                     "oneios-pen=1 oneios-motion=15 oneios-als-spu=1 oneios-audio-latency=1920 droidvm-vt-paravirt=1 ",
                     "owner-hide-vmm=wifip2pd,airplayd,cameracaptured ",
-                    "oneios-disable-allowed=V68 oneios-audio-tunings=AID8029 oneios-cmcapture-model=V68",
+                    "oneios-disable-allowed=V68 oneios-audio-tunings=AID8029",
                 ),
             )
             .unwrap();
@@ -3920,6 +3969,11 @@ mod tests_xiaomi_mi_a3 {
                 assert!(words(&c.boot_args).any(|w| w == want), "missing {want} in {}", c.boot_args);
             }
             assert!(words(&c.boot_args).any(|w| w == "oneios-idle-dl-fps=1"), "{}", c.boot_args);
+            assert!(
+                !boot_arg_named(&c.boot_args, "oneios-bb-reserve-ms"),
+                "unexpected oneios-bb-reserve-ms with auto/vbo: {}",
+                c.boot_args
+            );
         }
         for extra in [
             &["--host-device", "galaxy-zfold4", "--set", "gpu-kgsl=svm"][..],
@@ -3931,7 +3985,7 @@ mod tests_xiaomi_mi_a3 {
                 assert!(words(&c.boot_args).any(|w| w == want), "missing {want} in {}", c.boot_args);
             }
             assert!(words(&c.boot_args).any(|w| w == "oneios-idle-dl-fps=1"), "{}", c.boot_args);
-            for vbo_only in ["oneios-bb-idle-ms", "oneios-bb-idle-max-mib"] {
+            for vbo_only in ["oneios-bb-idle-ms", "oneios-bb-idle-max-mib", "oneios-bo-cache-idle"] {
                 assert!(!boot_arg_named(&c.boot_args, vbo_only), "unexpected {vbo_only} with gpu-kgsl=svm");
             }
         }
@@ -3942,7 +3996,7 @@ mod tests_xiaomi_mi_a3 {
             assert!(words(&c.boot_args).any(|w| w == want), "missing {want} in {}", c.boot_args);
         }
         assert!(words(&c.boot_args).any(|w| w == "oneios-idle-dl-fps=1"), "{}", c.boot_args);
-        for vbo_only in ["oneios-bb-idle-ms", "oneios-bb-idle-max-mib"] {
+        for vbo_only in ["oneios-bb-idle-ms", "oneios-bb-idle-max-mib", "oneios-bo-cache-idle"] {
             assert!(!boot_arg_named(&c.boot_args, vbo_only), "unexpected {vbo_only} with gpu-kgsl=svm");
         }
         fs::remove_file(image.join("xnuhost.conf")).unwrap();
@@ -3953,7 +4007,7 @@ mod tests_xiaomi_mi_a3 {
             let c = finish(extra);
             assert!(c.display_ack_send, "fold4 keeps display-ack=send with gpu=2d");
             assert_eq!(c.ram_tasks, 360);
-            assert_eq!(c.ram_tasks_awake, 160);
+            assert_eq!(c.ram_tasks_awake, 240);
             assert_eq!(c.ram_task_cost, 2 << 20);
             assert_eq!(c.ram_session_reserve, 1536 << 20);
             assert_eq!(c.ram_gpu_reserve, 256 << 20);
@@ -3961,6 +4015,7 @@ mod tests_xiaomi_mi_a3 {
             assert_eq!(c.gpu_level, GpuLevel::Hold);
             assert_eq!(c.gpu_anim_hold_ms, 1500);
             assert_eq!(c.cpu_ui_hold_ms, 20);
+            assert_eq!(c.ncpu, 7);
             assert_eq!(c.ipi_coalesce_us, 64);
             assert!(c.cpu_core_ctl_unisolate, "fold4 keeps cpu-core-ctl-unisolate=1 with gpu=2d");
             assert!(c.cpu_walt_tune, "fold4 keeps cpu-walt-tune=1 with gpu=2d");
@@ -4026,14 +4081,29 @@ mod tests_xiaomi_mi_a3 {
         assert!(!c.boot_args.contains("oneios-bb-reserve-ms=45000"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-malloc-reclaim=backboardd,SpringBoard"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-icons-generation=8"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-icons-jetsam-limit=256"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-protect-runs=1"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-display-trim-layers=1"), "{}", c.boot_args);
         for want in [
-            "oneios-bb-block-mib=4",
-            "oneios-bb-idle-ms=45000",
-            "oneios-bb-idle-max-mib=384",
+            "oneios-bb-block-mib=48",
+            "oneios-bb-idle-ms=60000",
+            "oneios-bb-idle-max-mib=512",
             "oneios-bb-bo-cache-mb=128",
+            "oneios-bo-cache-idle=0",
         ] {
+            assert!(words(&c.boot_args).any(|w| w == want), "missing {want} on auto/vbo: {}", c.boot_args);
+        }
+        let c = finish(&[
+            "--host-device",
+            "galaxy-zfold4",
+            "--set",
+            "boot-args-add=oneios-bb-block-mib=32 oneios-bo-cache-idle=1",
+        ]);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-block-mib=32"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bo-cache-idle=1"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("oneios-bb-block-mib=48"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("oneios-bo-cache-idle=0"), "{}", c.boot_args);
+        for want in ["oneios-bb-idle-ms=60000", "oneios-bb-idle-max-mib=512", "oneios-bb-bo-cache-mb=128"] {
             assert!(words(&c.boot_args).any(|w| w == want), "missing {want} on auto/vbo: {}", c.boot_args);
         }
         let c = finish(&[
@@ -4050,7 +4120,7 @@ mod tests_xiaomi_mi_a3 {
         assert!(!c.boot_args.contains("oneios-bb-block-mib=4"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-bb-reserve-ms=5000"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-bb-bo-cache-mb=16"), "{}", c.boot_args);
-        for vbo_only in ["oneios-bb-idle-ms", "oneios-bb-idle-max-mib"] {
+        for vbo_only in ["oneios-bb-idle-ms", "oneios-bb-idle-max-mib", "oneios-bo-cache-idle"] {
             assert!(!boot_arg_named(&c.boot_args, vbo_only), "unexpected {vbo_only} with gpu-kgsl=svm");
         }
         fs::write(image.join("xnuhost.conf"), "cpu-walt-tune=0\ntakeover-swappiness=keep\n").unwrap();
@@ -4079,13 +4149,22 @@ mod tests_xiaomi_mi_a3 {
             c.finish_with(&|| true).unwrap();
             c
         };
-        let auto_vbo = finish_ram_auto(&["--host-device", "galaxy-zfold4"]);
+        let fixed = finish_ram_auto(&["--host-device", "galaxy-zfold4"]);
+        assert_eq!(fixed.ram_bytes, 5376 << 20);
+        let auto_vbo = finish_ram_auto(&["--host-device", "galaxy-zfold4", "--set", "ram=auto"]);
         assert_eq!(auto_vbo.ram_gpu_reserve, 256 << 20);
         assert_eq!(auto_vbo.ram_session_reserve, 1536 << 20);
         assert_eq!(auto_vbo.ram_auto_bound, Some(RamBound::Available));
         assert_eq!(auto_vbo.ram_bytes, 5888 << 20);
         assert_eq!(auto_vbo.ram_lock_fit, 5888 << 20);
-        let auto_svm_reserve = finish_ram_auto(&["--host-device", "galaxy-zfold4", "--set", "ram-gpu-reserve=1536M"]);
+        let auto_svm_reserve = finish_ram_auto(&[
+            "--host-device",
+            "galaxy-zfold4",
+            "--set",
+            "ram=auto",
+            "--set",
+            "ram-gpu-reserve=1536M",
+        ]);
         assert_eq!(auto_svm_reserve.ram_gpu_reserve, 1536 << 20);
         assert_eq!(auto_svm_reserve.ram_bytes, 4608 << 20);
         assert_eq!(auto_vbo.ram_bytes - auto_svm_reserve.ram_bytes, 1280 << 20);

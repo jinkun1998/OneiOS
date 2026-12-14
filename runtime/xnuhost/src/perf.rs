@@ -475,7 +475,8 @@ pub fn log(since_start: bool) {
     // host-overhead (2026-11-15): what the queue joined, the clamps given to iOS threads, the cross-vCPU signals.
     logi!(
         "perf:   queue: {} maps and unmaps joined to the one before (one host call less each); uclamp: {} given to iOS \
-         threads, {} to vCPU threads (their own: 0 at each guest idle); interrupt lines raised on other vCPUs: {} signalled or woken ({} of them by a kick of the iOS thread \
+         threads, {} to vCPU threads (their own: 0 at each guest idle); interrupt lines raised on other vCPUs: {} \
+         signalled or woken ({} of them by a kick of the iOS thread \
          they wait for, sent by the raiser), {} already up (no signal); kicks of iOS threads sent again {} (not back 200 \
          ms after the first)",
         sum.count(OpsJoined),

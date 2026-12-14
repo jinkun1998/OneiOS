@@ -756,7 +756,14 @@ fn pin_by_index(config: &Config) {
         plan.v.push(v);
     }
     // the masks are single CPUs already: no pinning within them
-    let placement = Placement { base: plan.clone(), plan, host: None, pin: false, core_ctl_mask: 0, cpufreq: None };
+    let placement = Placement {
+        base: plan.clone(),
+        plan,
+        host: None,
+        pin: false,
+        core_ctl_mask: 0,
+        cpufreq: None,
+    };
     let _ = PLACEMENT.set(placement);
     cpu::set_place(Some(place));
     cpu::set_place_mask(Some(current_place_mask));

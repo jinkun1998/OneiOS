@@ -25,9 +25,11 @@
 //! The way back to One UI: the child is hidden and taken off the layer when the run ends ([`Present`]'s drop), and
 //! the Java half then removes the layer itself (which takes its children with it); every buffer goes with the process.
 use super::run::{Layer, Locked};
-use super::{Rect, BUFFER_BGRA_8888, BUFFER_RGBX_8888, FORMAT_BGRX, OPTION_PRESENT_AHB};
+use super::{
+    Rect, BUFFER_BGRA_8888, BUFFER_RGBA_8888, BUFFER_RGBX_8888, FORMAT_BGRX, OPTION_PRESENT_AHB,
+};
 use crate::sys;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -95,7 +97,9 @@ struct Flight {
     /// or synchronous release; holding both candidates until the newer transaction finishes prevents overwriting a
     /// scanned-out buffer and ensures the real release fence is waited on).
     deferred: [bool; SLOTS],
-    release: [Option<OwnedFd>; SLOTS],
+    release: [Option<Arc<OwnedFd>>; SLOTS],
+    /// Whether `lock_ahb` is currently blocked in `wait_for_fence` polling release fences and `fence_wake`.
+    fence_waiting: bool,
     /// Completions that came (the end's log).
     completed: u64,
 }
@@ -109,16 +113,11 @@ impl Flight {
         self.on_screen == Some(slot) || self.deferred[slot] || self.pending.iter().any(|&(_, s)| s == slot)
     }
 
-    /// Picks a free slot (neither on screen, deferred, nor in flight), starting at `start` to preserve round-robin
-    /// order in normal operation.
-    fn pick_free(&self, start: usize) -> Option<usize> {
-        (0..SLOTS).map(|k| (start + k) % SLOTS).find(|&s| !self.slot_busy(s))
-    }
-
     fn complete(&mut self, tx_id: u64, slot: usize, fence: Option<OwnedFd>) {
-        if let Some(pos) = self.pending.iter().position(|&(id, _)| id == tx_id) {
-            self.pending.remove(pos);
-        }
+        let Some(pos) = self.pending.iter().position(|&(id, _)| id == tx_id) else {
+            return;
+        };
+        self.pending.remove(pos);
         // If a transaction completes without a release fence while a newer transaction is already queued behind it
         // and another buffer was already on screen, SurfaceFlinger may have superseded this transaction without
         // unlatching `on_screen` yet (or latched `slot` without a fence). Hold both `on_screen` and `slot` in
@@ -145,27 +144,110 @@ impl Flight {
                 }
             }
         }
-        let mut fence = fence;
-        let mut targets = attach.iter().enumerate().filter_map(|(s, &need)| need.then_some(s)).peekable();
-        while let Some(s) = targets.next() {
-            let assigned =
-                if targets.peek().is_some() { fence.as_ref().and_then(|fd| fd.try_clone().ok()) } else { fence.take() };
-            self.release[s] = assigned;
+        let fence = fence.map(Arc::new);
+        for (s, &need) in attach.iter().enumerate() {
+            if need {
+                self.release[s] = fence.clone();
+            }
         }
         self.on_screen = Some(slot);
         self.completed += 1;
     }
 }
 
-#[derive(Default)]
 struct Flights {
     state: Mutex<Flight>,
     changed: Condvar,
+    fence_wake: Option<OwnedFd>,
+}
+
+impl Default for Flights {
+    fn default() -> Self {
+        // SAFETY: `eventfd` creates a new non-blocking close-on-exec eventfd with no preconditions; returns -1 on error.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        let fence_wake = if fd >= 0 {
+            // SAFETY: `fd` is a newly created valid file descriptor returned by `eventfd`.
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        } else {
+            None
+        };
+        Self { state: Mutex::new(Flight::default()), changed: Condvar::new(), fence_wake }
+    }
 }
 
 impl Flights {
     fn lock(&self) -> MutexGuard<'_, Flight> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn signal_fence_waiter(&self) {
+        let Some(wake) = &self.fence_wake else { return };
+        let val = 1u64.to_ne_bytes();
+        loop {
+            // SAFETY: `wake` is a valid eventfd and `val` is an 8-byte stack buffer.
+            let n = unsafe { libc::write(wake.as_raw_fd(), val.as_ptr() as *const libc::c_void, val.len()) };
+            if n >= 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    }
+
+    fn wait_for_fence<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, Flight>,
+        fences: &[Option<Arc<OwnedFd>>; SLOTS],
+        deadline: Instant,
+    ) -> MutexGuard<'a, Flight> {
+        let now = Instant::now();
+        if now >= deadline {
+            return state;
+        }
+        let Some(wake) = &self.fence_wake else {
+            let slice = (deadline - now).min(Duration::from_millis(4));
+            return self.changed.wait_timeout(state, slice).unwrap_or_else(|e| e.into_inner()).0;
+        };
+        let mut buf = [0u8; 8];
+        loop {
+            // SAFETY: `wake` is a valid non-blocking eventfd and `buf` is an 8-byte stack buffer.
+            let n = unsafe { libc::read(wake.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+        }
+        state.fence_waiting = true;
+        drop(state);
+
+        let mut fds = [libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 }; 1 + SLOTS];
+        let mut nfds = 1usize;
+        for fence in fences.iter().flatten() {
+            fds[nfds].fd = fence.as_raw_fd();
+            nfds += 1;
+        }
+        let mut remaining = deadline - now;
+        loop {
+            let ms = remaining.as_micros().div_ceil(1000).max(1).min(i32::MAX as u128) as libc::c_int;
+            // SAFETY: `fds[..nfds]` holds valid live file descriptors (`wake` on `&self` and `Arc<OwnedFd>`s in `fences`).
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, ms) };
+            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                remaining = deadline - now;
+                continue;
+            }
+            break;
+        }
+
+        let mut state = self.lock();
+        state.fence_waiting = false;
+        state
     }
 }
 
@@ -196,6 +278,7 @@ struct Inner<B: Backend> {
     late: u64,
     fence_waits: u64,
     in_flight_wait: Duration,
+    paused: bool,
 }
 
 /// The run loop's layer: the write-only buffers when asked for and to be had, else the window `W`.
@@ -228,6 +311,7 @@ impl<W: Layer, B: Backend> Present<W, B> {
                 late: 0,
                 fence_waits: 0,
                 in_flight_wait: IN_FLIGHT_WAIT,
+                paused: false,
             }),
             flights: Arc::new(Flights::default()),
             env,
@@ -237,6 +321,11 @@ impl<W: Layer, B: Backend> Present<W, B> {
     #[cfg(test)]
     pub(crate) fn set_in_flight_wait(&self, wait: Duration) {
         self.inner().in_flight_wait = wait;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_for_fence(&self) -> bool {
+        self.flights.lock().fence_waiting
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner<B>> {
@@ -263,7 +352,9 @@ impl<W: Layer, B: Backend> Present<W, B> {
             i.mode = Mode::Window;
             eprintln!("oneios-display: display-present=ahb: {why}: the window path");
         };
-        if i.frame_format != FORMAT_BGRX || (i.format != BUFFER_BGRA_8888 && i.format != BUFFER_RGBX_8888) {
+        if i.frame_format != FORMAT_BGRX
+            || (i.format != BUFFER_BGRA_8888 && i.format != BUFFER_RGBX_8888 && i.format != BUFFER_RGBA_8888)
+        {
             return refuse(i, format!("the frame is not 8-bit (buffer format {})", i.format));
         }
         let (w, h) = (i.width, i.height);
@@ -271,6 +362,8 @@ impl<W: Layer, B: Backend> Present<W, B> {
             i.format
         } else if i.format != BUFFER_RGBX_8888 && i.backend.supported(w, h, BUFFER_RGBX_8888) {
             BUFFER_RGBX_8888
+        } else if i.format != BUFFER_RGBA_8888 && i.backend.supported(w, h, BUFFER_RGBA_8888) {
+            BUFFER_RGBA_8888
         } else {
             return refuse(i, format!("no write-only buffers of {w}x{h} here (AHardwareBuffer_isSupported)"));
         };
@@ -319,6 +412,7 @@ impl<W: Layer, B: Backend> Present<W, B> {
             f = self.flights.changed.wait_timeout(f, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
         }
         let (left, completed) = (f.inflight(), f.completed);
+        f.pending.clear();
         for fence in f.release.iter_mut() {
             *fence = None;
         }
@@ -337,39 +431,85 @@ impl<W: Layer, B: Backend> Present<W, B> {
     }
 
     fn lock_ahb(&self, i: &mut Inner<B>) -> Result<Locked, i32> {
-        // At most IN_FLIGHT transactions and only a slot that is neither on screen, deferred, nor in flight.
+        // At most IN_FLIGHT transactions and only a slot that is neither on screen, deferred, nor in flight, and
+        // whose release fence (if any) has already signalled.
         let start = i.shown.map_or(0, |s| (s + 1) % SLOTS);
         let deadline = Instant::now() + i.in_flight_wait;
+        let mut release_deadline: Option<Instant> = None;
+        let mut counted_flight_wait = false;
         let mut f = self.flights.lock();
-        if f.inflight() >= IN_FLIGHT || f.pick_free(start).is_none() {
-            i.flight_waits += 1;
-        }
         let slot = loop {
+            let mut ready = None;
+            let mut fenced = false;
+            let mut release_fds: [Option<Arc<OwnedFd>>; SLOTS] = Default::default();
             if f.inflight() < IN_FLIGHT {
-                if let Some(slot) = f.pick_free(start) {
-                    break slot;
+                for slot in (0..SLOTS).map(|k| (start + k) % SLOTS) {
+                    if f.slot_busy(slot) {
+                        continue;
+                    }
+                    if let Some(fence) = &f.release[slot] {
+                        let result = sys::poll_one(fence.as_fd(), libc::POLLIN, 0, true);
+                        if matches!(result, Ok(r) if r & libc::POLLIN != 0) {
+                            ready = Some(slot);
+                            break;
+                        }
+                        fenced = true;
+                        if matches!(result, Ok(0)) {
+                            release_fds[slot] = Some(Arc::clone(fence));
+                        }
+                        continue;
+                    }
+                    ready = Some(slot);
+                    break;
                 }
             }
+            if let Some(slot) = ready {
+                f.release[slot] = None;
+                break slot;
+            }
             let now = Instant::now();
-            if now >= deadline {
-                i.late += 1;
-                // Do not overwrite a buffer SurfaceFlinger still owns: fall back cleanly to the window path.
-                return Err(-libc::ETIMEDOUT);
+            if fenced {
+                let release = *release_deadline.get_or_insert_with(|| {
+                    i.fence_waits += 1;
+                    now + Duration::from_millis(RELEASE_WAIT_MS as u64)
+                });
+                if now >= release {
+                    return Err(-libc::ETIMEDOUT);
+                }
+                f = self.flights.wait_for_fence(f, &release_fds, release);
+            } else {
+                if !counted_flight_wait {
+                    i.flight_waits += 1;
+                    counted_flight_wait = true;
+                }
+                if now >= deadline {
+                    i.late += 1;
+                    if f.completed > 0 {
+                        if !i.paused {
+                            i.paused = true;
+                            eprintln!(
+                                "oneios-display: display-present=ahb: compositor paused ({} posts in flight past {} ms); \
+                                 keeping AHB until completions resume",
+                                f.inflight(),
+                                i.in_flight_wait.as_millis()
+                            );
+                        }
+                        return Err(-libc::EAGAIN);
+                    }
+                    // Do not overwrite a buffer SurfaceFlinger still owns: fall back cleanly to the window path.
+                    return Err(-libc::ETIMEDOUT);
+                }
+                f = self.flights.changed.wait_timeout(f, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
             }
-            f = self.flights.changed.wait_timeout(f, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
         };
-        let fence = f.release[slot].take();
         drop(f);
-        // The compositor is done with this buffer once its release fence signals.
-        if let Some(fence) = fence {
-            if !matches!(sys::poll_one(fence.as_fd(), libc::POLLIN, 0, false), Ok(r) if r != 0) {
-                i.fence_waits += 1;
-                let _ = sys::poll_one(fence.as_fd(), libc::POLLIN, RELEASE_WAIT_MS, true);
-            }
-        }
         let bits = i.backend.lock(slot)?;
         if bits.is_null() {
             return Err(-libc::EFAULT);
+        }
+        if i.paused {
+            i.paused = false;
+            eprintln!("oneios-display: display-present=ahb: compositor resumed");
         }
         i.locked = Some(slot);
         Ok(Locked {
@@ -401,8 +541,12 @@ impl<W: Layer, B: Backend> Present<W, B> {
         let done: Done = Box::new(move |fence| {
             let mut f = flights.lock();
             f.complete(tx_id, slot, fence);
+            let poller = f.fence_waiting;
             drop(f);
             flights.changed.notify_all();
+            if poller {
+                flights.signal_fence_waiter();
+            }
         });
         if let Err(e) = i.backend.post(slot, acquire, damage, first.then_some(i.dataspace), done) {
             let mut f = self.flights.lock();
@@ -466,6 +610,7 @@ impl<W: Layer, B: Backend> Layer for Present<W, B> {
         if matches!(i.mode, Mode::Ahb) {
             match self.lock_ahb(&mut i) {
                 Ok(b) => return Ok(b),
+                Err(e) if e == -libc::EAGAIN => return Err(e),
                 Err(e) => self.give_up(&mut i, format!("a buffer could not be locked ({e})")),
             }
         }
@@ -580,6 +725,8 @@ mod tests {
         unlock_calls: usize,
         unlock_fails_at: Option<usize>,
         post_calls: usize,
+        hold: bool,
+        held: Vec<Done>,
         closed: bool,
     }
 
@@ -610,7 +757,13 @@ mod tests {
             Ok(None)
         }
         fn post(&mut self, _: usize, _: Option<OwnedFd>, _: Rect, _: Option<i32>, done: Done) -> Result<(), i32> {
-            self.0.lock().unwrap().post_calls += 1;
+            let mut s = self.0.lock().unwrap();
+            s.post_calls += 1;
+            if s.hold {
+                s.held.push(done);
+                return Ok(());
+            }
+            drop(s);
             done(None);
             Ok(())
         }
@@ -684,5 +837,86 @@ mod tests {
         let _bw = p.lock(8, 4).unwrap();
         p.unlock_discard();
         assert_eq!(p.window.state.lock().unwrap().discards, 1);
+    }
+
+    #[test]
+    fn ahb_timeout_after_completion_pauses_and_resumes() {
+        let win = MockWin::new(8, 4);
+        let ahb = MockAhb::default();
+        let p = Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+        p.set_geometry(8, 4, BUFFER_BGRA_8888);
+        p.choose(OPTION_PRESENT_AHB);
+        p.set_in_flight_wait(Duration::from_millis(30));
+
+        // Frame 1 completes (`completed == 1`), proving this compositor delivers AHB completions.
+        let _b0 = p.lock(8, 4).unwrap();
+        p.unlock_and_post(&Rect::whole(8, 4));
+        assert!(p.is_ahb());
+        assert_eq!(p.flights.lock().completed, 1);
+
+        // Hold subsequent completions (simulating screen off / SurfaceFlinger pause) and fill IN_FLIGHT slots.
+        ahb.0.lock().unwrap().hold = true;
+        let _b1 = p.lock(8, 4).unwrap();
+        p.unlock_and_post(&Rect::whole(8, 4));
+        let _b2 = p.lock(8, 4).unwrap();
+        p.unlock_and_post(&Rect::whole(8, 4));
+        assert_eq!(p.flights.lock().inflight(), IN_FLIGHT);
+
+        // Next lock times out with EAGAIN without tearing down AHB or falling back to Window.
+        assert_eq!(p.lock(8, 4).err(), Some(-libc::EAGAIN));
+        assert!(p.is_ahb());
+        assert!(p.direct_ahb_ready());
+        assert!(!ahb.0.lock().unwrap().closed);
+        assert_eq!(p.window.state.lock().unwrap().posts, 0);
+
+        // Release held completions: lock + post resumes cleanly on AHB.
+        let held = {
+            let mut s = ahb.0.lock().unwrap();
+            s.hold = false;
+            std::mem::take(&mut s.held)
+        };
+        for done in held {
+            done(None);
+        }
+        let _b_resumed = p.lock(8, 4).unwrap();
+        assert!(p.is_ahb());
+        p.unlock_and_post(&Rect::whole(8, 4));
+        assert_eq!(p.flights.lock().completed, 4);
+    }
+
+    #[test]
+    fn rgbx_falls_back_to_rgba_8888_when_supported() {
+        struct RgbaOnly(Vec<u8>);
+        impl Backend for RgbaOnly {
+            fn supported(&mut self, _: u32, _: u32, format: i32) -> bool {
+                format == BUFFER_RGBA_8888
+            }
+            fn open_child(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn allocate(&mut self, _: usize, w: u32, h: u32, _: i32) -> Result<u32, i32> {
+                self.0.resize((w * h * 4) as usize, 0);
+                Ok(w)
+            }
+            fn lock(&mut self, _: usize) -> Result<*mut u8, i32> {
+                Ok(self.0.as_mut_ptr())
+            }
+            fn unlock(&mut self, _: usize) -> Result<Option<OwnedFd>, i32> {
+                Ok(None)
+            }
+            fn post(&mut self, _: usize, _: Option<OwnedFd>, _: Rect, _: Option<i32>, done: Done) -> Result<(), i32> {
+                done(None);
+                Ok(())
+            }
+            fn close(&mut self) {}
+        }
+        let p = Present::new(MockWin::new(8, 4), RgbaOnly(Vec::new()), FORMAT_BGRX, None);
+        p.set_geometry(8, 4, BUFFER_RGBX_8888);
+        p.choose(OPTION_PRESENT_AHB);
+        assert!(p.is_ahb());
+        assert!(p.direct_ahb_ready());
+        let b = p.lock(8, 4).unwrap();
+        assert_eq!(b.format, BUFFER_RGBA_8888);
+        p.unlock_discard();
     }
 }

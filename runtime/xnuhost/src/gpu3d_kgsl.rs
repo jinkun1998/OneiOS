@@ -52,7 +52,52 @@ struct MidSysfs {
 static MID_SYSFS: Mutex<Option<MidSysfs>> = Mutex::new(None);
 static TOUCH_WAKE_OK: AtomicBool = AtomicBool::new(false);
 static LAST_TOUCH_WAKE_NS: AtomicU64 = AtomicU64::new(0);
-static MID_WATCH: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// Generation-stamped wakeup signal so a boost notification between reading policy deadlines and sleeping never gets lost.
+pub(crate) struct MidWatch {
+    generation: Mutex<u64>,
+    wake: Condvar,
+}
+
+impl MidWatch {
+    /// Creates a new watchdog signal initialized at generation `0`.
+    pub(crate) const fn new() -> Self {
+        Self { generation: Mutex::new(0), wake: Condvar::new() }
+    }
+
+    /// Snapshots the current wakeup generation before reading policy state.
+    pub(crate) fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Advances the generation and wakes a sleeping watchdog thread.
+    pub(crate) fn notify(&self) {
+        let mut g = self.generation.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = g.wrapping_add(1);
+        self.wake.notify_one();
+    }
+
+    /// Waits for `duration` (or until notified when `None`) iff `observed` still matches the current generation; returns
+    /// `false` without sleeping if a notification already arrived after `observed`.
+    pub(crate) fn wait_if_current(&self, observed: u64, duration: Option<std::time::Duration>) -> bool {
+        let mut guard = self.generation.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard != observed {
+            return false;
+        }
+        match duration {
+            None => {
+                while *guard == observed {
+                    guard = self.wake.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+            Some(wait) => {
+                drop(self.wake.wait_timeout(guard, wait).unwrap_or_else(std::sync::PoisonError::into_inner));
+            }
+        }
+        true
+    }
+}
+
+static MID_WATCH: MidWatch = MidWatch::new();
 
 fn set_mid_floor(on: bool) {
     let mut g = MID_SYSFS.lock().unwrap_or_else(|e| e.into_inner());
@@ -67,8 +112,7 @@ fn set_mid_floor(on: bool) {
 }
 
 fn wake_mid_watchdog() {
-    let _g = MID_WATCH.0.lock().unwrap_or_else(|e| e.into_inner());
-    MID_WATCH.1.notify_one();
+    MID_WATCH.notify();
 }
 
 /// Applies a [`Policy`] [`Action`] to KGSL (`min_pwrlevel` floor + `drm2kgsl` L3/PWR_MAX/uclamp tier) without holding
@@ -97,6 +141,7 @@ fn apply_action(action: Action) {
 /// to 0 after a tap/gesture settles idle.
 fn mid_watchdog_main() {
     loop {
+        let observed = MID_WATCH.generation();
         let deadline_ns = {
             let mut g = st();
             match g.as_mut() {
@@ -112,24 +157,17 @@ fn mid_watchdog_main() {
                 None => None,
             }
         };
-        let guard = MID_WATCH.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard {
-            return;
-        }
-        match deadline_ns {
-            None => {
-                drop(MID_WATCH.1.wait(guard).unwrap_or_else(|e| e.into_inner()));
-            }
+        let duration = match deadline_ns {
+            None => None,
             Some(dl) => {
                 let now_ns = xh_core::time::monotonic_ns();
-                if dl > now_ns {
-                    let wait = std::time::Duration::from_nanos(dl - now_ns);
-                    drop(MID_WATCH.1.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner()));
-                } else {
-                    drop(guard);
+                if dl <= now_ns {
+                    continue;
                 }
+                Some(std::time::Duration::from_nanos(dl - now_ns))
             }
-        }
+        };
+        MID_WATCH.wait_if_current(observed, duration);
     }
 }
 
@@ -1333,3 +1371,29 @@ pub fn open(
 // mallinfo2 for the leak check): host builds only. On the phone the renderer meets the real KGSL (gpuctl).
 #[cfg(all(test, not(target_os = "android")))]
 mod tests;
+
+#[cfg(test)]
+mod mid_watch_tests {
+    use super::*;
+
+    #[test]
+    fn boost_notification_before_wait_invalidates_the_idle_snapshot() {
+        let watch = MidWatch::new();
+        let mut pol = Policy::new(Mode::Deadline);
+        pol.configure_mid(25);
+
+        let observed = watch.generation();
+        assert_eq!(pol.next_idle_deadline_ns(), None);
+
+        let t_boost = 1_000_000_000;
+        assert_eq!(pol.touch_activity(t_boost), Action::Mid);
+        watch.notify();
+
+        assert!(!watch.wait_if_current(observed, None));
+        assert!(!watch.wait_if_current(observed, Some(std::time::Duration::from_secs(60))));
+        assert_eq!(pol.next_idle_deadline_ns(), Some(t_boost + policy::TOUCH_HOLD_NS));
+
+        let current = watch.generation();
+        assert!(watch.wait_if_current(current, Some(std::time::Duration::from_millis(1))));
+    }
+}

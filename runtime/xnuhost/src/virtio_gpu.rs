@@ -959,7 +959,7 @@ struct Core {
 }
 
 /// A fenced command whose chain goes back to the guest when its context's ring passes the fence.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pending {
     head: u16,
     written: u32,
@@ -969,8 +969,110 @@ struct Pending {
     gen: u64,
 }
 
+#[derive(Default)]
+struct ContextFences {
+    next_order: u64,
+    rings: HashMap<u32, Vec<(u64, Pending)>>,
+}
+
+#[derive(Default)]
+struct RetiredFences {
+    first: Option<Pending>,
+    rest: Vec<Pending>,
+}
+
+impl RetiredFences {
+    fn push(&mut self, p: Pending) {
+        if self.first.is_none() {
+            self.first = Some(p);
+        } else {
+            self.rest.push(p);
+        }
+    }
+
+    fn into_pending(self) -> impl Iterator<Item = Pending> {
+        self.first.into_iter().chain(self.rest)
+    }
+}
+
+/// Pending fenced commands indexed by `(ctx, ring)` with per-context ordering for cross-ring teardown.
+#[derive(Default)]
+struct PendingFences {
+    contexts: HashMap<u32, ContextFences>,
+}
+
+impl PendingFences {
+    fn push(&mut self, p: Pending) {
+        let ctx = self.contexts.entry(p.ctx).or_default();
+        let order = ctx.next_order;
+        ctx.next_order += 1;
+        ctx.rings.entry(p.ring).or_default().push((order, p));
+    }
+
+    fn take_completed(&mut self, ctx: u32, ring: Option<u32>, fence: u64) -> RetiredFences {
+        let mut done = RetiredFences::default();
+        if let Some(ring) = ring {
+            let Some(ctx_fences) = self.contexts.get_mut(&ctx) else {
+                return done;
+            };
+            let empty_ring = if let Some(list) = ctx_fences.rings.get_mut(&ring) {
+                list.retain(|&(_, p)| {
+                    if p.fence <= fence {
+                        done.push(p);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                list.is_empty()
+            } else {
+                false
+            };
+            if empty_ring {
+                ctx_fences.rings.remove(&ring);
+                if ctx_fences.rings.is_empty() {
+                    self.contexts.remove(&ctx);
+                }
+            }
+            return done;
+        }
+        let Some(ctx_fences) = self.contexts.remove(&ctx) else {
+            return done;
+        };
+        let mut all: Vec<(u64, Pending)> = ctx_fences.rings.into_values().flatten().collect();
+        all.sort_unstable_by_key(|&(order, _)| order);
+        for (_, p) in all {
+            done.push(p);
+        }
+        done
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.contexts.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.contexts.clear();
+    }
+}
+
+struct FastJob {
+    seq: u64,
+    slow_before: u64,
+    head: u16,
+    gen: u64,
+    #[allow(dead_code)]
+    ctx: u32,
+    #[allow(dead_code)]
+    kind: u32,
+    created_res: Option<u32>,
+    iov: Vec<Viov>,
+}
+
 struct SlowJob {
     seq: u64,
+    after_fast: u64,
     head: u16,
     gen: u64,
     ctx: u32,
@@ -983,7 +1085,7 @@ struct SlowJob {
 /// The pending fences and the lanes' bookkeeping (C: `pl`).
 #[derive(Default)]
 struct Lanes {
-    fences: Vec<Pending>,
+    fences: PendingFences,
     kicks: u64,
     served: u64,
     reset_requested: bool,
@@ -991,10 +1093,15 @@ struct Lanes {
     /// Active fast-lane wait for a slow-lane resource (`fast_wait_res == 0` falls back to `fast_wait_before`).
     /// `slow_worker` hands `fast_waiting += 1` back atomically under `lanes` the moment the target resource is
     /// created (or `all_slow_before_done(fast_wait_before)`), preventing `slow_worker` from popping the next
-    /// non-concurrent slow command ahead of `worker()`.
+    /// non-concurrent slow command ahead of `worker()` / `fast_worker()`.
     fast_wait_active: bool,
     fast_wait_res: u32,
     fast_wait_before: u64,
+    fast: VecDeque<FastJob>,
+    fast_queued: u64,
+    fast_done: u64,
+    fast_active: bool,
+    fast_active_res: Option<(u64, u32)>,
     slow: VecDeque<SlowJob>,
     active_slow: Vec<(u64, u32, Option<u32>)>,
     slow_queued: u64,
@@ -1007,6 +1114,9 @@ impl Lanes {
             return idx == 0 && self.active_slow.is_empty() && self.fast_waiting == 0;
         }
         let job = &self.slow[idx];
+        if job.after_fast > self.fast_done {
+            return false;
+        }
         if !is_concurrent_cmd(job.kind) && self.fast_waiting != 0 {
             return false;
         }
@@ -1068,6 +1178,25 @@ impl Lanes {
     fn all_slow_before_done(&self, before: u64) -> bool {
         self.slow.iter().all(|j| j.seq > before) && self.active_slow.iter().all(|&(s, _, _)| s > before)
     }
+
+    fn is_idle(&self) -> bool {
+        self.served == self.kicks && self.fast_done == self.fast_queued && self.slow_done == self.slow_queued
+    }
+
+    fn finish_slow(&mut self, current: bool, created_res: Option<u32>) -> bool {
+        self.slow_done += 1;
+        if self.fast_wait_active
+            && ((self.fast_wait_res != 0 && current && created_res == Some(self.fast_wait_res))
+                || self.all_slow_before_done(self.fast_wait_before))
+        {
+            self.fast_wait_active = false;
+            self.fast_wait_res = 0;
+            self.fast_waiting += 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// The virtio-gpu device.
@@ -1082,6 +1211,8 @@ pub struct Gpu {
     core: Mutex<Core>,
     lanes: Mutex<Lanes>,
     idle: Condvar,
+    fast_cv: Condvar,
+    fast_wait_cv: Condvar,
     slow_cv: Condvar,
     /// bumped at every device reset, under the device's lock
     gen: AtomicU64,
@@ -1512,19 +1643,19 @@ impl Gpu {
         }
     }
 
-    /// Takes the pending fences that match off the list and returns their commands. `ring` None: every ring of the
-    /// context.
+    /// Takes the pending fences that match off the index and returns their commands in a single transport batch when
+    /// more than one completes together. `ring` None: every ring of the context.
     fn retire(&self, ctx: u32, ring: Option<u32>, fence: u64) {
-        let done: Vec<Pending> = {
-            let mut l = lock(&self.lanes);
-            let (done, kept): (Vec<Pending>, Vec<Pending>) =
-                l.fences.iter().partition(|p| p.ctx == ctx && ring.is_none_or(|r| p.ring == r && p.fence <= fence));
-            l.fences = kept;
-            done
-        };
-        for p in &done {
-            self.push_pending(p);
+        let done = lock(&self.lanes).fences.take_completed(ctx, ring, fence);
+        let Some(first) = done.first else { return };
+        if done.rest.is_empty() {
+            self.push_pending(&first);
+            return;
         }
+        let Some(dev) = self.dev() else { return };
+        let guard = dev.lock();
+        let generation = self.gen.load(Ordering::Acquire);
+        guard.push_batch(0, done.into_pending().filter(|p| p.gen == generation).map(|p| (p.head, p.written)));
     }
 
     fn hold(&self, p: Pending) {
@@ -2160,6 +2291,16 @@ impl Gpu {
         l.slow_done != l.slow_queued
     }
 
+    fn fast_pending(&self) -> bool {
+        let l = lock(&self.lanes);
+        l.fast_done != l.fast_queued
+    }
+
+    fn any_pending(&self) -> bool {
+        let l = lock(&self.lanes);
+        l.slow_done != l.slow_queued || l.fast_done != l.fast_queued
+    }
+
     fn run_submit_3d(b: Option<&dyn Gpu3d>, h: &Hdr, body: &[u8], ctx_ok: bool) -> u32 {
         if body.len() < 8 {
             return RESP_ERR_INVALID_PARAMETER;
@@ -2237,18 +2378,19 @@ impl Gpu {
             let Some(ctx_idx) = c.ctx_find(h.ctx) else {
                 return (RESP_ERR_INVALID_CONTEXT_ID, false);
             };
-            if c.blob(id).is_none() {
+            let slow_ctx = !c.ctx[ctx_idx].fast;
+            let Some(bl) = c.blobs.as_mut().and_then(|t| t.get_mut(&id)) else {
                 return (RESP_ERR_INVALID_RESOURCE_ID, false);
+            };
+            if slow_ctx {
+                bl.slow_used = true;
             }
-            !c.ctx[ctx_idx].fast
+            slow_ctx
         };
         match b.attach(h.ctx, id, h.kind == CMD_CTX_ATTACH_RESOURCE) {
             Ok(()) => {
                 if slow_ctx {
-                    let mut c = lock(&self.core);
-                    if let Some(bl) = c.blobs.as_mut().and_then(|t| t.get_mut(&id)) {
-                        bl.slow_used = true;
-                    }
+                    let c = lock(&self.core);
                     let ctx_ok = c.ctx_find(h.ctx).is_some();
                     return (RESP_OK_NODATA, ctx_ok);
                 }
@@ -2355,10 +2497,10 @@ impl Gpu {
     fn work_locked(&self, head: u16, iov: &[Viov], gen: u64, may_wait: bool) -> Option<u32> {
         let mut c = lock(&self.core);
         let (written, input, status) = self.serve(&mut c, iov);
-        // A command of the fast lane that names a resource the slow lane has not made yet (an app's IOSurface the render
-        // server attaches, the unref of an app's blob) waits for the slow lane's commands that came before it, and runs
-        // again.
-        if may_wait && status == RESP_ERR_INVALID_RESOURCE_ID && self.slow_pending() {
+        // A command of the fast lane that names a resource the slow lane (or `fast_worker`) has not made yet (an app's
+        // IOSurface the render server attaches, the unref of an app's blob, or an inline scanout/flush) waits for the
+        // earlier lane commands that came before it, and runs again.
+        if may_wait && status == RESP_ERR_INVALID_RESOURCE_ID && self.any_pending() {
             return None;
         }
         // A command fenced on a context's ring is returned when the ring passes the fence; any other at once (a fence
@@ -2415,6 +2557,19 @@ impl Gpu {
         }
     }
 
+    /// Whether a command belongs on the concurrent fast-lane worker (`virtio-gpu-r`): concurrent 3D commands for a
+    /// fast context, or a ctx-0 `CMD_RESOURCE_UNREF` while fast-lane work is pending. Display/scanout/2D and context
+    /// creation commands return `false` so they execute inline on `worker()`.
+    fn fast_lane(&self, h: &Hdr) -> bool {
+        if h.ctx == 0 {
+            return h.kind == CMD_RESOURCE_UNREF && self.fast_pending();
+        }
+        if !is_concurrent_cmd(h.kind) {
+            return false;
+        }
+        lock(&self.core).ctx.iter().any(|x| x.id == h.ctx && x.fast)
+    }
+
     /// Whether a command is the slow lane's: a non-render-server context's command, or a ctx-0 `CMD_RESOURCE_UNREF`
     /// while slow-lane work is pending for a resource that a slow context created, attached, or may still be creating.
     /// Routing those unrefs onto the slow lane preserves FIFO order after queued slow `SUBMIT_3D` / `DETACH` without
@@ -2430,8 +2585,18 @@ impl Gpu {
             }
             let Some(res_id) = peek_body_u32(chain) else { return false };
             let c = lock(&self.core);
+            let l = lock(&self.lanes);
+            if l.slow_done == l.slow_queued {
+                return false;
+            }
             return match c.blob(res_id) {
-                Some(bl) => bl.slow_used,
+                Some(bl) => {
+                    bl.slow_used
+                        || l.slow.iter().any(|j| {
+                            matches!(j.kind, CMD_CTX_ATTACH_RESOURCE | CMD_CTX_DETACH_RESOURCE)
+                                && j.target_res == Some(res_id)
+                        })
+                }
                 None => c.find(res_id).is_none(), // not a 2D resource: may be a slow CREATE_BLOB still queued
             };
         }
@@ -2445,6 +2610,89 @@ impl Gpu {
             }
         }
         slow
+    }
+
+    /// Yields `fast_waiting` while waiting on `fast_wait_cv` for a missing resource (`wanted_res` or `slow_before`
+    /// barrier) to appear, preserving strict `core -> lanes` lock order and restoring `fast_waiting` before returning.
+    fn wait_for_slow_resource(&self, iov: &[Viov], slow_before: Option<u64>) {
+        let wanted_res = missing_resource_id(iov);
+        let mut handed_back = false;
+        {
+            // Strict `core -> lanes` lock order: atomically check if `wanted_res` is already registered before
+            // yielding `fast_waiting` to `slow_worker`. Read `slow_queued` here, not before every fast command
+            // (a lock and unlock of `lanes` per command saved: YMGPwcca/OneiOS 8be9ec18).
+            let c = lock(&self.core);
+            let already = wanted_res.is_some_and(|id| c.blob(id).is_some() || c.find(id).is_some());
+            let mut l = lock(&self.lanes);
+            let before = slow_before.unwrap_or(l.slow_queued);
+            let done = match slow_before {
+                Some(b) => l.all_slow_before_done(b),
+                None => l.slow_done >= l.slow_queued,
+            };
+            if already || done {
+                handed_back = true;
+            } else {
+                l.fast_wait_active = true;
+                l.fast_wait_res = wanted_res.unwrap_or(0);
+                l.fast_wait_before = before;
+                l.fast_waiting -= 1;
+                self.slow_cv.notify_all();
+                drop(c); // drop `core` before waiting on `fast_wait_cv`
+                while l.fast_wait_active {
+                    if self.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    l = self.fast_wait_cv.wait(l).unwrap_or_else(|e| e.into_inner());
+                }
+                if l.fast_wait_active {
+                    l.fast_wait_active = false;
+                    l.fast_wait_res = 0;
+                } else {
+                    // `slow_worker` already restored `l.fast_waiting += 1` before dropping `lanes`.
+                    handed_back = true;
+                }
+            }
+        }
+        if !handed_back {
+            self.fast_want(true);
+        }
+    }
+
+    /// Waits on `fast_cv` then `slow_cv` (strict `core -> lanes` lock order) until `wanted_res` is registered or all
+    /// fast/slow jobs queued before this inline command finish, without touching `fast_worker`'s `fast_wait_active`.
+    fn wait_inline_missing_resource(&self, iov: &[Viov]) {
+        let wanted_res = missing_resource_id(iov);
+        let (fast_before, slow_before) = {
+            let l = lock(&self.lanes);
+            (l.fast_queued, l.slow_queued)
+        };
+        for (wait_fast, before) in [(true, fast_before), (false, slow_before)] {
+            loop {
+                if self.stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                let c = lock(&self.core);
+                let already = wanted_res.is_some_and(|id| c.blob(id).is_some() || c.find(id).is_some());
+                let mut l = lock(&self.lanes);
+                let done = if wait_fast { l.fast_done >= before } else { l.slow_done >= before };
+                if already || done {
+                    break;
+                }
+                drop(c);
+                loop {
+                    let cur = if wait_fast { l.fast_done } else { l.slow_done };
+                    if cur >= before || self.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let cv = if wait_fast { &self.fast_cv } else { &self.slow_cv };
+                    l = cv.wait(l).unwrap_or_else(|e| e.into_inner());
+                    let next = if wait_fast { l.fast_done } else { l.slow_done };
+                    if wanted_res.is_some() && next != cur {
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2533,17 +2781,64 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
         if let Some(pos) = l.active_slow.iter().position(|&(s, _, _)| s == job.seq) {
             l.active_slow.swap_remove(pos);
         }
-        l.slow_done += 1;
-        if l.fast_wait_active
-            && ((l.fast_wait_res != 0 && current && job.created_res == Some(l.fast_wait_res))
-                || l.all_slow_before_done(l.fast_wait_before))
-        {
-            l.fast_wait_active = false;
-            l.fast_wait_res = 0;
-            l.fast_waiting += 1;
+        if l.finish_slow(current, job.created_res) {
+            g.fast_wait_cv.notify_one();
         }
         g.slow_cv.notify_all();
-        g.idle.notify_all();
+        if l.is_idle() {
+            g.idle.notify_all();
+        }
+    }
+}
+
+fn fast_worker(dev: Arc<Virtio<Gpu>>) {
+    apply_fast_lane_priority();
+    crate::gpu3d_kgsl_svm::boost_thread_if_active();
+    let g = dev.device();
+    loop {
+        let job = {
+            let mut l = lock(&g.lanes);
+            loop {
+                if g.stopping.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(j) = l.fast.pop_front() {
+                    l.fast_active = true;
+                    l.fast_active_res = j.created_res.map(|r| (j.seq, r));
+                    l.fast_waiting += 1;
+                    break j;
+                }
+                l = g.fast_cv.wait(l).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let current = !g.stopping.load(Ordering::Acquire) && {
+            let _d = dev.lock();
+            job.gen == g.gen.load(Ordering::Acquire)
+        };
+        if current && g.work(job.head, &job.iov, job.gen, true).is_none() {
+            g.wait_for_slow_resource(&job.iov, Some(job.slow_before));
+            if !g.stopping.load(Ordering::Acquire) {
+                let still_current = {
+                    let _d = dev.lock();
+                    job.gen == g.gen.load(Ordering::Acquire)
+                };
+                if still_current {
+                    g.work(job.head, &job.iov, job.gen, false);
+                }
+            }
+        }
+        let mut l = lock(&g.lanes);
+        l.fast_active = false;
+        l.fast_active_res = None;
+        l.fast_done += 1;
+        l.fast_waiting -= 1;
+        if l.fast_waiting == 0 || !l.slow.is_empty() {
+            g.slow_cv.notify_all();
+        }
+        g.fast_cv.notify_all();
+        if l.is_idle() {
+            g.idle.notify_all();
+        }
     }
 }
 
@@ -2551,6 +2846,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
     apply_fast_lane_priority();
     crate::gpu3d_kgsl_svm::boost_thread_if_active();
     let g = dev.device();
+    let concurrent_backend = g.b.as_deref().is_some_and(|b| b.concurrent_submit());
     let wake = g.wake.as_ref().expect("the 3D device's eventfd").as_raw_fd();
     let mut iov = vec![Viov::EMPTY; WORKER_IOV];
     loop {
@@ -2571,8 +2867,20 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
             let reset = std::mem::take(&mut l.reset_requested);
             (l.kicks, reset)
         };
-        g.fast_want(true);
+        if !concurrent_backend {
+            g.fast_want(true);
+        }
         if reset {
+            if concurrent_backend {
+                let mut l = lock(&g.lanes);
+                let dropped = l.fast.len() as u64;
+                l.fast.clear();
+                l.fast_done = l.fast_done.saturating_add(dropped);
+                g.fast_cv.notify_all();
+                while l.fast_active && !g.stopping.load(Ordering::Acquire) {
+                    l = g.fast_cv.wait(l).unwrap_or_else(|e| e.into_inner());
+                }
+            }
             let _gate = g.submit_gate.write().unwrap_or_else(|e| e.into_inner());
             let mut c = lock(&g.core);
             g.teardown(&mut c);
@@ -2587,14 +2895,34 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
             };
             let Some((head, n)) = popped else { break };
             let chain = &iov[..n];
-            if let Some(h) = peek_hdr(chain).filter(|h| g.slow_lane(h, chain)) {
+            let hdr = peek_hdr(chain);
+            if let Some(h) = hdr.filter(|h| g.slow_lane(h, chain)) {
                 let created_res = created_resource_id(chain);
                 let target_res = peek_body_u32(chain);
                 let mut l = lock(&g.lanes);
+                let after_fast = if !concurrent_backend {
+                    0
+                } else if h.ctx == 0 {
+                    l.fast_queued
+                } else if matches!(h.kind, CMD_CTX_ATTACH_RESOURCE | CMD_CTX_DETACH_RESOURCE) {
+                    target_res
+                        .and_then(|res| {
+                            l.fast
+                                .iter()
+                                .rev()
+                                .find(|j| j.created_res == Some(res))
+                                .map(|j| j.seq)
+                                .or_else(|| l.fast_active_res.and_then(|(s, r)| (r == res).then_some(s)))
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 l.slow_queued += 1;
                 let seq = l.slow_queued;
                 l.slow.push_back(SlowJob {
                     seq,
+                    after_fast,
                     head,
                     gen,
                     ctx: h.ctx,
@@ -2606,53 +2934,81 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                 g.slow_cv.notify_all();
                 continue;
             }
-            if g.work(head, chain, gen, true).is_none() {
-                let wanted_res = missing_resource_id(chain);
-                let mut handed_back = false;
-                {
-                    // Strict `core -> lanes` lock order: atomically check if `wanted_res` is already registered before
-                    // yielding `fast_waiting` to `slow_worker`. Read `slow_queued` here, not before every fast command
-                    // (a lock and unlock of `lanes` per command saved: YMGPwcca/OneiOS 8be9ec18).
-                    let c = lock(&g.core);
-                    let already = wanted_res.is_some_and(|id| c.blob(id).is_some() || c.find(id).is_some());
+            if concurrent_backend {
+                if let Some(h) = hdr.filter(|h| g.fast_lane(h)) {
+                    let created_res = created_resource_id(chain);
                     let mut l = lock(&g.lanes);
-                    if already || l.slow_done >= l.slow_queued {
-                        handed_back = true;
-                    } else {
-                        l.fast_wait_active = true;
-                        l.fast_wait_res = wanted_res.unwrap_or(0);
-                        l.fast_wait_before = l.slow_queued;
-                        l.fast_waiting -= 1;
-                        g.slow_cv.notify_all();
-                        drop(c); // drop `core` before waiting on `slow_cv`
-                        while l.fast_wait_active {
-                            if g.stopping.load(Ordering::Acquire) {
-                                break;
+                    l.fast_queued += 1;
+                    let seq = l.fast_queued;
+                    let slow_before = l.slow_queued;
+                    l.fast.push_back(FastJob {
+                        seq,
+                        slow_before,
+                        head,
+                        gen,
+                        ctx: h.ctx,
+                        kind: h.kind,
+                        created_res,
+                        iov: chain.to_vec(),
+                    });
+                    g.fast_cv.notify_all();
+                    continue;
+                }
+                if let Some(h) = hdr {
+                    if h.kind == CMD_CTX_CREATE {
+                        if lock(&g.core).ctx_find(h.ctx).is_some() {
+                            let mut l = lock(&g.lanes);
+                            while l.fast_done != l.fast_queued && !g.stopping.load(Ordering::Acquire) {
+                                l = g.fast_cv.wait(l).unwrap_or_else(|e| e.into_inner());
                             }
-                            l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner());
+                            while l.slow_done != l.slow_queued && !g.stopping.load(Ordering::Acquire) {
+                                l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner());
+                            }
                         }
-                        if l.fast_wait_active {
-                            l.fast_wait_active = false;
-                            l.fast_wait_res = 0;
-                        } else {
-                            // `slow_worker` already restored `l.fast_waiting += 1` before dropping `lanes`.
-                            handed_back = true;
+                    } else if h.ctx != 0
+                        && !is_concurrent_cmd(h.kind)
+                        && !matches!(h.kind, CMD_SET_SCANOUT_BLOB | CMD_RESOURCE_FLUSH)
+                    {
+                        let mut l = lock(&g.lanes);
+                        while l.fast_done != l.fast_queued && !g.stopping.load(Ordering::Acquire) {
+                            l = g.fast_cv.wait(l).unwrap_or_else(|e| e.into_inner());
                         }
                     }
+                    if g.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
-                if !handed_back {
-                    g.fast_want(true);
+            }
+            if g.work(head, chain, gen, true).is_none() {
+                if concurrent_backend {
+                    g.wait_inline_missing_resource(chain);
+                    if g.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let current = {
+                        let _d = dev.lock();
+                        gen == g.gen.load(Ordering::Acquire)
+                    };
+                    if current {
+                        g.work(head, chain, gen, false);
+                    }
+                } else {
+                    g.wait_for_slow_resource(chain, None);
+                    if g.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    g.work(head, chain, gen, false);
                 }
-                if g.stopping.load(Ordering::Acquire) {
-                    break;
-                }
-                g.work(head, chain, gen, false);
             }
         }
-        g.fast_want(false);
+        if !concurrent_backend {
+            g.fast_want(false);
+        }
         let mut l = lock(&g.lanes);
         l.served = upto;
-        g.idle.notify_all();
+        if l.is_idle() {
+            g.idle.notify_all();
+        }
     }
     if g.stopping.load(Ordering::Acquire) {
         let _gate = g.submit_gate.write().unwrap_or_else(|e| e.into_inner());
@@ -2660,6 +3016,8 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
         g.teardown(&mut c);
         drop(c);
         drop(_gate);
+        g.fast_wait_cv.notify_all();
+        g.fast_cv.notify_all();
         g.slow_cv.notify_all();
         g.idle.notify_all();
     }
@@ -2781,6 +3139,8 @@ pub fn create_in(
         core: Mutex::new(core),
         lanes: Mutex::new(Lanes::default()),
         idle: Condvar::new(),
+        fast_cv: Condvar::new(),
+        fast_wait_cv: Condvar::new(),
         slow_cv: Condvar::new(),
         gen: AtomicU64::new(0),
         stopping: AtomicBool::new(false),
@@ -2815,9 +3175,14 @@ pub fn create_in(
                 d.device().retire(ctx, Some(ring), fence)
             }
         }));
-        let slow_workers = if b.concurrent_submit() { SLOW_WORKERS } else { 1 };
+        let concurrent = b.concurrent_submit();
+        let slow_workers = if concurrent { SLOW_WORKERS } else { 1 };
         let d1 = dev.clone();
         std::thread::Builder::new().name("virtio-gpu-f".into()).spawn(move || worker(d1)).ok()?;
+        if concurrent {
+            let d_fast = dev.clone();
+            std::thread::Builder::new().name("virtio-gpu-r".into()).spawn(move || fast_worker(d_fast)).ok()?;
+        }
         for i in 0..slow_workers {
             let d = dev.clone();
             std::thread::Builder::new().name(format!("virtio-gpu-s{i}")).spawn(move || slow_worker(d)).ok()?;
@@ -2840,7 +3205,12 @@ pub fn shutdown(dev: &GpuDev) {
         let dropped = l.slow.len() as u64;
         l.slow.clear();
         l.slow_done = l.slow_done.saturating_add(dropped);
+        let dropped_fast = l.fast.len() as u64;
+        l.fast.clear();
+        l.fast_done = l.fast_done.saturating_add(dropped_fast);
     }
+    g.fast_wait_cv.notify_all();
+    g.fast_cv.notify_all();
     g.slow_cv.notify_all();
     g.idle.notify_all();
     g.wake(false);
@@ -2858,7 +3228,7 @@ pub fn idle(dev: &GpuDev) {
         return;
     }
     let mut l = lock(&g.lanes);
-    while l.served != l.kicks || l.slow_done != l.slow_queued {
+    while !l.is_idle() && !g.stopping.load(Ordering::Acquire) {
         l = g.idle.wait(l).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -3723,6 +4093,7 @@ mod concurrent_tests {
     fn pick_slow_job_holds_second_worker_while_fast_wait_target_ctx_active() {
         let mk_job = |seq: u64, ctx: u32, kind: u32, created_res: Option<u32>| SlowJob {
             seq,
+            after_fast: 0,
             head: seq as u16,
             gen: 0,
             ctx,
@@ -3900,5 +4271,257 @@ mod concurrent_tests {
 
         // Verify applying priority on an ephemeral thread handles both CAP_SYS_NICE and non-root fallback cleanly.
         std::thread::spawn(apply_fast_lane_priority).join().unwrap();
+    }
+
+    #[test]
+    fn fast_create_blob_does_not_block_display_flush_or_slow_dispatch() {
+        let hold = Arc::new(ResHold::default());
+        hold.hold(100);
+        let probe = Arc::new(ProbeGpu { res_hold: Some(hold.clone()), ..Default::default() });
+        let mut h = Harness::new(153, probe.clone());
+        h.create_ctx(1, b"xnu:backboardd");
+        h.create_ctx(2, b"app2");
+
+        let backing = h.ram.pa(0x40000);
+        h.prep(&[
+            (0, CMD_RESOURCE_CREATE_BLOB),
+            (6, 20),
+            (7, gpu3d::BLOB_GUEST),
+            (8, gpu3d::BLOB_FLAG_GUEST_HANDLE),
+            (9, 1),
+            (12, 0x1000),
+        ]);
+        assert_eq!(h.run_cmd(14, &[(backing, 0x1000)]), RESP_OK_NODATA);
+        h.prep(&[(0, CMD_SET_SCANOUT_BLOB), (8, 8), (9, 4), (11, 20), (12, 8), (13, 4), (14, FMT_BGRX), (16, 32)]);
+        assert_eq!(h.run_cmd(24, &[]), RESP_OK_NODATA);
+        probe.events.lock().unwrap().clear();
+
+        let (head0, resp0) = h.send_slot(
+            0,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 100), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        h.d.kick(0);
+        hold.wait_entered(100);
+
+        let (head1, resp1) = h.send_slot(1, 12, &[(0, CMD_RESOURCE_FLUSH), (8, 8), (9, 4), (10, 20)]);
+        let (head2, resp2) = h.send_slot(
+            2,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 2), (6, 200), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        h.d.kick(0);
+
+        let mut reaped = Vec::new();
+        h.reap_until(&mut reaped, u32::from(head1));
+        h.reap_until(&mut reaped, u32::from(head2));
+        assert!(!reaped.contains(&u32::from(head0)), "fast CREATE_BLOB(100) must still be held");
+        assert_eq!(h.ram.u32(resp1), RESP_OK_NODATA);
+        assert_eq!(h.ram.u32(resp2), RESP_OK_NODATA);
+        assert_eq!(h.board.st().flushes, 1);
+        assert!(probe.events.lock().unwrap().contains(&("create_blob", 2, 200)));
+
+        hold.release(100);
+        idle(&h.dev);
+        while let Some((head, _)) = h.d.reap(0) {
+            reaped.push(head);
+        }
+        assert_eq!(reaped.len(), 3);
+        assert_eq!(h.ram.u32(resp0), RESP_OK_NODATA);
+        assert_eq!(fast_waiting(&h.dev), 0);
+        shutdown(&h.dev);
+    }
+
+    #[test]
+    fn ctx_zero_unref_waits_for_earlier_fast_and_slow_work() {
+        let hold = Arc::new(ResHold::default());
+        let probe = Arc::new(ProbeGpu { res_hold: Some(hold.clone()), ..Default::default() });
+        let mut h = Harness::new(154, probe.clone());
+        h.create_ctx(1, b"xnu:backboardd");
+        h.create_ctx(2, b"app2");
+
+        for res in [300u32, 400] {
+            h.prep(&[(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, res), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)]);
+            assert_eq!(h.run_cmd(14, &[]), RESP_OK_NODATA);
+            h.prep(&[(0, CMD_CTX_ATTACH_RESOURCE), (4, 2), (6, res)]);
+            assert_eq!(h.run_cmd(8, &[]), RESP_OK_NODATA);
+        }
+
+        let dev_lanes = Arc::clone(&h.dev);
+        let wait_queued = move |fast_target: u64, slow_target: u64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                {
+                    let l = lock(&dev_lanes.device().lanes);
+                    if l.fast_queued >= fast_target && l.slow_queued >= slow_target {
+                        break;
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for jobs to queue");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+
+        // Case A: slow lane finishes first while fast lane is held -> ctx=0 UNREF(300) must still wait for fast lane.
+        hold.hold(301);
+        hold.hold(302);
+        probe.events.lock().unwrap().clear();
+        let (fast0, slow0) = {
+            let l = lock(&h.dev.device().lanes);
+            (l.fast_queued, l.slow_queued)
+        };
+        let (_, resp0) = h.send_slot(
+            0,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 301), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (_, resp1) = h.send_slot(1, 9, &[(0, CMD_SUBMIT_3D), (4, 1), (6, 4), (8, 0x1111_0001)]);
+        let (_, resp2) = h.send_slot(
+            2,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 2), (6, 302), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (head3, resp3) = h.send_slot(3, 9, &[(0, CMD_SUBMIT_3D), (4, 2), (6, 4), (8, 0x2222_0001)]);
+        let (head4, resp4) = h.send_slot(4, 8, &[(0, CMD_RESOURCE_UNREF), (4, 0), (6, 300)]);
+        h.d.kick(0);
+        hold.wait_entered(301);
+        hold.wait_entered(302);
+        wait_queued(fast0 + 2, slow0 + 3);
+
+        hold.release(302);
+        let mut reaped = Vec::new();
+        h.reap_until(&mut reaped, u32::from(head3));
+        assert!(!reaped.contains(&u32::from(head4)), "ctx=0 UNREF(300) must wait for held fast-lane work");
+        assert!(
+            !probe.events.lock().unwrap().contains(&("unref", 0, 300)),
+            "ctx=0 UNREF(300) must not run before fast-lane work completes"
+        );
+
+        hold.release(301);
+        idle(&h.dev);
+        while let Some((head, _)) = h.d.reap(0) {
+            reaped.push(head);
+        }
+        assert_eq!(reaped.len(), 5);
+        for resp in [resp0, resp1, resp2, resp3, resp4] {
+            assert_eq!(h.ram.u32(resp), RESP_OK_NODATA);
+        }
+        {
+            let ev = probe.events.lock().unwrap();
+            let pos_f = ev.iter().position(|&e| e == ("submit", 1, 0)).unwrap();
+            let pos_s = ev.iter().position(|&e| e == ("submit", 2, 0)).unwrap();
+            let pos_u = ev.iter().position(|&e| e == ("unref", 0, 300)).unwrap();
+            assert!(pos_f < pos_u && pos_s < pos_u, "expected fast and slow work before UNREF(300): {ev:?}");
+        }
+
+        // Case B: fast lane finishes first while slow lane is held -> ctx=0 UNREF(400) must wait for slow lane.
+        hold.hold(401);
+        hold.hold(402);
+        probe.events.lock().unwrap().clear();
+        let (fast0, slow0) = {
+            let l = lock(&h.dev.device().lanes);
+            (l.fast_queued, l.slow_queued)
+        };
+        let (_, resp0) = h.send_slot(
+            0,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 401), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (head1, resp1) = h.send_slot(1, 9, &[(0, CMD_SUBMIT_3D), (4, 1), (6, 4), (8, 0x1111_0002)]);
+        let (_, resp2) = h.send_slot(
+            2,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 2), (6, 402), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (_, resp3) = h.send_slot(3, 9, &[(0, CMD_SUBMIT_3D), (4, 2), (6, 4), (8, 0x2222_0002)]);
+        let (head4, resp4) = h.send_slot(4, 8, &[(0, CMD_RESOURCE_UNREF), (4, 0), (6, 400)]);
+        h.d.kick(0);
+        hold.wait_entered(401);
+        hold.wait_entered(402);
+        wait_queued(fast0 + 2, slow0 + 3);
+
+        hold.release(401);
+        reaped.clear();
+        h.reap_until(&mut reaped, u32::from(head1));
+        assert!(!reaped.contains(&u32::from(head4)), "ctx=0 UNREF(400) must wait for held slow-lane work");
+        assert!(
+            !probe.events.lock().unwrap().contains(&("unref", 0, 400)),
+            "ctx=0 UNREF(400) must not run before slow-lane work completes"
+        );
+
+        hold.release(402);
+        idle(&h.dev);
+        while let Some((head, _)) = h.d.reap(0) {
+            reaped.push(head);
+        }
+        assert_eq!(reaped.len(), 5);
+        for resp in [resp0, resp1, resp2, resp3, resp4] {
+            assert_eq!(h.ram.u32(resp), RESP_OK_NODATA);
+        }
+        {
+            let ev = probe.events.lock().unwrap();
+            let pos_f = ev.iter().position(|&e| e == ("submit", 1, 0)).unwrap();
+            let pos_s = ev.iter().position(|&e| e == ("submit", 2, 0)).unwrap();
+            let pos_u = ev.iter().position(|&e| e == ("unref", 0, 400)).unwrap();
+            assert!(pos_f < pos_u && pos_s < pos_u, "expected fast and slow work before UNREF(400): {ev:?}");
+        }
+
+        // Case C: single-kick fast CREATE_BLOB(500) -> slow ATTACH(500) -> slow SUBMIT_3D -> ctx=0 UNREF(500).
+        hold.hold(501);
+        hold.hold(502);
+        probe.events.lock().unwrap().clear();
+        let (fast0, slow0) = {
+            let l = lock(&h.dev.device().lanes);
+            (l.fast_queued, l.slow_queued)
+        };
+        let (_, resp0) = h.send_slot(
+            0,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 501), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (_, resp1) = h.send_slot(
+            1,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 500), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (head2, resp2) = h.send_slot(
+            2,
+            14,
+            &[(0, CMD_RESOURCE_CREATE_BLOB), (4, 2), (6, 502), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)],
+        );
+        let (_, resp3) = h.send_slot(3, 8, &[(0, CMD_CTX_ATTACH_RESOURCE), (4, 2), (6, 500)]);
+        let (_, resp4) = h.send_slot(4, 9, &[(0, CMD_SUBMIT_3D), (4, 2), (6, 4), (8, 0x2222_0003)]);
+        let (_, resp5) = h.send_slot(5, 8, &[(0, CMD_RESOURCE_UNREF), (4, 0), (6, 500)]);
+        h.d.kick(0);
+        hold.wait_entered(501);
+        hold.wait_entered(502);
+        wait_queued(fast0 + 2, slow0 + 4);
+
+        hold.release(502);
+        reaped.clear();
+        h.reap_until(&mut reaped, u32::from(head2));
+        {
+            let ev = probe.events.lock().unwrap();
+            assert!(!ev.contains(&("attach", 2, 500)), "slow ATTACH(500) must wait for fast CREATE_BLOB(500): {ev:?}");
+            assert!(!ev.contains(&("unref", 0, 500)), "ctx=0 UNREF(500) must wait for fast/slow work: {ev:?}");
+        }
+
+        hold.release(501);
+        idle(&h.dev);
+        while let Some((head, _)) = h.d.reap(0) {
+            reaped.push(head);
+        }
+        assert_eq!(reaped.len(), 6);
+        for resp in [resp0, resp1, resp2, resp3, resp4, resp5] {
+            assert_eq!(h.ram.u32(resp), RESP_OK_NODATA);
+        }
+        let ev = probe.events.lock().unwrap();
+        let p_c = ev.iter().position(|&e| e == ("create_blob", 1, 500)).unwrap();
+        let p_a = ev.iter().position(|&e| e == ("attach", 2, 500)).unwrap();
+        let p_s = ev.iter().position(|&e| e == ("submit", 2, 0)).unwrap();
+        let p_u = ev.iter().position(|&e| e == ("unref", 0, 500)).unwrap();
+        assert!(p_c < p_a && p_a < p_s && p_s < p_u, "unexpected ordering for res=500 lifecycle: {ev:?}");
+        drop(ev);
+        shutdown(&h.dev);
     }
 }

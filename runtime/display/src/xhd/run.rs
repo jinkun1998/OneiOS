@@ -17,8 +17,9 @@
 //! buffer from it, so a post is always one whole frame as read (never half of the next). The reader waits for a fill at
 //! most (about 1 ms on the phone), never for a buffer.
 use super::{
-    Buffers, Direct, Frame, Rect, Snapshot, BUFFER_BGRA_8888, BUFFER_RGBA_FP16, BUFFER_RGBX_8888, DATASPACE_SCRGB,
-    DATASPACE_SCRGB_LINEAR, DATASPACE_SRGB, DONE_FAILED, DONE_UNCHANGED, FORMAT_BGRX, OPTION_SERIAL_POST,
+    Buffers, Direct, Frame, Rect, Snapshot, BUFFER_BGRA_8888, BUFFER_RGBA_8888, BUFFER_RGBA_FP16, BUFFER_RGBX_8888,
+    DATASPACE_SCRGB, DATASPACE_SCRGB_LINEAR, DATASPACE_SRGB, DONE_FAILED, DONE_UNCHANGED, FORMAT_BGRX,
+    OPTION_SERIAL_POST,
 };
 use crate::sys::{self, Errno};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
@@ -79,6 +80,7 @@ pub fn alt_hex(v: u32) -> String {
 
 pub fn format_name(format: i32) -> &'static str {
     match format {
+        BUFFER_RGBA_8888 => "RGBA_8888",
         BUFFER_BGRA_8888 => "BGRA_8888",
         BUFFER_RGBX_8888 => "RGBX_8888",
         BUFFER_RGBA_FP16 => "RGBA_FP16",
@@ -185,6 +187,25 @@ fn direct_ahb_enabled() -> bool {
     std::env::var(DIRECT_AHB_ENV).ok().as_deref() != Some("0")
 }
 
+/// Classifies a direct-frame read error (`read_loop`, `post_loop` direct-AHB, or Window fallback): transient ring
+/// wrap (`ESTALE`) keeps `xnuhost`'s direct path enabled (`DONE_UNCHANGED`), while structural errors permanently fall
+/// back to `xnuhost` copies (`DONE_FAILED`).
+fn handle_direct_read_error(e: Errno, shared: &mut Shared) -> u32 {
+    if e.0 == libc::ESTALE {
+        shared.stale_skips += 1;
+        if shared.stale_skips <= 4 {
+            eprintln!("oneios-display: direct frame skipped (slot reused before read); keeping direct path");
+        }
+        DONE_UNCHANGED
+    } else {
+        shared.refused += 1;
+        if shared.refused == 1 {
+            eprintln!("oneios-display: a direct frame could not be read from guest RAM ({e})");
+        }
+        DONE_FAILED
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SendConstDirect(*const Direct);
 // SAFETY: `read_loop` owns `&mut Direct` and blocks synchronously on `pipe.posted` waiting for `direct_job` to finish
@@ -225,6 +246,8 @@ struct Shared {
     direct_result: Option<u32>,
     /// Number of refused direct reads across both paths (so the first refusal logs once).
     refused: u64,
+    /// Number of transient `ESTALE` ring-wrap skips (rate-limited log; preserves direct mode).
+    stale_skips: u64,
 }
 
 struct Pipe {
@@ -309,6 +332,7 @@ fn run_with_direct_ahb(
             direct_job: None,
             direct_result: None,
             refused: 0,
+            stale_skips: 0,
         }),
         work: Condvar::new(),
         posted: Condvar::new(),
@@ -542,13 +566,9 @@ fn read_loop(
             record_read(&mut sh.stats, sys::now_us() - t0);
             match error {
                 Err(e) => {
-                    // Refused: xnuhost copies the frames itself from now on (they come as flushes of the memfd). What
-                    // was read is in the snapshot and goes to the layer with the next post.
-                    sh.refused += 1;
-                    if sh.refused == 1 {
-                        eprintln!("oneios-display: a direct frame could not be read from guest RAM ({e})");
-                    }
-                    flags = Some(DONE_FAILED);
+                    // Refused (non-ESTALE): xnuhost copies frames itself from now on. Transient ESTALE keeps the
+                    // direct path active (`DONE_UNCHANGED`). Any partial tiles read go to `unposted` for the next post.
+                    flags = Some(handle_direct_read_error(e, sh));
                     unposted.union(&got);
                 }
                 Ok(()) => {
@@ -659,6 +679,18 @@ fn post_loop(
         let t1 = sys::now_us();
         let buffer = match locked {
             Ok(b) => b,
+            Err(error) if error == -libc::EAGAIN => {
+                let mut s = pipe.lock();
+                if is_direct_job {
+                    let _ = s.direct_job.take();
+                    s.direct_result = Some(DONE_UNCHANGED);
+                    pipe.posted.notify_all();
+                }
+                if let Some(e) = s.end {
+                    return e;
+                }
+                continue;
+            }
             Err(error) if frames == 0 && format != BUFFER_RGBX_8888 => {
                 // No B,G,R,A buffers here: R,G,B,X and a swap. No RGBA_FP16 ones: B,G,R,A, the half floats encoded to
                 // sRGB and clamped (what is outside sRGB is lost), tagged sRGB.
@@ -724,12 +756,9 @@ fn post_loop(
                 let t_r1 = sys::now_us();
                 let discard_flags = match res {
                     Err(e) => {
-                        s.refused += 1;
-                        if s.refused == 1 {
-                            eprintln!("oneios-display: a direct frame could not be read from guest RAM ({e})");
-                        }
+                        let flag = handle_direct_read_error(e, &mut s);
                         record_read(&mut s.stats, t_r1 - t_r0);
-                        Some(DONE_FAILED)
+                        Some(flag)
                     }
                     Ok(()) if changed.is_empty() => {
                         if exact {
@@ -817,10 +846,7 @@ fn post_loop(
             record_read(&mut s.stats, t_r1 - t_r0);
             match err {
                 Err(e) => {
-                    s.refused += 1;
-                    if s.refused == 1 {
-                        eprintln!("oneios-display: a direct frame could not be read from guest RAM ({e})");
-                    }
+                    let reply_flag = handle_direct_read_error(e, &mut s);
                     if ahb_ready {
                         if !got.is_empty() {
                             s.changed.union(&got);
@@ -831,7 +857,7 @@ fn post_loop(
                         drop(s);
                         layer.unlock_discard();
                         let mut s = pipe.lock();
-                        s.direct_result = Some(DONE_FAILED);
+                        s.direct_result = Some(reply_flag);
                         pipe.posted.notify_all();
                     } else {
                         // Window cannot discard a locked buffer without posting; fill what it lacks so it never flashes garbage.
@@ -855,7 +881,7 @@ fn post_loop(
                         s.frames = frames;
                         s.buffers_seen = buffers.len();
                         s.forgotten = buffers.forgotten;
-                        s.direct_result = Some(DONE_FAILED);
+                        s.direct_result = Some(reply_flag);
                         let st = &mut s.stats;
                         st.posted += 1;
                         st.rows_filled += filled;
@@ -1007,20 +1033,32 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct TestWin(Arc<Mutex<TestWinState>>);
+    struct TestWin(Arc<(Mutex<TestWinState>, Condvar)>);
 
     impl TestWin {
         fn new(fail_after: usize) -> Self {
-            Self(Arc::new(Mutex::new(TestWinState {
-                buffers: vec![vec![0u8; (TW * TH * 4) as usize]; 3],
-                fail_after,
-                locks: 0,
-                locked: None,
-                posts: Vec::new(),
-            })))
+            Self(Arc::new((
+                Mutex::new(TestWinState {
+                    buffers: vec![vec![0u8; (TW * TH * 4) as usize]; 3],
+                    fail_after,
+                    locks: 0,
+                    locked: None,
+                    posts: Vec::new(),
+                }),
+                Condvar::new(),
+            )))
         }
         fn st(&self) -> MutexGuard<'_, TestWinState> {
-            self.0.lock().unwrap()
+            self.0 .0.lock().unwrap()
+        }
+        fn wait_posts(&self, n: usize) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut s = self.0 .0.lock().unwrap();
+            while s.posts.len() < n {
+                let now = std::time::Instant::now();
+                assert!(now < deadline, "timed out waiting for win posts");
+                s = self.0 .1.wait_timeout(s, deadline - now).unwrap().0;
+            }
         }
     }
 
@@ -1033,7 +1071,7 @@ mod tests {
             DATASPACE_SRGB
         }
         fn lock(&self, _: u32, _: u32) -> Result<Locked, i32> {
-            let mut s = self.0.lock().unwrap();
+            let mut s = self.0 .0.lock().unwrap();
             if s.locks >= s.fail_after {
                 return Err(-22);
             }
@@ -1051,10 +1089,11 @@ mod tests {
             })
         }
         fn unlock_and_post(&self, _: &Rect) {
-            let mut s = self.0.lock().unwrap();
+            let mut s = self.0 .0.lock().unwrap();
             let idx = s.locked.take().unwrap();
             let copy = s.buffers[idx].clone();
             s.posts.push(copy);
+            self.0 .1.notify_all();
         }
     }
 
@@ -1070,6 +1109,8 @@ mod tests {
         lock_fails_at: Option<usize>,
         block_post_idx: Option<usize>,
         in_post: bool,
+        hold_posts: bool,
+        held_done: Vec<present::Done>,
         buffers: Vec<Vec<u8>>,
         locks: usize,
         unlocks: usize,
@@ -1092,6 +1133,8 @@ mod tests {
                     lock_fails_at: None,
                     block_post_idx: None,
                     in_post: false,
+                    hold_posts: false,
+                    held_done: Vec::new(),
                     buffers: Vec::new(),
                     locks: 0,
                     unlocks: 0,
@@ -1129,6 +1172,16 @@ mod tests {
             let mut s = self.st();
             s.block_post_idx = None;
             self.0.cv.notify_all();
+        }
+        fn release_held(&self) {
+            let held = {
+                let mut s = self.st();
+                s.hold_posts = false;
+                std::mem::take(&mut s.held_done)
+            };
+            for done in held {
+                done(None);
+            }
         }
     }
 
@@ -1178,9 +1231,14 @@ mod tests {
             }
             let bytes = s.buffers[slot].clone();
             s.posts.push(AhbPost { slot, damage, bytes });
-            self.0.cv.notify_all();
-            drop(s);
-            done(None);
+            if s.hold_posts {
+                s.held_done.push(done);
+                self.0.cv.notify_all();
+            } else {
+                self.0.cv.notify_all();
+                drop(s);
+                done(None);
+            }
             Ok(())
         }
         fn close(&mut self) {}
@@ -1234,9 +1292,17 @@ mod tests {
         }
 
         fn send_current(&mut self, seq: u32) {
-            let base = (seq as usize % 4) * TSLOT;
+            self.write_slot_and_send(seq, seq);
+        }
+
+        fn send_stale_frame(&mut self, sent_seq: u32, overwritten_seq: u32) {
+            self.write_slot_and_send(overwritten_seq, sent_seq);
+        }
+
+        fn write_slot_and_send(&mut self, slot_seq: u32, send_seq: u32) {
+            let base = (send_seq as usize % 4) * TSLOT;
             let s = Slot {
-                seq: seq as u64,
+                seq: slot_seq as u64,
                 offset: 0,
                 stride: TW * 4,
                 width: TW,
@@ -1251,7 +1317,9 @@ mod tests {
             self.table.bytes_mut()[base..base + Slot::BYTES].copy_from_slice(&s.encode());
             let seg = Seg { offset: 0, length: self.bytes as u64 };
             self.table.bytes_mut()[base + Slot::BYTES..base + Slot::BYTES + Seg::BYTES].copy_from_slice(&seg.encode());
-            Message::new(Kind::Frame, seq % 4, seq, 0, sys::now_us() as u32).send(self.x.as_fd(), &[], 0).unwrap();
+            Message::new(Kind::Frame, send_seq % 4, send_seq, 0, sys::now_us() as u32)
+                .send(self.x.as_fd(), &[], 0)
+                .unwrap();
         }
 
         fn wait_done(&self, seq: u32) -> u32 {
@@ -1606,6 +1674,147 @@ mod tests {
             assert_eq!(g.wait_done(5), DONE_UNCHANGED);
             assert_eq!(ahb.unlocks_without_post(), 0);
             assert!(p.direct_ahb_ready());
+            drop(g);
+            poster.join().unwrap()
+        });
+        assert_eq!(end, End::Closed);
+    }
+
+    #[test]
+    fn transient_estale_preserves_direct_path_and_copies_next_frame() {
+        // 1. Direct-AHB (`post_loop` direct path)
+        {
+            let (mut g, helper, frame) = spawn_guest();
+            let win = TestWin::new(usize::MAX);
+            let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
+            let p = present::Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+            g.queue_first_direct_frame(&pattern(1, g.bytes));
+            let end = std::thread::scope(|s| {
+                let poster = s.spawn(|| {
+                    let mut d = Direct::new();
+                    run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
+                });
+                g.finish_first_direct_frame(&ahb);
+                g.send_stale_frame(2, 6);
+                assert_eq!(g.wait_done(2), DONE_UNCHANGED);
+                ahb.wait_unlocks_without_post(1);
+                let next_px = pattern(6, g.bytes);
+                g.write_frame_and_send(6, &next_px);
+                assert_eq!(g.wait_done(6), 0);
+                ahb.wait_posts(2);
+                assert_eq!(ahb.st().posts[1].bytes, swapped(&next_px));
+                drop(g);
+                poster.join().unwrap()
+            });
+            assert_eq!(end, End::Closed);
+        }
+        // 2. Window fallback (`!ahb_ready` inside `post_loop` after AHB lock failure)
+        {
+            let (mut g, helper, frame) = spawn_guest();
+            let win = TestWin::new(usize::MAX);
+            let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
+            ahb.st().lock_fails_at = Some(1);
+            let p = present::Present::new(win.clone(), ahb.clone(), FORMAT_BGRX, None);
+            g.queue_first_direct_frame(&pattern(1, g.bytes));
+            let end = std::thread::scope(|s| {
+                let poster = s.spawn(|| {
+                    let mut d = Direct::new();
+                    run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
+                });
+                g.finish_first_direct_frame(&ahb);
+                g.send_stale_frame(2, 6);
+                assert_eq!(g.wait_done(2), DONE_UNCHANGED);
+                assert!(!p.direct_ahb_ready());
+                let next_px = pattern(6, g.bytes);
+                g.write_frame_and_send(6, &next_px);
+                assert_eq!(g.wait_done(6), 0);
+                win.wait_posts(2);
+                let got = win.st().posts.last().unwrap().clone();
+                assert_eq!(got, next_px);
+                drop(g);
+                poster.join().unwrap()
+            });
+            assert_eq!(end, End::Closed);
+        }
+        // 3. 2-pass Snapshot (`read_loop`)
+        {
+            let (mut g, helper, frame) = spawn_guest();
+            let win = TestWin::new(usize::MAX);
+            let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
+            let p = present::Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+            let end = std::thread::scope(|s| {
+                let poster = s.spawn(|| {
+                    let mut d = Direct::new();
+                    run_with_direct_ahb(
+                        helper.as_fd(),
+                        &frame,
+                        &mut d,
+                        &p,
+                        BUFFER_BGRA_8888,
+                        DATASPACE_SRGB,
+                        None,
+                        None,
+                        &|| false,
+                        false,
+                    )
+                });
+                g.write_frame_and_send(1, &pattern(1, g.bytes));
+                assert_eq!(g.wait_done(1), 0);
+                ahb.wait_posts(1);
+                g.send_stale_frame(2, 6);
+                assert_eq!(g.wait_done(2), DONE_UNCHANGED);
+                let next_px = pattern(6, g.bytes);
+                g.write_frame_and_send(6, &next_px);
+                assert_eq!(g.wait_done(6), 0);
+                ahb.wait_posts(2);
+                assert_eq!(ahb.st().posts.len(), 2);
+                assert_eq!(ahb.st().posts[1].bytes, swapped(&next_px));
+                drop(g);
+                poster.join().unwrap()
+            });
+            assert_eq!(end, End::Closed);
+        }
+    }
+
+    #[test]
+    fn direct_ahb_eagain_pause_preserves_direct_path_and_resumes() {
+        let (mut g, helper, frame) = spawn_guest();
+        let win = TestWin::new(usize::MAX);
+        let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
+        let p = present::Present::new(win.clone(), ahb.clone(), FORMAT_BGRX, None);
+        g.queue_first_direct_frame(&pattern(1, g.bytes));
+        let end = std::thread::scope(|s| {
+            let poster = s.spawn(|| {
+                let mut d = Direct::new();
+                run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
+            });
+            g.finish_first_direct_frame(&ahb);
+            ahb.st().hold_posts = true;
+            p.set_in_flight_wait(std::time::Duration::from_millis(20));
+
+            // Fill IN_FLIGHT (2) posts without completing them.
+            for seq in 2..=3 {
+                g.write_frame_and_send(seq, &pattern(seq, g.bytes));
+                assert_eq!(g.wait_done(seq), 0);
+                ahb.wait_posts(seq as usize);
+            }
+
+            // Frame 4 hits EAGAIN after wait: answered DONE_UNCHANGED, AHB/direct-ahb stays intact.
+            g.write_frame_and_send(4, &pattern(4, g.bytes));
+            assert_eq!(g.wait_done(4), DONE_UNCHANGED);
+            assert!(p.is_ahb());
+            assert!(p.direct_ahb_ready());
+            assert!(win.st().posts.is_empty());
+
+            // Resume compositor completions and verify frame 5 posts on direct-ahb with updated pixels.
+            ahb.release_held();
+            let p5 = pattern(5, g.bytes);
+            g.write_frame_and_send(5, &p5);
+            assert_eq!(g.wait_done(5), 0);
+            ahb.wait_posts(4);
+            assert!(p.is_ahb());
+            assert!(p.direct_ahb_ready());
+            assert_eq!(ahb.st().posts[3].bytes, swapped(&p5));
             drop(g);
             poster.join().unwrap()
         });

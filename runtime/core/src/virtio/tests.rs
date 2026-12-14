@@ -587,3 +587,77 @@ fn push_quiet_and_signal_queue_batch_interrupt() {
     assert_eq!(testing::spi_raised(73), raised + 1);
     assert_eq!(dev.mmio_read(0x60, 4), ISR_QUEUE as u64);
 }
+
+#[test]
+fn push_batch_returns_chains_in_order_and_respects_interrupt_suppression() {
+    testing::install();
+    struct QuietHold;
+    impl Device for QuietHold {
+        fn handle(&self, _dev: &Virtio<Self>, _queue: u32, _head: u16, _iov: &[Viov]) -> Option<u32> {
+            None
+        }
+        fn quiet_queues(&self) -> u32 {
+            1
+        }
+    }
+    let reg = Registry::new();
+    let info = Info { device_id: 95, nqueues: 2, ..Info::default() };
+    let dev = Virtio::create_in(&reg, 0, 74, info, QuietHold, "virtio-qbatch").unwrap();
+    let ram = GuestRam::new(0x20000);
+    let mut d = Driver::up(dev.clone(), 0, 2, 8, ram.pa(0)).unwrap();
+    let flags = |q: u64| (q * testing::RING_BYTES + 0x1000) as usize;
+    let buf = [(ram.pa(0x10000), 8, true)];
+
+    // Empty batch raises no interrupt and leaves the used ring unchanged.
+    let raised = testing::spi_raised(74);
+    dev.lock().push_batch(0, std::iter::empty());
+    assert_eq!(d.used_idx(0), 0);
+    assert_eq!((testing::spi_raised(74), testing::spi_level(74), dev.mmio_read(0x60, 4)), (raised, false, 0));
+
+    // Suppressed queue 0 (quiet_queues bit 0 + VIRTQ_AVAIL_F_NO_INTERRUPT): 0 IRQs, 3 chains reaped in order.
+    ram.set_u16(flags(0), 1);
+    for _ in 0..3 {
+        assert_eq!(d.send(0, &buf, true), None);
+    }
+    dev.lock().push_batch(0, [(2, 12), (0, 24), (1, 36)]);
+    assert_eq!((testing::spi_raised(74), testing::spi_level(74), dev.mmio_read(0x60, 4)), (raised, false, 0));
+    assert_eq!(d.used_idx(0), 3);
+    assert_eq!(d.reap(0), Some((2, 12)));
+    assert_eq!(d.reap(0), Some((0, 24)));
+    assert_eq!(d.reap(0), Some((1, 36)));
+    assert_eq!(d.reap(0), None);
+
+    // Unsuppressed queue 0 (flag cleared): 1 IRQ for 3 chains reaped in order.
+    ram.set_u16(flags(0), 0);
+    for _ in 0..3 {
+        assert_eq!(d.send(0, &buf, true), None);
+    }
+    dev.lock().push_batch(0, [(5, 16), (3, 32), (4, 48)]);
+    assert_eq!(
+        (testing::spi_raised(74), testing::spi_level(74), dev.mmio_read(0x60, 4)),
+        (raised + 1, true, ISR_QUEUE as u64)
+    );
+    assert_eq!(d.used_idx(0), 6);
+    assert_eq!(d.reap(0), Some((5, 16)));
+    assert_eq!(d.reap(0), Some((3, 32)));
+    assert_eq!(d.reap(0), Some((4, 48)));
+    assert_eq!(d.reap(0), None);
+    dev.mmio_write(0x64, 4, ISR_QUEUE as u64);
+    assert!(!testing::spi_level(74));
+
+    // Unsuppressed queue 1 (not in quiet_queues, even with flag set): 1 IRQ for 3 chains reaped in order.
+    ram.set_u16(flags(1), 1);
+    for _ in 0..3 {
+        assert_eq!(d.send(1, &buf, true), None);
+    }
+    dev.lock().push_batch(1, [(1, 10), (2, 20), (0, 30)]);
+    assert_eq!(
+        (testing::spi_raised(74), testing::spi_level(74), dev.mmio_read(0x60, 4)),
+        (raised + 2, true, ISR_QUEUE as u64)
+    );
+    assert_eq!(d.used_idx(1), 3);
+    assert_eq!(d.reap(1), Some((1, 10)));
+    assert_eq!(d.reap(1), Some((2, 20)));
+    assert_eq!(d.reap(1), Some((0, 30)));
+    assert_eq!(d.reap(1), None);
+}

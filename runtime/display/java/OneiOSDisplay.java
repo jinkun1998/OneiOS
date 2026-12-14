@@ -19,12 +19,13 @@ public final class OneiOSDisplay {
     private static native void nClose(long handle);
     private static native void nTakeoverServices();
 
-    private static final int RGBX_8888 = 2, BGRA_8888 = 5, RGBA_FP16 = 22;
+    private static final int RGBA_8888 = 1, RGBX_8888 = 2, BGRA_8888 = 5, RGBA_FP16 = 22;
     private static final int FRAME_BGRX = 1, FRAME_RGBA16F = 2;        // the hello's formats (src/xhd/mod.rs)
     // --dataspace's names and values (ADataSpace; src/xhd/mod.rs). -1: the frame format's own (auto).
     private static final String[] DATASPACE_NAMES = {"auto", "unknown", "srgb", "p3", "scrgb", "scrgb-linear"};
     private static final int[] DATASPACES = {-1, 0, 142671872, 143261696, 411107328, 406913024};
     private static final int TOP = Integer.MAX_VALUE - 1;
+    private static final int POWER_MODE_NORMAL = 2;
     private static Class<?> SC, TX;
 
     private static void log(String line) { System.err.println("oneios-display: " + line); }
@@ -76,10 +77,35 @@ public final class OneiOSDisplay {
         return 0;
     }
 
+    /**
+     * Default 8-bit layer format when --format is omitted: RGBX_8888 on SM8475/taro or explicit Skia GL
+     * RenderEngine (which aborts on BGRA_8888 external textures); BGRA_8888 otherwise (preserving S24 Ultra / Vulkan
+     * defaults).
+     */
+    static int defaultFormat(String socModel, String boardPlatform, String renderEngineBackend) {
+        if (renderEngineBackend != null && renderEngineBackend.toLowerCase(java.util.Locale.ROOT).startsWith("skiagl")) {
+            return RGBX_8888;
+        }
+        if ("SM8475".equalsIgnoreCase(socModel) || "taro".equalsIgnoreCase(boardPlatform)) {
+            return RGBX_8888;
+        }
+        return BGRA_8888;
+    }
+
+    private static String sysprop(String key) {
+        try {
+            return (String) Class.forName("android.os.SystemProperties")
+                .getMethod("get", String.class, String.class)
+                .invoke(null, key, "");
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     private static int run(String[] args) throws Exception {
         String socket = null, lib = null, ready = null;
         int wait = 30, hz = 0, format = BGRA_8888, dataspace = -1;
-        boolean takeover = false, projection = true, direct = true;
+        boolean takeover = false, projection = true, direct = true, formatExplicit = false;
         int[] logical = null;
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
@@ -94,11 +120,17 @@ public final class OneiOSDisplay {
             else if (a.equals("--wait")) wait = Integer.parseInt(v);
             else if (a.equals("--hz")) hz = Integer.parseInt(v);
             else if (a.equals("--logical")) { String[] p = v.split("x"); logical = new int[]{Integer.parseInt(p[0]), Integer.parseInt(p[1])}; }
-            else if (a.equals("--format")) format = v.equals("rgbx") ? RGBX_8888 : BGRA_8888;
+            else if (a.equals("--format")) { format = v.equals("rgbx") ? RGBX_8888 : BGRA_8888; formatExplicit = true; }
             else if (a.equals("--dataspace")) { dataspace = dataspace(v); if (dataspace == -2) return usage(); }
             else return usage();
         }
         if (socket == null || lib == null) return usage();
+        if (!formatExplicit) {
+            format = defaultFormat(sysprop("ro.soc.model"), sysprop("ro.board.platform"), sysprop("debug.renderengine.backend"));
+            if (format == RGBX_8888) {
+                log("defaulting to RGBX_8888 (Skia GL RenderEngine aborts on BGRA_8888 external textures)");
+            }
+        }
         System.load(lib);
         if (takeover) nTakeoverServices();
         SC = Class.forName("android.view.SurfaceControl");
@@ -236,6 +268,7 @@ public final class OneiOSDisplay {
             log("panel modes: active " + mode[0] + "x" + mode[1] + " (mode id " + mode[7] + ", up to " + mode[2] + " Hz), native "
                 + mode[3] + "x" + mode[4] + " at " + mode[5] + " Hz (mode id " + mode[6] + ")");
             if (takeover) {
+                powerOn(token);
                 // Asked in every takeover, not only when the size differs: One UI can leave the panel at its native
                 // resolution with the refresh ranges capped at 60 Hz (Motion smoothness: Standard), which neither the
                 // size nor the mode id shows (the port of orumanayurpanjayat-ux/OneiOS 84cb2ef).
@@ -316,6 +349,24 @@ public final class OneiOSDisplay {
             return true;
         } catch (Throwable refused) {
             log("the native mode could not be asked for (" + refused + ")");
+            return false;
+        }
+    }
+
+    /**
+     * Ensures the built-in display is in POWER_MODE_NORMAL in a takeover session: if One UI's screen slept during
+     * switch preflight, system_server is gone and surfaceflinger stays in POWER_MODE_OFF (stalling both
+     * ASurfaceTransaction direct-ahb and ANativeWindow posts). No-op when already on; the return restarts
+     * surfaceflinger.
+     */
+    private static boolean powerOn(Object token) {
+        try {
+            Class<?> binder = Class.forName("android.os.IBinder");
+            SC.getMethod("setDisplayPowerMode", binder, int.class).invoke(null, token, POWER_MODE_NORMAL);
+            log("asked surfaceflinger for display power mode NORMAL");
+            return true;
+        } catch (Throwable refused) {
+            log("the display power mode could not be set (" + refused + ")");
             return false;
         }
     }

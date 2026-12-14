@@ -342,3 +342,76 @@ fn touch_log_reports_merged_counter() {
         "expected input: touch: line with merged 2, got: {lines:?}"
     );
 }
+
+#[test]
+fn input_poll_unwatches_disconnected_fd_and_keeps_live_source() {
+    use std::os::fd::AsRawFd;
+
+    let stop = stop_event().expect("stop eventfd");
+    let (dead_r, dead_w) = xh_core::fd::pipe(libc::O_CLOEXEC | libc::O_NONBLOCK).expect("dead pipe");
+    let (live_r, live_w) = xh_core::fd::pipe(libc::O_CLOEXEC | libc::O_NONBLOCK).expect("live pipe");
+    let dead_raw = dead_r.as_raw_fd();
+    let live_raw = live_r.as_raw_fd();
+    drop(dead_w);
+
+    let mut fds = [
+        libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: dead_raw, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: live_raw, events: libc::POLLIN, revents: 0 },
+    ];
+    let (res, lines) = xh_core::log::capture(|| poll_input(&mut fds, -1));
+    assert_eq!(res.expect("poll_input"), PollInput::Continue);
+    assert_eq!(fds[1].fd, -1);
+    assert_eq!(fds[1].revents, 0);
+    assert_eq!(fds[2].fd, live_raw);
+    assert!(
+        lines.iter().any(|(_, l)| {
+            l == &format!("input: event descriptor {dead_raw} disconnected; no longer watched in this session")
+        }),
+        "expected disconnect log for fd {dead_raw}, got: {lines:?}"
+    );
+
+    // Unwatched disconnected fd is ignored on subsequent polls while the live source continues delivering POLLIN.
+    assert_eq!(poll_input(&mut fds, 0).expect("idle poll"), PollInput::Continue);
+    assert_eq!(fds[1].fd, -1);
+    assert_eq!(fds[2].revents, 0);
+
+    let byte = 0x5au8;
+    // SAFETY: writing one byte into our own live pipe write descriptor.
+    assert_eq!(unsafe { libc::write(live_w.as_raw_fd(), (&byte as *const u8).cast(), 1) }, 1);
+    assert_eq!(poll_input(&mut fds, -1).expect("live poll"), PollInput::Continue);
+    assert_eq!(fds[1].fd, -1);
+    assert_ne!(fds[2].revents & libc::POLLIN, 0);
+    drop(dead_r);
+    drop(live_w);
+    drop(live_r);
+}
+
+#[test]
+fn input_stop_wakes_indefinite_poll_with_no_events() {
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    let stop = Arc::new(stop_event().expect("stop eventfd"));
+    let (idle_r, _idle_w) = xh_core::fd::pipe(libc::O_CLOEXEC | libc::O_NONBLOCK).expect("idle pipe");
+    let stop_worker = Arc::clone(&stop);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let mut fds = [
+            libc::pollfd { fd: stop_worker.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: idle_r.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        ready_tx.send(()).expect("signal ready");
+        let res = poll_input(&mut fds, -1).expect("indefinite poll");
+        let _ = done_tx.send((res, fds[0].revents, fds[1].revents));
+    });
+    ready_rx.recv().expect("worker ready");
+    std::thread::yield_now();
+    signal_stop(&stop).expect("signal_stop");
+    let (res, stop_revents, idle_revents) = done_rx.recv_timeout(Duration::from_secs(2)).expect("poll woke on stop");
+    assert_eq!(res, PollInput::Stop);
+    assert_ne!(stop_revents & libc::POLLIN, 0);
+    assert_eq!(idle_revents, 0);
+    handle.join().expect("join worker");
+}

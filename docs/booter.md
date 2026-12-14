@@ -1165,13 +1165,13 @@ The same reading goes to the guest on the bridge's channel 6 (`drivers/thermal`)
   inside a code page with one of the encodings; code that writes `TPIDR_EL0`.
 - **Plain arm64 binaries**: `thread_set_pac(thread, 0)` turns the keys off for that thread
   (`PR_PAC_SET_ENABLED_KEYS`).
-- **A task's end.** `task_destroy` sends the factory `M_KILL`, sends the process `SIGKILL` and waits (asleep, on the
-  vCPU, up to 20 s) until the factory reports its exit, so that no page the kernel frees is still mapped in a process
-  that runs. A death that takes 250 ms or more is a line: `tasks: pid N took T ms to die (the kill to the factory's
-  report; its vCPU waited)` (fix-widget-kill-loop, 2026-11-15). iOS's own exit watchdogs count that time: WidgetKit
-  gives a widget extension a few seconds after chronod asks RunningBoard to end it (5 s, read in 24A446's WidgetKit, not
-  proven to be that timer) before it logs `Extension process termination watchdogged
-  pid (N) after Ns` in chronod's log.
+- **A task's end.** `task_destroy` sends the factory `M_KILL`, sends the process `SIGKILL`, and waits on the task slot's
+  `(generation, exited)` condition variable (up to 20 s, woken immediately when the factory exit reader reports the
+  exit rather than polling) so no freed guest page remains mapped in a running Linux process. A death that takes
+  250 ms or more is logged: `tasks: pid N took T ms to die (the kill to the factory's report; its vCPU waited)`
+  (fix-widget-kill-loop, 2026-11-15). iOS's own exit watchdogs count that time: WidgetKit gives a widget extension a
+  few seconds after chronod asks RunningBoard to end it (5 s, read in 24A446's WidgetKit, not proven to be that timer)
+  before it logs `Extension process termination watchdogged pid (N) after Ns` in chronod's log.
 - **The trim** (`task-trim`, default 1; `task.rs`, fix/task-trim, 2026-11-23). A task's host mappings are the pmap's
   TLB: dropping them is always allowed, and a page the task touches again faults and is filled from the tables, as
   after the kernel's own flush of a whole pmap (`hosted_tlb_flush_pmap`, which unmaps `[0, user_va_limit)` too). Each
@@ -1183,8 +1183,9 @@ The same reading goes to the guest on the bridge's channel 6 (`drivers/thermal`)
   60/120/240 s calm or 60/120 s under pressure when a periodic daemon wakes within `2 * task-trim-idle` s of a trim,
   resetting after staying idle `>= 4 * task-trim-idle` s) one `XS_OP_UNMAP` of `[0, the stub
   region)` through its service thread, like any order: under the task's order lock, after the maps and unmaps queued
-  before it (which it undoes). Linux frees the task's VMAs and page tables there; the stub region (threads' slots,
-  signal stacks, the service page) stays. `trim_one` re-checks `running == 0` and `last_release` after reading
+  before it (which it undoes). When `task-trim-keep-awake > 0` (`TRIM_SEVERE_BELOW = 256 MiB`), calm and mild ticks
+  pace trims per tick and calm ticks defer for `TRIM_TOUCH_QUIET_NS = 5 s` after `input::last_touch_ns()`. Linux
+  frees the task's VMAs and page tables there; the stub region (threads' slots, signal stacks, the service page) stays. `trim_one` re-checks `running == 0` and `last_release` after reading
   `/proc/{pid}/status` so a task woken during that read is not unmapped; `trimmed` is set before the order and cleared
   by the next release, so a task is trimmed once per idle spell, and a release that comes while the unmap runs only
   faults, as after a flush. The
@@ -2169,6 +2170,11 @@ The default stays `0` until a phone A/B proves the startup and touch effect; `0`
     read-only) or a `"flip"` hinge event device reporting `SW_LID` is present, cover touches rescale into the primary
     axis range without altering `accept_touch` or S24 Ultra's single-panel grab behaviour, and lid state changes lift
     active fingers (`lift_all`). Verified in `xnuhost` `input::` tests on Fold4 (not yet phone-booted).
+  - **Event-driven shutdown & dead evdev unwatching** (`src/input.rs`, ported from `akshaynexus/OneiOS` PR #268):
+    `reader_main` blocks with `timeout = -1` (except while a pen coalescing deadline is armed), wakes on a shutdown
+    `eventfd` (`stop_event` / `signal_stop`), and sets `pollfd.fd = -1` on `POLLERR`/`POLLHUP`/`POLLNVAL` while keeping
+    the underlying `OwnedFd` open until `Devices` drops so grab-release ordering holds (`input_poll_unwatches_disconnected_fd_and_keeps_live_source`,
+    `input_stop_wakes_indefinite_poll_with_no_events`).
 - **The touch IC's power state** is the brightness bridge's (`runtime/bridges/brightness/README.md`, "The touch IC
   follows the display"): Samsung's IC is off while the panel is blank and One UI's input HAL, which wakes it, is
   not there in a session. The bridge writes `/sys/class/sec/tsp*/enabled` (`sec_touchscreen` only): `2,0`, `2,1`
@@ -2341,6 +2347,7 @@ runs stay `hosted`, and non-matching / unknown / Exynos / Treble rows keep `host
 |---|---|---|---|
 | `session-mode` | `hosted` (iOS runs beside One UI), `takeover` (Android takeover) | `takeover` on S23/S24/S25/S26 Snapdragon Galaxy flagships; `hosted` elsewhere | the command line (`--set session-mode=hosted\|takeover`), `xnuhost.conf` / `overlay/userland/xnuhost.conf` / `<stage>/config/xnuhost.conf`, or the host device table (`host_device.rs`; CLI and `xnuhost.conf` win over the table) |
 | `takeover-stops` (2026-11-23, takeover-stages; `mediametrics` dropped from `default` 2026-11-28) | `default` (the switch's five: `cameraserver`, `mediaextractor`, `media.tuner`, `perfmond`, `wificond`), `none`, or names of `TAKEOVER_STOPPABLE` (those five, `mediametrics`, `netd`, `media`) separated by commas, each once | `default` | the image set's `xnuhost.conf` (the switch reads the last line there, then in `overlay/userland/xnuhost.conf`); xnuhost checks the word (`config.rs` `takeover_stops_ok`: anything else is a bad setting, so `--host-info --config` refuses it too) and names it in the takeover line; the stops are the switch's ([oneos/interface.md](../oneos/interface.md) 4a) |
+| `takeover-cpus` | `keep`, `none`, or CPU numbers/ranges separated by commas | `keep` | the switch narrows Android's `top-app`, `foreground`, `background` and `system-background` cpusets to this list during hosted or takeover sessions, while xnuhost stays in the root cpuset; One UI's values are saved in `control/base/cpusets` and restored before its framework starts |
 
 What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `runtime/xnuhost/src/config.rs`
 `Config::finish_with`, `input.rs`, `session.rs` and `session/board.rs`; on `main`'s C runtime `config.c`
@@ -2664,7 +2671,7 @@ before this change.
 | backboardd, SpringBoard | the first guest line that names them | - | indirect | indirect ("first seen") |
 | the first frame, ready | `display: the guest's first frame of its own: ...`, `guest ready: ...` | once | present, **wrong with direct frames** (below) | fixed |
 | display | `display: 10 s: N frames copied by the helper ... N not answered within 100 ms`; host copy: `display: 10 s: flushes N, copy mean X us max Y us (Z MiB)` and `display-damage: mono_ms=M window_ms=W blob_full=F blob_partial=P blob_invalid_or_empty=I` | 10 s | present | present (+ `display-damage:`) |
-| one frame end to end (2026-11-24) | `frame: 10 s: N guest frames ...; ms p50/p95/max: interval ...; flush -> the next frame's first GPU submission ...; first submission -> flush ..., of it GPU ... and retired -> the guest's flush ...; the helper's answer ...; touch -> next flush ...` (`src/frame_path.rs`, docs/gpu.md 2.5a) | 10 s while the guest draws | **missing** | present |
+| one frame end to end (2026-11-24) | `frame: 10 s: N guest frames ...; ms p50/p95/max: interval ...; flush -> the next frame's first GPU submission ...; first submission -> flush ..., of it GPU ... and retired -> the guest's flush ...; the helper's answer ...; touch -> next flush ...` (`src/frame_path.rs`, docs/gpu.md 2.5a); with `frame-gap-probe=1`, also `frame-gap:` and `frame-slow:` (worst interval > `8333 us` split into `pre_submit_us`, `submit_to_flush_us`, `submit_to_observed_fence_us`, and `observed_fence_to_flush_us`) | 10 s while the guest draws | **missing** | present |
 | GPU | `gpu: 10 s ...`, guest `oneios-gpu-report: 10 s` and the other `oneios-gpu-*` lines | 10 s | present; drm2kgsl's facts were `xnuhost E` lines (below) | `xnuhost I` |
 | CPU, the trap path | `perf:`, `cpuN:`, guest `oneios-cpu: 10 s`, `oneios-top:` | periodic | present | present |
 | thermal | `thermal: 30 s: host CPU ...; battery ...; case ..., SoC ...` | 30 s | present | present |

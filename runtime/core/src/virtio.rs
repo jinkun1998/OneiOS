@@ -421,6 +421,25 @@ impl<D> Drop for Guard<'_, D> {
     }
 }
 
+impl<D: Device> Guard<'_, D> {
+    /// Returns a batch of chains `(head, written)` on `queue` under the already-held device lock and raises the
+    /// queue interrupt at most once if any returned chain requests signaling.
+    pub fn push_batch(&self, queue: u32, chains: impl IntoIterator<Item = (u16, u32)>) {
+        let qi = queue as usize;
+        if qi >= QUEUES {
+            return;
+        }
+        let mut st = self.virtio.st();
+        let mut signal = false;
+        for (head, written) in chains {
+            signal |= self.virtio.put_ring(&mut st, qi, head, written);
+        }
+        if signal {
+            self.virtio.raise(&mut st, ISR_QUEUE);
+        }
+    }
+}
+
 // ---- the transport --------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default)]

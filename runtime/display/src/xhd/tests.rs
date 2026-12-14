@@ -1266,6 +1266,7 @@ fn test_present_in_flight_and_release() {
     present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 0); // slot 0, in flight
     present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 1); // slot 1, in flight
     let (fence_r, fence_w) = FakeAhb::fence(false);
+    let fence_for_third = fence_r.try_clone().unwrap();
     let a = ahb.clone();
     let t0 = sys::now_us();
     let (lock_us, release_us) = std::thread::scope(|s| {
@@ -1292,10 +1293,10 @@ fn test_present_in_flight_and_release() {
             };
             fence_w
         });
-        // a completion for the third, so the fourth does not wait for one in flight
+        // a completion for the third, with slot 1 also fenced so the fourth waits for a release fence
         sys::nap_ms(20);
         let third = ahb.st().held.pop().unwrap();
-        third(None);
+        third(Some(fence_for_third));
         let t1 = sys::now_us();
         let b = run::Layer::lock(&p, PW, PH).unwrap();
         let release_us = sys::now_us() - t1;
@@ -1463,6 +1464,146 @@ fn test_present_timeout_falls_back_to_window() {
     for done in std::mem::take(&mut ahb.st().held) {
         done(None);
     }
+}
+
+/// If the next round-robin slot still has an unsignalled release fence, `lock_ahb` picks another non-busy ready slot
+/// immediately rather than blocking on the fence.
+#[test]
+fn test_present_chooses_another_slot_before_release_fence_signals() {
+    let window = FakeLayer::new(3, 0, usize::MAX, PW, PH);
+    let ahb = FakeAhb::working();
+    ahb.st().hold = true;
+    let p = present::Present::new(&window, ahb.clone(), FORMAT_BGRX, None);
+    run::Layer::set_geometry(&p, PW, PH, BUFFER_BGRA_8888);
+
+    // Frame 0 -> slot 0, completes synchronously.
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 0);
+    ahb.st().held.remove(0)(None);
+
+    // Frame 1 -> slot 1, completes with an unsignalled release fence on slot 0.
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 1);
+    let (fence0_r, fence0_w) = FakeAhb::fence(false);
+    ahb.st().held.remove(0)(Some(fence0_r));
+
+    // Frame 2 -> slot 2, completes with an already-signalled release fence on slot 1.
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 2);
+    ahb.st().held.remove(0)(Some(FakeAhb::fence(true).0));
+
+    // Next round-robin candidate is slot 0 (`shown = 2`), which is still fenced; slot 1 is ready and chosen at once.
+    let t0 = sys::now_us();
+    let b = run::Layer::lock(&p, PW, PH).unwrap();
+    let lock_us = sys::now_us() - t0;
+    assert_eq!(b.key, 2, "must choose ready slot 1 instead of blocking on fenced slot 0");
+    assert!(lock_us < 50_000, "chose ready slot 1 without waiting for release fence: {lock_us} us");
+    run::Layer::unlock_and_post(&p, &Rect::whole(PW, PH));
+
+    for done in std::mem::take(&mut ahb.st().held) {
+        done(None);
+    }
+    drop(fence0_w);
+    drop(p);
+    assert!(ahb.st().closed && window.posted().is_empty());
+}
+
+/// If every non-busy slot still has an unsignalled release fence past `RELEASE_WAIT_MS`, `lock_ahb` times out without
+/// locking a compositor-owned slot and falls back cleanly to the window path.
+#[test]
+fn test_present_release_timeout_never_locks_compositor_owned_slot() {
+    let window = FakeLayer::new(3, 0, usize::MAX, PW, PH);
+    let ahb = FakeAhb::working();
+    ahb.st().hold = true;
+    let p = present::Present::new(&window, ahb.clone(), FORMAT_BGRX, None);
+    run::Layer::set_geometry(&p, PW, PH, BUFFER_BGRA_8888);
+
+    // Frame 0 latches slot 0; Frames 1 and 2 leave unsignalled release fences on slots 0 and 1 while slot 2 stays
+    // latched on screen.
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 0);
+    ahb.st().held.remove(0)(None);
+
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 1);
+    let (fence0_r, fence0_w) = FakeAhb::fence(false);
+    ahb.st().held.remove(0)(Some(fence0_r));
+
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 2);
+    let (fence1_r, fence1_w) = FakeAhb::fence(false);
+    ahb.st().held.remove(0)(Some(fence1_r));
+
+    assert!(p.is_ahb());
+    assert_eq!(ahb.st().locks, 3);
+    assert_eq!(ahb.st().posts.len(), 3);
+
+    // Frame 3 waits RELEASE_WAIT_MS, never calls backend.lock on slots 0/1, and falls back to the window path.
+    let t0 = sys::now_us();
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 3);
+    let lock_us = sys::now_us() - t0;
+
+    assert!(lock_us >= 180_000, "must wait for RELEASE_WAIT_MS before giving up: {lock_us} us");
+    assert!(!p.is_ahb(), "timed-out release fence falls back to the window path");
+    assert!(ahb.st().closed);
+    assert_eq!(ahb.st().locks, 3, "must never lock a compositor-owned slot");
+    assert_eq!(ahb.st().posts.len(), 3, "must never post after release timeout");
+    assert_eq!(window.posted().len(), 1, "fallback frame went through the window path");
+
+    drop(fence0_w);
+    drop(fence1_w);
+}
+
+/// A transaction completion arriving while `lock_ahb` is blocked polling an unsignalled release fence wakes the poll
+/// immediately via `fence_wake` so the newly freed slot is locked without waiting for `RELEASE_WAIT_MS`.
+#[test]
+fn test_present_callback_wakes_blocking_release_poll() {
+    let window = FakeLayer::new(3, 0, usize::MAX, PW, PH);
+    let ahb = FakeAhb::working();
+    ahb.st().hold = true;
+    let p = present::Present::new(&window, ahb.clone(), FORMAT_BGRX, None);
+    run::Layer::set_geometry(&p, PW, PH, BUFFER_BGRA_8888);
+
+    // Slot 0 -> on_screen, then slot 1 latches with an unsignalled release fence on slot 0.
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 0);
+    ahb.st().held.remove(0)(None);
+
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 1);
+    let (fence0_r, fence0_w) = FakeAhb::fence(false);
+    ahb.st().held.remove(0)(Some(fence0_r));
+
+    // Slot 2 is posted and still in flight (`inflight == 1 < IN_FLIGHT`), while slot 1 is still `on_screen` and
+    // slot 0's release fence never signals.
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 2);
+    let tx2 = ahb.st().held.remove(0);
+
+    let (b, wake_to_lock_us, total_us) = std::thread::scope(|s| {
+        let waker = s.spawn(|| {
+            for _ in 0..500 {
+                if p.waiting_for_fence() {
+                    break;
+                }
+                sys::nap_ms(1);
+            }
+            assert!(p.waiting_for_fence(), "lock_ahb never entered wait_for_fence");
+            let t_wake = sys::now_us();
+            tx2(None);
+            t_wake
+        });
+        let t0 = sys::now_us();
+        let b = run::Layer::lock(&p, PW, PH).unwrap();
+        let t_done = sys::now_us();
+        let t_wake = waker.join().unwrap();
+        (b, t_done.saturating_sub(t_wake), t_done - t0)
+    });
+
+    assert_eq!(b.key, 2, "tx2 completion freed slot 1 even though slot 0's fence stayed unsignalled");
+    assert!(p.is_ahb());
+    assert!(!p.waiting_for_fence());
+    assert!(wake_to_lock_us < 100_000, "fence_wake woke poll promptly: {wake_to_lock_us} us");
+    assert!(total_us < 180_000, "did not wait for RELEASE_WAIT_MS: {total_us} us");
+
+    run::Layer::unlock_and_post(&p, &Rect::whole(PW, PH));
+    for done in std::mem::take(&mut ahb.st().held) {
+        done(None);
+    }
+    drop(fence0_w);
+    drop(p);
+    assert!(ahb.st().closed && window.posted().is_empty());
 }
 
 /// While waiting for SESSION/ready (`hold_first`), held direct frames are still answered promptly (`DONE_UNCHANGED`)

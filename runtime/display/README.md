@@ -84,6 +84,7 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   span (`Map::reserve_readonly`) and overlays each chunk (`Map::map_fixed_chunk`) before enabling direct snapshot
   copies. Verified on Galaxy Z Fold4 Boots 26–27 (`961–1025 x 4 MiB` chunks, `0` fallback copies after startup) and
   by `direct::tests` (`chunked_memory_multi_batch_and_copy_direct`, `chunked_memory_aborts_on_short_chunk_fd`).
+- **Write-only AHB direct presentation (`xhd::present`, `xhd::run`, `OneiOSDisplay.java`).** Supports `BGRA_8888`, `RGBX_8888`, and `RGBA_8888` child-surface AHB layouts (`direct-ahb single-pass` avoids SurfaceFlinger Skia Ganesh `BGRA_8888` abort on Adreno), preserves the direct path across transient `ESTALE` copies and SurfaceFlinger `EAGAIN` pauses while completed frames exist, and waits for release fences or completion callbacks via `eventfd`-backed `wait_for_fence` (`poll` over `[wake, fence0..2]`) instead of 4 ms polling.
 - **Layers.** The frame's layer has buffers of the guest's size. The guest renders the panel's native mode
   (1440x3120), so in a session the layer covers the panel pixel for pixel: no matrix, no bars, no background
   layer (the log says `the frame is the panel's size: shown 1:1, not scaled`). A frame of another size (a

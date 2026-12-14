@@ -709,8 +709,8 @@ timeout -s TERM -k 5 3600 qemu-aarch64 -cpu cortex-a710 STAGE/bin/xnuhost --mode
   --data out/run/data --session out/run/session --cpus 8 --ram 4G --display none --no-input \
   --set clusters=EEPPPPPP \
   --boot-args "debug=0x14e serial=3 -v kt_fixed_zones=120 -no_slto_panic ml-timeout-lock-panic-scale=40 tlto_us=0 \
-armcpu-self-ipi=1 armcpu-spi-ipi=1 use_contiguous_hint=0 interrupt-masked-debug-mode=0 \
-sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 2>&1 | tee out/run/boot.log
+armcpu-self-ipi=1 armcpu-spi-ipi=1 use_contiguous_hint=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" \
+  2>&1 | tee out/run/boot.log
 ```
 
 - `-cpu cortex-a710`, never qemu's default `max`: its 512-byte `DC ZVA` breaks XNU's `bzero`.

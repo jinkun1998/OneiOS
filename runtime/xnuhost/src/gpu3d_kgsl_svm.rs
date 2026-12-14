@@ -31,6 +31,7 @@ use xh_core::thread::lock;
 
 use crate::gpu3d::{self, Entry, Errno, Gpu3d, LogFn, POOL_GUARD, Pool, Retire};
 use crate::gpu3d_kgsl::policy::{self, Action, Class, Frame, Mode, Policy};
+use crate::gpu3d_kgsl::MidWatch;
 use fences::{WaitJob, Waiter};
 use uapi::*;
 
@@ -111,7 +112,7 @@ pub(crate) fn pcore_fit_uclamp() -> u32 {
 static OPENED: AtomicBool = AtomicBool::new(false);
 static TOUCH_WAKE_OK: AtomicBool = AtomicBool::new(false);
 static LAST_TOUCH_WAKE_NS: AtomicU64 = AtomicU64::new(0);
-static MID_WATCH: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+static MID_WATCH: MidWatch = MidWatch::new();
 static MID_WATCH_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn set_svm_uclamp(value: u32) {
@@ -225,8 +226,7 @@ fn set_gpu_floor(floor: GpuFloor) {
 }
 
 fn wake_mid_watchdog() {
-    let _g = MID_WATCH.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    MID_WATCH.1.notify_one();
+    MID_WATCH.notify();
 }
 
 /// Updates a tracked KGSL constraint context slot to `target`, returning `(clear_old, set_new)`.
@@ -481,15 +481,12 @@ fn watchdog_step(dev: &dyn KgslDev, pol: &Mutex<PolicyCtrl>, now_ns: u64) -> (bo
 
 fn mid_watchdog_main() {
     loop {
+        let observed = MID_WATCH.generation();
         let (pol_a, dev_a) = {
             let mut ap = ACTIVE_POL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some((pol_w, dev_w)) = ap.as_ref() else {
                 drop(ap);
-                let g = MID_WATCH.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *g {
-                    return;
-                }
-                drop(MID_WATCH.1.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner));
+                MID_WATCH.wait_if_current(observed, None);
                 continue;
             };
             let (Some(pol_a), Some(dev_a)) = (pol_w.upgrade(), dev_w.upgrade()) else {
@@ -504,22 +501,17 @@ fn mid_watchdog_main() {
         if acted {
             continue;
         }
-        let guard = MID_WATCH.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard {
-            return;
-        }
-        match deadline_ns {
-            None => drop(MID_WATCH.1.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner)),
+        let duration = match deadline_ns {
+            None => None,
             Some(dl) => {
                 let now_ns = xh_core::time::monotonic_ns();
-                if dl > now_ns {
-                    let wait = std::time::Duration::from_nanos(dl - now_ns);
-                    drop(MID_WATCH.1.wait_timeout(guard, wait).unwrap_or_else(std::sync::PoisonError::into_inner));
-                } else {
-                    drop(guard);
+                if dl <= now_ns {
+                    continue;
                 }
+                Some(std::time::Duration::from_nanos(dl - now_ns))
             }
-        }
+        };
+        MID_WATCH.wait_if_current(observed, duration);
     }
 }
 
@@ -3881,6 +3873,7 @@ fn collect_pm4_referenced_bos_from_spans(
         if cmd.size == 0 || cmd.size % 4 != 0 {
             return None;
         }
+        walk.record_va(cmd.gpuaddr, false, false);
         if !walk.walk_stream(cmd.gpuaddr, (cmd.size / 4) as usize, 0, false) {
             return None;
         }
@@ -10274,6 +10267,57 @@ mod tests {
         assert_eq!(le::u32(guest_ro, off_4k as usize + 128), 0xaaaa_0001);
         assert_eq!(le::u32(guest_ro, off_1m as usize + 512), 0xdddd_4444);
         drop(ram_buf);
+    }
+
+    #[test]
+    fn boost_notification_before_wait_invalidates_the_idle_snapshot() {
+        let dev = MockKgsl::new();
+        let pol = Mutex::new(PolicyCtrl::new_deadline());
+        {
+            let mut ctrl = lock(&pol);
+            ctrl.use_sysfs = true;
+            ctrl.pol.configure_mid(25);
+        }
+        let watch = MidWatch::new();
+
+        let t0 = 1_000_000_000u64;
+        let observed = watch.generation();
+        let (acted, deadline_ns) = watchdog_step(dev.as_ref(), &pol, t0);
+        assert!(!acted);
+        assert_eq!(deadline_ns, None);
+
+        let t_boost = t0 + 1_000_000;
+        let ops_mid = {
+            let mut ctrl = lock(&pol);
+            let action = ctrl.pol.touch_activity(t_boost);
+            assert_eq!(action, Action::Mid);
+            plan_policy_action(&mut ctrl, action, Some(7), t_boost)
+        };
+        assert_eq!(ops_mid.floor, Some(GpuFloor::Mid));
+        assert!(ops_mid.wake_watch);
+        watch.notify();
+
+        assert!(!watch.wait_if_current(observed, None));
+        assert!(!watch.wait_if_current(observed, Some(std::time::Duration::from_secs(60))));
+
+        let observed_mid = watch.generation();
+        let (acted, mid_dl) = watchdog_step(dev.as_ref(), &pol, t_boost + 1_000_000);
+        assert!(!acted);
+        assert_eq!(mid_dl, Some(t_boost + policy::TOUCH_HOLD_NS));
+
+        let t_top = t_boost + 1_000_000;
+        let ops_top = {
+            let mut ctrl = lock(&pol);
+            plan_policy_action(&mut ctrl, Action::Top, Some(7), t_top)
+        };
+        assert_eq!(ops_top.floor, Some(GpuFloor::Top));
+        assert!(ops_top.wake_watch);
+        watch.notify();
+
+        assert!(!watch.wait_if_current(observed_mid, Some(std::time::Duration::from_secs(60))));
+
+        let current = watch.generation();
+        assert!(watch.wait_if_current(current, Some(std::time::Duration::from_millis(1))));
     }
 
     #[test]

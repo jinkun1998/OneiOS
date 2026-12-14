@@ -1872,6 +1872,7 @@ fn shutdown_stops_workers_and_tears_down_gpu() {
 
     // Shutdown must call renderer shutdown, destroy ctx 5 BEFORE unreffing blob 10, and stop workers cleanly.
     shutdown(&dev);
+    idle(&dev);
     assert_eq!(fake.st().shutdowns, 1);
     assert_eq!(fake.st().contexts, 0);
     assert_eq!(fake.st().blobs, 0);
@@ -2233,4 +2234,361 @@ fn unchanged_scanout_flush_elided_until_gpu_gen_changes_or_timeout() {
     retire_post(&mut g);
 
     shutdown(&g.dev);
+}
+
+#[test]
+fn fence_index_retires_by_ring_and_tears_down_in_order() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    board.display(8, 4, 32, 0);
+    let dev = create_in(&virtio::Registry::new(), 0, 260, 8, 4, Some(Box::new(fake.clone())), board).unwrap();
+    let mut d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 32, ram.pa(0x10000)).unwrap();
+
+    let send_slot =
+        |d: &mut Driver, slot: usize, req_words: u32, words: &[(usize, u32)], bytes: Option<&[u8]>| -> (u16, usize) {
+            let req = 0x40000 + slot * 0x100;
+            let resp = 0x50000 + slot * 0x40;
+            let head = (slot * 2) as u16;
+            ram.fill(req, 0, 0x100);
+            ram.fill(resp, 0xee, 0x40);
+            for &(i, v) in words {
+                ram.set_u32(req + i * 4, v);
+            }
+            if let Some(b) = bytes {
+                ram.write(req + 32, b);
+            }
+            d.send_at(0, head, &[(ram.pa(req), req_words * 4, false), (ram.pa(resp), 24, true)], false);
+            (head, resp)
+        };
+
+    // Create contexts 5 and 6.
+    let (h_c5, r_c5) = send_slot(&mut d, 0, 24, &[(0, CMD_CTX_CREATE), (4, 5), (6, 4), (7, 6)], Some(b"test"));
+    let (h_c6, r_c6) = send_slot(&mut d, 1, 24, &[(0, CMD_CTX_CREATE), (4, 6), (6, 4), (7, 6)], Some(b"test"));
+    d.kick(0);
+    idle(&dev);
+    assert_eq!(
+        (d.reap(0), d.reap(0), d.reap(0)),
+        (Some((u32::from(h_c5), 24)), Some((u32::from(h_c6), 24)), None)
+    );
+    assert_eq!((ram.u32(r_c5), ram.u32(r_c6)), (RESP_OK_NODATA, RESP_OK_NODATA));
+
+    // Queue fenced submissions across ctx 5 (rings 1 and 2) and ctx 6 (ring 1).
+    let (h0, r0) = send_slot(&mut d, 2, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 10), (4, 5), (5, 1), (6, 4), (8, 1)], None);
+    let (h1, _) = send_slot(&mut d, 3, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 1), (4, 5), (5, 2), (6, 4), (8, 2)], None);
+    let (h2, r2) = send_slot(&mut d, 4, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 20), (4, 5), (5, 1), (6, 4), (8, 3)], None);
+    let (h3, _) = send_slot(&mut d, 5, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 2), (4, 5), (5, 2), (6, 4), (8, 4)], None);
+    let (h4, _) = send_slot(&mut d, 6, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 30), (4, 5), (5, 1), (6, 4), (8, 5)], None);
+    let (h5, _) = send_slot(&mut d, 7, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 10), (4, 6), (5, 1), (6, 4), (8, 6)], None);
+    d.kick(0);
+    idle(&dev);
+    assert_eq!(d.reap(0), None);
+    assert!(!lock(&dev.device().lanes).fences.is_empty());
+
+    dev.mmio_write(0x64, 4, 3);
+    assert!(!testing::spi_level(260));
+    let raised = testing::spi_raised(260);
+
+    // Retiring (ctx 5, ring 1, fence 20) batches h0 (fence 10) and h2 (fence 20) in order under a single IRQ.
+    fake.retire(5, 1, 20);
+    assert_eq!((testing::spi_raised(260), testing::spi_level(260)), (raised + 1, true));
+    assert_eq!((d.reap(0), d.reap(0), d.reap(0)), (Some((u32::from(h0), 24)), Some((u32::from(h2), 24)), None));
+    assert_eq!((ram.u32(r0), ram.u32(r0 + 8)), (RESP_OK_NODATA, 10));
+    assert_eq!((ram.u32(r2), ram.u32(r2 + 8)), (RESP_OK_NODATA, 20));
+    dev.mmio_write(0x64, 4, 1);
+    assert!(!testing::spi_level(260));
+
+    // A ring with no matching fences raises no IRQ and completes nothing.
+    fake.retire(6, 2, 100);
+    assert_eq!((testing::spi_raised(260), testing::spi_level(260), d.reap(0)), (raised + 1, false, None));
+
+    // Destroying ctx 5 tears down its remaining fences across rings 2 and 1 in original submission order (h1, h3, h4).
+    let (h_destroy, r_destroy) = send_slot(&mut d, 8, 6, &[(0, CMD_CTX_DESTROY), (4, 5)], None);
+    d.kick(0);
+    idle(&dev);
+    assert_eq!((testing::spi_raised(260), testing::spi_level(260)), (raised + 2, true));
+    assert_eq!(
+        (d.reap(0), d.reap(0), d.reap(0), d.reap(0), d.reap(0)),
+        (
+            Some((u32::from(h1), 24)),
+            Some((u32::from(h3), 24)),
+            Some((u32::from(h4), 24)),
+            Some((u32::from(h_destroy), 24)),
+            None
+        )
+    );
+    assert_eq!(ram.u32(r_destroy), RESP_OK_NODATA);
+    assert!(!lock(&dev.device().lanes).fences.is_empty());
+
+    // Retiring ctx 6 leaves the fence index empty.
+    dev.mmio_write(0x64, 4, 1);
+    fake.retire(6, 1, 10);
+    assert_eq!((testing::spi_raised(260), testing::spi_level(260)), (raised + 3, true));
+    assert_eq!((d.reap(0), d.reap(0)), (Some((u32::from(h5), 24)), None));
+    assert!(lock(&dev.device().lanes).fences.is_empty());
+
+    shutdown(&dev);
+    idle(&dev);
+}
+
+#[test]
+fn fence_index_reset_and_context_reuse_leave_no_stale_commands() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    board.display(8, 4, 32, 0);
+    let dev = create_in(&virtio::Registry::new(), 0, 261, 8, 4, Some(Box::new(fake.clone())), board).unwrap();
+    let mut d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 32, ram.pa(0x10000)).unwrap();
+
+    let send_slot =
+        |d: &mut Driver, slot: usize, req_words: u32, words: &[(usize, u32)], bytes: Option<&[u8]>| -> (u16, usize) {
+            let req = 0x40000 + slot * 0x100;
+            let resp = 0x50000 + slot * 0x40;
+            let head = (slot * 2) as u16;
+            ram.fill(req, 0, 0x100);
+            ram.fill(resp, 0xee, 0x40);
+            for &(i, v) in words {
+                ram.set_u32(req + i * 4, v);
+            }
+            if let Some(b) = bytes {
+                ram.write(req + 32, b);
+            }
+            d.send_at(0, head, &[(ram.pa(req), req_words * 4, false), (ram.pa(resp), 24, true)], false);
+            (head, resp)
+        };
+
+    // Create ctx 5 and hold 3 high-fence commands across rings 1 and 2.
+    send_slot(&mut d, 0, 24, &[(0, CMD_CTX_CREATE), (4, 5), (6, 4), (7, 6)], Some(b"test"));
+    send_slot(&mut d, 1, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 100), (4, 5), (5, 1), (6, 4), (8, 1)], None);
+    send_slot(&mut d, 2, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 200), (4, 5), (5, 2), (6, 4), (8, 2)], None);
+    send_slot(&mut d, 3, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 300), (4, 5), (5, 1), (6, 4), (8, 3)], None);
+    d.kick(0);
+    idle(&dev);
+    assert!(!lock(&dev.device().lanes).fences.is_empty());
+
+    // Device reset clears PendingFences; late completions from before the reset do nothing.
+    d.write(0x70, 0);
+    idle(&dev);
+    assert!(lock(&dev.device().lanes).fences.is_empty());
+    let raised = testing::spi_raised(261);
+    fake.retire(5, 1, 300);
+    fake.retire(5, 2, 200);
+    assert_eq!(testing::spi_raised(261), raised);
+
+    // Bring driver back up and reuse ctx 5 with lower fence values.
+    let mut d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 32, ram.pa(0x10000)).unwrap();
+    let (h_c5, _) = send_slot(&mut d, 0, 24, &[(0, CMD_CTX_CREATE), (4, 5), (6, 4), (7, 6)], Some(b"test"));
+    let (h1, _) = send_slot(&mut d, 1, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 1), (4, 5), (5, 1), (6, 4), (8, 10)], None);
+    let (h2, _) = send_slot(&mut d, 2, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 2), (4, 5), (5, 2), (6, 4), (8, 20)], None);
+    let (h3, _) = send_slot(&mut d, 3, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 3), (4, 5), (5, 1), (6, 4), (8, 30)], None);
+    d.kick(0);
+    idle(&dev);
+    assert_eq!((d.reap(0), d.reap(0)), (Some((u32::from(h_c5), 24)), None));
+
+    fake.retire(5, 1, 0);
+    assert_eq!(d.reap(0), None);
+    fake.retire(5, 1, 1);
+    assert_eq!((d.reap(0), d.reap(0)), (Some((u32::from(h1), 24)), None));
+
+    // Destroy ctx 5 -> retires only the two remaining post-reset commands (h2, h3) in order.
+    let (h_del, _) = send_slot(&mut d, 4, 6, &[(0, CMD_CTX_DESTROY), (4, 5)], None);
+    d.kick(0);
+    idle(&dev);
+    assert_eq!(
+        (d.reap(0), d.reap(0), d.reap(0), d.reap(0)),
+        (Some((u32::from(h2), 24)), Some((u32::from(h3), 24)), Some((u32::from(h_del), 24)), None)
+    );
+    assert!(lock(&dev.device().lanes).fences.is_empty());
+
+    // Reuse ctx 5 again after CMD_CTX_DESTROY -> only the new command retires.
+    let (h_c5b, _) = send_slot(&mut d, 5, 24, &[(0, CMD_CTX_CREATE), (4, 5), (6, 4), (7, 6)], Some(b"test"));
+    let (h4, _) = send_slot(&mut d, 6, 9, &[(0, CMD_SUBMIT_3D), (1, 3), (2, 1), (4, 5), (5, 1), (6, 4), (8, 40)], None);
+    d.kick(0);
+    idle(&dev);
+    assert_eq!((d.reap(0), d.reap(0)), (Some((u32::from(h_c5b), 24)), None));
+    fake.retire(5, 1, 1);
+    assert_eq!((d.reap(0), d.reap(0)), (Some((u32::from(h4), 24)), None));
+    assert!(lock(&dev.device().lanes).fences.is_empty());
+
+    // Batched retirement filters out stale-generation entries without pushing them to the used ring.
+    {
+        let mut l = lock(&dev.device().lanes);
+        l.fences.push(Pending { head: 0, written: 24, ctx: 9, ring: 1, fence: 1, gen: 0 });
+        l.fences.push(Pending { head: 2, written: 24, ctx: 9, ring: 1, fence: 2, gen: 0 });
+    }
+    let before_used = d.used_idx(0);
+    dev.device().retire(9, Some(1), 2);
+    assert_eq!(d.used_idx(0), before_used);
+    assert!(lock(&dev.device().lanes).fences.is_empty());
+
+    shutdown(&dev);
+    idle(&dev);
+}
+
+#[test]
+fn fence_index_matches_flat_list_across_interleaved_completions() {
+    let mut idx = PendingFences::default();
+    let mut flat: Vec<Pending> = Vec::new();
+    let mut rnd = Rnd(0x9e37_79b9);
+
+    // Interleaved cross-ring submissions followed by partial ring retirement and full context teardown.
+    let seed_items = [
+        Pending { head: 1, written: 24, ctx: 7, ring: 1, fence: 10, gen: 1 },
+        Pending { head: 2, written: 24, ctx: 7, ring: 2, fence: 1, gen: 1 },
+        Pending { head: 3, written: 24, ctx: 7, ring: 1, fence: 20, gen: 1 },
+        Pending { head: 4, written: 24, ctx: 7, ring: 2, fence: 2, gen: 1 },
+    ];
+    for p in seed_items {
+        idx.push(p);
+        flat.push(p);
+    }
+    let retire_ring =
+        |idx: &mut PendingFences, flat: &mut Vec<Pending>, ctx: u32, ring: u32, fence: u64| {
+            let (done, kept): (Vec<Pending>, Vec<Pending>) =
+                flat.iter().copied().partition(|p| p.ctx == ctx && p.ring == ring && p.fence <= fence);
+            *flat = kept;
+            let got: Vec<Pending> = idx.take_completed(ctx, Some(ring), fence).into_pending().collect();
+            assert_eq!(got, done);
+            assert_eq!(idx.is_empty(), flat.is_empty());
+        };
+    let retire_ctx = |idx: &mut PendingFences, flat: &mut Vec<Pending>, ctx: u32| {
+        let (done, kept): (Vec<Pending>, Vec<Pending>) = flat.iter().copied().partition(|p| p.ctx == ctx);
+        *flat = kept;
+        let got: Vec<Pending> = idx.take_completed(ctx, None, 0).into_pending().collect();
+        assert_eq!(got, done);
+        assert_eq!(idx.is_empty(), flat.is_empty());
+    };
+
+    retire_ring(&mut idx, &mut flat, 7, 1, 10);
+    retire_ctx(&mut idx, &mut flat, 7);
+    assert!(idx.is_empty());
+
+    // Randomized interleaved push / ring-retire / context-destroy / reset across 2000 steps.
+    let mut next_head = 1u16;
+    for step in 0..2000u64 {
+        let op = rnd.next() % 100;
+        let ctx = rnd.next() % 5;
+        let ring = rnd.next() % 4;
+        if op < 55 {
+            let fence = u64::from(rnd.next() % 32);
+            let p = Pending {
+                head: next_head,
+                written: 24 + (rnd.next() % 64),
+                ctx,
+                ring,
+                fence,
+                gen: step / 400,
+            };
+            next_head = next_head.wrapping_add(1);
+            idx.push(p);
+            flat.push(p);
+            assert_eq!(idx.is_empty(), flat.is_empty());
+        } else if op < 85 {
+            let fence = u64::from(rnd.next() % 32);
+            retire_ring(&mut idx, &mut flat, ctx, ring, fence);
+        } else if op < 96 {
+            retire_ctx(&mut idx, &mut flat, ctx);
+        } else {
+            idx.clear();
+            flat.clear();
+            assert!(idx.is_empty());
+        }
+    }
+    for ctx in 0..5 {
+        retire_ctx(&mut idx, &mut flat, ctx);
+    }
+    assert!(idx.is_empty() && flat.is_empty());
+}
+
+#[test]
+fn slow_completion_signals_only_the_ready_fast_dependency() {
+    let mk_job = |seq: u64, created_res: Option<u32>| SlowJob {
+        seq,
+        after_fast: 0,
+        head: seq as u16,
+        gen: 0,
+        ctx: 2,
+        kind: CMD_RESOURCE_CREATE_BLOB,
+        created_res,
+        target_res: None,
+        iov: Vec::new(),
+    };
+
+    // is_idle() requires kicks/served, fast_done/fast_queued, and slow_done/slow_queued to match.
+    let mut lanes = Lanes::default();
+    assert!(lanes.is_idle());
+    lanes.kicks = 1;
+    assert!(!lanes.is_idle());
+    lanes.served = 1;
+    assert!(lanes.is_idle());
+    lanes.fast_queued = 2;
+    lanes.fast_done = 1;
+    assert!(!lanes.is_idle(), "pending fast_done != fast_queued must not be idle");
+    lanes.fast_done = 2;
+    assert!(lanes.is_idle());
+    lanes.slow_queued = 1;
+    assert!(!lanes.is_idle(), "pending slow_done != slow_queued must not be idle");
+    lanes.slow_done = 1;
+    assert!(lanes.is_idle());
+
+    // Target resource completion wakes fast wait immediately without waiting for unrelated later slow jobs.
+    let mut lanes = Lanes {
+        fast_wait_active: true,
+        fast_wait_res: 50,
+        fast_wait_before: 2,
+        slow_queued: 3,
+        ..Lanes::default()
+    };
+    lanes.active_slow.push((1, 10, Some(49)));
+    lanes.active_slow.push((2, 11, Some(50)));
+    lanes.slow.push_back(mk_job(3, Some(51)));
+
+    // Unrelated seq 1 finishes while target seq 2 is still active -> must not signal fast_wait_cv.
+    lanes.active_slow.swap_remove(0);
+    assert!(!lanes.finish_slow(true, Some(49)));
+    assert_eq!(lanes.slow_done, 1);
+    assert!(lanes.fast_wait_active);
+    assert_eq!(lanes.fast_wait_res, 50);
+    assert_eq!(lanes.fast_waiting, 0);
+
+    // Target seq 2 finishes (current=true, created_res=Some(50)) -> signals and hands back fast_waiting.
+    lanes.active_slow.clear();
+    assert!(lanes.finish_slow(true, Some(50)));
+    assert_eq!(lanes.slow_done, 2);
+    assert!(!lanes.fast_wait_active);
+    assert_eq!(lanes.fast_wait_res, 0);
+    assert_eq!(lanes.fast_waiting, 1);
+    assert!(!lanes.is_idle());
+
+    // Completing remaining unrelated seq 3 with fast_wait_active=false must not re-signal or double-count fast_waiting.
+    lanes.slow.pop_front();
+    assert!(!lanes.finish_slow(true, Some(51)));
+    assert_eq!(lanes.slow_done, 3);
+    assert_eq!(lanes.fast_waiting, 1);
+    assert!(lanes.is_idle());
+
+    // Stale-generation completion (current=false) does not match fast_wait_res early; falls back to fast_wait_before.
+    let mut lanes = Lanes {
+        fast_wait_active: true,
+        fast_wait_res: 50,
+        fast_wait_before: 2,
+        slow_queued: 3,
+        ..Lanes::default()
+    };
+    lanes.slow.push_back(mk_job(2, Some(52)));
+    lanes.slow.push_back(mk_job(3, Some(53)));
+    assert!(!lanes.finish_slow(false, Some(50)));
+    assert!(lanes.fast_wait_active);
+    assert_eq!(lanes.fast_waiting, 0);
+
+    // Once seq 2 (at fast_wait_before) finishes, all_slow_before_done(2) wakes even with seq 3 queued.
+    lanes.slow.pop_front();
+    assert!(lanes.finish_slow(true, Some(52)));
+    assert!(!lanes.fast_wait_active);
+    assert_eq!(lanes.fast_wait_res, 0);
+    assert_eq!(lanes.fast_waiting, 1);
 }

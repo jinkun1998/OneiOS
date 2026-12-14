@@ -888,6 +888,9 @@ impl Session {
         machine.dram_base = phys;
         machine.dram_size = window;
         machine.view_size = view;
+        // The cameras iOS is told about (the loader's /arm-io/isp and /product/camera): the roles the helper lists;
+        // with them cameracaptured's owner-hide-vmm and /product unique-model (camera-vm=, camera-model=).
+        self.bridges.describe_cameras(config, &mut machine);
         let set_model = self.image_set.as_ref().map(|s| s.device.as_str()).filter(|s| !s.is_empty());
         let set_target = self.image_set.as_ref().and_then(|s| s.target_type());
         let guest_model = set_model.unwrap_or("iPhone18,2");
@@ -900,11 +903,7 @@ impl Session {
             machine.target_sub_type = Some(format!("{guest_target}AP"));
             machine.large_format_phone = true;
             if config.identity.is_empty() {
-                for arg in [
-                    format!("oneios-disable-allowed={guest_target}"),
-                    format!("oneios-audio-tunings={audio_tuning}"),
-                    format!("oneios-cmcapture-model={guest_target}"),
-                ] {
+                for arg in duo_identity_boot_args(guest_target, audio_tuning, machine.cameras != 0) {
                     let key = arg.split('=').next().unwrap_or("");
                     if !config
                         .boot_args
@@ -927,9 +926,6 @@ impl Session {
                 effective_subtype
             );
         }
-        // The cameras iOS is told about (the loader's /arm-io/isp and /product/camera): the roles the helper lists;
-        // with them cameracaptured's owner-hide-vmm and /product unique-model (camera-vm=, camera-model=).
-        self.bridges.describe_cameras(config, &mut machine);
         // iOS 16.5 (20F66) finds its product by /product product-id (the iPhone X's) and shows the root's serial-number:
         // without them bluetoothd had no chip and crashed every 10 s, and About had no model name and no serial
         // (docs/userland.md, "The iOS 16.5 identity"). iOS 27 compares product-id too (MGIsDeviceOfType: CoreMotion's
@@ -1324,6 +1320,17 @@ fn audio_tuning_for<'a>(model: &str, target: &'a str) -> &'a str {
     }
 }
 
+fn duo_identity_boot_args(target: &str, audio_tuning: &str, has_camera: bool) -> Vec<String> {
+    let mut args = vec![
+        format!("oneios-disable-allowed={target}"),
+        format!("oneios-audio-tunings={audio_tuning}"),
+    ];
+    if has_camera {
+        args.push(format!("oneios-cmcapture-model={target}"));
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1393,6 +1400,22 @@ mod tests {
     fn duo_audio_tuning_uses_its_acoustic_id() {
         assert_eq!(audio_tuning_for("iPhone19,4", "V68"), "AID8029");
         assert_eq!(audio_tuning_for("iPhone18,2", "V54"), "V54");
+    }
+
+    #[test]
+    fn duo_camera_identity_is_only_added_with_a_camera() {
+        assert_eq!(
+            duo_identity_boot_args("V68", "AID8029", false),
+            ["oneios-disable-allowed=V68", "oneios-audio-tunings=AID8029"]
+        );
+        assert_eq!(
+            duo_identity_boot_args("V68", "AID8029", true),
+            [
+                "oneios-disable-allowed=V68",
+                "oneios-audio-tunings=AID8029",
+                "oneios-cmcapture-model=V68"
+            ]
+        );
     }
 
     #[test]

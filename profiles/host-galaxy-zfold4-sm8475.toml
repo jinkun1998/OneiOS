@@ -32,7 +32,9 @@ root = "KernelSU"
 [cpu]
 # Snapdragon 8+ Gen 1 (SM8475 / CAPE): 4x Cortex-A510 (part 0xd46, cap 277, 300..2016 MHz) +
 # 3x Cortex-A710 (part 0xd47, cap 832, 633.6..2745.6 MHz) + 1x Cortex-X2 (part 0xd48, cap 1024, 787.2..3187.2 MHz).
-nvcpu_default = 8
+# Boot 99 (2026-12-12) beat eight vCPUs: settled p95 207 ms versus 383 ms, with 20 hangs versus 69.
+# Boot 100 showed six vCPUs regressed to 327 ms p95 and 43 hangs, so seven is the Fold4 default.
+nvcpu_default = 7
 # Boot 22: un-isolate Qualcomm core_ctl (cpu4 min_cpus 2->3 / 3/3, cpu7 min_cpus 0->1 / 1/1, restored on exit) so cpu-pin=1 places P+Prime vCPUs 1:1; v95 +0/+0
 cpu-core-ctl-unisolate = 1
 # Boot 23: tune WALT cpufreq rate limits (up_rate_limit_us=0, down_rate_limit_us=20000 on scaling_governor=walt policies, restored on exit)
@@ -49,7 +51,7 @@ thermal-cap-dwell-ms = 60000
 # Fold4 Boot 45/46 A/B (2026-12-10): chronod's widget work increased settled touch latency and SpringBoard
 # hangs. Boot 67 A/B (2026-12-11): promotedcontentd crashed 17 times and raised startup health cost. The additive
 # kernel switch keeps the default disabled-job list intact.
-boot-args-add = "oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd"
+boot-args-add = "oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-icons-jetsam-limit=256 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-disable-jobs-add=@chronod,@promoted"
 
 [memory]
 # [F] 12 GB RAM Fold4 (SM-F936B) Boot 19-23 measurements (2026-12-06) + Wave 3 zero-copy kgsl-vbo:
@@ -66,10 +68,17 @@ boot-args-add = "oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,S
 #     instead of 1536 MiB kgsl-svm, so ram-gpu-reserve=256M frees ~1.28 GiB host reserve (~5888 MiB guest RAM at
 #     8793 MiB MemAvailable vs 4608 MiB) so iOS avoids 3072 MiB compressor thrashing / jetsam /
 #     DockFolderViewService vkCreateDevice OOM.
-ram = "auto"
+#     Boots 96/97 (2026-12-12) raised ram-tasks-awake to 240: with provider exec denial and mapped reads, the
+#     5376 MiB guest fit left 1741-1853 MiB of host MemAvailable, avoided xnuhost's SIGKILL under Android
+#     low-memory pressure, and kept app-open latency near 50 ms. The higher awake-task estimate reserves the
+#     page-table headroom instead of letting Android reclaim xnuhost.
+#     Boot 110 (2026-12-12) let ram=auto choose 5888 MiB; host MemAvailable fell to 1576 MiB and settled p95 was
+#     492.9 ms. Boot 111 capped the guest at 5376 MiB: settled p50/p95 were 93.0/98.8 ms and the host kept
+#     2138 MiB available, with no xnuhost kill. Fold4 now uses the fixed, locked 5376 MiB default.
+ram = "5376M"
 ram-gpu-reserve = "256M"
 ram-tasks = 360
-ram-tasks-awake = 160
+ram-tasks-awake = 240
 ram-task-cost = "2M"
 ram-session-reserve = "1536M"
 takeover-swappiness = 10

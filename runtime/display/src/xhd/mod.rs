@@ -33,6 +33,7 @@ pub const FORMAT_RGBA16F: u32 = pixels::RGBA16F;
 pub const MAX_SIDE: u32 = 16384;
 
 /// The layer's buffer layouts the copy writes (Android's AHARDWAREBUFFER_FORMAT_* values).
+pub const BUFFER_RGBA_8888: i32 = 1; // bytes R,G,B,A
 pub const BUFFER_RGBX_8888: i32 = 2; // bytes R,G,B,X
 pub const BUFFER_BGRA_8888: i32 = 5; // bytes B,G,R,A
 pub const BUFFER_RGBA_FP16: i32 = 22; // R,G,B,A half floats
@@ -150,15 +151,15 @@ pub fn fit(sw: u32, sh: u32, dw: u32, dh: u32) -> Rect {
 fn buffer_bpp(buffer: i32) -> Option<usize> {
     match buffer {
         BUFFER_RGBA_FP16 => Some(8),
-        BUFFER_BGRA_8888 | BUFFER_RGBX_8888 => Some(4),
+        BUFFER_BGRA_8888 | BUFFER_RGBX_8888 | BUFFER_RGBA_8888 => Some(4),
         _ => None,
     }
 }
 
 /// Copy rectangle r of a frame in `format` (FORMAT_*) into a buffer of the same size laid out as `buffer`
 /// (BUFFER_*; dst_stride in bytes). A frame into a buffer of its own layout is copied as it is (B,G,R,X into B,G,R,A,
-/// half floats into RGBA_FP16); B,G,R,X into R,G,B,X swaps (alpha 0xff); half floats into an 8-bit buffer are encoded
-/// to sRGB and clamped (what is outside sRGB is lost); 8-bit into RGBA_FP16 is decoded to linear.
+/// half floats into RGBA_FP16); B,G,R,X into R,G,B,X or R,G,B,A swaps (alpha 0xff); half floats into an 8-bit buffer
+/// are encoded to sRGB and clamped (what is outside sRGB is lost); 8-bit into RGBA_FP16 is decoded to linear.
 /// EINVAL for a format or buffer it does not know.
 pub fn copy(
     dst: &mut [u8],
@@ -179,7 +180,7 @@ pub fn copy(
         let d = &mut dst[row * dst_stride + r.x as usize * output..][..w * output];
         match (format, buffer) {
             (FORMAT_RGBA16F, BUFFER_RGBA_FP16) | (FORMAT_BGRX, BUFFER_BGRA_8888) => d.copy_from_slice(s),
-            (FORMAT_RGBA16F, _) => pixels::rgba16f_to_8(d, s, buffer == BUFFER_RGBX_8888),
+            (FORMAT_RGBA16F, _) => pixels::rgba16f_to_8(d, s, buffer == BUFFER_RGBX_8888 || buffer == BUFFER_RGBA_8888),
             (_, BUFFER_RGBA_FP16) => pixels::bgrx8_to_rgba16f(d, s),
             _ => swap_bgrx(d, s),
         }

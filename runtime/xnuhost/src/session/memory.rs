@@ -62,6 +62,8 @@ pub struct MemoryWatch {
     pressure_swap_ins: u64,
     /// the trim's pressure mode (task.rs, "The trim"): on under the headroom (plus TRIM_PRESSURE_MARGIN)
     trim_pressed: bool,
+    /// severe trim pressure: keep-awake floor and per-tick cap lifted under `reserve - TRIM_SEVERE_BELOW`
+    trim_severe: bool,
     /// the host before the prefault (the hold line, held_tick): its memory by user, MemFree, MemAvailable, the THP
     /// counters; and whether the hold line was written
     start: Option<HostLook>,
@@ -321,6 +323,18 @@ impl MemoryWatch {
                 )
             } else {
                 format!("tasks idle {} s are trimmed again", config.task_trim_idle)
+            };
+            logi!("tasks: trim: host MemAvailable {} MiB: {}", available >> 20, what);
+        }
+        let severe = config::trim_severe_step(self.trim_severe, available, reserve);
+        if severe != self.trim_severe && config.task_trim {
+            self.trim_severe = severe;
+            crate::task::trim_severe(severe);
+            let limit_mib = reserve.saturating_sub(config::TRIM_SEVERE_BELOW) >> 20;
+            let what = if severe {
+                format!("under severe trim floor ({limit_mib} MiB): keep-awake suspended")
+            } else {
+                format!("above severe trim floor ({limit_mib} MiB): keep-awake restored")
             };
             logi!("tasks: trim: host MemAvailable {} MiB: {}", available >> 20, what);
         }

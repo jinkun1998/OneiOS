@@ -498,7 +498,7 @@ static TABLE: [HostDevice; 11] = [
     // (`kgsl-vbo`, default when `gpu-kgsl=auto|vbo`) uses < 2 MiB KGSL kernel pages instead of 1536 MiB `kgsl-svm`,
     // so ram-gpu-reserve=256M frees ~1.28 GiB host reserve for guest RAM and keeps iOS out of 3072 MiB compressor
     // thrashing / jetsam / DockFolderViewService vkCreateDevice OOM (preserving host headroom above RBIN + watermarks
-    // with ram-tasks=360, ram-tasks-awake=160, ram-task-cost=2M, and ram-session-reserve=1536M).
+    // with ram-tasks=360, ram-tasks-awake=240, ram-task-cost=2M, and ram-session-reserve=1536M).
     // encoder-10bit=8bit [F] (2026-12-06, Boot 14): SM8475's c2.qti.hevc.encoder wedges MediaCodec::returnBuffersToCodecOnPort
     // in a nice -16 100% CPU loop on 128x128 P010 Main10 tile encodes, whereas NV12 8-bit encodes cleanly.
     // sensors-hz=25 [F] (2026-12-06, Boot 19 & Boot 20) + host-side ODR decimation, gpu-level=hold +
@@ -512,6 +512,11 @@ static TABLE: [HostDevice; 11] = [
     // Fold4 Boot 45/46 A/B (2026-12-10) found chronod's widget work increased settled touch latency and
     // SpringBoard hangs versus disabling it. `oneios-disable-jobs-add` appends chronod to the kernel's
     // default disabled-job list instead of replacing that list.
+    // Fold4 Boots 99/100 (2026-12-12) compared seven and six guest vCPUs with the same RAM headroom:
+    // seven cut settled p95 from 383 ms to 207 ms and hangs from 69 to 20; six regressed p95 to 327 ms
+    // and hangs to 43, while lowering the host's lowest MemAvailable from 1725 MiB to 1537 MiB.
+    // Fold4 Boot 110 let ram=auto choose 5888 MiB and fell to 1576 MiB host MemAvailable with 492.9 ms settled
+    // p95; Boot 111 fixed the guest at 5376 MiB, kept 2138 MiB host headroom, and cut settled p95 to 98.8 ms.
     HostDevice {
         name: "galaxy-zfold4",
         label: "Galaxy Z Fold4 (SM-F936, SM8475)",
@@ -529,22 +534,24 @@ static TABLE: [HostDevice; 11] = [
             "pen=auto",
             "encoder=auto",
             "encoder-10bit=8bit",
+            "ram=5376M",
             "ram-gpu-reserve=256M",
             "ram-tasks=360",
-            "ram-tasks-awake=160",
+            "ram-tasks-awake=240",
             "ram-task-cost=2M",
             "ram-session-reserve=1536M",
             "sensors-hz=25",
             "gpu-level=hold",
             "gpu-anim-hold-ms=1500",
             "cpu-ui-hold-ms=20",
+            "cpus=7",
             "ipi-coalesce-us=64",
             "cpu-core-ctl-unisolate=1",
             "cpu-walt-tune=1",
             "takeover-swappiness=10",
             "thermal-cap-uclamp-max=640",
             "thermal-cap-dwell-ms=60000",
-            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-icons-jetsam-limit=256 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-disable-jobs-add=@chronod,@promoted",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",

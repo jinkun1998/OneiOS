@@ -117,14 +117,16 @@ pub struct XsTrapPage {
     pub slept: u32,
     /// xnuhost: maps the released thread carries out before it runs (XS_OPS_OFF)
     pub nops: u32,
-    /// the stub: set when they are done (results in each op), then to_host is woken
+    /// the stub: set when they are done (results in each op), then woken if ops_wake_host asks for it
     pub ops_done: u32,
-    pub reserved2: u32,
+    /// xnuhost: how the stub wakes waiters after setting ops_done (XS_OPS_WAKE_*)
+    pub ops_wake_host: u32,
     /// xnuhost: counter ticks the stub spins for its release before it sleeps
     pub spin_ticks: u64,
-    /// the stub: CNTVCT_EL0 when its handler began, when it saw its release
+    /// the stub: CNTVCT_EL0 when its handler began, when it saw its release, and when deferred ops finished
     pub t_enter: u64,
     pub t_woken: u64,
+    pub t_ops_done: u64,
     /// the stub: non-zero recovery PC while an in-stub ARMv8.0 memory access is armed for nested SIGSEGV/SIGBUS
     pub emu_fault_pc: u64,
     /// the stub (`non_pac_emu != 0` only): in-stub `SIGILL` fast-path hit counters and last trapped `(pc, insn)` sample,
@@ -163,6 +165,14 @@ pub const XS_EXIT: u32 = 1;
 pub const XS_HOST_PENDING: u32 = 0;
 pub const XS_HOST_TRAPPED: u32 = 1;
 pub const XS_HOST_OPS_ACK: u32 = 2;
+
+/// `XsTrapPage.ops_wake_host` modes for deferred-op completion in `xs_handler`:
+/// - `XS_OPS_WAKE_NONE`: map-only fast path; store `ops_done = 1` without preempting the pinned vCPU via `to_host`
+/// - `XS_OPS_WAKE_TO_HOST`: synchronous path (unmaps present); publish `XS_HOST_OPS_ACK` on `to_host`
+/// - `XS_OPS_WAKE_DONE`: contended path (`drain_map_inflight`); wake sleepers on `ops_done`
+pub const XS_OPS_WAKE_NONE: u32 = 0;
+pub const XS_OPS_WAKE_TO_HOST: u32 = 1;
+pub const XS_OPS_WAKE_DONE: u32 = 2;
 
 /// True when `to_host` shows the released thread has finished any deferred ops (either acknowledged or already trapped).
 #[inline]
@@ -1111,6 +1121,10 @@ mod tests {
         assert_ne!(XS_HOST_PENDING, XS_HOST_OPS_ACK);
         assert_ne!(XS_HOST_OPS_ACK, XS_HOST_TRAPPED);
         assert_ne!(XS_HOST_PENDING, XS_HOST_TRAPPED);
+        assert_eq!(XS_OPS_WAKE_NONE, 0);
+        assert_ne!(XS_OPS_WAKE_NONE, XS_OPS_WAKE_TO_HOST);
+        assert_ne!(XS_OPS_WAKE_TO_HOST, XS_OPS_WAKE_DONE);
+        assert_ne!(XS_OPS_WAKE_NONE, XS_OPS_WAKE_DONE);
     }
 
     #[test]

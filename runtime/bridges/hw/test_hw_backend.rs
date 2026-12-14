@@ -45,7 +45,7 @@ fn host_device() {
 
     // The table: the home device first; names unique; every entry matches by a model; its xnuhost settings are only the
     // keys the config merges as device defaults (gpu, panel-fallback, hz, width, height, scale, return-graceful-ms, astc,
-    // pen, encoder, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, hw-backend*), its
+    // pen, encoder, ram, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, hw-backend*), its
     // environment ones only
     // variables a bridge (or the audio helper, which inherits them) reads. The S24 Ultra's entry holds no environment
     // default: its bridges behave as today.
@@ -70,6 +70,7 @@ fn host_device() {
                     | "display-ack"
                     | "gpu-anim-hold-ms"
                     | "cpu-ui-hold-ms"
+                    | "cpus"
                     | "ipi-coalesce-us"
                     | "hz"
                     | "width"
@@ -83,6 +84,7 @@ fn host_device() {
                     | "session-mode"
                     | "wifi"
                     | "gpu-level"
+                    | "ram"
                     | "ram-gpu-reserve"
                     | "ram-tasks"
                     | "ram-tasks-awake"
@@ -241,22 +243,24 @@ fn host_device() {
                 "pen=auto",
                 "encoder=auto",
                 "encoder-10bit=8bit",
+                "ram=5376M",
                 "ram-gpu-reserve=256M",
                 "ram-tasks=360",
-                "ram-tasks-awake=160",
+                "ram-tasks-awake=240",
                 "ram-task-cost=2M",
                 "ram-session-reserve=1536M",
                 "sensors-hz=25",
                 "gpu-level=hold",
                 "gpu-anim-hold-ms=1500",
                 "cpu-ui-hold-ms=20",
+                "cpus=7",
                 "ipi-coalesce-us=64",
                 "cpu-core-ctl-unisolate=1",
                 "cpu-walt-tune=1",
                 "takeover-swappiness=10",
                 "thermal-cap-uclamp-max=640",
                 "thermal-cap-dwell-ms=60000",
-                "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd",
+                "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-icons-jetsam-limit=256 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-disable-jobs-add=@chronod,@promoted",
             ]
     );
     assert!(fold4.config.contains(&"ram-gpu-reserve=256M"));

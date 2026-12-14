@@ -204,13 +204,12 @@ fn hidl_take_handle(binder: &Binder, r: &mut HidlReader<'_>) -> Result<u32, Stri
     Ok(h)
 }
 
-/// Try opening HIDL android.hardware.wifi@1.x::IWifi/default over /dev/hwbinder (only reached after AIDL ENOENT).
-fn attach_hidl() -> Result<(Transport, u32), (i32, String)> {
+fn open_hwbinder() -> Result<Arc<Binder>, (i32, String)> {
     let path = Binder::path_from_env("ONEIOS_HWBINDER", "/dev/hwbinder");
-    let binder = match Binder::open(Path::new(&path)) {
-        Ok(b) => Arc::new(b),
-        Err(e) => return Err((-libc::ENODEV, format!("{path}: {e:?}"))),
-    };
+    Binder::open(Path::new(&path)).map(Arc::new).map_err(|e| (-libc::ENODEV, format!("{path}: {e:?}")))
+}
+
+fn probe_hidl(binder: &Arc<Binder>) -> Result<(Transport, u32), (i32, String)> {
     let mut p = HidlParcel::new();
     for (minor, fq) in HIDL_WIFI_VERSIONS {
         p.clear();
@@ -237,10 +236,26 @@ fn attach_hidl() -> Result<(Transport, u32), (i32, String)> {
             }
         };
         if let Some(handle) = found {
-            return Ok((Transport::Hidl { binder, minor }, handle));
+            return Ok((Transport::Hidl { binder: Arc::clone(binder), minor }, handle));
         }
     }
     Err((-libc::ENOENT, "not registered in hwservicemanager".to_owned()))
+}
+
+fn attach_hidl_wait(wait_ms: u32) -> Result<(Transport, u32), (i32, String)> {
+    let binder = open_hwbinder()?;
+    let mut waited = 0u32;
+    loop {
+        match probe_hidl(&binder) {
+            Ok(found) => return Ok(found),
+            Err((rc, _)) if rc == -libc::ENOENT && waited < wait_ms => {
+                let step = (POLL_MS as u32).min(wait_ms - waited);
+                std::thread::sleep(Duration::from_millis(u64::from(step)));
+                waited = waited.saturating_add(step);
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// One connection to the HAL and its service: AIDL first, falling back to HIDL on -ENOENT.
@@ -248,26 +263,35 @@ fn attach(wait_ms: u32) -> Result<(Transport, u32), String> {
     let conn = match Connection::open(None, None, None) {
         Ok(c) => Some(c),
         Err(e) => {
-            if let Ok(found) = attach_hidl() {
-                return Ok(found);
-            }
-            return Err(format!("the binder device: {}", strerror(e.errno())));
+            return match attach_hidl_wait(wait_ms) {
+                Ok(found) => Ok(found),
+                Err((_, hwhy)) => {
+                    Err(format!("the binder device: {}; HIDL android.hardware.wifi@1.x: {hwhy}", strerror(e.errno())))
+                }
+            };
         }
     };
     let conn = conn.expect("opened above");
     let parcel = parcel_string(WIFI_MANAGER, WIFI_SERVICE);
     let mut waited = 0;
+    let mut hidl_binder: Option<Result<Arc<Binder>, (i32, String)>> = None;
     loop {
         match conn.call(0, SM_GET_SERVICE, &parcel, |r| aidl::take_handle(&conn, r)) {
             Ok(service) => return Ok((Transport::Aidl(conn), service)),
             Err(e) if e.rc == -libc::ENOENT => {
-                if waited == 0 {
-                    if let Ok(found) = attach_hidl() {
-                        return Ok(found);
-                    }
-                }
+                let binder_res = hidl_binder.get_or_insert_with(open_hwbinder);
+                let hidl_err = match binder_res {
+                    Ok(binder) => match probe_hidl(binder) {
+                        Ok(found) => return Ok(found),
+                        Err((_, hwhy)) => hwhy,
+                    },
+                    Err((_, hwhy)) => hwhy.clone(),
+                };
                 if waited >= wait_ms {
-                    return Err(format!("no {WIFI_SERVICE} from the service manager: {}", why(e)));
+                    return Err(format!(
+                        "no {WIFI_SERVICE} from the service manager: {}; HIDL android.hardware.wifi@1.x: {hidl_err}",
+                        why(e)
+                    ));
                 }
             }
             Err(e) => return Err(format!("no {WIFI_SERVICE} from the service manager: {}", why(e))),

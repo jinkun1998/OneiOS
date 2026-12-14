@@ -247,6 +247,45 @@ pub fn trim_backoff_cooldown_s(base_idle: u32, streak: u32, pressed: bool) -> u3
     base.saturating_mul(1u32 << shift).min(cap)
 }
 
+/// Per-tick cap on LRU trims when `task-trim-keep-awake > 0` (5 s ticks): keeps background trimming from stalling
+/// host `mmap_lock` / `order_as` for seconds in one burst while letting MemAvailable recover between ticks.
+pub const TRIM_BATCH_CALM: usize = 4;
+pub const TRIM_BATCH_MILD: usize = 16;
+/// Quiet window (ns) after the last touch frame during which calm (`!pressed && !severe`) task trimming defers.
+pub const TRIM_TOUCH_QUIET_NS: u64 = 5_000_000_000;
+
+/// Whether a calm trim tick should defer because touch input occurred within `quiet_ns`.
+/// Under host memory pressure (`pressed` or `severe`), trimming is never deferred.
+pub const fn trim_defer_for_touch(
+    now_ns: i64,
+    last_touch_ns: i64,
+    pressed: bool,
+    severe: bool,
+    quiet_ns: u64,
+) -> bool {
+    !pressed && !severe && last_touch_ns > 0 && now_ns >= last_touch_ns && ((now_ns - last_touch_ns) as u64) < quiet_ns
+}
+
+/// Selects how many due tasks from `candidates` (each `(task_index, last_release)`) should be trimmed oldest-first.
+/// Under severe pressure or when `keep_awake == 0`, trims every due task (`candidates.len()`). Otherwise keeps up to
+/// `keep_awake` untrimmed tasks warm under calm conditions (or `keep_awake / 2` under mild pressure), paced per tick.
+pub fn trim_select_lru(
+    candidates: &mut [(usize, u64)],
+    untrimmed: u32,
+    keep_awake: u32,
+    pressed: bool,
+    severe: bool,
+) -> usize {
+    candidates.sort_by_key(|&(idx, last_release)| (last_release, idx));
+    if keep_awake == 0 || severe {
+        return candidates.len();
+    }
+    let floor = if pressed { keep_awake / 2 } else { keep_awake };
+    let excess = untrimmed.saturating_sub(floor) as usize;
+    let cap = if pressed { TRIM_BATCH_MILD } else { TRIM_BATCH_CALM };
+    candidates.len().min(excess).min(cap)
+}
+
 /// What the trim did, summed from the session's start (the trim's 60 s line).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrimCounts {
@@ -466,6 +505,34 @@ fn queue_join_map(pending: &mut [XsOp], n: usize, op: &XsOp) -> Option<XsOp> {
     None
 }
 
+#[cfg(any(xh_machine, test))]
+fn same_task_generation(used: bool, current: u64, expected: u64) -> bool {
+    used && current == expected
+}
+
+#[cfg(any(xh_machine, test))]
+fn wait_for_exit<'a, T>(
+    cv: &std::sync::Condvar,
+    mut guard: std::sync::MutexGuard<'a, T>,
+    deadline: std::time::Instant,
+    mut should_wait: impl FnMut(&T) -> bool,
+) -> std::sync::MutexGuard<'a, T> {
+    while should_wait(&guard) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (next, res) = cv
+            .wait_timeout(guard, deadline.saturating_duration_since(now))
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+        if res.timed_out() {
+            break;
+        }
+    }
+    guard
+}
+
 pub use machine::*;
 
 #[cfg(all(xh_machine, not(test)))]
@@ -507,12 +574,14 @@ mod machine {
         nunmaps: u32,
     }
 
-    /// What `lock` guards: the vCPU + 1 its service thread was last put with (the place hook), that epoch, and the
-    /// last applied host CPU affinity mask (`0` = never set).
+    /// What `lock` guards: the vCPU + 1 its service thread was last put with (the place hook), that epoch, the
+    /// last applied host CPU affinity mask (`0` = never set), and any map-only deferred release (`(thread_slot, nops)`)
+    /// currently running asynchronously in that thread's stub without synchronous `XS_HOST_OPS_ACK`.
     struct Placed {
         vcpu: u8,
         epoch: u32,
         mask: u64,
+        map_inflight: Option<(u32, usize)>,
     }
 
     struct Task {
@@ -523,9 +592,11 @@ mod machine {
         /// the kernel destroys it (destroy): its exit is not "on its own"
         killing: AtomicBool,
         pid: AtomicI32,
+        generation: AtomicU64,
         exit_status: AtomicU32,
+        exited: Condvar,
         service_slot: AtomicU32,
-        /// one order batch or one release's maps at a time
+        /// one order batch or one synchronous unmap release at a time
         lock: Mutex<Placed>,
         qlock: Mutex<Queue>,
         /// the queue's length, written under qlock, read by releases without it
@@ -543,8 +614,11 @@ mod machine {
         /// Set (under qlock, before npending goes to 0) and cleared only by a taker that holds `lock` the whole time.
         /// While it is set no other thread of the task may be released (it waits for `lock`), and read/write wait
         /// too: the kernel's flush has returned, so nothing may use the old mapping meanwhile. A taker whose batch has
-        /// only maps sets nothing: a map that comes late costs a fault, not a stale page.
+        /// only maps uses the async `map_inflight` path: a map that comes late costs a fault, not a stale page.
         unmaps_out: AtomicBool,
+        /// Whether a released thread may currently be carrying out a map-only deferred batch (guarded by `lock`,
+        /// cleared after `drain_map_inflight` confirms `ops_done`). Checked lock-free in `flush_pending`.
+        maps_inflight: AtomicBool,
         /// The trim (docs/booter.md 2.6, "The trim"): the counter at the last release of one of its threads (at its
         /// creation before the first), written by every release; the counter at its last trim (0 = never trimmed);
         /// whether its host mappings were dropped since its last release.
@@ -569,13 +643,16 @@ mod machine {
                 zombie: AtomicBool::new(false),
                 killing: AtomicBool::new(false),
                 pid: AtomicI32::new(0),
+                generation: AtomicU64::new(0),
                 exit_status: AtomicU32::new(0),
+                exited: Condvar::new(),
                 service_slot: AtomicU32::new(0),
-                lock: Mutex::new(Placed { vcpu: 0, epoch: 0, mask: 0 }),
+                lock: Mutex::new(Placed { vcpu: 0, epoch: 0, mask: 0, map_inflight: None }),
                 qlock: Mutex::new(Queue { pending: [ZERO_OP; PENDING_MAX], nunmaps: 0 }),
                 npending: AtomicU32::new(0),
                 running: AtomicU32::new(0),
                 unmaps_out: AtomicBool::new(false),
+                maps_inflight: AtomicBool::new(false),
                 last_release: AtomicU64::new(0),
                 last_trim: AtomicU64::new(0),
                 trim_streak: AtomicU32::new(0),
@@ -852,6 +929,7 @@ mod machine {
                 unsafe {
                     futex(addr_of_mut!((*tp).to_host), libc::FUTEX_WAKE, i32::MAX as u32, None);
                     futex(addr_of_mut!((*tp).tid), libc::FUTEX_WAKE, i32::MAX as u32, None);
+                    futex(addr_of_mut!((*tp).ops_done), libc::FUTEX_WAKE, i32::MAX as u32, None);
                 }
             }
         }
@@ -1031,6 +1109,7 @@ mod machine {
                     if t.zombie.load(Relaxed) {
                         task_release(&mut tb, t);
                     }
+                    t.exited.notify_all();
                 }
             }
         }
@@ -1267,18 +1346,29 @@ mod machine {
         );
         if c.task_trim {
             TRIM_IDLE_S.store(c.task_trim_idle.max(1), Relaxed);
+            TRIM_KEEP_AWAKE.store(c.task_trim_keep_awake, Relaxed);
             TRIM_ON.store(true, Relaxed);
             if std::thread::Builder::new().name("xnuhost-trim".into()).spawn(trim_main).is_err() {
                 TRIM_ON.store(false, Relaxed);
                 loge!("tasks: trim: no thread: idle tasks keep their host mappings");
             } else {
+                let keep_desc = if c.task_trim_keep_awake != 0 {
+                    format!(
+                        "; keeping {} most-recent awake ({} under mild pressure, 0 under severe)",
+                        c.task_trim_keep_awake,
+                        c.task_trim_keep_awake / 2
+                    )
+                } else {
+                    String::new()
+                };
                 logi!(
                     "tasks: trim: a task with no thread released for {} s has its host mappings dropped (task-trim=1): \
                      their page tables and VMAs go back to the host, and it faults in again what it touches; tasks idle \
-                     {} s when host MemAvailable is {}",
+                     {} s when host MemAvailable is {}{}",
                     c.task_trim_idle.max(1),
                     trim_idle_s(c.task_trim_idle, true),
-                    crate::config::trim_pressure_limit_text(None)
+                    crate::config::trim_pressure_limit_text(None),
+                    keep_desc
                 );
             }
         }
@@ -1356,10 +1446,12 @@ mod machine {
     // of whose threads has been released for task-trim-idle seconds gets one unmap of its whole iOS range [0, the stub
     // region) from its service thread: Linux frees its VMAs and page tables there at once.
 
-    /// task-trim; its idle time (seconds); the host under its headroom (memory.rs's pressure look: then TASK_TRIM_IDLE_PRESSED s).
+    /// task-trim; its idle time (seconds); LRU awake budget; the host under its headroom (memory.rs's pressure look: then TASK_TRIM_IDLE_PRESSED s).
     static TRIM_ON: AtomicBool = AtomicBool::new(false);
     static TRIM_IDLE_S: AtomicU32 = AtomicU32::new(crate::config::TASK_TRIM_IDLE);
+    static TRIM_KEEP_AWAKE: AtomicU32 = AtomicU32::new(0);
     static TRIM_PRESSED: AtomicBool = AtomicBool::new(false);
+    static TRIM_SEVERE: AtomicBool = AtomicBool::new(false);
 
     struct TrimState {
         counts: TrimCounts,
@@ -1389,6 +1481,12 @@ mod machine {
         TRIM_PRESSED.store(pressed, Relaxed);
     }
 
+    /// The main loop's severe pressure look (session/memory.rs): host MemAvailable is well below headroom, so drop
+    /// keep-awake floor and per-tick pacing to reclaim aggressively.
+    pub fn trim_severe(severe: bool) {
+        TRIM_SEVERE.store(severe, Relaxed);
+    }
+
     /// The trim's thread, `xnuhost-trim`: nice 10 (below the vCPUs, never realtime), a look every 5 s (every second
     /// when `task-trim-idle` is under 5 s, e.g. the test kernel's `task-trim-idle=1`). A look reads each live task's
     /// atomics; a trim costs a read of the task's /proc status before and after and one order.
@@ -1396,6 +1494,7 @@ mod machine {
         // SAFETY: gettid and setpriority of this thread.
         unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10) };
         let hz = cpu::counter_hz().max(1);
+        let mut due: Vec<(usize, u64)> = Vec::with_capacity(MAX_TASKS);
         loop {
             let sleep_s = trim_idle_s(TRIM_IDLE_S.load(Relaxed), TRIM_PRESSED.load(Relaxed)).min(5);
             std::thread::sleep(Duration::from_secs(u64::from(sleep_s)));
@@ -1403,27 +1502,59 @@ mod machine {
                 return; // the stop
             }
             let pressed = TRIM_PRESSED.load(Relaxed);
+            let severe = TRIM_SEVERE.load(Relaxed);
             let base_idle_s = TRIM_IDLE_S.load(Relaxed);
+            let keep_awake = TRIM_KEEP_AWAKE.load(Relaxed);
             let idle_s = trim_idle_s(base_idle_s, pressed);
             let idle = u64::from(idle_s) * hz;
             let awake_for = u64::from(base_idle_s) * hz;
+            let now = cpu::counter();
             let mut look = TrimLook::default();
+            let mut untrimmed = 0u32;
+            due.clear();
+            for (idx, t) in TASKS.iter().enumerate() {
+                if !t.used.load(Acquire) || t.dead() || t.killing.load(Relaxed) || t.pid() <= 0 {
+                    continue;
+                }
+                let last = t.last_release.load(Relaxed);
+                let trimmed = t.trimmed.load(Relaxed);
+                if !trimmed {
+                    untrimmed += 1;
+                }
+                let last_trim = t.last_trim.load(Relaxed);
+                let streak = trim_next_streak(t.trim_streak.load(Relaxed), last_trim, last, awake_for);
+                let cooldown = u64::from(trim_backoff_cooldown_s(base_idle_s, streak, pressed)) * hz;
+                if trim_due(now, last, last_trim, t.running.load(SeqCst), trimmed, idle, cooldown) {
+                    due.push((idx, last));
+                }
+            }
+            let defer = trim_defer_for_touch(
+                crate::input::monotonic_ns(),
+                crate::input::last_touch_ns(),
+                pressed,
+                severe,
+                TRIM_TOUCH_QUIET_NS,
+            );
+            let take = if defer { 0 } else { trim_select_lru(&mut due, untrimmed, keep_awake, pressed, severe) };
+            for &(idx, last) in &due[..take] {
+                let t = &TASKS[idx];
+                if !t.used.load(Acquire) || t.dead() || t.killing.load(Relaxed) || t.pid() <= 0 {
+                    continue;
+                }
+                let last_trim = t.last_trim.load(Relaxed);
+                let streak = trim_next_streak(t.trim_streak.load(Relaxed), last_trim, last, awake_for);
+                t.trim_streak.store(streak, Relaxed);
+                trim_one(t, last, now.saturating_sub(last) / hz, pressed);
+            }
+            let after_now = cpu::counter();
             for t in TASKS.iter() {
                 if !t.used.load(Acquire) || t.dead() || t.killing.load(Relaxed) || t.pid() <= 0 {
                     continue;
                 }
                 look.live += 1;
-                let now = cpu::counter();
                 let last = t.last_release.load(Relaxed);
-                if now.saturating_sub(last) < awake_for {
+                if after_now.saturating_sub(last) < awake_for {
                     look.awake += 1;
-                }
-                let last_trim = t.last_trim.load(Relaxed);
-                let streak = trim_next_streak(t.trim_streak.load(Relaxed), last_trim, last, awake_for);
-                let cooldown = u64::from(trim_backoff_cooldown_s(base_idle_s, streak, pressed)) * hz;
-                if trim_due(now, last, last_trim, t.running.load(SeqCst), t.trimmed.load(Relaxed), idle, cooldown) {
-                    t.trim_streak.store(streak, Relaxed);
-                    trim_one(t, last, (now - last) / hz, pressed);
                 }
                 look.trimmed += t.trimmed.load(Relaxed) as u32;
             }
@@ -1640,6 +1771,41 @@ mod machine {
         n
     }
 
+    /// Waits for any asynchronous map-only deferred release (`placed.map_inflight`) to finish its `mmap` batch in the
+    /// stub (`ops_done != 0`), preserving FIFO queue order before a service-thread order, `vm_rw`, or subsequent taker.
+    /// `lock` must be held by the caller.
+    fn drain_map_inflight(t: &Task, placed: &mut Placed) {
+        let Some((slot, nops)) = placed.map_inflight.take() else { return };
+        if !t.dead() {
+            let tp = trap_page(slot);
+            if word!(tp, ops_done).load(Acquire) == 0 {
+                word!(tp, ops_wake_host).store(XS_OPS_WAKE_DONE, Release);
+                std::sync::atomic::fence(SeqCst);
+                if word!(tp, ops_done).load(Acquire) == 0 {
+                    // SAFETY: `ops_done` is an aligned u32 on `tp`, mapped for the session.
+                    let rc = wait_word(t, unsafe { addr_of_mut!((*tp).ops_done) }, 10);
+                    if rc == neg(libc::ETIMEDOUT) {
+                        loge!(
+                            "tasks: pid {}: released thread in slot {} did not finish deferred maps after 10 s",
+                            t.pid(),
+                            slot
+                        );
+                        log_task_threads(t.pid());
+                    }
+                }
+                word!(tp, ops_wake_host).store(XS_OPS_WAKE_NONE, Relaxed);
+            }
+            if !t.dead() {
+                // SAFETY: `tp`'s ops array retains the `nops` entries from that release until that thread is released again.
+                let ops = (tp as usize + XS_OPS_OFF as usize) as *const XsOp;
+                for i in 0..nops {
+                    log_map_failure(t, &get_op(ops, i), "in the released thread");
+                }
+            }
+        }
+        t.maps_inflight.store(false, Release);
+    }
+
     fn order(t: &Task, ops: &[XsOp]) -> i64 {
         order_as(t, ops, true)
     }
@@ -1651,6 +1817,7 @@ mod machine {
             return neg(libc::EINVAL);
         }
         let mut placed = t.lock();
+        drain_map_inflight(t, &mut placed);
         let mut q = t.qlock();
         if t.dead() {
             t.npending.store(0, SeqCst);
@@ -1768,11 +1935,12 @@ mod machine {
         t.pid.store(0, Relaxed);
         t.exit_status.store(0, Relaxed);
         t.service_slot.store(slot, Relaxed);
-        *t.lock() = Placed { vcpu: 0, epoch: 0, mask: 0 };
+        *t.lock() = Placed { vcpu: 0, epoch: 0, mask: 0, map_inflight: None };
         t.qlock().nunmaps = 0;
         t.npending.store(0, Relaxed);
         t.running.store(0, Relaxed);
         t.unmaps_out.store(false, Relaxed);
+        t.maps_inflight.store(false, Relaxed);
         t.last_release.store(cpu::counter(), Relaxed);
         t.last_trim.store(0, Relaxed);
         t.trim_streak.store(0, Relaxed);
@@ -1798,6 +1966,7 @@ mod machine {
             return Err(if tb.reply_ready { tb.reply_pid as i64 } else { neg(libc::ETIMEDOUT) });
         }
         t.pid.store(tb.reply_pid, Relaxed);
+        t.generation.fetch_add(1, Relaxed);
         t.used.store(true, Release);
         tb.counts.made += 1;
         tb.counts.live += 1;
@@ -1822,6 +1991,7 @@ mod machine {
     }
 
     pub fn destroy(handle: u64) -> i64 {
+        let mut tb = tables();
         let Some(t) = task_of(handle) else { return neg(libc::ESRCH) };
         // One read of the pid for every use below (kill_task: never 0 or below).
         let pid = t.pid();
@@ -1829,42 +1999,45 @@ mod machine {
             loge!("tasks: destroy of handle {} with no process (pid {}): nothing killed", handle, pid);
             return neg(libc::ESRCH);
         }
-        {
-            let mut tb = tables();
-            t.killing.store(true, Relaxed);
+        let generation = t.generation.load(Acquire);
+        let same_task = || same_task_generation(t.used.load(Acquire), t.generation.load(Acquire), generation);
+        let owner = !t.killing.swap(true, Relaxed);
+        if owner {
             tb.counts.ended += 1;
         }
         if !t.dead() {
-            send(SOCK.load(Relaxed), &Message { kind: M_KILL, pid, slot: 0, status: 0 });
-            // At once; the factory's report (the reader marks it dead) is what is waited for.
-            kill_task(pid, |p| {
-                // SAFETY: a signal to the task's process (p > 0).
-                unsafe { libc::kill(p, libc::SIGKILL) };
-            });
-            // By the clock: a sleep returns early whenever a signal arrives, and the vCPU threads get them all the time.
             let began = Instant::now();
-            while !t.dead() && began.elapsed() < Duration::from_secs(20) {
-                std::thread::sleep(Duration::from_millis(2));
+            if owner {
+                drop(tb);
+                send(SOCK.load(Relaxed), &Message { kind: M_KILL, pid, slot: 0, status: 0 });
+                // At once; the factory's report (the reader marks it dead) is what is waited for.
+                kill_task(pid, |p| {
+                    // SAFETY: a signal to the task's process (p > 0).
+                    unsafe { libc::kill(p, libc::SIGKILL) };
+                });
+                tb = tables();
             }
+            tb = wait_for_exit(&t.exited, tb, began + Duration::from_secs(20), |_| same_task() && !t.dead());
             // A lasting line for a slow death (fix-widget-kill-loop): the vCPU waits here, and iOS's own exit
             // watchdogs (WidgetKit's "Extension process termination watchdogged pid (N) after Ns" gives an extension
             // 5 s) count it.
             let waited_ms = began.elapsed().as_millis();
-            if waited_ms >= 250 {
+            if owner && waited_ms >= 250 {
                 logi!(
                     "tasks: pid {} took {} ms to die (the kill to the factory's report; its vCPU waited)",
-                    t.pid(),
+                    pid,
                     waited_ms
                 );
             }
         }
-        let mut tb = tables();
-        if t.dead() {
-            task_release(&mut tb, t);
-        } else {
-            // Never seen so far. The slots stay taken until the factory reports the exit (reader_main).
-            loge!("tasks: pid {} did not die in 20 s: its slots are kept until it does", t.pid());
-            t.zombie.store(true, Relaxed);
+        if owner && same_task() {
+            if t.dead() {
+                task_release(&mut tb, t);
+            } else {
+                // Never seen so far. The slots stay taken until the factory reports the exit (reader_main).
+                loge!("tasks: pid {} did not die in 20 s: its slots are kept until it does", pid);
+                t.zombie.store(true, Relaxed);
+            }
         }
         0
     }
@@ -2094,10 +2267,11 @@ mod machine {
     /// unmaps a taker is carrying out waited for: a read through a mapping the kernel has flushed would see a page that
     /// may be another's by now, where it must fault (EFAULT, and the kernel fills the page).
     fn flush_pending(t: &Task) {
-        if t.npending.load(Relaxed) != 0 {
+        if t.npending.load(SeqCst) != 0 {
             order(t, &[]);
-        } else if t.unmaps_out.load(Acquire) {
-            drop(t.lock());
+        } else if t.unmaps_out.load(SeqCst) || t.maps_inflight.load(SeqCst) {
+            let mut placed = t.lock();
+            drain_map_inflight(t, &mut placed);
         }
     }
 
@@ -2227,6 +2401,13 @@ mod machine {
             }
             let va = BASE.load(Relaxed) + XS_THREADS_OFF + u64::from(th.area.load(Relaxed)) * XS_AREA_SIZE;
             order(t, &[XsOp { op: XS_OP_UNMAP, va, size: XS_AREA_SIZE, ..ZERO_OP }]);
+        }
+        {
+            let mut placed = t.lock();
+            if placed.map_inflight.is_some_and(|(s, _)| s == handle as u32) {
+                placed.map_inflight = None;
+                t.maps_inflight.store(false, Release);
+            }
         }
         let mut tb = tables();
         bank_thread_stub_stats(handle as u32);
@@ -2487,25 +2668,38 @@ mod machine {
         let spin_task_cfg = SPIN_TASK_CONFIGURED.load(Relaxed).then(|| SPIN_TASK.load(Relaxed));
         let spin_host_cfg = SPIN_HOST_CONFIGURED.load(Relaxed).then(|| SPIN_HOST.load(Relaxed));
         loop {
-            // The task's deferred maps and unmaps go with this release: the thread carries them out before it runs. The
-            // task's lock is held until it says they are done, so no unmap or protect of the task can pass them; with
-            // unmaps among them (unmaps_out) no other thread of the task is released before they are done either. The
-            // thread counts as running from here (running, under qlock in the same hold that takes the queue).
+            // The task's deferred maps and unmaps go with this release: the thread carries them out before it runs. When
+            // unmaps are included, `lock` is held synchronously across XS_HOST_OPS_ACK (`drain = Some(guard)`). When the
+            // batch is map-only, `lock` is released before waking the stub and `placed.map_inflight` tracks completion
+            // lazily without preempting this pinned core for an intermediate ACK.
             let mut drain: Option<MutexGuard<'_, Placed>> = None;
+            let mut map_only_released = false;
             let mut nops = 0usize;
             let ops = (tp as usize + XS_OPS_OFF as usize) as *mut XsOp;
             t.running.fetch_add(1, SeqCst); // counted first, then the queue is read (running)
             if t.npending.load(SeqCst) != 0 || t.unmaps_out.load(SeqCst) {
                 // `lock`: also the wait for a taker that is carrying out unmaps (it holds `lock` until they are done).
-                let guard = t.lock();
+                let mut guard = t.lock();
+                drain_map_inflight(t, &mut guard);
                 let mut q = t.qlock();
                 if t.npending.load(Relaxed) != 0 && !t.dead() {
+                    let has_unmaps = q.nunmaps != 0;
+                    if !has_unmaps {
+                        t.maps_inflight.store(true, SeqCst);
+                    }
                     nops = take_queue(t, &mut q, ops);
+                    drop(q);
                     word!(tp, ops_done).store(0, Relaxed);
+                    word!(tp, ops_wake_host)
+                        .store(if has_unmaps { XS_OPS_WAKE_TO_HOST } else { XS_OPS_WAKE_NONE }, Relaxed);
                     word!(tp, nops).store(nops as u32, Relaxed);
-                    drain = Some(guard);
+                    if has_unmaps {
+                        drain = Some(guard);
+                    } else {
+                        guard.map_inflight = Some((handle as u32, nops));
+                        map_only_released = true;
+                    }
                 }
-                drop(q);
             }
             // SAFETY: the thread is stopped in its handler (to_host was set): the state is ours to write until to_task.
             unsafe { ptr::write(addr_of_mut!((*tp).state), *state) };
@@ -2578,6 +2772,12 @@ mod machine {
                     v.run_word.store(0, SeqCst);
                     if drain.take().is_some() {
                         unmaps_done(t);
+                    }
+                    if map_only_released && t.maps_inflight.load(Acquire) {
+                        let mut guard = t.lock();
+                        if guard.map_inflight.is_some_and(|(s, _)| s == handle as u32) {
+                            drain_map_inflight(t, &mut guard);
+                        }
                     }
                     if sleeping {
                         word!(tp, host_sleeping).store(0, Relaxed);
@@ -2655,6 +2855,17 @@ mod machine {
             // back first) counts for the histogram when the trap is the interrupt it caused.
             let last_word = v.run_word.swap(0, SeqCst);
             let seen = cpu::counter();
+            if map_only_released {
+                let ops_done_at = word64!(tp, t_ops_done).load(Acquire);
+                let end = if ops_done_at >= released && ops_done_at <= seen { ops_done_at } else { seen };
+                p.step(Step::Drain, perf::ticks_ns(end - released));
+                if t.maps_inflight.load(Acquire) {
+                    let mut guard = t.lock();
+                    if guard.map_inflight.is_some_and(|(s, _)| s == handle as u32) {
+                        drain_map_inflight(t, &mut guard);
+                    }
+                }
+            }
             if !kicked && last_word & 1 != 0 {
                 let at = v.run_kicked_at.load(Relaxed);
                 if at >= released && at <= seen {
@@ -2950,6 +3161,7 @@ mod machine {
     pub fn shutdown() {}
     pub fn tick() {}
     pub fn trim_pressure(_pressed: bool) {}
+    pub fn trim_severe(_severe: bool) {}
     pub fn live() -> u32 {
         0
     }
@@ -3329,5 +3541,151 @@ mod tests {
         assert_eq!(pending[0].va, 0x10_0000);
         assert_eq!(pending[1].op, XS_OP_MAP);
         assert_eq!(pending[1].va, 0x10_0000 + PAGE);
+    }
+
+    #[test]
+    fn trim_select_lru_preserves_keep_awake_unless_pressed() {
+        // 0: legacy behavior trims every due candidate even above TRIM_BATCH_CALM (still sorted oldest-first).
+        let mut due: Vec<(usize, u64)> = (0..12).map(|i| (11 - i, (12 - i) as u64 * 100)).collect();
+        assert_eq!(trim_select_lru(&mut due, 12, 0, false, false), 12);
+        assert_eq!(due[0], (0, 100));
+        assert_eq!(due[11], (11, 1200));
+
+        // Calm (pressed=false, severe=false): untrimmed <= keep_awake -> 0 tasks.
+        let mut due = [(3, 300), (1, 100), (2, 200)];
+        assert_eq!(trim_select_lru(&mut due, 200, 200, false, false), 0);
+
+        // Calm with excess 4: trim only the 4 oldest candidates.
+        let mut due = [(5, 500), (1, 100), (4, 400), (2, 200), (3, 300), (6, 600)];
+        let take = trim_select_lru(&mut due, 204, 200, false, false);
+        assert_eq!(take, 4);
+        assert_eq!(&due[..take], &[(1, 100), (2, 200), (3, 300), (4, 400)]);
+
+        // Calm with large excess: capped at TRIM_BATCH_CALM (4) oldest per tick.
+        let mut due: Vec<(usize, u64)> = (0..20).map(|i| (19 - i, (20 - i) as u64 * 100)).collect();
+        let take = trim_select_lru(&mut due, 220, 200, false, false);
+        assert_eq!(take, TRIM_BATCH_CALM);
+        assert_eq!(due[0], (0, 100));
+        assert_eq!(due[TRIM_BATCH_CALM - 1], (3, 400));
+
+        // Mild pressure (pressed=true, severe=false): half-floor = 100 and paced at TRIM_BATCH_MILD (16).
+        let mut due = [(3, 300), (1, 100), (2, 200)];
+        assert_eq!(trim_select_lru(&mut due, 100, 200, true, false), 0);
+
+        let mut due: Vec<(usize, u64)> = (0..10).map(|i| (9 - i, (10 - i) as u64 * 100)).collect();
+        let take = trim_select_lru(&mut due, 105, 200, true, false);
+        assert_eq!(take, 5);
+        assert_eq!(due[4], (4, 500));
+
+        let mut due: Vec<(usize, u64)> = (0..30).map(|i| (29 - i, (30 - i) as u64 * 100)).collect();
+        let take = trim_select_lru(&mut due, 260, 200, true, false);
+        assert_eq!(take, TRIM_BATCH_MILD);
+        assert_eq!(due[TRIM_BATCH_MILD - 1], (15, 1600));
+
+        // Severe pressure (pressed=true, severe=true): ignore floor and pacing, trim all due tasks oldest-first.
+        let mut due: Vec<(usize, u64)> = (0..30).map(|i| (29 - i, (30 - i) as u64 * 100)).collect();
+        assert_eq!(trim_select_lru(&mut due, 50, 200, true, true), 30);
+        assert_eq!(due[0], (0, 100));
+        assert_eq!(due[29], (29, 3000));
+    }
+
+    #[test]
+    fn trim_defer_for_touch_only_when_calm() {
+        let q = TRIM_TOUCH_QUIET_NS;
+        // Calm inside quiet window -> defers
+        assert!(trim_defer_for_touch(10_000_000_000, 6_000_000_000, false, false, q));
+        // Calm at exact quiet boundary or past -> does not defer
+        assert!(!trim_defer_for_touch(11_000_000_000, 6_000_000_000, false, false, q));
+        assert!(!trim_defer_for_touch(15_000_000_000, 6_000_000_000, false, false, q));
+        // No touch seen yet -> does not defer
+        assert!(!trim_defer_for_touch(10_000_000_000, 0, false, false, q));
+        // Mild or severe pressure -> never defers even inside quiet window
+        assert!(!trim_defer_for_touch(10_000_000_000, 6_000_000_000, true, false, q));
+        assert!(!trim_defer_for_touch(10_000_000_000, 6_000_000_000, true, true, q));
+    }
+
+    mod exit_wait {
+        use super::{same_task_generation, wait_for_exit};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn wakes_promptly_when_exit_is_notified() {
+            #[derive(Default)]
+            struct State {
+                dead: bool,
+            }
+            let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+            let notifier = Arc::clone(&shared);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                ready_rx.recv().unwrap();
+                let (lock, cv) = &*notifier;
+                let mut g = lock.lock().unwrap();
+                g.dead = true;
+                cv.notify_all();
+            });
+            let (lock, cv) = &*shared;
+            let guard = lock.lock().unwrap();
+            let began = Instant::now();
+            ready_tx.send(()).unwrap();
+            let guard = wait_for_exit(cv, guard, began + Duration::from_secs(20), |s| !s.dead);
+            assert!(guard.dead);
+            assert!(began.elapsed() < Duration::from_secs(2));
+            drop(guard);
+            handle.join().unwrap();
+        }
+
+        #[test]
+        fn stops_at_deadline_when_not_notified() {
+            let lock = Mutex::new(false);
+            let cv = Condvar::new();
+            let guard = lock.lock().unwrap();
+            let began = Instant::now();
+            let guard = wait_for_exit(&cv, guard, began + Duration::from_millis(20), |&dead| !dead);
+            assert!(!*guard);
+            assert!(began.elapsed() >= Duration::from_millis(10));
+            assert!(began.elapsed() < Duration::from_secs(2));
+            let guard = wait_for_exit(&cv, guard, began, |&dead| !dead);
+            assert!(!*guard);
+        }
+
+        #[test]
+        fn stops_when_slot_is_released_or_reused() {
+            assert!(same_task_generation(true, 7, 7));
+            assert!(!same_task_generation(false, 7, 7));
+            assert!(!same_task_generation(true, 8, 7));
+
+            struct SlotState {
+                used: bool,
+                generation: u64,
+                dead: bool,
+            }
+            let shared =
+                Arc::new((Mutex::new(SlotState { used: true, generation: 1, dead: false }), Condvar::new()));
+            let updater = Arc::clone(&shared);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                ready_rx.recv().unwrap();
+                let (lock, cv) = &*updater;
+                let mut g = lock.lock().unwrap();
+                g.used = true;
+                g.generation = 2;
+                g.dead = false;
+                cv.notify_all();
+            });
+            let (lock, cv) = &*shared;
+            let guard = lock.lock().unwrap();
+            let began = Instant::now();
+            ready_tx.send(()).unwrap();
+            let guard = wait_for_exit(cv, guard, began + Duration::from_secs(20), |s| {
+                same_task_generation(s.used, s.generation, 1) && !s.dead
+            });
+            assert!(!same_task_generation(guard.used, guard.generation, 1));
+            assert_eq!(guard.generation, 2);
+            assert!(!guard.dead);
+            drop(guard);
+            handle.join().unwrap();
+        }
     }
 }

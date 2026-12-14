@@ -687,7 +687,7 @@ impl Snapshot {
     }
 
     /// Reads guest RAM directly in one pass, compares tile hashes against `self.hash`, and writes changed or `stale`
-    /// tiles straight into write-only `dst` (`BUFFER_BGRA_8888` or `BUFFER_RGBX_8888`, never reading from `dst`).
+    /// tiles straight into write-only `dst` (`BUFFER_BGRA_8888`, `BUFFER_RGBX_8888`, or `BUFFER_RGBA_8888`, never reading from `dst`).
     /// Returns the bounding rectangle of changed tiles (ignoring unchanged `stale` tiles) and any error. On error,
     /// clears `self.hash`, `self.full`, and `self.direct_ahb_dirty_pixels` so partial updates never leave stale hashes.
     pub fn update_direct_into_buffer(
@@ -700,7 +700,7 @@ impl Snapshot {
     ) -> (Rect, Result<()>) {
         let swap_rb = match buffer {
             super::BUFFER_BGRA_8888 => false,
-            super::BUFFER_RGBX_8888 => true,
+            super::BUFFER_RGBX_8888 | super::BUFFER_RGBA_8888 => true,
             _ => return (Rect::EMPTY, Err(Errno(libc::EINVAL))),
         };
         let mut k = match d.walk() {
@@ -847,7 +847,7 @@ impl Snapshot {
     /// parallelized across disjoint horizontal bands on [`StripPool`] when `r.h >= 256` and bounds check out cleanly.
     pub fn copy_to(&self, dst: &mut [u8], dst_stride: usize, buffer: i32, r: Rect) -> Result<()> {
         let out_bpp = match buffer {
-            super::BUFFER_BGRA_8888 | super::BUFFER_RGBX_8888 => 4usize,
+            super::BUFFER_BGRA_8888 | super::BUFFER_RGBX_8888 | super::BUFFER_RGBA_8888 => 4usize,
             super::BUFFER_RGBA_FP16 => 8usize,
             _ => return super::copy(dst, dst_stride, buffer, self.pixels(), self.stride, FORMAT_BGRX, r),
         };

@@ -1246,9 +1246,10 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
         }
 
         // Maps, and unmaps given while none of the task's threads ran, that the kernel gave for this task since its
-        // last order (task.rs, map-defer): carried out here, in their order, before the thread runs again, while
-        // xnuhost holds the task's order lock; then XS_HOST_OPS_ACK is published on to_host so a host FUTEX_WAIT
-        // cannot miss the wakeup.
+        // last order (task.rs, map-defer): carried out here, in their order, before the thread runs again. When unmaps
+        // are present (ops_wake_host == XS_OPS_WAKE_TO_HOST), XS_HOST_OPS_ACK is published synchronously on `to_host` so
+        // the vCPU drops the task lock immediately; on map-only releases (XS_OPS_WAKE_NONE), we record `t_ops_done`
+        // and store `ops_done = 1` without waking the vCPU unless a contending caller set XS_OPS_WAKE_DONE.
         let nops = (*tp).nops;
         if nops != 0 {
             let ops = (tp as *mut u8).add(XS_OPS_OFF as usize) as *mut XsOp;
@@ -1257,8 +1258,16 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
                 (*op).result = run_vm_op(config, op);
             }
             (*tp).nops = 0;
-            word(addr_of_mut!((*tp).ops_done)).store(1, Ordering::Release);
-            post(to_host, host_sleeping, XS_HOST_OPS_ACK);
+            (*tp).t_ops_done = counter();
+            let ops_done = word(addr_of_mut!((*tp).ops_done));
+            ops_done.store(1, Ordering::Release);
+            fence(Ordering::SeqCst);
+            let wake_mode = word(addr_of_mut!((*tp).ops_wake_host)).load(Ordering::Acquire);
+            if wake_mode == XS_OPS_WAKE_TO_HOST {
+                post(to_host, host_sleeping, XS_HOST_OPS_ACK);
+            } else if wake_mode == XS_OPS_WAKE_DONE {
+                futex_wake(ops_done);
+            }
         }
 
         if (*tp).pac_set != 0 {

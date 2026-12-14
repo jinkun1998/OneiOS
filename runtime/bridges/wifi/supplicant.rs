@@ -112,12 +112,20 @@ const HIDL_SUP_1_0: &CStr = c"android.hardware.wifi.supplicant@1.0::ISupplicant"
 const HIDL_SUP_1_1: &CStr = c"android.hardware.wifi.supplicant@1.1::ISupplicant";
 const HIDL_IFACE_1_0: &CStr = c"android.hardware.wifi.supplicant@1.0::ISupplicantIface";
 const HIDL_STA_IFACE_1_0: &CStr = c"android.hardware.wifi.supplicant@1.0::ISupplicantStaIface";
+const HIDL_STA_IFACE_1_1: &CStr = c"android.hardware.wifi.supplicant@1.1::ISupplicantStaIface";
+const HIDL_STA_IFACE_1_2: &CStr = c"android.hardware.wifi.supplicant@1.2::ISupplicantStaIface";
+const HIDL_STA_IFACE_1_3: &CStr = c"android.hardware.wifi.supplicant@1.3::ISupplicantStaIface";
+const HIDL_STA_IFACE_1_4: &CStr = c"android.hardware.wifi.supplicant@1.4::ISupplicantStaIface";
 const HIDL_NET_1_0: &CStr = c"android.hardware.wifi.supplicant@1.0::ISupplicantNetwork";
 const HIDL_STA_NET_1_0: &CStr = c"android.hardware.wifi.supplicant@1.0::ISupplicantStaNetwork";
 const HIDL_STA_NET_1_2: &CStr = c"android.hardware.wifi.supplicant@1.2::ISupplicantStaNetwork";
 const HIDL_STA_NET_1_3: &CStr = c"android.hardware.wifi.supplicant@1.3::ISupplicantStaNetwork";
 const HIDL_STA_NET_1_4: &CStr = c"android.hardware.wifi.supplicant@1.4::ISupplicantStaNetwork";
 const HIDL_STA_CB_1_0: &CStr = c"android.hardware.wifi.supplicant@1.0::ISupplicantStaIfaceCallback";
+const HIDL_STA_CB_1_1: &CStr = c"android.hardware.wifi.supplicant@1.1::ISupplicantStaIfaceCallback";
+const HIDL_STA_CB_1_2: &CStr = c"android.hardware.wifi.supplicant@1.2::ISupplicantStaIfaceCallback";
+const HIDL_STA_CB_1_3: &CStr = c"android.hardware.wifi.supplicant@1.3::ISupplicantStaIfaceCallback";
+const HIDL_STA_CB_1_4: &CStr = c"android.hardware.wifi.supplicant@1.4::ISupplicantStaIfaceCallback";
 const HIDL_BASE: &CStr = c"android.hidl.base@1.0::IBase";
 
 const HIDL_SUP_GET_INTERFACE: u32 = 1;
@@ -128,6 +136,10 @@ const HIDL_IFACE_REMOVE_NETWORK: u32 = 4;
 const HIDL_IFACE_LIST_NETWORKS: u32 = 6;
 const HIDL_NET_GET_ID: u32 = 1;
 const HIDL_STA_REGISTER_CALLBACK: u32 = 14;
+const HIDL_STA_REGISTER_CALLBACK_1_1: u32 = 42;
+const HIDL_STA_REGISTER_CALLBACK_1_2: u32 = 43;
+const HIDL_STA_REGISTER_CALLBACK_1_3: u32 = 50;
+const HIDL_STA_REGISTER_CALLBACK_1_4: u32 = 58;
 const HIDL_STA_DISCONNECT: u32 = 17;
 const HIDL_STA_GET_MAC_ADDRESS: u32 = 24;
 const HIDL_NET_SET_SSID: u32 = 5;
@@ -148,11 +160,16 @@ const HIDL_NET_SET_KEY_MGMT_1_3: u32 = 91;
 const HIDL_NET_SET_PROTO_1_3: u32 = 93;
 const HIDL_NET_SET_GROUP_CIPHER_1_3: u32 = 95;
 const HIDL_NET_SET_PAIRWISE_CIPHER_1_3: u32 = 97;
+const HIDL_NET_SET_GROUP_CIPHER_1_4: u32 = 105;
+const HIDL_NET_SET_PAIRWISE_CIPHER_1_4: u32 = 107;
 const HIDL_NET_SET_SAE_H2E_MODE: u32 = 112;
 const HIDL_CB_STATE_CHANGED: u32 = 3;
 const HIDL_CB_DISCONNECTED: u32 = 8;
 const HIDL_CB_ASSOCIATION_REJECTED: u32 = 9;
 const HIDL_CB_AUTHENTICATION_TIMEOUT: u32 = 10;
+const HIDL_CB_STATE_CHANGED_1_3: u32 = 29;
+const HIDL_CB_ASSOCIATION_REJECTED_1_4: u32 = 32;
+const HIDL_CB_NETWORK_NOT_FOUND: u32 = 33;
 
 // ---- what a network asks for --------------------------------------------------------------------
 /// What a BSS's information elements offer.
@@ -424,17 +441,62 @@ pub fn decode_callback(code: u32, r: &mut Reader<'_>) -> SupEvent {
     e
 }
 
-/// Decodes a HIDL ISupplicantStaIfaceCallback@1.0 incoming call into the shared AIDL `SupEvent` codes.
+/// Version-matched HIDL `ISupplicantStaIface::registerCallback[_1_x]` descriptor token and transaction code.
+fn hidl_register_callback_spec(minor: u8) -> (&'static CStr, u32) {
+    match minor {
+        4.. => (HIDL_STA_IFACE_1_4, HIDL_STA_REGISTER_CALLBACK_1_4),
+        3 => (HIDL_STA_IFACE_1_3, HIDL_STA_REGISTER_CALLBACK_1_3),
+        2 => (HIDL_STA_IFACE_1_2, HIDL_STA_REGISTER_CALLBACK_1_2),
+        1 => (HIDL_STA_IFACE_1_1, HIDL_STA_REGISTER_CALLBACK_1_1),
+        0 => (HIDL_STA_IFACE_1_0, HIDL_STA_REGISTER_CALLBACK),
+    }
+}
+
+/// Version-matched HIDL `ISupplicantStaNetwork::setPairwiseCipher[_1_x]` token, code, and supported mask bits.
+fn hidl_pairwise_cipher_spec(minor: u8, mask: u32) -> (&'static CStr, u32, u32) {
+    match minor {
+        4.. => (HIDL_STA_NET_1_4, HIDL_NET_SET_PAIRWISE_CIPHER_1_4, mask),
+        3 => (HIDL_STA_NET_1_3, HIDL_NET_SET_PAIRWISE_CIPHER_1_3, mask & !PC_GCMP_128),
+        2 => (HIDL_STA_NET_1_2, HIDL_NET_SET_PAIRWISE_CIPHER_1_2, mask & !PC_GCMP_128),
+        _ => (HIDL_STA_NET_1_0, HIDL_NET_SET_PAIRWISE_CIPHER, mask & !(PC_GCMP_128 | PC_GCMP_256)),
+    }
+}
+
+/// Version-matched HIDL `ISupplicantStaNetwork::setGroupCipher[_1_x]` token, code, and supported mask bits.
+fn hidl_group_cipher_spec(minor: u8, mask: u32) -> (&'static CStr, u32, u32) {
+    match minor {
+        4.. => (HIDL_STA_NET_1_4, HIDL_NET_SET_GROUP_CIPHER_1_4, mask),
+        3 => (HIDL_STA_NET_1_3, HIDL_NET_SET_GROUP_CIPHER_1_3, mask & !GC_GCMP_128),
+        2 => (HIDL_STA_NET_1_2, HIDL_NET_SET_GROUP_CIPHER_1_2, mask & !GC_GCMP_128),
+        _ => (HIDL_STA_NET_1_0, HIDL_NET_SET_GROUP_CIPHER, mask & !(GC_GCMP_128 | GC_GCMP_256)),
+    }
+}
+
+fn is_hidl_sta_cb_token(token: &CStr) -> bool {
+    matches!(
+        token,
+        t if t == HIDL_STA_CB_1_0
+            || t == HIDL_STA_CB_1_1
+            || t == HIDL_STA_CB_1_2
+            || t == HIDL_STA_CB_1_3
+            || t == HIDL_STA_CB_1_4
+    )
+}
+
+/// Decodes a HIDL ISupplicantStaIfaceCallback@1.0..1.4 incoming call into the shared AIDL `SupEvent` codes.
 pub fn decode_hidl_callback(code: u32, r: &mut HidlReader<'_>) -> SupEvent {
     let mut e = SupEvent::default();
     let kind = match code {
-        HIDL_CB_STATE_CHANGED => {
+        HIDL_CB_STATE_CHANGED | HIDL_CB_STATE_CHANGED_1_3 => {
             e.state = r.u32() as i32;
             if let Some(b) = r.read_buffer(6) {
                 e.bssid.copy_from_slice(b);
             }
             e.id = r.u32() as i32;
             let _ssid = r.bytes();
+            if code == HIDL_CB_STATE_CHANGED_1_3 {
+                let _fils_hlp_sent = r.bool();
+            }
             CB_STATE_CHANGED
         }
         HIDL_CB_DISCONNECTED => {
@@ -453,11 +515,24 @@ pub fn decode_hidl_callback(code: u32, r: &mut HidlReader<'_>) -> SupEvent {
             e.timed_out = r.bool();
             CB_ASSOCIATION_REJECTED
         }
+        HIDL_CB_ASSOCIATION_REJECTED_1_4 => {
+            if let Some(buf) = r.read_buffer(40) {
+                e.bssid.copy_from_slice(&buf[16..22]);
+                e.code = xh_core::bytes::ne::u32(buf, 24);
+                e.timed_out = buf[28] != 0;
+                let _ssid = r.read_embedded(0, 0);
+            }
+            CB_ASSOCIATION_REJECTED
+        }
         HIDL_CB_AUTHENTICATION_TIMEOUT => {
             if let Some(b) = r.read_buffer(6) {
                 e.bssid.copy_from_slice(b);
             }
             CB_AUTHENTICATION_TIMEOUT
+        }
+        HIDL_CB_NETWORK_NOT_FOUND => {
+            let _ssid = r.bytes();
+            CB_NETWORK_NOT_FOUND
         }
         _ => return e,
     };
@@ -714,7 +789,8 @@ impl Handler for HidlHandler {
                 let (data, offsets) = tr.parts();
                 // SAFETY: `tr` keeps the incoming transaction buffers mapped until `tr.finish()`.
                 let mut r = unsafe { HidlReader::new(data, offsets) };
-                const CHAIN: [&CStr; 2] = [HIDL_STA_CB_1_0, HIDL_BASE];
+                const CHAIN: [&CStr; 6] =
+                    [HIDL_STA_CB_1_4, HIDL_STA_CB_1_3, HIDL_STA_CB_1_2, HIDL_STA_CB_1_1, HIDL_STA_CB_1_0, HIDL_BASE];
                 reply.clear();
                 let res = match r.token() {
                     None => Err(hidl::UNKNOWN_TRANSACTION),
@@ -726,7 +802,7 @@ impl Handler for HidlHandler {
                         }
                         hidl::INTERFACE_DESCRIPTOR => {
                             reply.put_i32(0);
-                            reply.put_string(HIDL_STA_CB_1_0);
+                            reply.put_string(HIDL_STA_CB_1_4);
                             Ok(None)
                         }
                         hidl::GET_HASH_CHAIN => {
@@ -752,7 +828,15 @@ impl Handler for HidlHandler {
                             reply.put_i32(0);
                             Ok(Some(decode_hidl_callback(code, &mut r)))
                         }
-                        _ if token == HIDL_STA_CB_1_0 => {
+                        HIDL_CB_STATE_CHANGED_1_3 if token == HIDL_STA_CB_1_3 => {
+                            reply.put_i32(0);
+                            Ok(Some(decode_hidl_callback(code, &mut r)))
+                        }
+                        HIDL_CB_ASSOCIATION_REJECTED_1_4 | HIDL_CB_NETWORK_NOT_FOUND if token == HIDL_STA_CB_1_4 => {
+                            reply.put_i32(0);
+                            Ok(Some(decode_hidl_callback(code, &mut r)))
+                        }
+                        _ if is_hidl_sta_cb_token(token) => {
                             reply.put_i32(0);
                             Ok(None)
                         }
@@ -818,9 +902,12 @@ fn hidl_call<T>(
     if r.is_bad() || exception != 0 {
         return Err(err(-libc::EPROTO));
     }
-    let (code, _desc) = r.status_struct().ok_or_else(|| err(-libc::EPROTO))?;
-    if code != 0 {
-        return Err(CallError { rc: -libc::EREMOTEIO, specific: code as i32 });
+    let (status_code, desc) = r.status_struct().ok_or_else(|| err(-libc::EPROTO))?;
+    if status_code != 0 {
+        if !desc.is_empty() {
+            br_error!("wifi: supplicant: HIDL tx {code} status {status_code}: {desc}");
+        }
+        return Err(CallError { rc: -libc::EREMOTEIO, specific: status_code as i32 });
     }
     on_reply(&mut r)
 }
@@ -831,10 +918,37 @@ fn hidl_take_handle(binder: &Binder, r: &mut HidlReader<'_>) -> Result<u32, Call
     Ok(h)
 }
 
-fn connect_hidl_supplicant(look_only: bool, shared: &Arc<Shared>) -> Result<(SupTransport, u32, u8), CallError> {
-    let err = |rc| CallError { rc, specific: 0 };
+fn open_hwbinder() -> Result<Arc<Binder>, CallError> {
     let path = Binder::path_from_env("ONEIOS_HWBINDER", "/dev/hwbinder");
-    let binder = Arc::new(Binder::open(Path::new(&path)).map_err(|_| err(-libc::ENODEV))?);
+    Binder::open(Path::new(&path)).map(Arc::new).map_err(|_| CallError { rc: -libc::ENODEV, specific: 0 })
+}
+
+fn retry_on_enoent<T>(
+    wait_ms: u32,
+    poll_ms: u32,
+    mut op: impl FnMut() -> Result<T, CallError>,
+    mut sleep: impl FnMut(u32),
+) -> Result<T, CallError> {
+    let mut waited = 0u32;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if e.rc == -libc::ENOENT && waited < wait_ms => {
+                let step = poll_ms.max(1).min(wait_ms - waited);
+                sleep(step);
+                waited = waited.saturating_add(step);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn probe_hidl_supplicant(
+    binder: &Arc<Binder>,
+    look_only: bool,
+    shared: &Arc<Shared>,
+) -> Result<(SupTransport, u32, u8), CallError> {
+    let err = |rc| CallError { rc, specific: 0 };
     let handler = Arc::new(HidlHandler { shared: shared.clone() });
     let mut p = HidlParcel::new();
     for (minor, fq) in HIDL_SUP_VERSIONS {
@@ -867,10 +981,24 @@ fn connect_hidl_supplicant(look_only: bool, shared: &Arc<Shared>) -> Result<(Sup
                 Some(Looper::start(binder.clone(), handler.clone()).map_err(|_| err(-libc::EIO))?)
             };
             let _ = binder.watch(service, DEATH_COOKIE);
-            return Ok((SupTransport::Hidl { binder, handler, looper, minor }, service, minor));
+            return Ok((SupTransport::Hidl { binder: binder.clone(), handler, looper, minor }, service, minor));
         }
     }
     Err(err(-libc::ENOENT))
+}
+
+fn connect_hidl_supplicant_wait(
+    wait_ms: u32,
+    look_only: bool,
+    shared: &Arc<Shared>,
+) -> Result<(SupTransport, u32, u8), CallError> {
+    let binder = open_hwbinder()?;
+    retry_on_enoent(
+        wait_ms,
+        200,
+        || probe_hidl_supplicant(&binder, look_only, shared),
+        |ms| std::thread::sleep(Duration::from_millis(u64::from(ms))),
+    )
 }
 
 impl Supplicant {
@@ -886,7 +1014,7 @@ impl Supplicant {
         });
         let transport = match Self::open_aidl(&shared) {
             Ok(c) => SupTransport::Aidl(c),
-            Err(e) => match connect_hidl_supplicant(shared.events.is_none(), &shared) {
+            Err(e) => match connect_hidl_supplicant_wait(wait_ms, shared.events.is_none(), &shared) {
                 Ok((t, service, minor)) => {
                     let name: String =
                         if ifname.is_empty() { "wlan0".into() } else { ifname.chars().take(15).collect() };
@@ -904,8 +1032,12 @@ impl Supplicant {
                     s.finish_hidl_connect().ok()?;
                     return Some(s);
                 }
-                Err(_) => {
-                    br_error!("wifi: supplicant: the binder device: {}", strerror(e.errno()));
+                Err(he) => {
+                    br_error!(
+                        "wifi: supplicant: the binder device: {}; HIDL android.hardware.wifi.supplicant@1.x: {}",
+                        strerror(e.errno()),
+                        why(he)
+                    );
                     return None;
                 }
             },
@@ -1066,11 +1198,12 @@ impl Supplicant {
         if self.look_only() {
             return Ok(());
         }
-        let mut cbp = hidl_parcel(HIDL_STA_IFACE_1_0);
+        let (cb_tok, cb_code) = hidl_register_callback_spec(minor);
+        let mut cbp = hidl_parcel(cb_tok);
         cbp.put_binder(CALLBACK_OBJECT, CALLBACK_OBJECT);
         self.hidl_void(
             iface,
-            HIDL_STA_REGISTER_CALLBACK,
+            cb_code,
             &cbp,
             Some(
                 "registerCallback (can the supplicant call into this domain? look for avc denials \
@@ -1080,31 +1213,39 @@ impl Supplicant {
         let _ = self.hidl_void(iface, HIDL_STA_DISCONNECT, &hidl_parcel(HIDL_STA_IFACE_1_0), None);
         self.remove_networks(iface);
         self.shared.lock().dead = false;
+        br_info!("wifi: supplicant: {} ({})", self.service_label(), self.ifname);
         Ok(())
     }
 
     /// The service, the interface, the callback.
     fn connect_service(&mut self, wait_ms: u32) -> Result<(), CallError> {
         if matches!(self.transport, SupTransport::Hidl { .. }) {
-            let (t, service, minor) = connect_hidl_supplicant(self.look_only(), &self.shared)?;
+            let (t, service, minor) = connect_hidl_supplicant_wait(wait_ms, self.look_only(), &self.shared)?;
             self.transport = t;
             self.service = Some(service);
             self.service_version = i32::from(minor);
             return self.finish_hidl_connect();
         }
         let mut waited = 0;
+        let mut hidl_binder: Option<Result<Arc<Binder>, CallError>> = None;
+        let mut hidl_err: Option<CallError> = None;
         let found = loop {
             let rc = self.call_handle(0, SM_GET_SERVICE, &parcel_get_service(SUP_SERVICE));
             match rc {
                 Ok(h) => break Ok(h),
                 Err(e) if e.rc == -libc::ENOENT => {
-                    if waited == 0 {
-                        if let Ok((t, service, minor)) = connect_hidl_supplicant(self.look_only(), &self.shared) {
-                            self.transport = t;
-                            self.service = Some(service);
-                            self.service_version = i32::from(minor);
-                            return self.finish_hidl_connect();
-                        }
+                    let binder_res = hidl_binder.get_or_insert_with(open_hwbinder);
+                    match binder_res {
+                        Ok(binder) => match probe_hidl_supplicant(binder, self.look_only(), &self.shared) {
+                            Ok((t, service, minor)) => {
+                                self.transport = t;
+                                self.service = Some(service);
+                                self.service_version = i32::from(minor);
+                                return self.finish_hidl_connect();
+                            }
+                            Err(he) => hidl_err = Some(he),
+                        },
+                        Err(he) => hidl_err = Some(*he),
                     }
                     if waited >= wait_ms {
                         break Err(e);
@@ -1116,10 +1257,14 @@ impl Supplicant {
             waited += 200;
         };
         let service = found.inspect_err(|e| {
+            let hidl_note = hidl_err
+                .map(|he| format!("; HIDL android.hardware.wifi.supplicant@1.x: {}", why(he)))
+                .unwrap_or_default();
             br_error!(
-                "wifi: supplicant: no {SUP_SERVICE} from the service manager: {}{}",
+                "wifi: supplicant: no {SUP_SERVICE} from the service manager: {}{}{}",
                 why(*e),
-                if e.rc == -libc::ENOENT { " (not registered, or SELinux denies find to this domain)" } else { "" }
+                if e.rc == -libc::ENOENT { " (not registered, or SELinux denies find to this domain)" } else { "" },
+                hidl_note
             )
         })?;
         self.service = Some(service);
@@ -1363,28 +1508,20 @@ impl Supplicant {
             step_parcel(&mut rc, code, &p, "setProto");
         }
         if plan.pairwise != 0 {
-            let (tok, code) = if minor >= 3 {
-                (HIDL_STA_NET_1_3, HIDL_NET_SET_PAIRWISE_CIPHER_1_3)
-            } else if minor >= 2 {
-                (HIDL_STA_NET_1_2, HIDL_NET_SET_PAIRWISE_CIPHER_1_2)
-            } else {
-                (HIDL_STA_NET_1_0, HIDL_NET_SET_PAIRWISE_CIPHER)
-            };
-            let mut p = hidl_parcel(tok);
-            p.put_u32(plan.pairwise);
-            step_parcel(&mut rc, code, &p, "setPairwiseCipher");
+            let (tok, code, val) = hidl_pairwise_cipher_spec(minor, plan.pairwise);
+            if val != 0 {
+                let mut p = hidl_parcel(tok);
+                p.put_u32(val);
+                step_parcel(&mut rc, code, &p, "setPairwiseCipher");
+            }
         }
         if plan.group != 0 {
-            let (tok, code) = if minor >= 3 {
-                (HIDL_STA_NET_1_3, HIDL_NET_SET_GROUP_CIPHER_1_3)
-            } else if minor >= 2 {
-                (HIDL_STA_NET_1_2, HIDL_NET_SET_GROUP_CIPHER_1_2)
-            } else {
-                (HIDL_STA_NET_1_0, HIDL_NET_SET_GROUP_CIPHER)
-            };
-            let mut p = hidl_parcel(tok);
-            p.put_u32(plan.group);
-            step_parcel(&mut rc, code, &p, "setGroupCipher");
+            let (tok, code, val) = hidl_group_cipher_spec(minor, plan.group);
+            if val != 0 {
+                let mut p = hidl_parcel(tok);
+                p.put_u32(val);
+                step_parcel(&mut rc, code, &p, "setGroupCipher");
+            }
         }
         if plan.set_pmf {
             let mut p = hidl_parcel(HIDL_STA_NET_1_0);
@@ -1835,5 +1972,99 @@ mod tests {
         assert_eq!(r.token(), Some(HIDL_STA_CB_1_0));
         let e = decode_hidl_callback(HIDL_CB_AUTHENTICATION_TIMEOUT, &mut r);
         assert!(e.kind == CB_AUTHENTICATION_TIMEOUT && e.bssid == bssid);
+
+        // onStateChanged_1_3(state, bssid, id, ssid, filsHlpSent)
+        let mut p = hidl_parcel(HIDL_STA_CB_1_3);
+        p.put_u32(ST_COMPLETED as u32);
+        p.put_buffer(&bssid);
+        p.put_u32(9);
+        p.put_bytes(b"home-13");
+        p.put_bool(true);
+        let mut r = p.reader();
+        assert_eq!(r.token(), Some(HIDL_STA_CB_1_3));
+        let e = decode_hidl_callback(HIDL_CB_STATE_CHANGED_1_3, &mut r);
+        assert!(e.kind == CB_STATE_CHANGED && e.state == ST_COMPLETED && e.id == 9 && e.bssid == bssid);
+
+        // onAssociationRejected_1_4(AssociationRejectionData: 40-byte struct + embedded ssid)
+        let ssid = b"home-14";
+        let mut rej = [0u8; 40];
+        rej[0..8].copy_from_slice(&(ssid.as_ptr() as u64).to_ne_bytes());
+        rej[8..12].copy_from_slice(&(ssid.len() as u32).to_ne_bytes());
+        rej[16..22].copy_from_slice(&bssid);
+        rej[24..28].copy_from_slice(&31u32.to_ne_bytes());
+        rej[28] = 1; // timedOut
+        let mut p = hidl_parcel(HIDL_STA_CB_1_4);
+        let parent = p.put_buffer(&rej);
+        p.put_embedded(ssid, parent, 0);
+        let mut r = p.reader();
+        assert_eq!(r.token(), Some(HIDL_STA_CB_1_4));
+        let e = decode_hidl_callback(HIDL_CB_ASSOCIATION_REJECTED_1_4, &mut r);
+        assert!(e.kind == CB_ASSOCIATION_REJECTED && e.code == 31 && e.timed_out && e.bssid == bssid);
+
+        // onNetworkNotFound(ssid)
+        let mut p = hidl_parcel(HIDL_STA_CB_1_4);
+        p.put_bytes(b"missing");
+        let mut r = p.reader();
+        assert_eq!(r.token(), Some(HIDL_STA_CB_1_4));
+        let e = decode_hidl_callback(HIDL_CB_NETWORK_NOT_FOUND, &mut r);
+        assert_eq!(e.kind, CB_NETWORK_NOT_FOUND);
+    }
+
+    #[test]
+    fn hidl_version_specs_match_hal_table() {
+        assert_eq!(hidl_register_callback_spec(0), (HIDL_STA_IFACE_1_0, 14));
+        assert_eq!(hidl_register_callback_spec(1), (HIDL_STA_IFACE_1_1, 42));
+        assert_eq!(hidl_register_callback_spec(2), (HIDL_STA_IFACE_1_2, 43));
+        assert_eq!(hidl_register_callback_spec(3), (HIDL_STA_IFACE_1_3, 50));
+        assert_eq!(hidl_register_callback_spec(4), (HIDL_STA_IFACE_1_4, 58));
+
+        let pw_mask = PC_TKIP | PC_CCMP | PC_GCMP_128 | PC_GCMP_256;
+        assert_eq!(hidl_pairwise_cipher_spec(4, pw_mask), (HIDL_STA_NET_1_4, 107, pw_mask));
+        assert_eq!(hidl_pairwise_cipher_spec(3, pw_mask), (HIDL_STA_NET_1_3, 97, PC_TKIP | PC_CCMP | PC_GCMP_256));
+        assert_eq!(hidl_pairwise_cipher_spec(2, pw_mask), (HIDL_STA_NET_1_2, 77, PC_TKIP | PC_CCMP | PC_GCMP_256));
+        assert_eq!(hidl_pairwise_cipher_spec(0, pw_mask), (HIDL_STA_NET_1_0, 12, PC_TKIP | PC_CCMP));
+
+        let grp_mask = GC_TKIP | GC_CCMP | GC_GCMP_128 | GC_GCMP_256;
+        assert_eq!(hidl_group_cipher_spec(4, grp_mask), (HIDL_STA_NET_1_4, 105, grp_mask));
+        assert_eq!(hidl_group_cipher_spec(3, grp_mask), (HIDL_STA_NET_1_3, 95, GC_TKIP | GC_CCMP | GC_GCMP_256));
+        assert_eq!(hidl_group_cipher_spec(2, grp_mask), (HIDL_STA_NET_1_2, 79, GC_TKIP | GC_CCMP | GC_GCMP_256));
+        assert_eq!(hidl_group_cipher_spec(0, grp_mask), (HIDL_STA_NET_1_0, 11, GC_TKIP | GC_CCMP));
+    }
+
+    #[test]
+    fn retry_on_enoent_handles_lazy_start_and_fatal_errors() {
+        let mut attempts = 0usize;
+        let mut slept = Vec::new();
+        let ok = retry_on_enoent(
+            600,
+            200,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(CallError { rc: -libc::ENOENT, specific: 0 })
+                } else {
+                    Ok(42u32)
+                }
+            },
+            |ms| slept.push(ms),
+        );
+        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(attempts, 3);
+        assert_eq!(slept, vec![200, 200]);
+
+        let mut fatal_attempts = 0usize;
+        let mut fatal_slept = 0u32;
+        let err = retry_on_enoent::<u32>(
+            600,
+            200,
+            || {
+                fatal_attempts += 1;
+                Err(CallError { rc: -libc::EACCES, specific: 0 })
+            },
+            |ms| fatal_slept += ms,
+        );
+        assert_eq!(err.unwrap_err().rc, -libc::EACCES);
+        assert_eq!(fatal_attempts, 1);
+        assert_eq!(fatal_slept, 0);
     }
 }

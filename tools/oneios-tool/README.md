@@ -2338,6 +2338,11 @@ oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe o
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
 oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)
+oneios-tool phone wifi scan [--seconds 6] [--iface wlan0] [--save FILE]
+                                              # the staged wifictl scan as root: the networks, security, signal and channel
+oneios-tool phone wifi join --ssid NAME [--passphrase PASS] [--seconds 5] [--save FILE]
+                                              # take wlan0 from One UI, join, ask for DHCP, then give wlan0 back;
+                                              #   the passphrase is shell-quoted and never printed; refused during a session
 oneios-tool phone wifi p2p [--station IFACE] [--save FILE]   # the staged wifictl p2p as root (read only): every radio, Wonder,
                                               #   the AirDrop verdicts, Wonder's files; then a summary of those lines
 oneios-tool phone wifi wonder [--seconds 30] [--freq 2437|5220|5745] [--country CC] [--save FILE]

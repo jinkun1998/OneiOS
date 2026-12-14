@@ -541,6 +541,11 @@ logs `wifi: One UI had no Wi-Fi connection but mobile data on rmnet_dataN: iOS g
   manager's lookup, `getStaInterface("wlan0")`, `getMacAddress` (wlan0's own address), `listNetworks` (0) all
   answered by Android 17's servicemanager and the vendor's supplicant; `wifictl scan`: 53 networks with their
   security from nl80211 in 6 s.
+- **On the Fold4 (2026-12-14, SELinux Enforcing, no policy change)**: `oneios-tool phone wifi scan` found 14 nearby
+  secured networks. `oneios-tool phone wifi join` with an intentionally invalid passphrase reached the supplicant
+  and returned a join failure (`status 2`, 802.11 code `0`), then restored `wlan0` (`IPv6 on`, `GRO off`) and closed
+  the bridge cleanly. This proves the HIDL `@1.4` attach, network creation, selection and rejection path on this
+  phone; a successful DHCP join still needs a valid saved network's passphrase.
 
 ### After the join: traffic, scans while joined, the signal (2026-11-23)
 

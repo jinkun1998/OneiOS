@@ -947,6 +947,9 @@ $T phone inject tap 50 50             # one tap
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config
+$T phone wifi scan                # the staged wifictl scan as root: nearby networks, security, signal and channel
+$T phone wifi join --ssid NAME --passphrase PASS   # take wlan0 from One UI, join, ask for DHCP, then give wlan0 back;
+                                   #   the passphrase is shell-quoted and never printed; refused during a session
 $T phone wifi p2p                  # the staged wifictl p2p as root (read only): every radio, Google's Wonder radio, the
                                    #   AirDrop verdicts, Wonder's files; then a summary of those lines (--save FILE keeps the report)
 $T phone wifi wonder --seconds 30 --freq 5745   # wifictl wonder: a monitor interface on Wonder's radio beside wlan0,

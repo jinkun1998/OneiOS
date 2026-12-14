@@ -112,9 +112,10 @@ pub enum Command {
         #[arg(long, value_name = "DIR", default_value = "phone-hw")]
         out: String,
     },
-    /// The staged runtime's wifictl as root beside One UI (docs/hardware.md 4a): `p2p` (read only: every radio, Google's
-    /// Wonder radio, the verdicts for AirDrop) and `wonder` (a session on Wonder's raw 802.11 path beside wlan0, AWDL's
-    /// frames counted, everything closed after it and wlan0's link checked)
+    /// The staged runtime's wifictl as root beside One UI (docs/hardware.md 4a): `scan`, `join` (the whole host Wi-Fi
+    /// path, then wlan0 is given back), `p2p` (read only: every radio, Google's Wonder radio, the verdicts for AirDrop)
+    /// and `wonder` (a session on Wonder's raw 802.11 path beside wlan0, AWDL's frames counted, everything closed after
+    /// it and wlan0's link checked)
     Wifi {
         #[command(subcommand)]
         command: WifiCommand,
@@ -369,6 +370,33 @@ pub enum TouchCommand {
 
 #[derive(clap::Subcommand)]
 pub enum WifiCommand {
+    /// `wifictl scan`: one scan and its networks
+    Scan {
+        /// How long the scan may take
+        #[arg(long, default_value_t = 6)]
+        seconds: u32,
+        /// The station interface to scan
+        #[arg(long, default_value = "wlan0")]
+        iface: String,
+        /// Also write the phone's report to FILE
+        #[arg(long, value_name = "FILE")]
+        save: Option<String>,
+    },
+    /// `wifictl join`: take wlan0 from One UI, join, ask for an address, then give wlan0 back
+    Join {
+        /// The network's name
+        #[arg(long)]
+        ssid: String,
+        /// Its passphrase; omit for an open network
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// How long to stay joined after DHCP
+        #[arg(long, default_value_t = 5)]
+        seconds: u32,
+        /// Also write the phone's report to FILE
+        #[arg(long, value_name = "FILE")]
+        save: Option<String>,
+    },
     /// `wifictl p2p`: every radio and interface, the Wonder block, the verdicts, Wonder's files (read only), then a summary
     P2p {
         /// The station whose radio the verdicts are for
@@ -593,6 +621,33 @@ pub fn main(cli: Cli) -> i32 {
         Command::Cpu { trace, out } => Adb::connect(serial).and_then(|adb| cpu::cpu(&adb, trace, out.as_deref())),
         Command::Hw { out } => Adb::connect(serial).and_then(|adb| hw::hw(&adb, &out)),
         Command::Wifi { command: WifiCommand::P2p { station, save } } => Adb::connect(serial).and_then(|adb| wifi::p2p(&adb, &station, &save)),
+        Command::Wifi {
+            command:
+                WifiCommand::Scan {
+                    seconds,
+                    iface,
+                    save,
+                },
+        } => Adb::connect(serial).and_then(|adb| wifi::scan(&adb, seconds, &iface, &save)),
+        Command::Wifi {
+            command:
+                WifiCommand::Join {
+                    ssid,
+                    passphrase,
+                    seconds,
+                    save,
+                },
+        } => Adb::connect(serial).and_then(|adb| {
+            wifi::join(
+                &adb,
+                &wifi::Join {
+                    ssid,
+                    passphrase,
+                    seconds,
+                    save,
+                },
+            )
+        }),
         Command::Wifi { command: WifiCommand::Wonder { seconds, freq, country, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::wonder(&adb, &wifi::Wonder { seconds, freq, country, save }))
         }
@@ -846,5 +901,40 @@ mod cli_tests {
             _ => panic!("expected Command::Sim Probe"),
         }
         assert!(TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "3"]).is_err());
+    }
+
+    #[test]
+    fn phone_wifi_scan_and_join_parse() {
+        let scan = TestPhoneCli::try_parse_from(["phone", "wifi", "scan", "--seconds", "8", "--iface", "wlan0"]).unwrap();
+        match scan.cli.command {
+            Command::Wifi { command: WifiCommand::Scan { seconds, iface, save } } => {
+                assert_eq!(seconds, 8);
+                assert_eq!(iface, "wlan0");
+                assert_eq!(save, None);
+            }
+            _ => panic!("expected Command::Wifi Scan"),
+        }
+
+        let join = TestPhoneCli::try_parse_from([
+            "phone",
+            "wifi",
+            "join",
+            "--ssid",
+            "home",
+            "--passphrase",
+            "secret12",
+            "--seconds",
+            "10",
+        ])
+        .unwrap();
+        match join.cli.command {
+            Command::Wifi { command: WifiCommand::Join { ssid, passphrase, seconds, save } } => {
+                assert_eq!(ssid, "home");
+                assert_eq!(passphrase.as_deref(), Some("secret12"));
+                assert_eq!(seconds, 10);
+                assert_eq!(save, None);
+            }
+            _ => panic!("expected Command::Wifi Join"),
+        }
     }
 }

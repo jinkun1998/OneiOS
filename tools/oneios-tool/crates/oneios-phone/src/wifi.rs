@@ -1,5 +1,8 @@
-//! `oneios-tool phone wifi p2p|wonder`: the staged runtime's `wifictl` on the phone, as root, beside One UI
+//! `oneios-tool phone wifi scan|join|p2p|wonder`: the staged runtime's `wifictl` on the phone, as root, beside One UI
 //! (docs/hardware.md 4a, runtime/bridges/README.md).
+//! - `scan`: one scan and its networks; safe beside One UI and in a session.
+//! - `join`: the whole host Wi-Fi path with wifictl as the guest: it takes wlan0 from One UI, joins, asks for an
+//!   address, then gives wlan0 back. One UI joins its network again by itself. Not during a session.
 //! - `p2p`: read only, safe beside One UI and in a session: every radio and interface, Google's Wonder radio (its
 //!   vendor subcommands under 00:1a:11, who holds it), the verdicts, Wonder's module and files.
 //! - `wonder`: a session on Wonder's raw 802.11 path beside wlan0 (`wifictl wonder`): a monitor interface on Wonder's
@@ -27,6 +30,58 @@ pub struct Wonder {
     pub freq: u32,
     pub country: Option<String>,
     pub save: Option<String>,
+}
+
+pub struct Join {
+    pub ssid: String,
+    pub passphrase: Option<String>,
+    pub seconds: u32,
+    pub save: Option<String>,
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The `wifictl scan` command line, its arguments checked.
+pub fn scan_command(seconds: u32, iface: &str) -> Result<String> {
+    if !(1..=60).contains(&seconds) {
+        bail!("--seconds {} is 1 to 60", seconds);
+    }
+    if iface.is_empty()
+        || iface.len() > 15
+        || !iface
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        || iface.starts_with('-')
+    {
+        bail!("--iface \"{iface}\" is no interface name (letters, digits, _ - . and at most 15)");
+    }
+    Ok(format!("{} scan {} {}", wifictl(), seconds, iface))
+}
+
+/// The `wifictl join` command line, its arguments checked and shell-quoted. The passphrase is never printed.
+pub fn join_command(j: &Join) -> Result<String> {
+    if j.ssid.is_empty() || j.ssid.len() > 32 || j.ssid.contains('\0') {
+        bail!("--ssid must be 1 to 32 bytes");
+    }
+    if let Some(pass) = &j.passphrase {
+        if !(8..=63).contains(&pass.len()) || pass.contains('\0') {
+            bail!("--passphrase must be 8 to 63 bytes");
+        }
+    }
+    if !(1..=120).contains(&j.seconds) {
+        bail!("--seconds {} is 1 to 120", j.seconds);
+    }
+    let pass = j.passphrase.as_deref().unwrap_or("");
+    let cmd = format!(
+        "{} join {} {} {}",
+        wifictl(),
+        shell_quote(&j.ssid),
+        shell_quote(pass),
+        j.seconds
+    );
+    Ok(cmd)
 }
 
 /// The `wifictl wonder` command line, its arguments checked (they go into root's shell).
@@ -85,6 +140,43 @@ fn save(path: &Option<String>, out: &str) -> Result<()> {
     if let Some(p) = path {
         std::fs::write(p, out).with_context(|| format!("cannot write {p}"))?;
         println!("saved: {p}");
+    }
+    Ok(())
+}
+
+/// `phone wifi scan`.
+pub fn scan(adb: &Adb, seconds: u32, iface: &str, save_to: &Option<String>) -> Result<()> {
+    let cmd = scan_command(seconds, iface)?;
+    adb.need_root()?;
+    need_wifictl(adb)?;
+    let r = adb.root(&format!("{cmd}\n"))?;
+    print!("{}", r.out);
+    save(save_to, &r.out)?;
+    if !r.ok() || outcome(&r.out) != "ok" {
+        bail!(
+            "wifictl scan failed on the phone (status {}): {}",
+            r.status,
+            crate::adb::last_lines(&format!("{}{}", r.out, r.err), 3)
+        );
+    }
+    Ok(())
+}
+
+/// `phone wifi join`.
+pub fn join(adb: &Adb, j: &Join) -> Result<()> {
+    let cmd = join_command(j)?;
+    adb.need_root()?;
+    adb.refuse_in_session()?;
+    need_wifictl(adb)?;
+    let r = adb.root(&format!("{cmd}\n"))?;
+    print!("{}", r.out);
+    save(&j.save, &r.out)?;
+    if !r.ok() || outcome(&r.out) != "ok" {
+        bail!(
+            "wifictl join failed on the phone (status {}): {}",
+            r.status,
+            crate::adb::last_lines(&format!("{}{}", r.out, r.err), 3)
+        );
     }
     Ok(())
 }
@@ -155,6 +247,60 @@ mod tests {
         assert_eq!(p2p_command("wlan0").unwrap(), "/data/local/tmp/oneios/runtime/bin/wifictl p2p wlan0");
         for bad in ["", "-x", "wlan0;id", "a b", "0123456789abcdef"] {
             assert!(p2p_command(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            scan_command(6, "wlan0").unwrap(),
+            "/data/local/tmp/oneios/runtime/bin/wifictl scan 6 wlan0"
+        );
+        assert!(scan_command(0, "wlan0").is_err() && scan_command(61, "wlan0").is_err());
+        assert!(scan_command(6, "wlan0;id").is_err());
+        let open = Join {
+            ssid: "home".into(),
+            passphrase: None,
+            seconds: 5,
+            save: None,
+        };
+        assert_eq!(
+            join_command(&open).unwrap(),
+            "/data/local/tmp/oneios/runtime/bin/wifictl join 'home' '' 5"
+        );
+        let secured = Join {
+            ssid: "it's home".into(),
+            passphrase: Some("a'b cdef".into()),
+            seconds: 5,
+            save: None,
+        };
+        assert_eq!(
+            join_command(&secured).unwrap(),
+            "/data/local/tmp/oneios/runtime/bin/wifictl join 'it'\\''s home' 'a'\\''b cdef' 5"
+        );
+        for bad in [
+            Join {
+                ssid: String::new(),
+                passphrase: None,
+                seconds: 5,
+                save: None,
+            },
+            Join {
+                ssid: "x".repeat(33),
+                passphrase: None,
+                seconds: 5,
+                save: None,
+            },
+            Join {
+                ssid: "home".into(),
+                passphrase: Some("short".into()),
+                seconds: 5,
+                save: None,
+            },
+            Join {
+                ssid: "home".into(),
+                passphrase: None,
+                seconds: 0,
+                save: None,
+            },
+        ] {
+            assert!(join_command(&bad).is_err());
         }
     }
 

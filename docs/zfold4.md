@@ -605,8 +605,13 @@ The next attempts separated host scheduling pressure from guest memory pressure.
 
 Boots 189–194 all returned One UI in place. The phone was disconnected during Boot 195, before its ready marker, so that
 run has no latency result and was stopped. More guest RAM was not used: `5376 MiB` already leaves only about
-`1.9–2.2 GiB` of Android `MemAvailable`, and earlier larger allocations reached Linux's global OOM killer. The next
-test keeps `5376 MiB` and removes only background analytics, photo analysis, Photos memories, and Siri inference.
+`1.9–2.2 GiB` of Android `MemAvailable`, and earlier larger allocations reached Linux's global OOM killer. Boot 196 keeps
+`5376 MiB` and disables only background analytics, photo analysis, Photos memories, and Siri inference through the
+additive `oneios-disable-jobs-add` switch. iCloud, location, sharing, assets, Wi-Fi and icon rendering stay enabled.
+This background trim is host-tested but not yet phone-proved. Parallels passed the 42 focused `xnuhost` config tests,
+the 2 Fold4 host-table tests and the 3 `oneios-phone` host tests; runtime and phone clippy passed with only the
+repository's pre-existing lint allowances. `oneios-tool build runtime out/runtime-boot196` produced the 3,799,048-byte
+`xnuhost` (`7329e75b269ab25b53bfb84b4124e3621918a5ecea33bd34b211762fc47d9833`) and its ELF check reported `0` failures.
 
 ---
 

@@ -3986,7 +3986,8 @@ mod tests_xiaomi_mi_a3 {
         // `oneios-malloc-reclaim=backboardd,SpringBoard`, `oneios-icons-generation=8`,
         // `oneios-icons-jetsam-limit=256`, `oneios-gpu-role=1`,
         // `oneios-protect-runs=1`, `oneios-display-trim-layers=1`, `oneios-edge-pullback=1`,
-        // `oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd`), defaults display-ack=send, Fold4 RAM fit terms
+        // `oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced`),
+        // defaults display-ack=send, Fold4 RAM fit terms
         // (`ram-gpu-reserve=256M`), gpu-level=hold, gpu-anim-hold-ms=1500, cpu-ui-hold-ms=20,
         // ipi-coalesce-us=64, cpu-core-ctl-unisolate=1, cpu-walt-tune=1, takeover-swappiness=10,
         // thermal-cap-uclamp-max=640, thermal-cap-dwell-ms=60000, and sensors-hz=25, and honors explicit per-key overrides.
@@ -3999,7 +4000,7 @@ mod tests_xiaomi_mi_a3 {
             "oneios-protect-runs=1",
             "oneios-display-trim-layers=1",
             "oneios-edge-pullback=1",
-            "oneios-disable-jobs-add=@chronod,@promoted",
+            "oneios-disable-jobs-add=@chronod,@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced",
         ];
         let fold4_vbo_defaults = [
             "oneios-bb-block-mib=48",
@@ -4058,8 +4059,12 @@ mod tests_xiaomi_mi_a3 {
                 ),
             )
             .unwrap();
-            assert!(boot.len() < BOOT_ARGS_SIZE_OLD_KERNEL, "fold4 full boot_args overflow pre-0136 limit: {}", boot.len());
             assert!(boot.len() < BOOT_ARGS_SIZE, "fold4 full boot_args overflow: {}", boot.len());
+            let mut old_kernel_boot = boot.clone();
+            let dropped = fit_old_kernel(&mut old_kernel_boot, BOOT_ARGS_SIZE_OLD_KERNEL).unwrap();
+            assert!(old_kernel_boot.len() < BOOT_ARGS_SIZE_OLD_KERNEL, "old-kernel fit overflow: {}", old_kernel_boot.len());
+            assert!(dropped.iter().any(|label| label == "com.apple.siriinferenced"), "{dropped:?}");
+            assert!(!old_kernel_boot.contains("com.apple.siriinferenced"), "{old_kernel_boot}");
             for want in fold4_boot_args.iter().chain(fold4_vbo_defaults.iter()).copied() {
                 assert!(words(&c.boot_args).any(|w| w == want), "missing {want} in {}", c.boot_args);
             }

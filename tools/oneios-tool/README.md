@@ -3093,11 +3093,14 @@ oneios-tool cycle --only return,collect --name NAME
   after it. `summary.md` records the exercise step's time and result; `collect` writes `exercise.md` with the exact
   gestures, a per-action touch-to-frame table (including unlock, app open and app close), and the phase timeline. Each
   row uses that gesture's own result, including a screen-move case where no frame could be timed.
-- `--settled-exercise` runs the same workload again after the hold, when startup services have settled. It needs
-  `hold`. `collect` writes `settled-exercise.md` with only that phase's touch records, its frame-response count,
+- `--settled-exercise` runs the same workload again after the hold, when startup services have settled. It waits for
+  SpringBoard before injecting the first gesture, including when `--exercise` was not selected. It needs `hold`.
+  `collect` writes `settled-exercise.md` with only that phase's touch records, its frame-response count,
   p50/p95/max frame latency, the gestures, and the per-action touch-to-frame table.
-- `--pull-log` pulls iOS's log as text before the return, while the session is open. It writes `ioslog.txt` plus
-  the health, keyboard and haptics reports without copying the Data store. It needs `watch`.
+- `--pull-log` pulls iOS's log as text before the return, while the session is open. If the live Data-store
+  checkpoint does not contain the current boot yet, the cycle retries after the return, when logd has closed the
+  store. It writes `ioslog.txt` plus the health, keyboard and haptics reports without copying the Data store. It
+  needs `watch`.
 - `collect` also writes `analysis.md`: the collected `xnuhost.log` as a boot summary plus its performance tables,
   so an automated exercise run leaves the latency and CPU evidence beside `summary.md` and iOS's health report.
 - With `--kernel-out NAME`, compile the 24B156 hosted kernel with `build kernel --reference --no-prelink`.

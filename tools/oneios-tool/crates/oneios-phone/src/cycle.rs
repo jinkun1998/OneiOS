@@ -75,7 +75,8 @@ pub struct Args {
     /// already in the session's folder
     #[arg(long)]
     pull_data: bool,
-    /// before return: pull iOS's log as text (phone pull-log) and write its health, keyboard and haptics reports
+    /// pull iOS's log as text (phone pull-log) and write its health, keyboard and haptics reports; retry after the
+    /// return when the live store checkpoint does not contain the current boot yet
     #[arg(long)]
     pull_log: bool,
     /// The phone's adb serial (or ANDROID_SERIAL)
@@ -534,8 +535,8 @@ impl Cycle<'_> {
 
     /// The repeatable Fold4 UI workload: unlock, page and Control Center swipes, app launch, then scrolls.
     fn exercise(&mut self, adb: &Adb, name: &'static str) -> Result<()> {
-        if name == "startup" && !self.markers.stage("SpringBoard") {
-            println!("  waiting for SpringBoard before the unlock");
+        if !self.markers.stage("SpringBoard") {
+            println!("  waiting for SpringBoard before the {} exercise", name);
             if !self.wait_for_springboard(adb)? {
                 bail!("exercise: SpringBoard did not come up");
             }
@@ -1013,15 +1014,14 @@ impl Cycle<'_> {
                 failure = Some(e);
             }
         }
+        let mut pull_log_error = None;
         if self.a.pull_log {
             println!("== pull log");
             let start = Instant::now();
             let result = crate::pulllog::pull_log(adb, &self.out.display().to_string(), "last", false, false);
             self.timed("pull log", start, &result);
             if let Err(error) = result {
-                if failure.is_none() {
-                    failure = Some(error);
-                }
+                pull_log_error = Some(error);
             }
         }
         if on("return") && back {
@@ -1046,6 +1046,18 @@ impl Cycle<'_> {
         } else if !back {
             self.way_back = "the session was left open (--stay): end it with oneios-tool phone return".into();
             println!("  {}", self.way_back);
+        }
+        if pull_log_error.is_some() && !adb.session_open().unwrap_or(true) {
+            println!("== pull log after return");
+            let start = Instant::now();
+            let result = crate::pulllog::pull_log(adb, &self.out.display().to_string(), "last", false, false);
+            self.timed("pull log after return", start, &result);
+            pull_log_error = result.err();
+        }
+        if let Some(error) = pull_log_error {
+            if failure.is_none() {
+                failure = Some(error);
+            }
         }
         match failure {
             Some(e) => Err(e),

@@ -1,6 +1,6 @@
 # Galaxy Z Fold4 (SM-F936B) Port & Milestones
 
-> **Status (`2026-12-10`):** Boots **iOS 27.2.1 (`24B91034`, `iPhone19,4` / `V68AP`)** to Home Screen, opens apps, uses **Wi-Fi**, **Control Center**, **Bluetooth**, **Audio**, **S Pen**, **Haptics**, **Sensors**, and returns cleanly to One UI on stock Android 16 (Linux `5.10.252`). Zero-copy **`kgsl-vbo`** (chunked `4 MiB` `/dev/dma_heap/system` slices, per-context `6144 MiB` VBOs, wildcard + foreground-yielding async `4 MiB`-sliced background unbind, leaf `SmmuBindGate`, `virtio-gpu-f` `nice = -5`, Fold4 VBO cache sizing + `oneios-idle-dl-fps=1`) and **single-pass NEON direct-to-AHB display** (`1281 x 4 MiB` chunks at `5120 MiB` guest RAM, early `Done` ack before Binder `unlock_and_post`, `oneios-display` `nice = -10` + P-core fit `uclamp`, `oneios-display-trim-layers=1`) are phone-verified on Fold4 (Boots 25–30), reaching first frame in `+75.0 s`, `0.1 ms` mean display wakeup, settled `confirmed after` `1.9–2.2 ms`, settled `oneios-gpu-report` `3.47 ms` (`77.1% < 4 ms`, `98.8% < 8 ms`), `-76.7%` `BIND_RANGES` ops (`535.9k`, `4.58 s` total), `-58%` hangs (`36` / `50.3 s`, `-64.8%` duration), `0` compressor-thrashing jetsam kills, settled `nominal` thermal (`34.7 C` case, `48.7–54.3 C` SoC), and settled `188–195%` host CPU (`xnuhost 32–36%`). Boots 45–48 added the phone-built Fold4 `24B91034` kernel path and made the Fold4 host row append `com.apple.chronod` to the default disabled-job list; the nine-gesture automation now runs twice per boot, with the second burst at `402.7–502.9 ms` touch p95 and `270–358%` host CPU.
+> **Status (`2026-12-15`):** Boots **iOS 27.2.1 (`24B91034`, `iPhone19,4` / `V68AP`)** to Home Screen, opens apps, uses **Wi-Fi**, **Control Center**, **Bluetooth**, **Audio**, **S Pen**, **Haptics**, **Sensors**, and returns cleanly to One UI on stock Android 16 (Linux `5.10.252`). Zero-copy **`kgsl-vbo`** (chunked `4 MiB` `/dev/dma_heap/system` slices, per-context `6144 MiB` VBOs, wildcard + foreground-yielding async `4 MiB`-sliced background unbind, leaf `SmmuBindGate`, `virtio-gpu-f` `nice = -5`, Fold4 VBO cache sizing + `oneios-idle-dl-fps=1`) and **single-pass NEON direct-to-AHB display** (`1281 x 4 MiB` chunks at `5120 MiB` guest RAM, early `Done` ack before Binder `unlock_and_post`, `oneios-display` `nice = -10` + P-core fit `uclamp`, `oneios-display-trim-layers=1`) are phone-verified on Fold4 (Boots 25–30), reaching first frame in `+75.0 s`, `0.1 ms` mean display wakeup, settled `confirmed after` `1.9–2.2 ms`, settled `oneios-gpu-report` `3.47 ms` (`77.1% < 4 ms`, `98.8% < 8 ms`), `-76.7%` `BIND_RANGES` ops (`535.9k`, `4.58 s` total), `-58%` hangs (`36` / `50.3 s`, `-64.8%` duration), `0` compressor-thrashing jetsam kills, settled `nominal` thermal (`34.7 C` case, `48.7–54.3 C` SoC), and settled `188–195%` host CPU (`xnuhost 32–36%`). Boots 45–48 added the phone-built Fold4 `24B91034` kernel path and made the Fold4 host row append `com.apple.chronod` to the default disabled-job list; the nine-gesture automation now runs twice per boot, with the second burst at `402.7–502.9 ms` touch p95 and `270–358%` host CPU. Boot 202 added live hinge switching between the inner `1812x2176` display and cover `904x2316` display, including layer-stack moves, frame refitting and continued posting after each transition.
 
 ## Demo Video (2026-12-06)
 
@@ -18,7 +18,7 @@ https://github.com/user-attachments/assets/f8e98ebb-fdb5-4bd8-8a6a-9f1b3f9132be
 | **3D GPU (`Adreno 730`)** | ✅ works | `metal2vulkan-rt` + Turnip over zero-copy `kgsl-vbo` (`32 x 6144 MiB` per-ctx VBOs, `4 MiB` `/dev/dma_heap/system` slices, wildcard + async `2 MiB`-sliced unbind, `124–900 MHz`, `gpu-anim-hold-ms=1500`); `kgsl-svm` kept as automatic fallback | Phone-booted (Boots 25–27) |
 | **Zero-copy `kgsl-vbo`** | ✅ works | [`gpu3d_kgsl_vbo.rs`](../runtime/xnuhost/src/gpu3d_kgsl_vbo.rs) (`Route 2A`, `/dev/dma_heap/system` `4 MiB` chunks + per-ctx VBO + async background `unbind_worker`); `unbacked 0, refused 0, not retired 0`, peak `KGSL kernel_max 1.50–1.88 MiB` | Phone-booted (Boots 25–27) & `gpu3d_kgsl_vbo::tests` (12/12) |
 | **ARMv9.5 CSSC (`v95`)** | ✅ works | `mlock2(MLOCK_ONFAULT)` `2 MiB` trampoline + `48 MiB` shadow + `12 MiB` subcache pools (`cssc_fd`); `+0/+0` unlowered traps | Phone-booted (Boot 21+) |
-| **Inner Folding Display** | ✅ works | `1812x2176@120` panel presenting `2007x2412@3x` (`669x804` pt) BGRX sRGB via chunked AHB direct copy (`XHDC`/`XHDB` `961–1025 x 4 MiB` chunks, `display-ack=send`) + non-direct `scanout_write_gen` elision; `0` fallback copies after startup | Phone-booted (Boots 26–27) & `oneios-display` (40/40) |
+| **Inner & Cover Displays** | ✅ works | Inner `1812x2176@120` presents `2007x2412@3x` (`669x804` pt) BGRX sRGB via chunked AHB direct copy (`XHDC`/`XHDB` `961–1025 x 4 MiB` chunks, `display-ack=send`) + non-direct `scanout_write_gen` elision; `0` fallback copies after startup. The `flip` hinge state moves the SurfaceControl layer between inner stack `0` and cover stack `1` (`904x2316`), refits the frame and resumes posting | Phone-booted (Boots 26–27, 202) & `oneios-display` (61/61) |
 | **Touch & S Pen** | ✅ works | `sec_touchscreen` (`event14`) & `sec_e-pen` (`event17`) with pressure (`0..4095`), distance (`0..255`), and tilt | Phone-booted |
 | **Wi-Fi & AirDrop/AirPlay** | ✅ works | `wlan0` AF_PACKET + vendor HIDL `ISupplicant`, `wifip2pd` / `airplayd` enabled | Phone-booted |
 | **Bluetooth** | ✅ works | Android 12 vendor HIDL `IBluetoothHci@1.0`; controller initializes cleanly and receives LE advertising packets | Phone-booted |
@@ -612,6 +612,26 @@ This background trim is host-tested but not yet phone-proved. Parallels passed t
 the 2 Fold4 host-table tests and the 3 `oneios-phone` host tests; runtime and phone clippy passed with only the
 repository's pre-existing lint allowances. `oneios-tool build runtime out/runtime-boot196` produced the 3,799,048-byte
 `xnuhost` (`7329e75b269ab25b53bfb84b4124e3621918a5ecea33bd34b211762fc47d9833`) and its ELF check reported `0` failures.
+
+### Boots 196–203: Background Trim, Dual Display and CPU-Count A/B (`2026-12-15`, phone-booted)
+
+The next boots tested smaller, reversible performance changes on `SM-F936B` (`RFCT813G9SR`). None changed the
+seven-vCPU default or increased guest RAM.
+
+| Boot | Change | Result |
+|---|---|---|
+| 196 | Baseline with background analytics, photo analysis, Photos memories and Siri inference disabled | `5/10`, p50 `97.5 ms`, p95 `111.3 ms` |
+| 198 | Dual-panel hinge path | Inner `1812x2176`, physical display `4630946474867211650`, layer stack `0`; cover `904x2316`, physical display `4630946213010294403`, layer stack `1`. Both directions continued posting frames after the move |
+| 199 | `cpu-task-pin=1` | **Rejected:** `7/10`, but p50 `173.6 ms`, p95 `485.3 ms` |
+| 200 | `passwordbreachd` off | **Rejected:** `8/10`, p50 `193.5 ms`, p95 `326.4 ms`; `Spotlight`, `WidgetRenderer` and `MercuryPosterExtension` still dominated CPU, so no useful gain was kept |
+| 201 | `oneios-dl-full=0` | **Rejected:** `0/10`; no guest frame appeared, so the setting was removed |
+| 202 | Hinge switching plus clean seven-vCPU baseline | Fold/unfold verified in both directions; exercise `4/10`, p50 `98.8 ms`, p95/max `336.0 ms`; frame-gap p95 `167.8–268.4 ms`, with host runqueue wait around `30–50%` of vCPU wall |
+| 203 | Six guest vCPUs | **Rejected:** exercise `5/10`, p50 `122.6 ms`, p95/max `317.1 ms`; frame-gap p95 improved to `167.8 ms`, but touch latency worsened, SoC stayed at `84.4 C`, and case temperature rose from `44.0 C` to `44.9 C` |
+
+Boots 196, 199–203 returned to One UI in place. Every rejected mutable setting was removed. Boot 202's proof is in
+`out/session-logs/2026-12-15/fold4-boot198-dual-display` and `fold4-boot202-hinge-exercise`; Boot 201's failed
+display-link experiment is in `fold4-boot201-dl-full-off`. More RAM was not used: `5376 MiB` is already prefaulted and
+locked, and Boot 202 left only about `1.8–2.4 GiB` of Android `MemAvailable`.
 
 ---
 

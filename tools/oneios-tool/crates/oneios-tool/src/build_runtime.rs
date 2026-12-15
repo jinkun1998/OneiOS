@@ -218,11 +218,20 @@ impl Build {
             .map_err(io::Error::other)?;
             d8.env("JAVA_HOME", jdk).env("PATH", path);
         }
-        checked(
-            d8.args(["--release", "--min-api", "30", "--output"])
-                .arg(dex)
-                .arg(classes.join("OneiOSDisplay.class")),
-        )
+        let mut class_files = fs::read_dir(&classes)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "class"))
+            .collect::<Vec<_>>();
+        class_files.sort();
+        if class_files.is_empty() {
+            return Err(io::Error::other("javac made no class files for the display helper"));
+        }
+        d8.args(["--release", "--min-api", "30", "--output"]).arg(dex);
+        for class in class_files {
+            d8.arg(class);
+        }
+        checked(&mut d8)
     }
 
     fn strip(&self, src: &Path, dest: &Path) -> io::Result<()> {

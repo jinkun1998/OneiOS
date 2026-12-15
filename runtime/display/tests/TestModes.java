@@ -54,6 +54,12 @@ public final class TestModes {
               && OneiOSDisplay.dataspace("scrgb-linear") == 406913024 && OneiOSDisplay.dataspace("rec709") == -2, "dataspace names");
         check(OneiOSDisplay.colourModeName(9).equals("DISPLAY_P3") && OneiOSDisplay.colourModeName(0).equals("NATIVE")
               && OneiOSDisplay.colourModeName(42).equals("42"), "colour mode names");
+        check(OneiOSDisplay.pickDisplay(new int[]{1812, 904}, new int[]{2176, 2316}, false) == 0,
+              "unfolded: the larger inner panel");
+        check(OneiOSDisplay.pickDisplay(new int[]{1812, 904}, new int[]{2176, 2316}, true) == 1,
+              "folded: the smaller cover panel");
+        check(OneiOSDisplay.pickDisplay(new int[]{1440}, new int[]{3120}, true) == 0,
+              "one physical display: unchanged when folded");
         System.out.println("display mode tests: " + checks + " checks, " + failures + " failed");
         System.exit(failures == 0 ? 0 : 1);
     }

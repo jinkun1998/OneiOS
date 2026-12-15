@@ -1086,6 +1086,20 @@ fn exercise_gestures() -> Vec<session::Gesture> {
     ]
 }
 
+/// Runs the repeatable Fold4 UI workload in an open session. The cycle uses the same function before and after its
+/// hold; this entry point makes the workload available without starting another session.
+pub fn exercise_now(adb: &Adb) -> Result<()> {
+    let gestures = exercise_gestures();
+    for (index, gesture) in gestures.iter().enumerate() {
+        println!("exercise {}: {}", index + 1, gesture_name(gesture));
+        session::inject(adb, gesture)?;
+        if index + 1 < gestures.len() && sleep_or_stop(Duration::from_secs(2)) {
+            bail!("exercise stopped by Ctrl-C");
+        }
+    }
+    Ok(())
+}
+
 fn exercise_gesture_role(index: usize) -> &'static str {
     [
         "unlock",

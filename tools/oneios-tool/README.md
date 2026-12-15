@@ -2336,6 +2336,9 @@ oneios-tool phone pen wake                    # 2,0 then 2,1 to that node, then 
 oneios-tool phone backlight status            # the panel's level, max_brightness, One UI's own value (read only)
 oneios-tool phone inject tap X Y              # a finger tap written into the touch screen's evdev node (percent; x across, y down)
 oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe of STEPS moves over MS ms (a page flick by default)
+oneios-tool phone device-state [0..5]        # print or set Android's foldable device state (CLOSED, TENT, HALF_OPENED, OPENED)
+oneios-tool phone hinge folded|unfolded      # move the Fold4's flip switch during an open session; xnuhost and the display helper switch panels
+oneios-tool phone exercise                   # run the repeatable Fold4 ten-gesture UI workload in an open session
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
 oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)
@@ -2800,6 +2803,14 @@ that node; xnuhost holds it with EVIOCGRAB, so the frames reach iOS. Each frame 
 `print` on a descriptor opened once, with `usleep` between moves: a swipe has a known speed (default 12 moves in 200
 ms, a flick). One forked `sendevent` per event made a slow, uneven drag, and the Cover Sheet's camera page snapped back
 from it (Boot 15f). Points are percents (x across, y down).
+
+**`phone device-state [0..5]`, `phone hinge folded|unfolded`, `phone exercise` (2026-12-15).** `device-state`
+prints Android's foldable state or sets `CLOSED` (`0`), `TENT` (`1`), `HALF_OPENED` (`2`), `OPENED` (`3`) through
+Android's own service. `hinge` is the Fold4-specific switch used during an open session: it finds the evdev node named
+`flip` and changes `SW_LID`; xnuhost reports the state to the display helper, which moves its SurfaceControl layer
+between the inner display and stack `0` and the cover display and stack `1`. Boot 202 proved folded and unfolded in
+both directions. `exercise` runs the same repeatable ten-gesture workload as `cycle --exercise` in an already-open
+session: unlock, page and Control Center swipes, app launch, three scrolls and app close, two seconds apart.
 
 **`phone backlight status`, `phone backlight set N`.** `status` prints
 `/sys/class/backlight/panel0-backlight/brightness`, `max_brightness` beside it, and One UI's own value as the

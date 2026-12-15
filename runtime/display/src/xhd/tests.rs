@@ -273,6 +273,16 @@ impl Guest {
 }
 
 #[test]
+fn test_hinge_state() {
+    let (xnuhost, helper) = sys::seqpacket_pair().unwrap();
+    let mut direct = Direct::new();
+    let mut damage = Rect::EMPTY;
+    Message::new(Kind::Hinge, 1, 0, 0, 0).send(xnuhost.as_fd(), &[], 0).unwrap();
+    assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+    assert_eq!(direct.hinge, Some(true));
+}
+
+#[test]
 fn test_direct() {
     let ram = memfd("test-ram", RAM).unwrap();
     let tab = memfd("test-table", SLOTS * SLOT).unwrap();

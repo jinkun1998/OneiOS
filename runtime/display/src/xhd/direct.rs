@@ -149,6 +149,8 @@ pub struct Direct {
     pub pending: Option<PendingFrame>,
     /// xnuhost's options (OPTION_*), 0 until an "options" message says otherwise.
     pub options: u32,
+    /// The foldable's hinge state: true folded (cover display), false unfolded (inner display).
+    pub hinge: Option<bool>,
 }
 
 impl Direct {

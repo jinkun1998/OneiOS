@@ -28,7 +28,7 @@ pub mod wifi;
 
 pub use devices::{devices_main, DevicesCli};
 
-use adb::Adb;
+use adb::{last_lines, Adb};
 
 #[derive(clap::Args)]
 pub struct Cli {
@@ -112,6 +112,20 @@ pub enum Command {
         #[arg(long, value_name = "DIR", default_value = "phone-hw")]
         out: String,
     },
+    /// The foldable's Android device state: print it, or set CLOSED (0), TENT (1), HALF_OPENED (2), or OPENED (3)
+    DeviceState {
+        /// The state identifier; omitted prints the current state
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=5))]
+        state: Option<u8>,
+    },
+    /// Moves the foldable's hinge switch during a session: folded or unfolded
+    Hinge {
+        /// The hinge state
+        #[arg(value_parser = ["folded", "unfolded"])]
+        state: String,
+    },
+    /// Runs the repeatable ten-gesture Fold4 UI workload in an open session
+    Exercise,
     /// The staged runtime's wifictl as root beside One UI (docs/hardware.md 4a): `scan`, `join` (the whole host Wi-Fi
     /// path, then wlan0 is given back), `p2p` (read only: every radio, Google's Wonder radio, the verdicts for AirDrop)
     /// and `wonder` (a session on Wonder's raw 802.11 path beside wlan0, AWDL's frames counted, everything closed after
@@ -620,6 +634,20 @@ pub fn main(cli: Cli) -> i32 {
         Command::Pen { command: TouchCommand::Wake } => Adb::connect(serial).and_then(|adb| session::pen_wake(&adb)),
         Command::Cpu { trace, out } => Adb::connect(serial).and_then(|adb| cpu::cpu(&adb, trace, out.as_deref())),
         Command::Hw { out } => Adb::connect(serial).and_then(|adb| hw::hw(&adb, &out)),
+        Command::DeviceState { state } => Adb::connect(serial).and_then(|adb| {
+            let command = match state {
+                Some(state) => format!("cmd device_state state {state}"),
+                None => "cmd device_state print-state".to_string(),
+            };
+            let result = adb.shell(&command)?;
+            if !result.ok() {
+                anyhow::bail!("device_state failed: {}", last_lines(&result.err, 3));
+            }
+            print!("{}", result.out);
+            Ok(())
+        }),
+        Command::Hinge { state } => Adb::connect(serial).and_then(|adb| session::hinge(&adb, state == "folded")),
+        Command::Exercise => Adb::connect(serial).and_then(|adb| cycle::exercise_now(&adb)),
         Command::Wifi { command: WifiCommand::P2p { station, save } } => Adb::connect(serial).and_then(|adb| wifi::p2p(&adb, &station, &save)),
         Command::Wifi {
             command:

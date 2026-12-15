@@ -655,6 +655,8 @@ struct Display {
     /// True once a connected SHM display helper disconnected (EOF/EPIPE/ECONNRESET) or `close()` ran, until another
     /// helper connects (`helper_attach`): tells `gpu3d_kgsl` not to keep boosting the GPU/vCPUs while headless.
     headless: AtomicBool,
+    /// The foldable's hinge state: true folded (cover display), false unfolded (inner display).
+    folded: AtomicBool,
     drm: Option<Mutex<Drm>>,
     /// signalled by the flip thread when a flip completed (a frame with two buffers waits for it)
     drm_flipped: Condvar,
@@ -687,6 +689,21 @@ pub fn get() -> Option<Frame> {
 /// Always false for DRM, headless-by-design (`none`), and unit tests where no SHM display helper was disconnected.
 pub fn is_headless() -> bool {
     DISPLAY.get().is_some_and(|d| d.backend == DisplayBackend::Shm && d.headless.load(Ordering::Acquire))
+}
+
+/// The foldable's hinge moved: the display helper switches to the cover or inner physical display.
+pub fn set_folded(folded: bool) {
+    let Some(d) = DISPLAY.get() else { return };
+    if d.folded.swap(folded, Ordering::AcqRel) == folded {
+        return;
+    }
+    let c = client(d);
+    let Some(fd) = c.fd.as_ref() else { return };
+    let message = Message::new(Kind::Hinge, u32::from(folded), 0, 0, 0);
+    match message.send(fd.as_fd(), &[], 0) {
+        Ok(()) => logi!("display: hinge: {}; the helper was told", if folded { "folded" } else { "unfolded" }),
+        Err(e) => logi!("display: hinge: {}; the helper was not told ({})", if folded { "folded" } else { "unfolded" }, e),
+    }
 }
 
 impl Client {
@@ -1120,7 +1137,11 @@ fn reader_main(fd: OwnedFd, gen: u64) {
     }
 }
 
-fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
+fn helper_attach(d: &Display, fd: OwnedFd, flags: u32, send_hinge: bool) {
+    if send_hinge {
+        let _ = Message::new(Kind::Hinge, u32::from(d.folded.load(Ordering::Acquire)), 0, 0, 0)
+            .send(fd.as_fd(), &[], 0);
+    }
     let hello = Message::new(Kind::Hello, d.frame.width, d.frame.height, d.frame.stride, d.frame.format);
     let shm = d.shm.as_ref().expect("the shm frame");
     if hello.send(fd.as_fd(), &[shm.as_fd()], 0).is_err() {
@@ -1166,7 +1187,7 @@ fn accept_main() {
     let Some(listen) = d.listen.as_ref() else { return };
     loop {
         match dsys::accept(listen.as_fd()) {
-            Ok(fd) => helper_attach(d, fd, 0), // a later report says whether it is direct (reader_main)
+            Ok(fd) => helper_attach(d, fd, 0, true), // a later report says whether it is direct (reader_main)
             Err(Errno(libc::EINTR)) => continue,
             Err(_) => return,
         }
@@ -1192,6 +1213,8 @@ fn helper_report(listen: Option<&OwnedFd>, first: &mut Option<OwnedFd>) -> Optio
     }
     let fd = dsys::accept(listen.as_fd()).ok()?;
     let client = first.insert(fd);
+    let folded = crate::input::lid_closed().unwrap_or(false);
+    let _ = Message::new(Kind::Hinge, u32::from(folded), 0, 0, 0).send(client.as_fd(), &[], 0);
     if wait_readable(client.as_fd(), HELPER_REPORT_MS) == 0 {
         logi!("display: the helper did not report the panel's mode");
         return None;
@@ -4154,6 +4177,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         present_ahb: c.display_present_ahb,
         ack_send: c.display_ack_send,
         headless: AtomicBool::new(false),
+        folded: AtomicBool::new(crate::input::lid_closed().unwrap_or(false)),
         drm_wake: drm.as_ref().and_then(|_| {
             // SAFETY: a new eventfd of ours, owned from here on.
             let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
@@ -4195,7 +4219,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
     }
     if backend == DisplayBackend::Shm {
         if let Some(fd) = first_client.take() {
-            helper_attach(d, fd, first_flags);
+            helper_attach(d, fd, first_flags, false);
         }
         if d.listen.is_some() && std::thread::Builder::new().spawn(accept_main).is_err() {
             loge!("display: shared frame: {}", std::io::Error::last_os_error());

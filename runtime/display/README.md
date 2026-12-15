@@ -77,6 +77,11 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   maps the frame read-only. The session folder is writable by the guest, so nothing is trusted: the path must be
   a socket (not a link), the sizes are bounded, the stride must cover a row, the frame must fit in the memfd,
   flush rectangles are clipped, unknown messages are ignored.
+- **Foldable hinge switching.** xnuhost sends `hinge {"XHDH", folded, 0, 0, 0}` when the phone's `flip` lid switch
+  changes. The helper selects the inner display (`1812x2176`, layer stack `0`) when unfolded or the cover display
+  (`904x2316`, layer stack `1`) when folded, moves its SurfaceControl layer between the display stacks, rebuilds the
+  fitted frame and letterbox background for the new panel, and resumes posting. Verified on Galaxy Z Fold4 Boot 202
+  in both directions with frames continuing after each move.
 - **Chunked direct guest RAM sharing (`XHDC` / `XHDB`).** When guest RAM is backed by fixed `4 MiB` `/dev/dma_heap/system`
   chunks rather than one contiguous `memfd`, `xnuhost` (`display::set_ram_chunks`) sends `Kind::MemoryChunks` (`XHDC`)
   with the slot table FD, followed by `Kind::MemoryBatch` (`XHDB`) messages carrying up to `MAX_FDS = 32` contiguous

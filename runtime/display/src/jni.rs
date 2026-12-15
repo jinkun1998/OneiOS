@@ -7,7 +7,7 @@
 //! symbol ANativeWindow_getBuffersDataSpace"); the library is built for 30, so they are there. build.rs links the
 //! cdylib with -z defs, so a symbol no named library has is a link error here, not on the phone.
 use crate::sys;
-use crate::xhd::{self, run, Direct, Frame, DATASPACE_UNKNOWN, PANEL_DIRECT};
+use crate::xhd::{self, run, Direct, Frame, Kind, Message, DATASPACE_UNKNOWN, PANEL_DIRECT};
 use std::ffi::{c_char, c_void, CStr};
 use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -301,6 +301,28 @@ pub extern "C" fn Java_OneiOSDisplay_nInfo(env: Env, _type: Jobject, handle: Jlo
     let v =
         c.frame.as_ref().map_or([0; 4], |f| [f.width as Jint, f.height as Jint, f.stride as Jint, f.format as Jint]);
     int_array(env, &v)
+}
+
+/// The foldable's hinge state: 1 folded, 0 unfolded, -1 unknown.
+#[no_mangle]
+pub extern "C" fn Java_OneiOSDisplay_nHinge(_env: Env, _type: Jobject, handle: Jlong) -> Jint {
+    // SAFETY: the Java half passes the handle nOpen gave it.
+    let c = unsafe { context(handle) };
+    if let Some(folded) = c.direct.hinge {
+        return Jint::from(folded);
+    }
+    if crate::sys::poll_one(c.fd.as_fd(), libc::POLLIN, 2000, true).unwrap_or(0) == 0 {
+        return -1;
+    }
+    let mut packet = [0u8; Message::BYTES];
+    let Ok(got) = crate::sys::recv_packet(c.fd.as_fd(), &mut packet, 0) else { return -1 };
+    let Some(message) = Message::parse(&packet[..got.length.min(Message::BYTES)]) else { return -1 };
+    if message.kind() != Some(Kind::Hinge) {
+        return -1;
+    }
+    let folded = message.a != 0;
+    c.direct.hinge = Some(folded);
+    Jint::from(folded)
 }
 
 #[no_mangle]

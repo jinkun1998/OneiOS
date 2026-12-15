@@ -1922,6 +1922,10 @@ The default stays `0` until a phone A/B proves the startup and touch effect; `0`
   message the other way, straight after it connects: `panel {"XHDP", width, height, hz, flags}`. The helper that
   owns the layer and copies from the memfd is `runtime/display` (`bin/oneios-display`, started by the fork's
   switch on One UI's side; its README has the phone test).
+  On a foldable, xnuhost also sends `hinge {"XHDH", folded, 0, 0, 0}` when the `flip` lid switch changes. The helper
+  selects the inner or cover physical display, moves its SurfaceControl layer to that display's layer stack, refits
+  the frame, rebuilds the letterbox background and resumes posting. Galaxy Z Fold4 Boot 202 verified
+  `1812x2176` / stack `0` unfolded and `904x2316` / stack `1` folded, with frames continuing after both moves.
 - **Direct frames: one copy a frame on the host, not two.** The guest's display driver scans out the compositor's
   own surface (`SET_SCANOUT_BLOB` of a guest blob, then a whole-frame `RESOURCE_FLUSH`; its swap statistics count
   these as `copy`, but the guest copies nothing). Before, xnuhost copied that surface into the memfd (18 MB a frame

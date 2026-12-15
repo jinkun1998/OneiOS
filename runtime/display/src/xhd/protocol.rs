@@ -17,6 +17,7 @@
 //!          (OPTION_SERIAL_POST, xnuhost's display-post=serial): the reader reads no further frame until the poster has
 //!          posted the last (the one loop before 2026-11-24, docs/switches.md); bit 1 (OPTION_PRESENT_AHB, display-present=ahb,
 //!          2026-11-25): the poster posts into write-only buffers on a child of the layer (xhd::present), else the window
+//!   hinge  { "XHDH", folded, 0, 0, 0 }  (xnuhost -> helper): the foldable's cover display is active when folded
 //!
 //! The session's folder is writable by the guest, so nothing from the socket is trusted.
 use super::direct::Direct;
@@ -38,6 +39,7 @@ pub enum Kind {
     Frame,
     Done,
     Options,
+    Hinge,
 }
 
 impl Kind {
@@ -52,6 +54,7 @@ impl Kind {
             Kind::Frame => *b"XHDS",
             Kind::Done => *b"XHDA",
             Kind::Options => *b"XHDO",
+            Kind::Hinge => *b"XHDH",
         }
     }
 
@@ -66,6 +69,7 @@ impl Kind {
             Kind::Frame,
             Kind::Done,
             Kind::Options,
+            Kind::Hinge,
         ]
         .into_iter()
         .find(|k| k.magic() == magic)
@@ -349,6 +353,11 @@ pub fn drain_direct(
             Some(Kind::Options) => {
                 if let Some(d) = direct.as_deref_mut() {
                     d.options = m.a;
+                }
+            }
+            Some(Kind::Hinge) => {
+                if let Some(d) = direct.as_deref_mut() {
+                    d.hinge = Some(m.a != 0);
                 }
             }
             Some(Kind::Flush) => {

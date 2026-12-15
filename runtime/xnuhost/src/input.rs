@@ -27,7 +27,7 @@
 //! and, for a touch on a still screen, how long until the guest showed its next frame ([`frame_shown`], called from
 //! the display).
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use xh_core::logi;
 
@@ -239,6 +239,32 @@ pub fn accept_cover_touch(name: Option<&str>, direct: bool, native_present: bool
 /// The foldable's hinge switch: the "flip" device whose EV_SW bits include SW_LID (1 = folded). Read only.
 pub fn is_lid_device(name: Option<&str>, has_sw_lid: bool) -> bool {
     has_sw_lid && name == Some("flip")
+}
+
+static LID_CLOSED: OnceLock<Option<bool>> = OnceLock::new();
+
+/// The foldable hinge's state now: true folded, false unfolded, None when this phone has no lid switch.
+pub fn lid_closed() -> Option<bool> {
+    *LID_CLOSED.get_or_init(|| {
+        for event in 0..32 {
+            let Some((_, fd)) = evdev::open(event) else { continue };
+            let raw = fd.as_raw_fd();
+            if evdev::name(raw, 63).as_deref() != Some("flip") {
+                continue;
+            }
+            let mut supported = [0u8; 4];
+            if !evdev::bits(raw, EV_SW, &mut supported) || !evdev::bit(&supported, SW_LID as usize) {
+                continue;
+            }
+            let mut state = [0u8; 4];
+            return if evdev::switches(raw, &mut state) {
+                Some(evdev::bit(&state, SW_LID as usize))
+            } else {
+                None
+            };
+        }
+        None
+    })
 }
 
 /// A touch panel's coordinates onto the range the guest was given for the primary panel.
@@ -809,6 +835,7 @@ fn reader_main(mut devices: Devices, stop: Arc<OwnedFd>) {
                         if closed { "folded" } else { "unfolded" },
                         lifted
                     );
+                    crate::display::set_folded(closed);
                 }
             } else {
                 devices.sources[i].feed(&batch[..count], now_ns, now_counter, hz);
@@ -861,6 +888,7 @@ pub fn start(
                     name,
                     if devices.lid_closed { "folded" } else { "unfolded" }
                 );
+                crate::display::set_folded(devices.lid_closed);
                 devices.lid = Some(fd);
                 continue;
             }

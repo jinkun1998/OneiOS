@@ -65,6 +65,7 @@ pub trait Layer {
 pub enum End {
     Closed = 0,
     Stopped = 1,
+    Hinge = 2,
     LockFailed = -2,
     PollFailed = -3,
 }
@@ -377,6 +378,7 @@ fn run_with_direct_ahb(
     let what = match end {
         End::Closed => "the socket closed",
         End::Stopped => "asked to stop",
+        End::Hinge => "the hinge moved",
         _ => "error",
     };
     eprintln!("oneios-display: {what} after {frames} frames");
@@ -438,6 +440,7 @@ fn read_loop(
     let mut unposted = Rect::EMPTY; // read by a refused direct frame: goes with the next post
     let (mut held_flushes, mut direct_frames) = (0u64, 0u64);
     let (mut held, mut announced) = (false, false);
+    let hinge = direct.hinge;
     let mut hold_start = 0i64;
     let end = loop {
         // Held: the guest's frame is not shown yet, the damage adds up, and `ready` is looked for at every flush and
@@ -485,6 +488,9 @@ fn read_loop(
         }
         if !super::drain_direct(fd, f.width, f.height, &mut pending, Some(direct)) {
             break End::Closed;
+        }
+        if direct.hinge != hinge {
+            break End::Hinge;
         }
         if hold {
             if ready_count > 0 {

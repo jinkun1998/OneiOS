@@ -14,6 +14,7 @@ public final class OneiOSDisplay {
     private static native int[] nInfo(long handle);                    // width, height, stride, format
     private static native int[] nFit(int sw, int sh, int dw, int dh);  // x, y, w, h
     private static native int[] nBuffer(int frameFormat);              // buffer format, dataspace
+    private static native int nHinge(long handle);                      // 1 folded, 0 unfolded, -1 unknown
     // ready: SESSION/ready with --session (the first post waits for it: src/xhd/mod.rs hold_first), null with --socket
     private static native int nRun(long handle, Object surface, Object layer, int format, int dataspace, String ready);
     private static native void nClose(long handle);
@@ -32,8 +33,16 @@ public final class OneiOSDisplay {
 
     /** run()'s answer when xnuhost closed the socket without asking this helper to stop. */
     static final int CLOSED = 6;
+    /** nRun's answer when xnuhost reported that the foldable's hinge moved. */
+    static final int HINGE = 2;
     /** As many reconnections as xnuhost restarts the guest in place (XNUHOST_RESTARTS, session.rs guest_restart). */
     static final int RECONNECTS = 8;
+
+    private static final class Panel {
+        int width, height, hz, stack;
+        long id;
+        Object token;
+    }
 
     public static void main(String[] args) {
         int code;
@@ -140,11 +149,14 @@ public final class OneiOSDisplay {
         long handle = nOpen(socket, wait * 1000);
         if (handle == 0) return 3;
 
-        // Then the panel, then the frame: in a session xnuhost sizes the guest's frame from this report.
+        // Then the hinge, the panel and the frame: in a session xnuhost sizes the guest's frame from this report.
         Object transaction = TX.getConstructor().newInstance();
-        int[] panel = panel(transaction, takeover && projection, takeover, logical);
-        log("reporting the panel to xnuhost: " + panel[0] + "x" + panel[1] + " at " + panel[2] + " Hz");
-        if (!nHello(handle, panel[0], panel[1], panel[2], direct)) { nClose(handle); return 3; }
+        boolean folded = nHinge(handle) > 0;
+        Panel panel = panel(transaction, takeover && projection, takeover, logical, folded);
+        log("reporting the panel to xnuhost: " + panel.width + "x" + panel.height + " at " + panel.hz + " Hz"
+            + " (physical display " + panel.id + ", layer stack " + panel.stack + ", "
+            + (folded ? "folded" : "unfolded") + ")");
+        if (!nHello(handle, panel.width, panel.height, panel.hz, direct)) { nClose(handle); return 3; }
         int[] guest = nInfo(handle);
         int[] own = nBuffer(guest[3]);
         format = bufferFormat(guest[3], format);
@@ -152,25 +164,12 @@ public final class OneiOSDisplay {
         log("guest frame " + guest[0] + "x" + guest[1] + ", stride " + guest[2] + ", format " + guest[3]
             + (guest[3] == FRAME_RGBA16F ? " (R,G,B,A half float, linear extended sRGB)" : " (B,G,R,X 8-bit sRGB)")
             + "; layer buffers in format " + format + ", dataspace " + Integer.toHexString(dataspace));
-        if (hz <= 0) hz = panel[2];
-        int[] fit = nFit(guest[0], guest[1], panel[0], panel[1]);
-        log("panel " + panel[0] + "x" + panel[1] + " at " + hz + " Hz; the frame at " + fit[0] + "," + fit[1] + " " + fit[2] + "x" + fit[3]);
+        if (hz <= 0) hz = panel.hz;
 
         Object back = null, backQueue = null, backSurface = null, layer = null, queue = null, surface = null;
+        int backWidth = 0, backHeight = 0;
         int result;
         try {
-            // Black behind the frame where its aspect leaves bars (and under its first buffer).
-            if (fit[2] != panel[0] || fit[3] != panel[1]) {
-                back = layer("OneiOS display background");
-                backQueue = queue("OneiOS display background", back, panel[0], panel[1], RGBX_8888);
-                backSurface = backQueue.getClass().getMethod("createSurface").invoke(backQueue);
-                place(transaction, back, TOP - 1);
-                tx(transaction, "apply", new Class<?>[]{});
-                Class<?> rect = Class.forName("android.graphics.Rect");
-                Object canvas = backSurface.getClass().getMethod("lockCanvas", rect).invoke(backSurface, (Object) null);
-                canvas.getClass().getMethod("drawColor", int.class).invoke(canvas, 0xff000000);
-                backSurface.getClass().getMethod("unlockCanvasAndPost", Class.forName("android.graphics.Canvas")).invoke(backSurface, canvas);
-            }
             // The frame's layer: buffers of the guest's size. The guest renders the panel's native mode,
             // so in a session the layer covers the panel pixel for pixel, with no matrix and no bars;
             // a frame of another size (a mismatch) is scaled to the fit by the compositor (one sampling
@@ -178,23 +177,55 @@ public final class OneiOSDisplay {
             layer = layer("OneiOS display");
             queue = queue("OneiOS display", layer, guest[0], guest[1], format);
             surface = queue.getClass().getMethod("createSurface").invoke(queue);
-            boolean exact = fit[2] == guest[0] && fit[3] == guest[1];
-            float sx = fit[2] / (float) guest[0], sy = fit[3] / (float) guest[1];
-            Class<?>[] f4 = {SC, float.class, float.class, float.class, float.class};
-            if (exact) log("the frame is the panel's size: shown 1:1, not scaled");
-            else if (!tx(transaction, "setMatrix", f4, layer, sx, 0f, 0f, sy)
-                && !tx(transaction, "setScale", new Class<?>[]{SC, float.class, float.class}, layer, sx, sy))
-                log("the layer could not be scaled: the frame shows at its own size");
-            if (!tx(transaction, "setPosition", new Class<?>[]{SC, float.class, float.class}, layer, (float) fit[0], (float) fit[1]))
-                log("the layer could not be placed");
-            tx(transaction, "setOpaque", new Class<?>[]{SC, boolean.class}, layer, true);   // the guest's X byte is not alpha
-            if (!tx(transaction, "setFrameRate", new Class<?>[]{SC, float.class, int.class}, layer, (float) hz, 0))
-                log("no frame rate vote: surfaceflinger keeps its own refresh rate");
-            place(transaction, layer, TOP);
-            tx(transaction, "apply", new Class<?>[]{});
-            log("layer up");
-            if (takeover) nTakeoverServices();
-            result = nRun(handle, surface, layer, format, dataspace, ready);
+            while (true) {
+                int[] fit = nFit(guest[0], guest[1], panel.width, panel.height);
+                log("panel " + panel.width + "x" + panel.height + " at " + hz + " Hz; the frame at "
+                    + fit[0] + "," + fit[1] + " " + fit[2] + "x" + fit[3]);
+                if (back != null && (backWidth != panel.width || backHeight != panel.height)) {
+                    if (!tx(transaction, "remove", new Class<?>[]{SC}, back)) tx(transaction, "hide", new Class<?>[]{SC}, back);
+                    quiet(backSurface, "release");
+                    quiet(backQueue, "destroy");
+                    back = backQueue = backSurface = null;
+                }
+                if (back == null && (fit[2] != panel.width || fit[3] != panel.height)) {
+                    back = layer("OneiOS display background");
+                    backQueue = queue("OneiOS display background", back, panel.width, panel.height, RGBX_8888);
+                    backSurface = backQueue.getClass().getMethod("createSurface").invoke(backQueue);
+                    place(transaction, back, TOP - 1, panel.stack);
+                    Class<?> rect = Class.forName("android.graphics.Rect");
+                    Object canvas = backSurface.getClass().getMethod("lockCanvas", rect).invoke(backSurface, (Object) null);
+                    canvas.getClass().getMethod("drawColor", int.class).invoke(canvas, 0xff000000);
+                    backSurface.getClass().getMethod("unlockCanvasAndPost", Class.forName("android.graphics.Canvas")).invoke(backSurface, canvas);
+                    backWidth = panel.width;
+                    backHeight = panel.height;
+                }
+                boolean exact = fit[2] == guest[0] && fit[3] == guest[1];
+                float sx = fit[2] / (float) guest[0], sy = fit[3] / (float) guest[1];
+                Class<?>[] f4 = {SC, float.class, float.class, float.class, float.class};
+                if (exact) log("the frame is the panel's size: shown 1:1, not scaled");
+                else log("the frame is scaled to the panel");
+                if (!tx(transaction, "setMatrix", f4, layer, sx, 0f, 0f, sy)
+                    && !tx(transaction, "setScale", new Class<?>[]{SC, float.class, float.class}, layer, sx, sy))
+                    log("the layer could not be scaled: the frame shows at its own size");
+                if (!tx(transaction, "setPosition", new Class<?>[]{SC, float.class, float.class}, layer, (float) fit[0], (float) fit[1]))
+                    log("the layer could not be placed");
+                tx(transaction, "setOpaque", new Class<?>[]{SC, boolean.class}, layer, true);   // the guest's X byte is not alpha
+                if (!tx(transaction, "setFrameRate", new Class<?>[]{SC, float.class, int.class}, layer, (float) hz, 0))
+                    log("no frame rate vote: surfaceflinger keeps its own refresh rate");
+                place(transaction, layer, TOP, panel.stack);
+                tx(transaction, "apply", new Class<?>[]{});
+                log("layer up on physical display " + panel.id + ", layer stack " + panel.stack);
+                if (takeover) nTakeoverServices();
+                result = nRun(handle, surface, layer, format, dataspace, ready);
+                if (result != HINGE) break;
+                int next = nHinge(handle);
+                if (next < 0) break;
+                folded = next > 0;
+                panel = panel(transaction, false, false, logical, folded);
+                powerOn(panel.token);
+                log("hinge: " + (folded ? "folded" : "unfolded") + "; switching to physical display "
+                    + panel.id + ", layer stack " + panel.stack);
+            }
         } finally {
             for (Object gone : new Object[]{layer, back}) {
                 if (gone == null) continue;
@@ -206,7 +237,7 @@ public final class OneiOSDisplay {
             nClose(handle);
         }
         log("layer removed");
-        // nRun: 0 xnuhost closed the socket (End::Closed), 1 asked to stop (End::Stopped), < 0 a failure.
+        // nRun: 0 xnuhost closed the socket (End::Closed), 1 asked to stop (End::Stopped), 2 the hinge moved, < 0 a failure.
         return result < 0 ? 4 : result == 0 ? CLOSED : 0;
     }
 
@@ -230,10 +261,10 @@ public final class OneiOSDisplay {
         }
     }
 
-    /** Top of the built-in display's stack, and visible. */
-    private static void place(Object transaction, Object layer, int z) throws Exception {
+    /** Top of a physical display's layer stack, and visible. */
+    private static void place(Object transaction, Object layer, int z, int stack) throws Exception {
         if (!tx(transaction, "setLayer", new Class<?>[]{SC, int.class}, layer, z)) throw new IllegalStateException("setLayer is gone");
-        if (!tx(transaction, "setLayerStack", new Class<?>[]{SC, int.class}, layer, 0)) log("no setLayerStack: the layer stays on the default stack");
+        if (!tx(transaction, "setLayerStack", new Class<?>[]{SC, int.class}, layer, stack)) log("no setLayerStack: the layer stays on the default stack");
         if (!tx(transaction, "show", new Class<?>[]{SC}, layer)
             && !tx(transaction, "setVisibility", new Class<?>[]{SC, boolean.class}, layer, true))
             throw new IllegalStateException("the layer cannot be shown");
@@ -258,13 +289,27 @@ public final class OneiOSDisplay {
      * is then the panel's own pixels. Otherwise nothing of the display is changed: the logical size comes
      * from the display manager (One UI running), --logical, or the active mode.
      */
-    private static int[] panel(Object transaction, boolean project, boolean takeover, int[] logical) {
+    private static Panel panel(Object transaction, boolean project, boolean takeover, int[] logical, boolean folded) {
         Object token = null;
         int[] mode = null;                 // pick(): active width, height, hz; native width, height, hz, id; active id
+        long id = 0;
+        int stack = 0;
         try {
-            Object[] display = display();
-            token = display[1];
-            mode = mode((Long) display[0], token);
+            Object[] displays = displays();
+            long[] ids = (long[]) displays[0];
+            Object[] tokens = (Object[]) displays[1];
+            int[] widths = new int[ids.length], heights = new int[ids.length];
+            int[][] modes = new int[ids.length][];
+            for (int i = 0; i < ids.length; i++) {
+                modes[i] = mode(ids[i], tokens[i]);
+                widths[i] = modes[i][0];
+                heights[i] = modes[i][1];
+            }
+            int selected = pickDisplay(widths, heights, folded);
+            id = ids[selected];
+            token = tokens[selected];
+            stack = selected;
+            mode = modes[selected];
             log("panel modes: active " + mode[0] + "x" + mode[1] + " (mode id " + mode[7] + ", up to " + mode[2] + " Hz), native "
                 + mode[3] + "x" + mode[4] + " at " + mode[5] + " Hz (mode id " + mode[6] + ")");
             if (takeover) {
@@ -278,7 +323,7 @@ public final class OneiOSDisplay {
                     // the switch happens at a vsync of surfaceflinger's: wait for it to be the active mode
                     for (int tries = 0; tries < 20 && !isNative(mode); tries++) {
                         Thread.sleep(50);
-                        mode = mode((Long) display[0], token);
+                        mode = mode(id, token);
                     }
                 }
                 log(takeoverLine(mode, asked, was));
@@ -295,23 +340,31 @@ public final class OneiOSDisplay {
                     .invoke(transaction, token, 0, full, full);
                 TX.getMethod("apply").invoke(transaction);
                 log("display projection set to the active mode " + mode[0] + "x" + mode[1]);
-                return new int[]{mode[0], mode[1], hz};
+                Panel result = new Panel();
+                result.width = mode[0]; result.height = mode[1]; result.hz = hz; result.id = id; result.token = token; result.stack = stack;
+                return result;
             } catch (Throwable refused) {
                 log("the display projection could not be set (" + refused + ")");
             }
         }
-        if (!takeover) {
+        if (!takeover && stack == 0) {
             try {
                 Class<?> dm = Class.forName("android.hardware.display.DisplayManagerGlobal");
                 Object instance = dm.getMethod("getInstance").invoke(null);
                 Object info = dm.getMethod("getDisplayInfo", int.class).invoke(instance, 0);
-                return new int[]{info.getClass().getField("logicalWidth").getInt(info), info.getClass().getField("logicalHeight").getInt(info), hz};
+                Panel result = new Panel();
+                result.width = info.getClass().getField("logicalWidth").getInt(info);
+                result.height = info.getClass().getField("logicalHeight").getInt(info);
+                result.hz = hz; result.id = id; result.token = token; result.stack = stack;
+                return result;
             } catch (Throwable noFramework) { /* system_server is not there: the next source */ }
         }
-        if (logical != null) return new int[]{logical[0], logical[1], hz};
-        if (mode != null) return new int[]{mode[0], mode[1], hz};
-        log("panel size unknown: assuming 1440x3120");
-        return new int[]{1440, 3120, hz};
+        Panel result = new Panel();
+        if (logical != null && stack == 0) { result.width = logical[0]; result.height = logical[1]; }
+        else if (mode != null) { result.width = mode[0]; result.height = mode[1]; }
+        else { result.width = 1440; result.height = 3120; log("panel size unknown: assuming 1440x3120"); }
+        result.hz = hz; result.id = id; result.token = token; result.stack = stack;
+        return result;
     }
 
     /**
@@ -371,8 +424,8 @@ public final class OneiOSDisplay {
         }
     }
 
-    /** The built-in display: {Long id, IBinder token}. */
-    private static Object[] display() throws Exception {
+    /** Every physical display: {long[] ids, Object[] tokens}. */
+    private static Object[] displays() throws Exception {
         try {
             // Android 14 and later: the calls moved to DisplayControl in services.jar (scrcpy's way in).
             String jars = System.getenv("SYSTEMSERVERCLASSPATH");
@@ -384,11 +437,30 @@ public final class OneiOSDisplay {
             load.setAccessible(true);
             load.invoke(Runtime.getRuntime(), control, "android_servers");
             long[] ids = (long[]) control.getMethod("getPhysicalDisplayIds").invoke(null);
-            return new Object[]{ids[0], control.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0])};
+            Object[] tokens = new Object[ids.length];
+            for (int i = 0; i < ids.length; i++) tokens[i] = control.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[i]);
+            return new Object[]{ids, tokens};
         } catch (Throwable older) {
             long[] ids = (long[]) SC.getMethod("getPhysicalDisplayIds").invoke(null);
-            return new Object[]{ids[0], SC.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0])};
+            Object[] tokens = new Object[ids.length];
+            for (int i = 0; i < ids.length; i++) tokens[i] = SC.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[i]);
+            return new Object[]{ids, tokens};
         }
+    }
+
+    /** The physical display for the hinge state: the smaller cover panel when folded, the larger inner panel otherwise. */
+    static int pickDisplay(int[] widths, int[] heights, boolean folded) {
+        if (widths.length == 0) return 0;
+        int best = 0;
+        long bestArea = (long) widths[0] * heights[0];
+        for (int i = 1; i < widths.length; i++) {
+            long area = (long) widths[i] * heights[i];
+            if ((folded && area < bestArea) || (!folded && area > bestArea)) {
+                best = i;
+                bestArea = area;
+            }
+        }
+        return best;
     }
 
     /**
@@ -400,7 +472,7 @@ public final class OneiOSDisplay {
         Object info;
         try { info = SC.getMethod("getDynamicDisplayInfo", long.class).invoke(null, id); }
         catch (NoSuchMethodException older) { info = SC.getMethod("getDynamicDisplayInfo", Class.forName("android.os.IBinder")).invoke(null, token); }
-        if (!colourLogged) { colourLogged = true; colour(info); }
+        if (colourLogged.add(id)) colour(info);
         int active = info.getClass().getField("activeDisplayModeId").getInt(info);
         Object[] modes = (Object[]) info.getClass().getField("supportedDisplayModes").get(info);
         int count = modes.length;
@@ -420,7 +492,7 @@ public final class OneiOSDisplay {
         return picked;
     }
 
-    private static boolean colourLogged;
+    private static final java.util.Set<Long> colourLogged = new java.util.HashSet<Long>();
 
     /**
      * What the panel says of its colours, read only (nothing is set): the colour mode One UI left it in, the modes

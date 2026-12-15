@@ -18,6 +18,8 @@ The guest builder uses
 metal2vulkan-rt by default. `--no-metal-rt` explicitly selects the legacy backend. Build commands skip test suites
 by default and still validate the artifacts they produce. `build image` and `image build` accept
 `--patch-fairplay DIR` and `--patch-sapd DIR` to include local materials in the new Data seed and overlay.
+Linux Metal plug-in builds keep Apple's SDK-only `stack_protector_ignore` attributes non-fatal to host Clang;
+other warnings remain errors.
 The sapd option enables the boot service without editing the OS launchd cache; on the addon path the store/AMS
 daemons load the Mescal hook from hosted patch 0124 (exec-time `DYLD_INSERT_LIBRARIES`, gated on the sapd
 enabled marker), not from the launchd cache. See docs/sapd.md.

@@ -2463,6 +2463,15 @@ logs; awaiting host test verification & boot12 A/B phone boot):**
    `particle_quad_frag` translator refusal on `air.sample_texture_cube.v4f16` remains documented for AIR bitcode
    inspection.)
 
+**Fold4 animated wallpaper churn A/B (2026-12-15, rejected):** Boot 210 logs show
+`MercuryPosterExtension` using 40-80% CPU while writing 27-43 wallpaper surfaces per 10 s across 56 MiB.
+A first-frame wallpaper freeze was built and phone-tested in Boots 214 and 216, with the same add-on and
+switch disabled in Boot 215 as the control. The freeze runs measured `6/10` and `7/10` frames, with
+`p50 101.3/292.3 ms` and `p95 380.7/498.2 ms`; the control measured `8/10` and `9/10`, with
+`p50 92.0/93.5 ms` and `p95 356.1/422.3 ms`. It did not improve unlock, swipe, or app-open latency, so
+the experimental code and switch were removed. The `oneios-gpu-surfaces: MercuryPosterEx` lines remain the
+phone evidence for the wallpaper churn.
+
 **Safari / YouTube Music lag, Sandbox denial storm & GPU clock ping-pong fixes (2026-12-06, from `boot13` S24 Ultra
 logs `out/boot13-ytmusic-{xnuhost,ioslog}.log`; host-tested only, awaiting boot14 A/B phone boot):**
 1. **Guard Metal frontend tracing/journal syscalls (`userland/metal/trace-metal-surfaces.patch`):** In `boot13`,

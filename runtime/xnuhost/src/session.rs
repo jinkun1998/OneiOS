@@ -590,6 +590,7 @@ fn set_switches(config: &Config) {
     oneencoder::switches::set_decoder(config.decoder == crate::config::Decoder::Auto, config.decoder_codecs);
     crate::virtio_gpu::set_blob_entries(config.gpu_blob_entries);
     crate::cpu::UCLAMP_ALL.store(config.uclamp_rule == crate::config::UclampRule::All, Ordering::Relaxed);
+    crate::cpu::BG_NICE.store(config.cpu_bg_nice, Ordering::Relaxed);
     crate::cpu::TIMER_COALESCE.store(config.timer_coalesce, Ordering::Relaxed);
     crate::gpu3d_kgsl::DOWN_AT_BOTTOM.store(config.gpu_down == GpuDown::Bottom, Ordering::Relaxed);
     crate::gpu3d_kgsl::UI_RB.store(config.gpu_kgsl_ui_rb, Ordering::Relaxed);

@@ -441,6 +441,9 @@ pub fn release_floor(hint: u32, request: u32, boost: u32) -> u32 {
 /// device sets the vCPU thread's clamp itself; a vCPU thread keeps its clamp while idle ([`own_uclamp`] does nothing).
 pub static UCLAMP_ALL: AtomicBool = AtomicBool::new(false);
 
+/// cpu-bg-nice: host nice value for iOS threads whose current kernel QoS hint is background. 0 disables it.
+pub static BG_NICE: AtomicU32 = AtomicU32::new(0);
+
 /// timer-coalesce (fix/unmap-fanout, 2026-11-24; docs/switches.md; session.rs sets it once at the start). The phone
 /// (2026-11-24 01:17) made 497,376 timer_set calls per 30 s, 495,092 of them a timer_settime: XNU sets its next
 /// deadline at nearly every dispatch (the new thread's quantum), each later than the one before. On: a deadline later
@@ -502,6 +505,15 @@ pub const fn hint_class(hint: u32) -> usize {
         3
     } else {
         2
+    }
+}
+
+/// Host nice value for an iOS thread with `hint` when `configured` is enabled.
+pub fn background_nice(hint: u32, configured: u32) -> i32 {
+    if configured != 0 && hint_class(hint) == 3 {
+        configured as i32
+    } else {
+        0
     }
 }
 
@@ -2100,6 +2112,19 @@ pub(crate) mod tests {
         assert!(release_floor_all(def, 0, 1024) == 1024 && release_floor_all(def, 0, 0) == 0);
         assert!(release_floor_all(uinit, 0, 0) == 768 && release_floor_all(bg, 1024, 1024) == 0);
         assert!(release_floor_all(0, 300, 0) == 300 && release_floor_all(ui, 0, 0) == 1024);
+    }
+
+    #[test]
+    fn background_nice() {
+        use super::background_nice;
+        use xnuhost_abi::{XH_HINT_BACKGROUND, XH_HINT_REALTIME, XH_HINT_UI, XH_HINT_VALID};
+        let background = XH_HINT_VALID | XH_HINT_BACKGROUND;
+        let ui = XH_HINT_VALID | XH_HINT_UI;
+        let realtime = XH_HINT_VALID | XH_HINT_REALTIME;
+        assert_eq!(background_nice(background, 10), 10);
+        assert_eq!(background_nice(ui, 10), 0);
+        assert_eq!(background_nice(realtime, 10), 0);
+        assert_eq!(background_nice(background, 0), 0);
     }
 
     #[test]

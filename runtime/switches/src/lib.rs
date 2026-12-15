@@ -330,6 +330,12 @@ pub const SWITCHES: &[Switch] = &[
         "1: each iOS task thread stays on its vCPU's one host CPU. 0: vCPUs stay pinned, but iOS task threads may use any core of their cluster.",
     ),
     text(
+        conf("cpu-bg-nice", Kind::Int { min: 0, max: 19 }, "0", Some("0")),
+        "CPU",
+        "Background thread priority",
+        "Linux nice value for an iOS thread while its kernel QoS hint is background. 0 leaves every thread at nice 0.",
+    ),
+    text(
         conf("gpu-blob-entries", Kind::Int { min: 16384, max: 65532 }, "65532", Some("16384")),
         "GPU",
         "GPU blob size limit",

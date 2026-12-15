@@ -573,6 +573,7 @@ const GIVEN_KEYS: &[&str] = &[
     "spin-task",
     "cpu-pin",
     "cpu-task-pin",
+    "cpu-bg-nice",
     "cpu-core-ctl-unisolate",
     "cpu-walt-tune",
     "cpu-fast-first",
@@ -853,6 +854,8 @@ pub struct Config {
     pub cpu_pin: CpuPin,
     /// cpu-task-pin=0|1 (1): keep each iOS task thread on its vCPU's one host CPU.
     pub cpu_task_pin: bool,
+    /// cpu-bg-nice=0..19 (0): Linux nice value for an iOS thread while its kernel QoS hint is background.
+    pub cpu_bg_nice: u32,
     /// cpu-core-ctl-unisolate= (0 by default): on Qualcomm SoCs with active `core_ctl` isolation (e.g. SM8475 / Fold4),
     /// raise isolated clusters' `core_ctl/min_cpus` to `max_cpus` at startup (and restore original values on exit) so
     /// `cpu-pin=1` can pin vCPUs 1:1 instead of falling back to cluster masks.
@@ -1307,6 +1310,7 @@ impl Config {
             spin_task: None,
             cpu_pin: CpuPin::On,
             cpu_task_pin: true,
+            cpu_bg_nice: 0,
             cpu_core_ctl_unisolate: false,
             cpu_walt_tune: false,
             cpu_fast_first: None,
@@ -1579,6 +1583,7 @@ impl Config {
                 }
             }
             "cpu-task-pin" => self.cpu_task_pin = flag(value)?,
+            "cpu-bg-nice" => self.cpu_bg_nice = number(value, 0, 19)?,
             "cpu-core-ctl-unisolate" => self.cpu_core_ctl_unisolate = flag(value)?,
             "cpu-walt-tune" => self.cpu_walt_tune = flag(value)?,
             "cpu-fast-first" => self.cpu_fast_first = Some(flag(value)?),
@@ -2073,6 +2078,7 @@ impl Config {
         }
         take!(self, image, "cpu-pin", cpu_pin);
         take!(self, image, "cpu-task-pin", cpu_task_pin);
+        take!(self, image, "cpu-bg-nice", cpu_bg_nice);
         take!(self, image, "cpu-core-ctl-unisolate", cpu_core_ctl_unisolate);
         if !self.given("cpu-core-ctl-unisolate")
             && !image.given("cpu-core-ctl-unisolate")
@@ -3509,6 +3515,7 @@ impl Config {
             "haptic-min-intensity" => self.haptic_min_intensity.to_string(),
             "cpu-ui-hold-ms" => self.cpu_ui_hold_ms.to_string(),
             "cpu-task-pin" => on(self.cpu_task_pin),
+            "cpu-bg-nice" => self.cpu_bg_nice.to_string(),
             "ipi-coalesce-us" => self.ipi_coalesce_us.to_string(),
             "frame-gap-probe" => on(self.frame_gap_probe),
             "vm-backend" => self.vm_backend.as_str().to_string(),

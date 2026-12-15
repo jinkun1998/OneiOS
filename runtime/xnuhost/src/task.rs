@@ -688,6 +688,8 @@ mod machine {
         affinity: AtomicU64,
         /// the uclamp it carries, (min | max << 11) + 1 (0: never set; the uclamp hook)
         uclamp: AtomicU32,
+        /// host nice value last requested for this thread (cpu-bg-nice)
+        nice: AtomicI32,
         /// counter: its last release
         released_at: AtomicU64,
     }
@@ -702,6 +704,7 @@ mod machine {
                 epoch: AtomicU32::new(0),
                 affinity: AtomicU64::new(0),
                 uclamp: AtomicU32::new(0),
+                nice: AtomicI32::new(0),
                 released_at: AtomicU64::new(0),
             }
         }
@@ -747,6 +750,8 @@ mod machine {
     /// counter ticks: a kick not answered in this long is sent again (200 ms)
     static KICK_AGAIN: AtomicU64 = AtomicU64::new(0);
     static KICK_FAILED_SAID: AtomicBool = AtomicBool::new(false);
+    static BG_NICE_DEMOTED_SAID: AtomicBool = AtomicBool::new(false);
+    static BG_NICE_RESTORED_SAID: AtomicBool = AtomicBool::new(false);
     /// of the stub region = the first address tasks may not use
     static BASE: AtomicU64 = AtomicU64::new(0);
     static SOCK: AtomicI32 = AtomicI32::new(-1);
@@ -2323,6 +2328,7 @@ mod machine {
         th.epoch.store(0, Relaxed);
         th.affinity.store(0, Relaxed);
         th.uclamp.store(0, Relaxed);
+        th.nice.store(0, Relaxed);
         th.released_at.store(0, Relaxed);
         th.used.store(true, Release);
         drop(tb);
@@ -2636,6 +2642,23 @@ mod machine {
         // 0 immediately unless cpu-ui-hold-ms holds the last interactive turn's clamp (fix/120fps-latency).
         let hint = v.cpu.perf_hint.load(Relaxed);
         let class = cpu::hint_class(hint);
+        let bg_nice = cpu::BG_NICE.load(Relaxed);
+        if bg_nice != 0 {
+            let want_nice = cpu::background_nice(hint, bg_nice);
+            if th.nice.load(Relaxed) != want_nice {
+                let tid = word!(tp, tid).load(Acquire);
+                if tid != 0 {
+                    // SAFETY: gettid and setpriority of this thread only.
+                    let ok = unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, want_nice) } == 0;
+                    th.nice.store(want_nice, Relaxed);
+                    if ok && want_nice != 0 && !BG_NICE_DEMOTED_SAID.swap(true, AcqRel) {
+                        logi!("tasks: background iOS thread demoted to host nice {want_nice} (cpu-bg-nice={bg_nice})");
+                    } else if ok && want_nice == 0 && !BG_NICE_RESTORED_SAID.swap(true, AcqRel) {
+                        logi!("tasks: interactive iOS thread restored to host nice 0 (cpu-bg-nice={bg_nice})");
+                    }
+                }
+            }
+        }
         if let Some(uclamp) = cpu::uclamp_hook() {
             let raw_lo =
                 cpu::quantize_uclamp(cpu::release_floor(hint, uclamp(index), cpu::GPU_VCPU_BOOST.load(Relaxed)));

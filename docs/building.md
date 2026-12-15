@@ -1462,6 +1462,9 @@ userland/metal/rt/build.sh check       # laptop tools: m2v-rt-check, abi_smoke (
 userland/metal/rt/build.sh test        # wrapper for the Metal RT test action in section 10
 ```
 
+On Linux, the Metal plug-in build keeps Apple's SDK-only `stack_protector_ignore` attributes non-fatal to the
+host Clang (`-Wno-error=unknown-attributes`); other warnings remain errors.
+
 Then rebuild the image set (section 1): the hook places the bundle and lists its CDHashes. For the S24 Ultra
 (`iPhone18,2`), the built-in hook now stops before the large image copy if the bundle or its build record is missing
 or targets another build, so a successful image build cannot silently omit Metal. Build the plugin before the image;

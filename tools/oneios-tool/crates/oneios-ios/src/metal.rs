@@ -169,6 +169,16 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
             "clang 23's -Wunused-but-set-global (gZeroRest), which Xcode's clang does not have, is not an error",
         ));
     }
+    let warning_flags = if knows {
+        "'-Wall', '-Wextra', '-Werror', '-Wno-error=unused-but-set-global',"
+    } else {
+        "'-Wall', '-Wextra', '-Werror',"
+    };
+    plugin_pairs.push((
+        warning_flags,
+        format!("{warning_flags} '-Wno-error=unknown-attributes',"),
+        "Apple SDK stack-protector attributes are unknown to the Linux host clang",
+    ));
     edit(root, "scripts/build-adreno-metal-plugin.py", &plugin_pairs)?;
 
     // The frontend at b0d6a07 has the caller-by-framework answer of supportsFamily: for RenderBox and WebGPU; the

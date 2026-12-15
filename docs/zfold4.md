@@ -613,7 +613,7 @@ the 2 Fold4 host-table tests and the 3 `oneios-phone` host tests; runtime and ph
 repository's pre-existing lint allowances. `oneios-tool build runtime out/runtime-boot196` produced the 3,799,048-byte
 `xnuhost` (`7329e75b269ab25b53bfb84b4124e3621918a5ecea33bd34b211762fc47d9833`) and its ELF check reported `0` failures.
 
-### Boots 196–203: Background Trim, Dual Display and CPU-Count A/B (`2026-12-15`, phone-booted)
+### Boots 196–206: Background Trim, Dual Display and Scheduler/GPU A/B (`2026-12-15`, phone-booted)
 
 The next boots tested smaller, reversible performance changes on `SM-F936B` (`RFCT813G9SR`). None changed the
 seven-vCPU default or increased guest RAM.
@@ -627,11 +627,19 @@ seven-vCPU default or increased guest RAM.
 | 201 | `oneios-dl-full=0` | **Rejected:** `0/10`; no guest frame appeared, so the setting was removed |
 | 202 | Hinge switching plus clean seven-vCPU baseline | Fold/unfold verified in both directions; exercise `4/10`, p50 `98.8 ms`, p95/max `336.0 ms`; frame-gap p95 `167.8–268.4 ms`, with host runqueue wait around `30–50%` of vCPU wall |
 | 203 | Six guest vCPUs | **Rejected:** exercise `5/10`, p50 `122.6 ms`, p95/max `317.1 ms`; frame-gap p95 improved to `167.8 ms`, but touch latency worsened, SoC stayed at `84.4 C`, and case temperature rose from `44.0 C` to `44.9 C` |
+| 204 | `oneios-edge-spill=1` (background work stays on E cores) | **Rejected:** exercise `4/10`, p50 `164.1 ms`, p95/max `321.5 ms`; the warm start also selected `5120 MiB` instead of `5376 MiB` guest RAM |
+| 205 | `cpu-ui-hold-ms=100` | **Rejected:** exercise `3/10`, p50 `198.9 ms`, p95/max `298.9 ms`; GPU lock waits reached `265.5 ms` mean and `365.4 ms` maximum |
+| 206 | `gpu-kgsl-ui-rb=1` (render server and front app get KGSL priority `4`) | **Rejected:** exercise `6/10`, p50 `138.2 ms`, p95/max `358.1 ms`; the KGSL bind window reached `1.59 s`, with a `268.3 ms` maximum fence |
 
-Boots 196, 199–203 returned to One UI in place. Every rejected mutable setting was removed. Boot 202's proof is in
+Boots 196, 199–206 returned to One UI in place. Every rejected mutable setting was removed. Boot 202's proof is in
 `out/session-logs/2026-12-15/fold4-boot198-dual-display` and `fold4-boot202-hinge-exercise`; Boot 201's failed
-display-link experiment is in `fold4-boot201-dl-full-off`. More RAM was not used: `5376 MiB` is already prefaulted and
-locked, and Boot 202 left only about `1.8–2.4 GiB` of Android `MemAvailable`.
+display-link experiment is in `fold4-boot201-dl-full-off`; Boots 204–206 are in `fold4-boot204-edge-spill1`,
+`fold4-boot205-cpu-hold100` and `fold4-boot206-gpu-ui-rb`. More RAM was not used: `5376 MiB` is already prefaulted
+and locked, and Boot 202 left only about `1.8–2.4 GiB` of Android `MemAvailable`.
+
+Boot 207 phone-proved `oneios-tool phone exercise` as a standalone A/B command: after the ten gestures it read the
+session log and printed the measured touch-to-frame p50/p95/max plus every action's result. Its log is in
+`out/session-logs/2026-12-15/fold4-boot207-exercise-report`.
 
 ---
 

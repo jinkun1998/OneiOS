@@ -1089,6 +1089,7 @@ fn exercise_gestures() -> Vec<session::Gesture> {
 /// Runs the repeatable Fold4 UI workload in an open session. The cycle uses the same function before and after its
 /// hold; this entry point makes the workload available without starting another session.
 pub fn exercise_now(adb: &Adb) -> Result<()> {
+    let start_line = exercise_log_lines(adb)?;
     let gestures = exercise_gestures();
     for (index, gesture) in gestures.iter().enumerate() {
         println!("exercise {}: {}", index + 1, gesture_name(gesture));
@@ -1097,7 +1098,19 @@ pub fn exercise_now(adb: &Adb) -> Result<()> {
             bail!("exercise stopped by Ctrl-C");
         }
     }
+    let end_line = exercise_log_lines(adb)?;
+    let text = adb.root_ok(
+        &format!("cat {STAGE}/session/xnuhost.log"),
+        "reading the session log for the exercise report",
+    )?;
+    let log = oneios_log::parse::parse("xnuhost.log", text.as_bytes());
+    print!("{}", exercise_summary(&log, start_line, end_line));
     Ok(())
+}
+
+fn exercise_log_lines(adb: &Adb) -> Result<usize> {
+    let ran = adb.root(&format!("wc -l < {STAGE}/session/xnuhost.log 2>/dev/null || echo 0"))?;
+    Ok(ran.out.trim().parse().unwrap_or(0))
 }
 
 fn exercise_gesture_role(index: usize) -> &'static str {
@@ -1156,6 +1169,51 @@ fn gesture_response_table(responses: &[String]) -> String {
         let response = responses.get(index).map(String::as_str).unwrap_or("not measured");
         out.push_str(&format!("| {} | {} | {response} |\n", index + 1, exercise_gesture_role(index)));
     }
+    out
+}
+
+fn exercise_summary(log: &oneios_log::parse::Log, start_line: usize, end_line: usize) -> String {
+    let phase_log = exercise_phase_log(log, start_line, end_line);
+    let records: Vec<&str> = phase_log
+        .recs
+        .iter()
+        .filter(|rec| rec.text.starts_with("input: touch: "))
+        .map(|rec| rec.text.as_str())
+        .collect();
+    let mut latencies = Vec::new();
+    let mut missing = 0;
+    for text in &records {
+        if let Some(value) = gesture_latency(text) {
+            latencies.push(value);
+        } else if gesture_response(text) == "no frame before lift" {
+            missing += 1;
+        }
+    }
+    latencies.sort_by(f64::total_cmp);
+    let percentile = |fraction: f64| {
+        latencies
+            .get(((latencies.len() as f64 * fraction).ceil() as usize).saturating_sub(1))
+            .copied()
+    };
+    let mut out = "\nExercise response\n".to_string();
+    out.push_str(&format!(
+        "- frames measured: {} of {} gestures; {missing} had no frame before lift\n",
+        latencies.len(),
+        records.len()
+    ));
+    if let Some(value) = percentile(0.50) {
+        out.push_str(&format!("- touch-to-frame: p50 {value:.1} ms"));
+        if let Some(value) = percentile(0.95) {
+            out.push_str(&format!(", p95 {value:.1} ms"));
+        }
+        if let Some(value) = latencies.last() {
+            out.push_str(&format!(", max {value:.1} ms"));
+        }
+        out.push('\n');
+    }
+    let responses: Vec<String> = records.iter().map(|text| gesture_response(text)).collect();
+    out.push('\n');
+    out.push_str(&gesture_response_table(&responses));
     out
 }
 
@@ -1277,7 +1335,7 @@ pub fn main(a: Args) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{exercise_gestures, exercise_report, gesture_name, settled_exercise_report};
+    use super::{exercise_gestures, exercise_report, exercise_summary, gesture_name, settled_exercise_report};
     use std::fs;
 
     #[test]
@@ -1317,6 +1375,39 @@ mod tests {
         assert!(report.contains("| 6 | app open | not measured |"), "{report}");
         assert!(report.contains("| 10 | app close | not measured |"), "{report}");
         assert!(!report.contains("test.log"), "{report}");
+    }
+
+    #[test]
+    fn standalone_exercise_summary_reports_latency_and_each_action() {
+        let log = oneios_log::parse::Log {
+            path: "test.log".to_string(),
+            lines: 2,
+            recs: vec![
+                oneios_log::parse::Rec {
+                    line: 1,
+                    time: Some(1.0),
+                    src: oneios_log::parse::Src::Host('I'),
+                    text: "input: touch: 10 frames in 100 ms, 1 contact; the guest's next frame 12.5 ms after the touch-down".to_string(),
+                    appended: false,
+                    head_cut: false,
+                    tail_cut: false,
+                },
+                oneios_log::parse::Rec {
+                    line: 2,
+                    time: Some(2.0),
+                    src: oneios_log::parse::Src::Host('I'),
+                    text: "input: touch: 10 frames in 100 ms, 1 contact; no guest frame after the touch-down".to_string(),
+                    appended: false,
+                    head_cut: false,
+                    tail_cut: false,
+                },
+            ],
+        };
+        let report = exercise_summary(&log, 0, 2);
+        assert!(report.contains("frames measured: 1 of 2 gestures; 1 had no frame before lift"), "{report}");
+        assert!(report.contains("touch-to-frame: p50 12.5 ms"), "{report}");
+        assert!(report.contains("| 1 | unlock | 12.5 ms |"), "{report}");
+        assert!(report.contains("| 2 | home page left | no frame before lift |"), "{report}");
     }
 
     #[test]

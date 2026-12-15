@@ -963,7 +963,7 @@ $T phone procs                     # every process with its CPU share and RAM (r
 $T phone procs --seconds 30 --raw > procs.raw; $T phone procs --from procs.raw --sort mem   # keep a capture; its report by RAM
 $T phone device-state              # print Android's foldable device state; `phone device-state 0..5` sets it
 $T phone hinge folded|unfolded    # move the Fold4's flip switch during an open session; the display helper follows to the cover or inner panel
-$T phone exercise                  # run the repeatable Fold4 ten-gesture UI workload in an open session
+$T phone exercise                  # run the repeatable Fold4 ten-gesture UI workload in an open session; print touch-to-frame p50/p95/max and each action's result
 $T phone pull-log DIR               # iOS's log only, in seconds and beside an open session: the runtime's oneios-tool
                                    #   reads the staged store on the phone (ioslog show), only the gzipped text crosses
                                    #   adb (11 MB for 615713 entries, 9.4 s on 2026-11-22), then DIR/ioslog.txt,

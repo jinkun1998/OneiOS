@@ -641,6 +641,46 @@ Boot 207 phone-proved `oneios-tool phone exercise` as a standalone A/B command: 
 session log and printed the measured touch-to-frame p50/p95/max plus every action's result. Its log is in
 `out/session-logs/2026-12-15/fold4-boot207-exercise-report`.
 
+### Boots 217–229: Settled Measurement, Startup Work and Log Recovery (`2026-12-16`, phone-booted)
+
+The next group separated startup-extension cost from settled input latency. Boots 221 and 223 are the comparable
+clean baselines: both measured `7/10` frames, with p50 `236.8 ms` / p95 `391.3 ms` and p50 `278.9 ms` / p95
+`359.4 ms`. The higher-latency actions were unlock, Control Center and scrolling; app open itself was `51.2 ms` and
+`50.3 ms`.
+
+| Boot | Change | Result |
+|---|---|---|
+| 217 | service baseline | Boot and startup exercise completed, but the live log checkpoint had not closed the current boot, so no reliable settled result |
+| 218–219 | disable `MercuryPosterExtension` | No startup improvement; the extension remained active in the later equivalent run |
+| 220 | refuse `WidgetRenderer_Default` exec | **Rejected:** RunningBoard repeatedly respawned the renderer, creating a launch storm |
+| 222 / 224 | disable `searchd` and `spotlight.IndexAgent` | No effective change: both services were already disabled in the image |
+| 225 | add `com.apple.Spotlight` and `com.apple.chrono.WidgetRenderer-Default` | Rejected: those labels did not stop the corresponding processes |
+| 226 | extend malloc reclaim to Spotlight, widget and poster processes | `8/10`, p50 `106.0 ms`, p95 `468.3 ms`; app open was not measured, so the lower median was not enough to keep the change |
+| 227 | force `ram=5376M` | `7/10`, p50 `143.1 ms`, p95 `357.0 ms`; `0` guest jetsam and host `MemAvailable` stayed near `2006 MiB`, but more RAM alone did not fix the stalls |
+| 228 | retry iOS log pull after return | Recovered `187,511` log entries plus health, keyboard and haptics reports after the live checkpoint failed |
+| 229 | wait for SpringBoard before settled gestures | The wait fix worked, but a `30 s` hold still began during the extended startup transition, so most gestures remained incomparable |
+
+Boots 228–229 show that the dominant startup fault is not ordinary app launch or guest memory exhaustion. SpringBoard
+recorded `19` / `13` hangs for `55.3 s` / `58.4 s`; the longest was `12.65 s` / `15.70 s` and explicitly overlapped an
+extended launch. The hang ended when SpringBoard logged `Startup transition completed`. During gesture windows,
+`backboardd` used about `78%` host CPU, with `60,787` `mach_msg2` traps; Spotlight recorded `20,037` faults and
+`32,653` fills, while `WidgetRenderer` recorded `14,614` faults. Both Boots 228–229 also had four extension check-in
+timeouts: three `PhotosFileProvider` launches and one `com.apple.CloudDocs.iCloudDriveF` launch, with `0` guest jetsam
+kills. The next A/B must therefore remove provider startup work without causing extension respawns, and the settled
+measurement must wait beyond SpringBoard's process marker until the startup transition itself completes.
+
+**Changelog**
+
+- Tooling: [`42a0d300`](https://github.com/jinkun1998/OneiOS/commit/42a0d300) recovers iOS logs after return and waits
+  for SpringBoard before a settled exercise. Host-tested on Parallels: six focused `oneios-phone` cycle tests and the
+  release build passed. Phone-proved in Boots 228–229.
+- Performance work in this period: [`fb7a7530`](https://github.com/jinkun1998/OneiOS/commit/fb7a7530) trims background
+  analysis jobs, [`43a688f3`](https://github.com/jinkun1998/OneiOS/commit/43a688f3) reports standalone exercise latency,
+  and [`28d93b6f`](https://github.com/jinkun1998/OneiOS/commit/28d93b6f) adds background scheduling diagnostics.
+  Phone-booted on Fold4; rejected experiments above are not defaults.
+- Display work remains available: [`dc1eec68`](https://github.com/jinkun1998/OneiOS/commit/dc1eec68) live-switches the
+  Fold4 inner and cover displays and continues posting frames after each hinge transition.
+
 ---
 
 ## Verified Device & Firmware Facts (`[F]`)

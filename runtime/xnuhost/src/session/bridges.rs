@@ -47,6 +47,8 @@ struct Placement {
     host: Option<Topology>,
     /// cpu-pin: a vCPU and the iOS thread it runs on one core of its mask
     pin: bool,
+    /// cpu-task-pin: the iOS thread stays on its vCPU's one core instead of its kind's mask.
+    task_pin: bool,
     /// Host CPUs in clusters with active Qualcomm `core_ctl` isolation (use cluster mask instead of single-core pin).
     core_ctl_mask: u64,
     cpufreq: Option<Arc<Cpufreq>>,
@@ -320,6 +322,18 @@ fn current_place_mask(vcpu: usize) -> u64 {
     PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()).map_or(0, |p| place_mask(p, vcpu))
 }
 
+/// cpu-task-pin=0: the iOS task thread may use any core of its vCPU's kind while the vCPU itself stays pinned.
+fn task_place_mask(p: &Placement, vcpu: usize) -> u64 {
+    if p.task_pin {
+        return place_mask(p, vcpu);
+    }
+    p.plan.v.get(vcpu).map(|v| v.affinity()).filter(|mask| *mask != 0).unwrap_or_else(|| place_mask(p, vcpu))
+}
+
+fn current_task_place_mask(vcpu: usize) -> u64 {
+    PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()).map_or(0, |p| task_place_mask(p, vcpu))
+}
+
 fn place(tid: i32, vcpu: usize) {
     let Some(p) = PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()) else { return };
     let mask = place_mask(p, vcpu);
@@ -334,6 +348,16 @@ fn place(tid: i32, vcpu: usize) {
         if hi < 1024 {
             let (flags, lo, max) = vcpu_ceiling_setattr(hi, 0);
             let _ = task::sched_setattr_uclamp(0, flags, lo, max);
+        }
+    }
+}
+
+fn task_place(tid: i32, vcpu: usize) {
+    let Some(p) = PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()) else { return };
+    let mask = task_place_mask(p, vcpu);
+    if let Err(e) = bcpu::set_affinity(tid, mask) {
+        if tid == 0 {
+            loge!("cpu: iOS task on host CPUs {:#x}: {}", mask, xh_core::sys::error_text(&e));
         }
     }
 }
@@ -704,10 +728,20 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
         config.cpu_pin_core_ctl.unwrap_or_else(|| std::env::var("ONEIOS_CPU_PIN_CORE_CTL").is_ok_and(|v| v == "1"));
     let host_core_ctl = host.core_ctl_mask();
     let core_ctl_mask = if pin_core_ctl { 0 } else { host_core_ctl };
-    let placement = Placement { base: plan.clone(), plan, host: Some(host), pin, core_ctl_mask, cpufreq };
+    let placement = Placement {
+        base: plan.clone(),
+        plan,
+        host: Some(host),
+        pin,
+        task_pin: config.cpu_task_pin,
+        core_ctl_mask,
+        cpufreq,
+    };
     let p = PLACEMENT.get_or_init(|| placement);
     cpu::set_place(Some(place));
     cpu::set_place_mask(Some(current_place_mask));
+    cpu::set_task_place(Some(task_place));
+    cpu::set_task_place_mask(Some(current_task_place_mask));
     cpu::set_uclamp(Some(vcpu_uclamp));
     let host = p.host.as_ref().expect("the host's topology");
     logi!(
@@ -716,13 +750,15 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
         p.plan.n_p,
         host.n_e,
         host.n_p,
-        if pin && fast_first {
+        if pin && p.task_pin && fast_first {
             concat!(
                 "; each vCPU and the iOS thread it runs on one core (cpu-pin=1), ",
                 "the P vCPUs on the fastest cores first (ONEIOS_CPU_FAST_FIRST=1)"
             )
-        } else if pin {
+        } else if pin && p.task_pin {
             "; each vCPU and the iOS thread it runs on one core (cpu-pin=1)"
+        } else if pin {
+            "; each vCPU on one core, its iOS threads on that kind's mask (cpu-task-pin=0)"
         } else {
             " (cpu-pin=0: a vCPU on any core of its kind)"
         }
@@ -761,12 +797,15 @@ fn pin_by_index(config: &Config) {
         plan,
         host: None,
         pin: false,
+        task_pin: config.cpu_task_pin,
         core_ctl_mask: 0,
         cpufreq: None,
     };
     let _ = PLACEMENT.set(placement);
     cpu::set_place(Some(place));
     cpu::set_place_mask(Some(current_place_mask));
+    cpu::set_task_place(Some(task_place));
+    cpu::set_task_place_mask(Some(current_task_place_mask));
     logi!("cpu: cpu-pin=2: vCPU i and the iOS thread it runs on host CPU i");
 }
 
@@ -1986,6 +2025,26 @@ mod tests {
         assert_eq!(motion_interval_ns(10), 100_000_000);
         assert_eq!(motion_interval_ns(0), 200_000_000); // clamped to 5 Hz
         assert_eq!(motion_interval_ns(500), 5_000_000); // clamped to 200 Hz
+    }
+
+    #[test]
+    fn task_pin_keeps_the_vcpu_pin_and_widens_only_the_task() {
+        let vcpu = bcpu::Vcpu::default();
+        vcpu.affinity.store(0x70, std::sync::atomic::Ordering::Relaxed);
+        let plan = CpuPlan { v: vec![vcpu], n_p: 1, n_e: 0 };
+        let mut placement = Placement {
+            base: plan.clone(),
+            plan,
+            host: None,
+            pin: true,
+            task_pin: false,
+            core_ctl_mask: 0,
+            cpufreq: None,
+        };
+        assert_eq!(place_mask(&placement, 0), 0x10);
+        assert_eq!(task_place_mask(&placement, 0), 0x70);
+        placement.task_pin = true;
+        assert_eq!(task_place_mask(&placement, 0), 0x10);
     }
 
     #[test]

@@ -1225,6 +1225,9 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
   (no Qualcomm `core_ctl` on Exynos), and `galaxy-s25-ultra` also keeps `ONEIOS_CPU_ALL_P=1`. Explicit opt-out via
   `cpu-fast-first=0` / `cpu-pin-core-ctl=0` or `ONEIOS_CPU_FAST_FIRST=0` / `ONEIOS_CPU_PIN_CORE_CTL=0` overrides the
   device default cleanly.
+- **`cpu-task-pin` (default 1).** `1` keeps each iOS task thread on its vCPU's one host CPU, so the hand-off between
+  them is a switch on one core. `0` keeps the vCPU threads pinned but lets each iOS task thread use any core of its
+  cluster. This separates host runqueue wait for the task from the variability of fully unpinned vCPUs.
 - **Wakes only for a sleeper.** Each side says when it sleeps (`host_sleeping`, `task_sleeping` in the trap page) and
   the other side issues `FUTEX_WAKE` only then (`runtime/abi/src/stub.rs` has the rule and its barriers).
 - **`map-defer` (default 1).** `task_map` puts the map in the task's queue (up to 256) and returns. The queue goes with

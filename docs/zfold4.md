@@ -590,6 +590,24 @@ Boot 186 kept the Fold4 defaults and enabled the lasting `frame-gap-probe=1` dia
 
 Boots 184–188 all returned One UI in place and cleared the mutable config. The pinned default remains: it gives the better hang and jetsam behavior even though unpinned vCPUs remove some runqueue wait.
 
+### Boots 189–194: Scheduling and Background-Feature A/B (`2026-12-15`, phone-booted)
+
+The next attempts separated host scheduling pressure from guest memory pressure. None replaced the Boot 186 defaults:
+
+| Boot | Change | Result |
+|---|---|---|
+| 189 | vCPU threads at host nice `-5` | **Rejected:** `6/10`, p50 `102.3 ms`, p95 `240.0 ms`; host runqueue wait fell, but one `icloudmailagent` guest jetsam appeared and hangs rose to `30` / `57.4 s` |
+| 190 | Android cpusets narrowed to `0-2` | **Rejected:** `4/10`, p95 `236.3 ms`, one per-process-limit jetsam, and sustained host CPU reached `392%` with the prime core at `97%` busy |
+| 191 | clean baseline on the same warm phone | `4/10`, p50 `103.2 ms`, p95 `257.5 ms`; `20` hangs / `57.0 s`, `0` jetsam. This showed substantial day-to-day variance |
+| 192 | vCPU threads at host nice `-1` | **Rejected:** `6/10`, p95 `471.6 ms`, `37` hangs / `78.0 s`; a milder priority still made scroll tails worse |
+| 193 | refuse Photos and CloudDocs file-provider extensions | The extension timeouts and provider crashes reached `0`, but settled latency worsened to `5/10`, p95 `367.9 ms`, `45` hangs, and a later per-process-limit kill appeared |
+| 194 | idle display links at `2 Hz` | **Rejected:** the run produced `28` gesture windows instead of `10` and never settled; the screen stayed active, so this run was not comparable |
+
+Boots 189–194 all returned One UI in place. The phone was disconnected during Boot 195, before its ready marker, so that
+run has no latency result and was stopped. More guest RAM was not used: `5376 MiB` already leaves only about
+`1.9–2.2 GiB` of Android `MemAvailable`, and earlier larger allocations reached Linux's global OOM killer. The next
+test keeps `5376 MiB` and removes only background analytics, photo analysis, Photos memories, and Siri inference.
+
 ---
 
 ## Verified Device & Firmware Facts (`[F]`)

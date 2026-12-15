@@ -366,6 +366,8 @@ pub type UclampFn = fn(vcpu: usize) -> u32;
 
 static PLACE: AtomicUsize = AtomicUsize::new(0);
 static PLACE_MASK: AtomicUsize = AtomicUsize::new(0);
+static TASK_PLACE: AtomicUsize = AtomicUsize::new(0);
+static TASK_PLACE_MASK: AtomicUsize = AtomicUsize::new(0);
 static UCLAMP: AtomicUsize = AtomicUsize::new(0);
 /// drm2kgsl's vCPU clamp while a constrained queue animates (its patch 0008 calls drm2kgsl_vcpu_uclamp): 0 = none.
 /// Only [`release_floor`] reads it: the frame's threads get it at their release, nothing else (2026-11-23).
@@ -695,6 +697,18 @@ pub fn set_place_mask(f: Option<PlaceMaskFn>) {
 }
 pub fn place_mask_for(vcpu: usize) -> u64 {
     bits_fn::<PlaceMaskFn>(PLACE_MASK.load(Acquire)).map_or(0, |f| f(vcpu))
+}
+pub fn set_task_place(f: Option<PlaceFn>) {
+    TASK_PLACE.store(fn_bits(f), Release);
+}
+pub fn task_place_hook() -> Option<PlaceFn> {
+    bits_fn(TASK_PLACE.load(Acquire))
+}
+pub fn set_task_place_mask(f: Option<PlaceMaskFn>) {
+    TASK_PLACE_MASK.store(fn_bits(f), Release);
+}
+pub fn task_place_mask_for(vcpu: usize) -> u64 {
+    bits_fn::<PlaceMaskFn>(TASK_PLACE_MASK.load(Acquire)).map_or(0, |f| f(vcpu))
 }
 pub fn set_uclamp(f: Option<UclampFn>) {
     UCLAMP.store(fn_bits(f), Release);

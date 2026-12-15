@@ -324,6 +324,12 @@ pub const SWITCHES: &[Switch] = &[
         "Report vCPU activity and host runqueue wait between consecutive display flushes.",
     ),
     text(
+        conf("cpu-task-pin", BOOL, "1", Some("0")),
+        "CPU",
+        "Pin iOS task threads",
+        "1: each iOS task thread stays on its vCPU's one host CPU. 0: vCPUs stay pinned, but iOS task threads may use any core of their cluster.",
+    ),
+    text(
         conf("gpu-blob-entries", Kind::Int { min: 16384, max: 65532 }, "65532", Some("16384")),
         "GPU",
         "GPU blob size limit",

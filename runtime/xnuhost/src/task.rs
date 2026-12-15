@@ -1834,12 +1834,12 @@ mod machine {
         if first == 0 && ops.is_empty() {
             return 0;
         }
-        // The service thread on the ordering vCPU's host CPU, as an iOS thread is (cpu-pin): the order is then a
-        // switch on that core and back, not the wake-up of another core.
+        // The service thread on the ordering vCPU's host CPU (or its cluster mask with cpu-task-pin=0), as an iOS
+        // thread is (cpu-pin): the order is then a local switch and back, not the wake-up of another cluster.
         let epoch = PLACE_EPOCH.load(Acquire);
-        if let (Some(place), Some(v)) = (cpu::place_hook(), cpu::current()) {
+        if let (Some(place), Some(v)) = (cpu::task_place_hook(), cpu::current()) {
             if needs_place(placed.vcpu, placed.epoch, v.index(), epoch) {
-                let want_mask = cpu::place_mask_for(v.index());
+                let want_mask = cpu::task_place_mask_for(v.index());
                 if needs_affinity_syscall(placed.mask, want_mask) {
                     place(t.pid(), v.index());
                     if want_mask != 0 {
@@ -2604,10 +2604,10 @@ mod machine {
             run_done(v, trap.kind);
             return 0;
         }
-        // iOS code runs on the task's Linux thread, not on the vCPU's: it follows the vCPU's host CPUs.
+        // iOS code runs on the task's Linux thread, not on the vCPU's: it follows the task placement mask.
         let epoch = PLACE_EPOCH.load(Acquire);
-        let want_mask = cpu::place_mask_for(index);
-        if let Some(place) = cpu::place_hook() {
+        let want_mask = cpu::task_place_mask_for(index);
+        if let Some(place) = cpu::task_place_hook() {
             if needs_place(th.placed.load(Relaxed), th.epoch.load(Relaxed), index, epoch) {
                 let tid = word!(tp, tid).load(Acquire);
                 if tid != 0 {

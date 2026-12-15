@@ -132,6 +132,9 @@ fn settings_and_sizes() {
     assert!(c.set("haptics-native-impacts", "maybe").is_err());
     assert!(c.set("cpu-pin", "2").is_ok() && c.cpu_pin == CpuPin::Always);
     assert!(c.set("cpu-pin", "0").is_ok() && c.cpu_pin == CpuPin::Off && c.set("cpu-pin", "3").is_err());
+    assert!(c.cpu_task_pin && c.set("cpu-task-pin", "0").is_ok() && !c.cpu_task_pin);
+    assert!(c.set("cpu-task-pin", "1").is_ok() && c.cpu_task_pin);
+    assert!(c.set("cpu-task-pin", "2").is_err());
     assert!(!c.cpu_core_ctl_unisolate && c.set("cpu-core-ctl-unisolate", "1").is_ok() && c.cpu_core_ctl_unisolate);
     assert!(!c.blk_map_reads && c.set("blk-map-reads", "1").is_ok() && c.blk_map_reads);
     assert!(c.set("blk-map-reads", "maybe").is_err());

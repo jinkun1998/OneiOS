@@ -17,6 +17,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub const STEPS: [&str; 8] = ["build", "tests", "stage", "switch", "watch", "hold", "return", "collect"];
+const SETTLE_MIN_SECS: u64 = 120;
 /// The iOS build whose kernel collection and image set this is (24B156, iOS 27.2.1, since 2026-12-04;
 /// kernel/prelink/build.sh's BUILD).
 const BUILD: &str = "24B156";
@@ -179,6 +180,8 @@ struct Cycle<'a> {
     watched: bool,
     lines_seen: u64,
     switched: Option<Instant>,
+    /// The first frame's time. A settled exercise waits this long after it so startup extensions cannot overlap it.
+    ready_at: Option<Instant>,
     /// The phone's clock just before this cycle's switch. With it, `look` reads session/xnuhost.log only once the
     /// file was changed at or after that second: until the switch replaces it (about 40 s in, after One UI stops)
     /// the file is the last session's, and its first-frame line made the watch say "ready after 0 s" (phone,
@@ -535,10 +538,14 @@ impl Cycle<'_> {
 
     /// The repeatable Fold4 UI workload: unlock, page and Control Center swipes, app launch, then scrolls.
     fn exercise(&mut self, adb: &Adb, name: &'static str) -> Result<()> {
-        if !self.markers.stage("SpringBoard") {
-            println!("  waiting for SpringBoard before the {} exercise", name);
-            if !self.wait_for_springboard(adb)? {
-                bail!("exercise: SpringBoard did not come up");
+        if name == "settled" {
+            self.wait_until_settled(adb)?;
+        } else {
+            if !self.markers.stage("SpringBoard") {
+                println!("  waiting for SpringBoard before the {} exercise", name);
+                if !self.wait_for_springboard(adb)? {
+                    bail!("exercise: SpringBoard did not come up");
+                }
             }
         }
         let start_line = self.log_lines(adb)?;
@@ -577,6 +584,37 @@ impl Cycle<'_> {
             if sleep_or_stop(Duration::from_secs(2)) {
                 self.notes.push("exercise: stopped by Ctrl-C".into());
                 return Ok(false);
+            }
+        }
+    }
+
+    /// Wait through the extended startup transition before measuring settled input. SpringBoard's process marker
+    /// can appear while its startup transition is still running, so the minimum wait is measured from the first
+    /// frame instead.
+    fn wait_until_settled(&mut self, adb: &Adb) -> Result<()> {
+        if !self.markers.stage("SpringBoard") {
+            println!("  waiting for SpringBoard before the settled exercise");
+            if !self.wait_for_springboard(adb)? {
+                bail!("settled exercise: SpringBoard did not come up");
+            }
+        }
+        let deadline = settle_deadline(self.ready_at, Instant::now());
+        let mut waited = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if waited {
+                    println!("  startup transition settle time reached");
+                }
+                return Ok(());
+            }
+            waited = true;
+            self.look(adb);
+            if let Some(why) = self.ended() {
+                bail!("settled exercise: {why} before startup settled");
+            }
+            if sleep_or_stop(remaining.min(Duration::from_secs(2))) {
+                bail!("settled exercise: stopped by Ctrl-C");
             }
         }
     }
@@ -629,6 +667,7 @@ impl Cycle<'_> {
             self.look(adb);
             if self.markers.ready() {
                 println!("  ready after {:.0} s", start.elapsed().as_secs_f64());
+                self.ready_at = Some(Instant::now());
                 return Ok(true);
             }
             if let Some(why) = self.ended() {
@@ -1082,6 +1121,10 @@ fn gesture_name(gesture: &session::Gesture) -> String {
     }
 }
 
+fn settle_deadline(ready_at: Option<Instant>, now: Instant) -> Instant {
+    ready_at.unwrap_or(now) + Duration::from_secs(SETTLE_MIN_SECS)
+}
+
 fn exercise_gestures() -> Vec<session::Gesture> {
     use session::Gesture::{Swipe, Tap};
     vec![
@@ -1329,7 +1372,7 @@ pub fn main(a: Args) -> i32 {
         let out = root.join("out/session-logs").join(date).join(&name);
         catch_stop();
         println!("cycle {name}: {}{}", steps.join(", "), if a.dry_run { " (dry run: nothing is built, the phone is not touched)" } else { "" });
-        let mut c = Cycle { a: &a, root, name, out, dry: a.dry_run, times: Vec::new(), notes: Vec::new(), markers: Markers::default(), marker_times: Vec::new(), watched: false, lines_seen: 0, switched: None, switch_epoch: None, runtime_dir: None, image_dir: None, owned_runtime_dir: None, owned_image_dir: None, way_back: String::new(), exercise_phases: Vec::new() };
+        let mut c = Cycle { a: &a, root, name, out, dry: a.dry_run, times: Vec::new(), notes: Vec::new(), markers: Markers::default(), marker_times: Vec::new(), watched: false, lines_seen: 0, switched: None, ready_at: None, switch_epoch: None, runtime_dir: None, image_dir: None, owned_runtime_dir: None, owned_image_dir: None, way_back: String::new(), exercise_phases: Vec::new() };
         let result = c.run(&steps);
         if stopped() && result.is_ok() {
             println!("cycle: ended by Ctrl-C");
@@ -1347,8 +1390,9 @@ pub fn main(a: Args) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{exercise_gestures, exercise_report, exercise_summary, gesture_name, settled_exercise_report};
+    use super::{exercise_gestures, exercise_report, exercise_summary, gesture_name, settle_deadline, settled_exercise_report};
     use std::fs;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn exercise_is_the_repeatable_ten_gesture_fold4_workload() {
@@ -1364,6 +1408,14 @@ mod tests {
         assert_eq!(names[7], "swipe 50 75 50 25 (12 steps, 200 ms)");
         assert_eq!(names[8], "swipe 50 75 50 25 (12 steps, 200 ms)");
         assert_eq!(names[9], "swipe 50 92 50 25 (12 steps, 200 ms)");
+    }
+
+    #[test]
+    fn settle_deadline_uses_the_first_frame() {
+        let now = Instant::now();
+        let ready = now + Duration::from_secs(10);
+        assert_eq!(settle_deadline(Some(ready), now), ready + Duration::from_secs(120));
+        assert_eq!(settle_deadline(None, now), now + Duration::from_secs(120));
     }
 
     #[test]

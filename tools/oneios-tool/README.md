@@ -3094,7 +3094,9 @@ oneios-tool cycle --only return,collect --name NAME
   gestures, a per-action touch-to-frame table (including unlock, app open and app close), and the phase timeline. Each
   row uses that gesture's own result, including a screen-move case where no frame could be timed.
 - `--settled-exercise` runs the same workload again after the hold, when startup services have settled. It waits for
-  SpringBoard before injecting the first gesture, including when `--exercise` was not selected. It needs `hold`.
+  SpringBoard and for at least 120 seconds after the first frame before injecting the first gesture, including when
+  `--exercise` was not selected. This keeps the extended startup transition out of the settled measurement. It needs
+  `hold`.
   `collect` writes `settled-exercise.md` with only that phase's touch records, its frame-response count,
   p50/p95/max frame latency, the gestures, and the per-action touch-to-frame table.
 - `--pull-log` pulls iOS's log as text before the return, while the session is open. If the live Data-store

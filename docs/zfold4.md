@@ -720,7 +720,7 @@ capability. The tested values are not a Fold4 default because they did not beat 
   tests. Parallels host checks passed: `xnuhost` `413/413`, display `62/62` plus `24` displayctl checks, switch catalog
   `11/11`, and clippy for the changed crates. Phone A/B timing and layout remain required before making either the
   Fold4's measured default.
-- Native Duo inner profile: this commit adds opt-in `duo-layout=inner`, the native `1878x2670` inner frame, rotation
+- Native Duo inner profile: [`264c404b`](https://github.com/jinkun1998/OneiOS/commit/264c404b) adds opt-in `duo-layout=inner`, the native `1878x2670` inner frame, rotation
   `270`, island location `0x90`, and the native-only V68 fixup set. Focused `xnuhost`, `xnuloader` and switch-catalog
   tests passed on Parallels. Phone boot and live fold/unfold reflow remain unproved; the adapted default is unchanged.
 

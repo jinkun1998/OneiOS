@@ -766,3 +766,6 @@
 # so xnuhost's loader picks the 4096-byte boot_args layout on kernels with this patch and fits to 1023 without it.
 # README.md, "0136".
 0136-boot-line-4096.patch
+# 0137 (2026-12-16): opt-in oneios-background-processes=NAME[,NAME...] marks named processes as background
+# for xnuhost scheduling without disabling them. README.md, "0137".
+0137-named-background-process.patch

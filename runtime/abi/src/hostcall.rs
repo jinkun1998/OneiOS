@@ -74,6 +74,8 @@ pub const XH_HINT_BACKGROUND: u32 = 1 << 17;
 pub const XH_HINT_UI: u32 = 1 << 18;
 /// A realtime thread (the render server's, audio).
 pub const XH_HINT_REALTIME: u32 = 1 << 19;
+/// A process named by `oneios-background-processes`; keep its normal QoS bits, but let xnuhost demote it.
+pub const XH_HINT_NAMED_BACKGROUND: u32 = 1 << 20;
 /// `XH_HINT_FLOOR(h)`: the utilisation clamp floor of a perf hint.
 pub const fn xh_hint_floor(hint: u32) -> u32 {
     hint & 0x7ff

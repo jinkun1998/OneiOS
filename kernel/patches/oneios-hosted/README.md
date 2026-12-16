@@ -3368,3 +3368,23 @@ layout (`BootRequest::long_boot_args`). Without the symbol (an older kernel) it 
 
 **Tested:** `kernel/tests/host.sh` (including `0136` patch check) and runtime host tests (`xnuloader`, `xnuhost`,
 `oneios-conf`). **Host-tested only, not yet built into a kernel or phone-booted.**
+
+## 0137-named-background-process.patch (2026-12-16)
+
+`oneios-background-processes=NAME[,NAME...]` marks named guest processes as background for xnuhost's host
+scheduling. The default is empty, so no process changes. A named process keeps its iOS role and runs normally; the
+kernel adds `XH_HINT_NAMED_BACKGROUND` to its hosted perf hint. xnuhost then gives that process no utilisation floor
+and can apply `cpu-named-nice=0..19` without demoting every ordinary background-QoS process.
+
+Fold4 Boot 234 traced first-unlock lag to SpringBoard bootstrapping `com.apple.chrono.WidgetRenderer-Default` as
+foreground-interactive four seconds after the unlock gesture. The renderer then made `14,732` page faults and `16,642`
+fills while the exercise ran; Spotlight and backboardd competed with it. The patch leaves the renderer enabled, so
+widgets still work, but lets the host prioritize the unlock and swipe path while the renderer catches up.
+
+**Tested:** the patch parser and exact-name matcher are covered by `kernel/tests/host.sh`; runtime tests cover the new
+hint bit, floor and named-nice rule. Fold4 Boots 240–244 phone-proved the path. Boot 240 found that printing from the
+interrupt-disabled perf-hint path caused `Console I/O from interrupt-disabled context`; that print was removed. Boots
+241–242 then showed `tasks: background iOS thread demoted to host nice 5 (cpu-bg-nice=0, cpu-named-nice=5)`, proving
+the name match and host priority. The measured latency regressed (`8/10`, p50 `337.0 ms`, p95 `472.8 ms`; repeat
+`5/10`, p50 `271.5 ms`, p95 `362.7 ms`), and a uclamp-only run was SIGKILLed under host pressure. The switch remains
+off by default; it is a proven diagnostic and tuning path, not a Fold4 default.

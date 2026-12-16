@@ -669,6 +669,32 @@ timeouts: three `PhotosFileProvider` launches and one `com.apple.CloudDocs.iClou
 kills. The next A/B must therefore remove provider startup work without causing extension respawns, and the settled
 measurement must wait beyond SpringBoard's process marker until the startup transition itself completes.
 
+### Boots 230–244: Targeted Background Scheduling (`2026-12-16`, phone-booted)
+
+The corrected settled protocol now waits at least 120 seconds after the first frame. Boot 234 traced the remaining
+first-unlock cost: four seconds after the unlock gesture, SpringBoard bootstrapped
+`com.apple.chrono.WidgetRenderer-Default` as foreground-interactive. The renderer made `14,732` page faults and
+`16,642` fills while the gesture burst ran; Spotlight and backboardd competed with it. Hosted patch 0137 and
+`cpu-named-nice` let xnuhost demote named processes without disabling them.
+
+| Boot | Change | Result |
+|---|---|---|
+| 230 | corrected baseline, previous staged runtime | `6/10`, p50 `182.6 ms`, p95 `417.7 ms`; app open `19.6 ms` |
+| 231 | deny Photos and iCloudDrive providers | `6/10`, p50 `61.1 ms`, p95 `426.7 ms`; rejected because it removes file-provider capabilities |
+| 232 | rebuild current runtime | `7/10`, p50 `105.9 ms`, p95 `432.2 ms` |
+| 233 | extend deferred reclaim to Spotlight, widget and poster | `6/10`, p50 `192.9 ms`, p95 `363.3 ms`; rejected |
+| 234 | repeat current-runtime baseline | `9/10`, p50 `232.2 ms`, p95 `456.5 ms`; showed substantial run-to-run variance |
+| 235–239 | first named-background implementations | Matcher iterations established that `proc_name` truncates `WidgetRenderer_Default`; Boots 238–239 were effectively baselines at p50 `97.7` / `96.4 ms`, p95 `343.5` / `275.7 ms` |
+| 240 | print the matched process from the hot path | **Rejected:** `printf` ran with interrupts disabled and caused `Console I/O from interrupt-disabled context`; the print was removed |
+| 241 | `WidgetRenderer_Default` at host nice 5 | `8/10`, p50 `337.0 ms`, p95 `472.8 ms`; the xnuhost demotion line proved the mechanism, but latency regressed |
+| 242 | repeat nice 5 | `5/10`, p50 `271.5 ms`, p95 `362.7 ms`; rejected |
+| 243 | named background with uclamp only | **Rejected:** xnuhost was SIGKILLed under host pressure after the SoC reached `78.1 C` |
+| 244 | Spotlight, MercuryPosterExtension and widget at nice 5 | `8/10`, p50 `182.9 ms`, p95 `444.2 ms`; no clear gain over the baselines, so rejected |
+
+Patch 0137 remains opt-in and the mutable phone config is clear. Its lasting value is exact: the kernel can identify
+the long process name and xnuhost can apply a named host priority without refusing an extension or removing an iOS
+capability. The tested values are not a Fold4 default because they did not beat the clean baseline consistently.
+
 **Changelog**
 
 - Tooling: [`42a0d300`](https://github.com/jinkun1998/OneiOS/commit/42a0d300) recovers iOS logs after return and waits

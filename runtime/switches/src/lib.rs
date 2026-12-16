@@ -336,6 +336,12 @@ pub const SWITCHES: &[Switch] = &[
         "Linux nice value for an iOS thread while its kernel QoS hint is background. 0 leaves every thread at nice 0.",
     ),
     text(
+        conf("cpu-named-nice", Kind::Int { min: 0, max: 19 }, "0", Some("0")),
+        "CPU",
+        "Named background priority",
+        "Linux nice value for threads in a process named by oneios-background-processes. 0 leaves them at nice 0.",
+    ),
+    text(
         conf("gpu-blob-entries", Kind::Int { min: 16384, max: 65532 }, "65532", Some("16384")),
         "GPU",
         "GPU blob size limit",

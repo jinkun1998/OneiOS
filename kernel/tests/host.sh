@@ -820,6 +820,29 @@ grep -qF 'oneios_boot_line_length = BOOT_LINE_LENGTH' "$p0136" ||
   fail "0136 must export oneios_boot_line_length"
 ok "0136: 4096-byte hosted boot line and oneios_boot_line_length export"
 
+# 0137 marks selected guest processes as background for host scheduling without disabling them.
+p0137=kernel/patches/oneios-hosted/0137-named-background-process.patch
+git apply --numstat "$p0137" >/dev/null 2>&1 || fail "0137: the patch must parse"
+grep -q '^0137-named-background-process\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0137 must stand in the series"
+grep -qF 'PE_parse_boot_argn("oneios-background-processes"' "$p0137" ||
+  fail "0137 must read the opt-in background process list"
+grep -qF 'XH_HINT_NAMED_BACKGROUND' "$p0137" ||
+  fail "0137 must mark the named process in the perf hint"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  printf '%s\n' '#include <stdbool.h>' '#include <stddef.h>' '#include <string.h>' > "$t/background.c"
+  awk '/^\+static bool$/ { on = 1 }
+    on { sub(/^[+]/, ""); print; if (index($0, "}") == 1 && substr($0, 1, 1) == "}") exit }' "$p0137" >> "$t/background.c"
+  cat kernel/patches/oneios-hosted/tests/test_named_background.c >> "$t/background.c"
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$t/background.c" -o "$t/test" || fail "0137: build"
+  "$t/test" || fail "0137: named background process matching"
+  rm -rf "$t"
+  ok "0137: named processes are marked background without being disabled"
+else
+  echo "skipped: 0137's process matcher (no ${CC:-cc})"
+fi
+
 # OSMetaClass::preModLoad() takes the global class-loading lock until OSMetaClass::postModLoad() releases it.
 # Short-circuiting postModLoad behind `||` or `&&` leaves the global lock held forever on a link mismatch.
 postmodload_short_circuit() {

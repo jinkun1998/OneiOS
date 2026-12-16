@@ -2643,8 +2643,9 @@ mod machine {
         let hint = v.cpu.perf_hint.load(Relaxed);
         let class = cpu::hint_class(hint);
         let bg_nice = cpu::BG_NICE.load(Relaxed);
-        if bg_nice != 0 {
-            let want_nice = cpu::background_nice(hint, bg_nice);
+        let named_nice = cpu::NAMED_NICE.load(Relaxed);
+        if bg_nice != 0 || named_nice != 0 {
+            let want_nice = cpu::thread_nice(hint, bg_nice, named_nice);
             if th.nice.load(Relaxed) != want_nice {
                 let tid = word!(tp, tid).load(Acquire);
                 if tid != 0 {
@@ -2652,9 +2653,9 @@ mod machine {
                     let ok = unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, want_nice) } == 0;
                     th.nice.store(want_nice, Relaxed);
                     if ok && want_nice != 0 && !BG_NICE_DEMOTED_SAID.swap(true, AcqRel) {
-                        logi!("tasks: background iOS thread demoted to host nice {want_nice} (cpu-bg-nice={bg_nice})");
+                        logi!("tasks: background iOS thread demoted to host nice {want_nice} (cpu-bg-nice={bg_nice}, cpu-named-nice={named_nice})");
                     } else if ok && want_nice == 0 && !BG_NICE_RESTORED_SAID.swap(true, AcqRel) {
-                        logi!("tasks: interactive iOS thread restored to host nice 0 (cpu-bg-nice={bg_nice})");
+                        logi!("tasks: interactive iOS thread restored to host nice 0 (cpu-bg-nice={bg_nice}, cpu-named-nice={named_nice})");
                     }
                 }
             }

@@ -63,6 +63,7 @@ fn hostcall_constants() {
             XH_HINT_BACKGROUND,
             XH_HINT_UI,
             XH_HINT_REALTIME,
+            XH_HINT_NAMED_BACKGROUND,
             XH_FRAME_IRQ,
             XH_FRAME_EXCEPTION,
             XH_TRAP_SYSCALL,

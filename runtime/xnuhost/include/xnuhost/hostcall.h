@@ -56,6 +56,7 @@ struct xh_cpu {
 #define XH_HINT_BACKGROUND  (1u << 17)    // background or utility QoS, darwin background: no floor, no ceiling of ours
 #define XH_HINT_UI          (1u << 18)    // UI, above-UI or user-initiated class (an app's main thread, its frame workers)
 #define XH_HINT_REALTIME    (1u << 19)    // a realtime thread (the render server's, audio)
+#define XH_HINT_NAMED_BACKGROUND (1u << 20) // a process named by oneios-background-processes
 #define XH_HINT_FLOOR(h)    ((h) & 0x7ffu)
 
 // ---- saved register frames ---------------------------------------------------------------------

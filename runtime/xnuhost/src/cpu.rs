@@ -443,6 +443,8 @@ pub static UCLAMP_ALL: AtomicBool = AtomicBool::new(false);
 
 /// cpu-bg-nice: host nice value for iOS threads whose current kernel QoS hint is background. 0 disables it.
 pub static BG_NICE: AtomicU32 = AtomicU32::new(0);
+/// cpu-named-nice: host nice value for threads in a process named by `oneios-background-processes`.
+pub static NAMED_NICE: AtomicU32 = AtomicU32::new(0);
 
 /// timer-coalesce (fix/unmap-fanout, 2026-11-24; docs/switches.md; session.rs sets it once at the start). The phone
 /// (2026-11-24 01:17) made 497,376 timer_set calls per 30 s, 495,092 of them a timer_settime: XNU sets its next
@@ -456,10 +458,10 @@ pub static TIMER_COALESCE: AtomicBool = AtomicBool::new(true);
 /// The release floor of uclamp-rule=all (before 03d85ac): the request or the boost, the higher; a background thread
 /// 0; a UI or realtime thread at least its class's floor.
 pub fn release_floor_all(hint: u32, request: u32, boost: u32) -> u32 {
-    use xnuhost_abi::{xh_hint_floor, XH_HINT_BACKGROUND, XH_HINT_VALID};
+    use xnuhost_abi::{xh_hint_floor, XH_HINT_BACKGROUND, XH_HINT_NAMED_BACKGROUND, XH_HINT_VALID};
     let mut lo = request.max(boost);
     if hint & XH_HINT_VALID != 0 {
-        if hint & XH_HINT_BACKGROUND != 0 {
+        if hint & (XH_HINT_BACKGROUND | XH_HINT_NAMED_BACKGROUND) != 0 {
             lo = 0;
         } else {
             lo = lo.max(xh_hint_floor(hint));
@@ -470,11 +472,11 @@ pub fn release_floor_all(hint: u32, request: u32, boost: u32) -> u32 {
 
 /// The release floor of uclamp-rule=work (the default, 03d85ac): see [`release_floor`].
 pub fn release_floor_work(hint: u32, request: u32, boost: u32) -> u32 {
-    use xnuhost_abi::{xh_hint_floor, XH_HINT_BACKGROUND, XH_HINT_VALID};
+    use xnuhost_abi::{xh_hint_floor, XH_HINT_BACKGROUND, XH_HINT_NAMED_BACKGROUND, XH_HINT_VALID};
     let max = |a: u32, b: u32| if a > b { a } else { b };
     let lo = if hint & XH_HINT_VALID == 0 {
         max(request, boost)
-    } else if hint & XH_HINT_BACKGROUND != 0 {
+    } else if hint & (XH_HINT_BACKGROUND | XH_HINT_NAMED_BACKGROUND) != 0 {
         0
     } else {
         let base = max(request, xh_hint_floor(hint));
@@ -494,9 +496,11 @@ pub fn release_floor_work(hint: u32, request: u32, boost: u32) -> u32 {
 /// The hint's class for the perf report's `qos:` line: 0 realtime, 1 UI (UI, above-UI, user-initiated), 2 default (no
 /// class of the kernel's: default, kernel, a kernel before 0075), 3 background (utility, background, darwin-background).
 pub const fn hint_class(hint: u32) -> usize {
-    use xnuhost_abi::{XH_HINT_BACKGROUND, XH_HINT_REALTIME, XH_HINT_UI, XH_HINT_VALID};
+    use xnuhost_abi::{XH_HINT_BACKGROUND, XH_HINT_NAMED_BACKGROUND, XH_HINT_REALTIME, XH_HINT_UI, XH_HINT_VALID};
     if hint & XH_HINT_VALID == 0 {
         2
+    } else if hint & XH_HINT_NAMED_BACKGROUND != 0 {
+        3
     } else if hint & XH_HINT_REALTIME != 0 {
         0
     } else if hint & XH_HINT_UI != 0 {
@@ -510,10 +514,31 @@ pub const fn hint_class(hint: u32) -> usize {
 
 /// Host nice value for an iOS thread with `hint` when `configured` is enabled.
 pub fn background_nice(hint: u32, configured: u32) -> i32 {
-    if configured != 0 && hint_class(hint) == 3 {
+    use xnuhost_abi::XH_HINT_BACKGROUND;
+    if configured != 0 && hint & XH_HINT_BACKGROUND != 0 {
         configured as i32
     } else {
         0
+    }
+}
+
+/// Host nice value for a thread in a process explicitly named as background by the kernel.
+pub fn named_nice(hint: u32, configured: u32) -> i32 {
+    use xnuhost_abi::XH_HINT_NAMED_BACKGROUND;
+    if configured != 0 && hint & XH_HINT_NAMED_BACKGROUND != 0 {
+        configured as i32
+    } else {
+        0
+    }
+}
+
+/// The effective host nice value. A named background process wins over the broader QoS background rule.
+pub fn thread_nice(hint: u32, background: u32, named: u32) -> i32 {
+    let named = named_nice(hint, named);
+    if named != 0 {
+        named
+    } else {
+        background_nice(hint, background)
     }
 }
 
@@ -2080,13 +2105,14 @@ pub(crate) mod tests {
     #[test]
     fn release_floor() {
         use super::{hint_class, release_floor};
-        use xnuhost_abi::{XH_HINT_BACKGROUND, XH_HINT_REALTIME, XH_HINT_UI, XH_HINT_VALID};
+        use xnuhost_abi::{XH_HINT_BACKGROUND, XH_HINT_NAMED_BACKGROUND, XH_HINT_REALTIME, XH_HINT_UI, XH_HINT_VALID};
         let (rt, ui, uinit) = (
             XH_HINT_VALID | XH_HINT_REALTIME | XH_HINT_UI | 1024,
             XH_HINT_VALID | XH_HINT_UI | 1024,
             XH_HINT_VALID | XH_HINT_UI | 768,
         );
         let (def, bg) = (XH_HINT_VALID, XH_HINT_VALID | XH_HINT_BACKGROUND);
+        let named = XH_HINT_VALID | XH_HINT_UI | XH_HINT_NAMED_BACKGROUND | 1024;
         // a daemon's default-class thread, its vCPU not asked for anything: nothing, animating or not
         assert_eq!(release_floor(def, 0, 0), 0);
         assert_eq!(release_floor(def, 0, 1024), 0);
@@ -2099,13 +2125,22 @@ pub(crate) mod tests {
         assert!(release_floor(ui, 0, 0) == 1024 && release_floor(rt, 0, 0) == 1024);
         // background and utility: 0 whatever was asked
         assert!(release_floor(bg, 1024, 1024) == 0 && release_floor(bg, 0, 0) == 0);
+        assert_eq!(release_floor(named, 1024, 1024), 0);
         // a kernel before 0075 (no hint): the request or the boost, as before
         assert!(
             release_floor(0, 300, 0) == 300 && release_floor(0, 0, 1024) == 1024 && release_floor(0, 0, 4096) == 1024
         );
         assert_eq!(
-            [hint_class(rt), hint_class(ui), hint_class(uinit), hint_class(def), hint_class(bg), hint_class(0)],
-            [0, 1, 1, 2, 3, 2]
+            [
+                hint_class(rt),
+                hint_class(ui),
+                hint_class(uinit),
+                hint_class(def),
+                hint_class(bg),
+                hint_class(named),
+                hint_class(0)
+            ],
+            [0, 1, 1, 2, 3, 3, 2]
         );
         // uclamp-rule=all (docs/switches.md): the rule before 03d85ac: the boost reaches every thread not background
         use super::release_floor_all;
@@ -2125,6 +2160,19 @@ pub(crate) mod tests {
         assert_eq!(background_nice(ui, 10), 0);
         assert_eq!(background_nice(realtime, 10), 0);
         assert_eq!(background_nice(background, 0), 0);
+    }
+
+    #[test]
+    fn named_nice_only_changes_the_named_process() {
+        use super::{background_nice, named_nice, thread_nice};
+        use xnuhost_abi::{XH_HINT_NAMED_BACKGROUND, XH_HINT_UI, XH_HINT_VALID};
+        let ui = XH_HINT_VALID | XH_HINT_UI;
+        let named = ui | XH_HINT_NAMED_BACKGROUND;
+        assert_eq!(named_nice(ui, 5), 0);
+        assert_eq!(named_nice(named, 5), 5);
+        assert_eq!(thread_nice(named, 3, 5), 5);
+        assert_eq!(background_nice(ui, 3), 0);
+        assert_eq!(background_nice(named, 3), 0);
     }
 
     #[test]

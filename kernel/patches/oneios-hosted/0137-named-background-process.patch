@@ -1,0 +1,81 @@
+# 0137 (2026-12-16): opt-in oneios-background-processes=NAME[,NAME...] marks named processes as background
+# for xnuhost's CPU scheduling without disabling them.
+#
+# Fold4 Boot 234 showed that the first Home Screen unlock asks SpringBoard to bootstrap
+# com.apple.chrono.WidgetRenderer-Default as foreground-interactive. The renderer then faults and fills
+# tens of thousands of pages while the first swipe and unlock animations run. This boot argument marks the
+# named process in the hosted perf hint. xnuhost gives it no utilisation floor and can give its threads a
+# separate Linux nice value. The process still runs and keeps its iOS role; only host scheduling changes.
+# Default off: no process is named.
+diff --git a/osfmk/arm64/hosted/hostcall.h b/osfmk/arm64/hosted/hostcall.h
+--- a/osfmk/arm64/hosted/hostcall.h
++++ b/osfmk/arm64/hosted/hostcall.h
+@@ -52,6 +52,7 @@
+ #define XH_HINT_BACKGROUND  (1u << 17)    // background or utility QoS, darwin background: no floor, capped at XH_HINT_BG_MAX
+ #define XH_HINT_UI          (1u << 18)    // UI, above-UI or user-initiated class (an app's main thread, its frame workers)
+ #define XH_HINT_REALTIME    (1u << 19)    // a realtime thread (the render server's, audio)
++#define XH_HINT_NAMED_BACKGROUND (1u << 20) // a process named by oneios-background-processes
+ #define XH_HINT_FLOOR(h)    ((h) & 0x7ffu)
+ #define XH_HINT_BG_MAX      512u          // uclamp.max of a background thread: it never holds a core at its top clock
+ 
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -260,6 +260,39 @@ uint64_t oneios_clpc_frame_deadline(thread_t thread);
+ 	return thread == THREAD_NULL ? 0 : hosted_work_interval_deadline(thread);
+ }
+ 
++static char hosted_named_background[256];
++
++static bool
++hosted_named_background_wants(const char *list, const char *name)
++{
++	const char *start = list;
++	while (*start != '\0') {
++		const char *end = start;
++		while (*end != '\0' && *end != ',') {
++			end++;
++		}
++		size_t length = (size_t)(end - start);
++		if (length != 0 && strlen(name) == length && strncmp(start, name, length) == 0) {
++			return true;
++		}
++		start = (*end == ',') ? end + 1 : end;
++	}
++	return false;
++}
++
++static bool
++hosted_thread_named_background(thread_t thread)
++{
++	if (hosted_named_background[0] == '\0') {
++		return false;
++	}
++	const char *name = task_best_name(get_threadtask(thread));
++	if (name == NULL || name[0] == '\0') {
++		return false;
++	}
++	return hosted_named_background_wants(hosted_named_background, name);
++}
++
+ /*
+  * 0075, the hosted CLPC's hint (hostcall.h perf_hint): what the user thread about to run on this vCPU needs from the host's
+  * scheduler, from XNU's own policy. On an iPhone CLPC turns the performance-control class into cluster clocks; here the host
+@@ -285,6 +318,9 @@ hosted_perf_hint(thread_t thread)
+ 	if (!(hint & XH_HINT_UI) && proc_get_effective_thread_policy(thread, TASK_POLICY_DARWIN_BG)) {
+ 		hint = XH_HINT_VALID | XH_HINT_BACKGROUND;
+ 	}
++	if (hosted_thread_named_background(thread)) {
++		hint |= XH_HINT_NAMED_BACKGROUND;
++	}
+ 	struct xh_cpu *cpu = hosted_cpu();
+ 	if (cpu->perf_hint != hint) {
+ 		cpu->perf_hint = hint;
+@@ -1550,5 +1586,7 @@ hosted_perf_report_start(void)
+ {
+ 	thread_t thread = THREAD_NULL;
++	(void)PE_parse_boot_argn("oneios-background-processes", hosted_named_background, sizeof(hosted_named_background));
++	printf("oneios-perf: background process list: %s\n", hosted_named_background);
+ 	(void)PE_parse_boot_argn("oneios-perf", &hosted_perf_every, sizeof(hosted_perf_every));
+ 	(void)PE_parse_boot_argn("oneios-top", &hosted_top_lines, sizeof(hosted_top_lines));     /* 0080 */
+ 	if (hosted_top_lines > 16) {

@@ -7,6 +7,8 @@
 // into the layer's buffers are native (src/jni.rs).
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
 
 public final class OneiOSDisplay {
     private static native long nOpen(String socket, int waitMs);
@@ -42,6 +44,19 @@ public final class OneiOSDisplay {
         int width, height, hz, stack;
         long id;
         Object token;
+    }
+
+    /** A panel-sized black layer, allocated before the first hinge so switching allocates no display buffer. */
+    private static final class Background {
+        final Panel panel;
+        final Object layer, queue, surface;
+
+        Background(Panel panel, Object layer, Object queue, Object surface) {
+            this.panel = panel;
+            this.layer = layer;
+            this.queue = queue;
+            this.surface = surface;
+        }
     }
 
     public static void main(String[] args) {
@@ -153,6 +168,8 @@ public final class OneiOSDisplay {
         Object transaction = TX.getConstructor().newInstance();
         boolean folded = nHinge(handle) > 0;
         Panel panel = panel(transaction, takeover && projection, takeover, logical, folded);
+        Panel innerPanel = panel(transaction, false, false, logical, false);
+        Panel coverPanel = panel(transaction, false, false, logical, true);
         log("reporting the panel to xnuhost: " + panel.width + "x" + panel.height + " at " + panel.hz + " Hz"
             + " (physical display " + panel.id + ", layer stack " + panel.stack + ", "
             + (folded ? "folded" : "unfolded") + ")");
@@ -166,8 +183,13 @@ public final class OneiOSDisplay {
             + "; layer buffers in format " + format + ", dataspace " + Integer.toHexString(dataspace));
         if (hz <= 0) hz = panel.hz;
 
-        Object back = null, backQueue = null, backSurface = null, layer = null, queue = null, surface = null;
-        int backWidth = 0, backHeight = 0;
+        Object layer = null, queue = null, surface = null;
+        List<Background> backgrounds = new ArrayList<>();
+        backgroundFor(backgrounds, panel, guest[0], guest[1]);
+        backgroundFor(backgrounds, innerPanel, guest[0], guest[1]);
+        backgroundFor(backgrounds, coverPanel, guest[0], guest[1]);
+        Background shownBackground = null;
+        long switchStartedNs = 0;
         int result;
         try {
             // The frame's layer: buffers of the guest's size. The guest renders the panel's native mode,
@@ -181,23 +203,15 @@ public final class OneiOSDisplay {
                 int[] fit = nFit(guest[0], guest[1], panel.width, panel.height);
                 log("panel " + panel.width + "x" + panel.height + " at " + hz + " Hz; the frame at "
                     + fit[0] + "," + fit[1] + " " + fit[2] + "x" + fit[3]);
-                if (back != null && (backWidth != panel.width || backHeight != panel.height)) {
-                    if (!tx(transaction, "remove", new Class<?>[]{SC}, back)) tx(transaction, "hide", new Class<?>[]{SC}, back);
-                    quiet(backSurface, "release");
-                    quiet(backQueue, "destroy");
-                    back = backQueue = backSurface = null;
-                }
-                if (back == null && (fit[2] != panel.width || fit[3] != panel.height)) {
-                    back = layer("OneiOS display background");
-                    backQueue = queue("OneiOS display background", back, panel.width, panel.height, RGBX_8888);
-                    backSurface = backQueue.getClass().getMethod("createSurface").invoke(backQueue);
-                    place(transaction, back, TOP - 1, panel.stack);
-                    Class<?> rect = Class.forName("android.graphics.Rect");
-                    Object canvas = backSurface.getClass().getMethod("lockCanvas", rect).invoke(backSurface, (Object) null);
-                    canvas.getClass().getMethod("drawColor", int.class).invoke(canvas, 0xff000000);
-                    backSurface.getClass().getMethod("unlockCanvasAndPost", Class.forName("android.graphics.Canvas")).invoke(backSurface, canvas);
-                    backWidth = panel.width;
-                    backHeight = panel.height;
+                Background activeBackground = backgroundFor(backgrounds, panel, guest[0], guest[1]);
+                if (activeBackground != shownBackground) {
+                    if (shownBackground != null) {
+                        tx(transaction, "setVisibility", new Class<?>[]{SC, boolean.class}, shownBackground.layer, false);
+                    }
+                    if (activeBackground != null) {
+                        place(transaction, activeBackground.layer, TOP - 1, activeBackground.panel.stack);
+                    }
+                    shownBackground = activeBackground;
                 }
                 boolean exact = fit[2] == guest[0] && fit[3] == guest[1];
                 float sx = fit[2] / (float) guest[0], sy = fit[3] / (float) guest[1];
@@ -215,25 +229,39 @@ public final class OneiOSDisplay {
                 place(transaction, layer, TOP, panel.stack);
                 tx(transaction, "apply", new Class<?>[]{});
                 log("layer up on physical display " + panel.id + ", layer stack " + panel.stack);
+                if (switchStartedNs != 0) {
+                    long elapsedMs = (System.nanoTime() - switchStartedNs) / 1_000_000L;
+                    log("hinge transition: switched to physical display " + panel.id + " in " + elapsedMs
+                        + " ms; 0 display buffers allocated; background and frame layers changed together");
+                    switchStartedNs = 0;
+                }
                 if (takeover) nTakeoverServices();
                 result = nRun(handle, surface, layer, format, dataspace, ready);
                 if (result != HINGE) break;
+                switchStartedNs = System.nanoTime();
                 int next = nHinge(handle);
                 if (next < 0) break;
                 folded = next > 0;
-                panel = panel(transaction, false, false, logical, folded);
+                panel = folded ? coverPanel : innerPanel;
                 powerOn(panel.token);
                 log("hinge: " + (folded ? "folded" : "unfolded") + "; switching to physical display "
                     + panel.id + ", layer stack " + panel.stack);
             }
         } finally {
-            for (Object gone : new Object[]{layer, back}) {
+            for (Object gone : new Object[]{layer}) {
                 if (gone == null) continue;
                 if (!tx(transaction, "remove", new Class<?>[]{SC}, gone)) tx(transaction, "hide", new Class<?>[]{SC}, gone);
             }
             tx(transaction, "apply", new Class<?>[]{});
-            for (Object s : new Object[]{surface, backSurface}) if (s != null) quiet(s, "release");
-            for (Object q : new Object[]{queue, backQueue}) if (q != null) quiet(q, "destroy");
+            for (Background background : backgrounds) {
+                if (!tx(transaction, "remove", new Class<?>[]{SC}, background.layer)) {
+                    tx(transaction, "hide", new Class<?>[]{SC}, background.layer);
+                }
+                quiet(background.surface, "release");
+                quiet(background.queue, "destroy");
+            }
+            quiet(surface, "release");
+            quiet(queue, "destroy");
             nClose(handle);
         }
         log("layer removed");
@@ -277,6 +305,32 @@ public final class OneiOSDisplay {
 
     private static void quiet(Object target, String method) {
         try { target.getClass().getMethod(method).invoke(target); } catch (Throwable ignored) { }
+    }
+
+    /** The cached background for a panel, or null when the guest frame already fits it exactly. */
+    private static Background backgroundFor(List<Background> backgrounds, Panel panel, int guestWidth, int guestHeight)
+            throws Exception {
+        for (Background background : backgrounds) {
+            if (background.panel.width == panel.width && background.panel.height == panel.height
+                    && background.panel.stack == panel.stack) {
+                return background;
+            }
+        }
+        int[] fit = nFit(guestWidth, guestHeight, panel.width, panel.height);
+        if (fit[2] == panel.width && fit[3] == panel.height) {
+            return null;
+        }
+        Object back = layer("OneiOS display background");
+        Object backQueue = queue("OneiOS display background", back, panel.width, panel.height, RGBX_8888);
+        Object backSurface = backQueue.getClass().getMethod("createSurface").invoke(backQueue);
+        Class<?> rect = Class.forName("android.graphics.Rect");
+        Object canvas = backSurface.getClass().getMethod("lockCanvas", rect).invoke(backSurface, (Object) null);
+        canvas.getClass().getMethod("drawColor", int.class).invoke(canvas, 0xff000000);
+        backSurface.getClass().getMethod("unlockCanvasAndPost", Class.forName("android.graphics.Canvas")).invoke(backSurface, canvas);
+        Background background = new Background(panel, back, backQueue, backSurface);
+        backgrounds.add(background);
+        log("preallocated the " + panel.width + "x" + panel.height + " background for display stack " + panel.stack);
+        return background;
     }
 
     // ---- the panel ----------------------------------------------------------------------------

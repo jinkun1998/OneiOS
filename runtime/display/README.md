@@ -79,9 +79,12 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   flush rectangles are clipped, unknown messages are ignored.
 - **Foldable hinge switching.** xnuhost sends `hinge {"XHDH", folded, 0, 0, 0}` when the phone's `flip` lid switch
   changes. The helper selects the inner display (`1812x2176`, layer stack `0`) when unfolded or the cover display
-  (`904x2316`, layer stack `1`) when folded, moves its SurfaceControl layer between the display stacks, rebuilds the
-  fitted frame and letterbox background for the new panel, and resumes posting. Verified on Galaxy Z Fold4 Boot 202
-  in both directions with frames continuing after each move.
+  (`904x2316`, layer stack `1`) when folded, moves its SurfaceControl layer between the display stacks, fits the frame
+  to the new panel, and resumes posting. The helper caches both panel geometries and preallocates both panel-sized
+  letterbox backgrounds before the first hinge, so a transition allocates no display buffer: it hides the old
+  background, shows the new one, changes the frame layer's stack, and applies one SurfaceControl transaction. The
+  transition elapsed time and zero-allocation proof are logged. Verified on Galaxy Z Fold4 Boot 202 in both directions
+  with frames continuing after each move; the preallocation path passed the `oneios-display` host tests on Parallels.
 - **Chunked direct guest RAM sharing (`XHDC` / `XHDB`).** When guest RAM is backed by fixed `4 MiB` `/dev/dma_heap/system`
   chunks rather than one contiguous `memfd`, `xnuhost` (`display::set_ram_chunks`) sends `Kind::MemoryChunks` (`XHDC`)
   with the slot table FD, followed by `Kind::MemoryBatch` (`XHDB`) messages carrying up to `MAX_FDS = 32` contiguous

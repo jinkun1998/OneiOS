@@ -710,6 +710,10 @@ capability. The tested values are not a Fold4 default because they did not beat 
   Phone-booted on Fold4; rejected experiments above are not defaults.
 - Display work remains available: [`dc1eec68`](https://github.com/jinkun1998/OneiOS/commit/dc1eec68) live-switches the
   Fold4 inner and cover displays and continues posting frames after each hinge transition.
+- Fold transitions now preallocate both panel-sized letterbox backgrounds before the first hinge and change the
+  background and frame layers in one SurfaceControl transaction. The helper allocates no display buffer during a hinge
+  switch and logs the transition elapsed time. The `oneios-display` host tests passed on Parallels; phone A/B timing
+  remains required before making this the Fold4's measured default.
 
 ---
 

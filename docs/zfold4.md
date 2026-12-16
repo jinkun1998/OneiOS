@@ -697,6 +697,10 @@ capability. The tested values are not a Fold4 default because they did not beat 
 
 **Changelog**
 
+- Targeted scheduling: [`0bce59f9`](https://github.com/jinkun1998/OneiOS/commit/0bce59f9) adds hosted patch 0137 and
+  `cpu-named-nice`, proving that a named iOS process can be demoted without being disabled. Parallels host checks
+  passed (`44/44` kernel tests, 11 CPU tests, 42 config tests and 18 ABI/header tests). Phone-proved in Boots 240–244;
+  the tested values are opt-in and were rejected as a Fold4 default because they did not beat the clean baseline.
 - Tooling: [`42a0d300`](https://github.com/jinkun1998/OneiOS/commit/42a0d300) recovers iOS logs after return and waits
   for SpringBoard before a settled exercise. Host-tested on Parallels: six focused `oneios-phone` cycle tests and the
   release build passed. Phone-proved in Boots 228–229.

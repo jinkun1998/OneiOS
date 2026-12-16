@@ -728,7 +728,9 @@ capability. The tested values are not a Fold4 default because they did not beat 
 - Automatic layout selection: [`7df271a0`](https://github.com/jinkun1998/OneiOS/commit/7df271a0) chooses Fold4's
   near-square inner panel (`2670x1878`, Duo `D77`) or phone-shaped cover panel (`1170x2532`, phone `D63`) from the
   helper's panel ratio. Both native paths use only the preferred-scale and watchdog fixups, and `phone hinge` can set
-  the starting fold state before boot. Parallels host checks passed; both layouts were phone-booted.
+  the starting fold state before boot. Parallels host checks passed; both layouts were phone-booted. The
+  repository-matching baseline kernel `d3b71797276532a3` was also phone-booted with `display-rotation=0`,
+  `scale status 0`, and the `2670x1878` inner frame.
 
 ---
 

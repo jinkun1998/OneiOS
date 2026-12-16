@@ -902,15 +902,14 @@ impl Session {
         if is_duo {
             machine.target_sub_type = Some(format!("{guest_target}AP"));
             machine.large_format_phone = true;
-            let folded = crate::input::lid_closed().unwrap_or(false);
-            machine.duo_inner = config.duo_inner_layout(folded);
-            if machine.duo_inner {
-                machine.display_rotation = 270;
-            }
+            let cover_layout = config
+                .cover_resolution
+                .is_some_and(|cover| cover.width == fb_width && cover.height == fb_height);
+            let inner_layout = config.duo_inner_layout(cover_layout);
+            machine.duo_inner = inner_layout;
             logi!(
-                "display: duo-layout={} (rotation={})",
-                if machine.duo_inner { "inner" } else { "adapted" },
-                machine.display_rotation
+                "display: layout={}",
+                if cover_layout { "cover" } else if inner_layout { "inner" } else { "adapted" }
             );
             if config.identity.is_empty() {
                 for arg in duo_identity_boot_args(guest_target, audio_tuning, machine.cameras != 0) {
@@ -1004,8 +1003,11 @@ impl Session {
         // needs.
         if config.scale_fixup {
             let build = self.image_set.as_ref().map(|s| s.build.as_str());
-            if config.duo_inner_layout(crate::input::lid_closed().unwrap_or(false)) {
-                config::duo_inner_scale_fixups(build, config.scale, &mut config.text_fixups);
+            let cover_layout = config
+                .cover_resolution
+                .is_some_and(|cover| cover.width == fb_width && cover.height == fb_height);
+            if config.native_layout(cover_layout) {
+                config::duo_native_scale_fixups(build, config.scale, &mut config.text_fixups);
             } else {
                 config::scale_fixups(build, config.scale, &mut config.text_fixups);
             }

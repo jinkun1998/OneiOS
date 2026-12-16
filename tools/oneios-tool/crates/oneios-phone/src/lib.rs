@@ -118,7 +118,7 @@ pub enum Command {
         #[arg(value_parser = clap::value_parser!(u8).range(0..=5))]
         state: Option<u8>,
     },
-    /// Moves the foldable's hinge switch during a session: folded or unfolded
+    /// Moves the foldable's hinge switch before or during a session: folded or unfolded
     Hinge {
         /// The hinge state
         #[arg(value_parser = ["folded", "unfolded"])]

@@ -215,7 +215,7 @@ named!(
 );
 named!(
     /// duo-layout=: adapted (the default) keeps the Fold4-specific portrait D77 layout; inner uses iPhone Duo's
-    /// native 1878x2670 inner display and landscape orientation.
+    /// native 2670x1878 landscape inner display.
     DuoLayout { Adapted = "adapted", Inner = "inner" }
 );
 named!(
@@ -756,10 +756,10 @@ pub struct Config {
     /// bench run) instead of PANEL_*, for a phone whose panel is not the S24 Ultra's (the Galaxy S25 and A56:
     /// 1080x2340@120). None: unset; hz 0: not given.
     pub panel_fallback: Option<PanelMode>,
-    /// cover-resolution=WxH: the guest frame used when a foldable session starts folded. None: unset; the normal
+    /// cover-resolution=WxH: the guest frame used for Fold4's phone-shaped cover panel. None: unset; the normal
     /// inner-display frame is used. The refresh rate stays the panel's.
     pub cover_resolution: Option<PanelMode>,
-    /// duo-layout=: adapted (the default) or inner (the native iPhone Duo inner display).
+    /// duo-layout=: adapted (the default) or inner (the native iPhone Duo landscape inner display).
     pub duo_layout: DuoLayout,
     /// UI scale, pixels per point: 3 (480x1040 points, the default) or 2 (720x1560)
     pub scale: u32,
@@ -2155,11 +2155,12 @@ impl Config {
         self.panel_fallback = self.panel_fallback.or(image.panel_fallback).or(device.panel_fallback);
         take!(self, image, "cover-resolution", cover_resolution);
         take!(self, image, "duo-layout", duo_layout);
+        take!(self, image, "scale", scale);
         if self.duo_layout == DuoLayout::Inner {
             if self.width != 0 || self.height != 0 || image.width != 0 || image.height != 0 {
                 return Err(ConfigError::new("duo-layout=inner owns width and height"));
             }
-            if (self.given("scale") && self.scale != 3) || (image.given("scale") && image.scale != 3) {
+            if self.scale != 3 {
                 return Err(ConfigError::new("duo-layout=inner requires scale=3"));
             }
             self.scale = 3;
@@ -2170,7 +2171,6 @@ impl Config {
         if self.display_format == DisplayFormat::Rgba16f && self.display == DisplayBackend::Drm {
             return Err(ConfigError::new("display-format=rgba16f needs --display shm"));
         }
-        take!(self, image, "scale", scale);
         // The host phone's guest frame (width, height and its UI scale, taken as one): only where neither the command line
         // nor the image set gives a width or a height. Its scale then wins over the image set's, which is the scale of the
         // panel-sized frame roottweak made the image for, but not over the command line's. The galaxy-a56 row: 720x1560 @2x,
@@ -2827,17 +2827,17 @@ impl Config {
             mode.hz = self.hz;
         }
         if self.duo_layout == DuoLayout::Inner {
-            mode.width = 1878;
-            mode.height = 2670;
+            mode.width = 2670;
+            mode.height = 1878;
         }
         mode
     }
 
-    /// The guest's mode for the current fold state. A folded session uses cover-resolution= when it is set; an
-    /// unfolded session and a session without it keep the normal display mode.
+    /// The guest's mode for the current panel and fold state. A phone-shaped cover panel uses cover-resolution= when
+    /// it is set; an inner panel and a session without it keep the normal display mode.
     pub fn display_mode_for_fold(&self, panel: Option<&PanelMode>, folded: bool) -> PanelMode {
         let mut mode = self.display_mode(panel);
-        if folded {
+        if self.cover_layout(panel, folded) {
             if let Some(cover) = self.cover_resolution {
                 mode.width = cover.width;
                 mode.height = cover.height;
@@ -2846,11 +2846,32 @@ impl Config {
         mode
     }
 
-    /// Whether this boot uses iPhone Duo's native inner layout. A folded boot with cover-resolution= uses the compact
-    /// straight-phone cover layout instead.
-    pub fn duo_inner_layout(&self, folded: bool) -> bool {
-        self.duo_layout == DuoLayout::Inner && !(folded && self.cover_resolution.is_some())
+    /// Whether this boot uses the compact straight-phone cover layout. The helper's panel dimensions are decisive:
+    /// Fold4's cover is 904x2316 (a phone-shaped ratio), while its inner panel is 1812x2176 (near-square). The lid is
+    /// the fallback when the panel is unknown.
+    pub fn cover_layout(&self, panel: Option<&PanelMode>, folded: bool) -> bool {
+        self.cover_resolution.is_some()
+            && (panel.is_some_and(cover_panel_ratio) || (panel.is_none() && folded))
     }
+
+    /// Whether this boot uses iPhone Duo's native landscape inner layout.
+    pub fn duo_inner_layout(&self, cover: bool) -> bool {
+        self.duo_layout == DuoLayout::Inner && !cover
+    }
+
+    /// Whether this boot uses the native iPhone layout fixups. The inner screen keeps Duo's native landscape metrics;
+    /// the cover keeps the standard phone metrics and leaves Fold4's portrait D77 patches out.
+    pub fn native_layout(&self, cover: bool) -> bool {
+        cover || self.duo_inner_layout(cover)
+    }
+}
+
+/// Fold4's cover panel is phone-shaped, while its inner panel is near-square. A ratio below 0.55 identifies the cover
+/// without depending on a stale hinge event.
+fn cover_panel_ratio(panel: &PanelMode) -> bool {
+    let long = panel.width.max(panel.height) as u64;
+    let short = panel.width.min(panel.height) as u64;
+    long != 0 && short * 100 / long <= 55
 }
 
 /// The boot arguments when neither the command line nor the image set gives any.
@@ -3318,10 +3339,10 @@ pub fn scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFixups) {
     }
 }
 
-/// The @3x fixups for iPhone Duo's native inner display: preferredScale and the FBProcess watchdog fix stay; the
-/// Fold4-adapted D77, split-status-bar, portrait Home Screen and portrait page-slot patches do not. With the native
-/// 1878x2670 frame, SpringBoard must select the Duo's own landscape layout rather than the adapted portrait one.
-pub fn duo_inner_scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFixups) {
+/// The @3x fixups for iPhone Duo's native layouts: preferredScale and the FBProcess watchdog fix stay; the
+/// Fold4-adapted D77, split-status-bar, portrait Home Screen and portrait page-slot patches do not. The native inner
+/// frame selects Duo's landscape layout and right-edge control rail; the straight-phone cover selects phone metrics.
+pub fn duo_native_scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFixups) {
     if scale != 3 || build != Some("24B91034") {
         return;
     }

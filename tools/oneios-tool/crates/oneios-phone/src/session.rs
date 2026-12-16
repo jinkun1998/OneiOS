@@ -556,12 +556,10 @@ pub fn inject(adb: &Adb, g: &Gesture) -> Result<()> {
 }
 
 /// Moves the foldable's hinge switch: 1 folded, 0 unfolded. The root script finds the input node named "flip" by
-/// name, so event numbers changing between boots do not matter.
+/// name, so event numbers changing between boots do not matter. This works before or during a session: a folded
+/// session starts with the cover layout, while a live move switches the active panel.
 pub fn hinge(adb: &Adb, folded: bool) -> Result<()> {
     adb.need_root()?;
-    if !adb.session_open()? {
-        bail!("no session is open: the hinge switch belongs to the running iOS session");
-    }
     let value = if folded { 1 } else { 0 };
     let script = format!(
         "for e in /dev/input/event*; do n=$(getevent -lp \"$e\" 2>/dev/null | sed -n 's/^[[:space:]]*name:[[:space:]]*\"\\(.*\\)\"/\\1/p' | head -n 1); [ \"$n\" = flip ] || continue; sendevent \"$e\" 5 0 {value}; sendevent \"$e\" 0 0 0; exit 0; done; exit 42"

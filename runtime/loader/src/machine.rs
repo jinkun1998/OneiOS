@@ -190,7 +190,7 @@ pub struct Machine {
     /// large-format-phone without an identity tree (iPhone Duo / V68: 2034 artwork subtype,
     /// large-format-phone=1, supports-apple-pencil=1, ui-pip=1, APPLE11 featureset)
     pub large_format_phone: bool,
-    /// iPhone Duo's native inner display rather than the Fold4-adapted portrait layout.
+    /// iPhone Duo's native landscape inner display rather than the Fold4-adapted portrait layout.
     pub duo_inner: bool,
     /// /product artwork-display-gamut, default "P3" (with an identity) or "sRGB"
     pub display_gamut: Option<String>,
@@ -205,8 +205,6 @@ pub struct Machine {
     pub display_height: u32,
     pub display_scale: u32,
     pub display_hz: u32,
-    /// /chosen display-rotation: 0 normally, 270 for the native Duo inner display.
-    pub display_rotation: u32,
     /// The panel's rounded corners in points (0 = say nothing): /product display-corner-radius, two little-endian
     /// u32s, the radius and 1 (24A446's V54 tree has 62 and 1 on the 62-point Pro Max). iOS insets the status bar and
     /// masks the screen by it; without it the guest lays out for square corners and the phone's own corner cut clips
@@ -323,7 +321,6 @@ impl Default for Machine {
             display_height: 0,
             display_scale: 0,
             display_hz: 0,
-            display_rotation: 0,
             corner_radius: 0,
             artwork_subtype: 0,
             cameras: 0,
@@ -864,7 +861,7 @@ impl Machine {
             // The UI scale: MobileGestalt's main-screen-scale. The display driver publishes the same two words and
             // refuses to start its scale policy on a value that differs (LegacyDisplayProbe.cpp publishOrMatchWord).
             chosen.put_u32("display-scale", self.display_scale);
-            chosen.put_u32("display-rotation", self.display_rotation);
+            chosen.put_u32("display-rotation", 0);
         }
         if self.host_vector != 0 {
             let host = chosen.add("xnuhost");
@@ -975,6 +972,9 @@ impl Machine {
             product.put_u32("artwork-device-subtype", subtype);
             product.put_str("artwork-display-gamut", self.display_gamut.as_deref().unwrap_or("sRGB"));
             product.put_str("artwork-dynamic-displaymode", "0");
+            if self.duo_inner {
+                product.put_u32("island-notch-location", 0x90);
+            }
             product.put_str("graphics-featureset-class", "APPLE11");
             set_featuresets(
                 product,
@@ -988,8 +988,8 @@ impl Machine {
             // overlay `<SBWindowSceneAuxiliaryContentWindow>` with `homeGestureConsumption: Always`, and globally
             // disable system gestures and `DismissCoverSheet`. Omitting them keeps `SB-main` on `.default:pri`
             // with touch & `DismissCoverSheet` working. The adapted Fold4 profile keeps its D77 and split-status-bar
-            // patches; the opt-in native Duo profile instead publishes the inner display's rotation and island
-            // location and leaves those adapted patches out.
+            // patches; the opt-in native Duo profile instead publishes the island location and leaves those adapted
+            // patches out.
         } else {
             product.put_str("product-name", "OneiOS guest");
             // The product (xnuhost: the iPhone X's for an iOS 16.5 image set, the iPhone18,2's for iOS 27): MobileGestalt
@@ -1029,9 +1029,6 @@ impl Machine {
                 b"APPLE9:APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0\0",
                 self.astc,
             );
-        }
-        if self.duo_inner {
-            product.put_u32("island-notch-location", 0x90);
         }
         // The artwork scale follows the UI scale (the identity tree's is the iPhone panel's 3). The artwork subtype is
         // the identity's own, or (no identity) the panel's: 2340 on a 1080x2340 panel (the iPhone 12/13 mini's grid),
@@ -1429,7 +1426,7 @@ mod memory_class_tests {
     }
 
     #[test]
-    fn duo_inner_layout_sets_native_rotation_and_island() {
+    fn duo_inner_layout_sets_island_location() {
         let mut m = machine(MemoryClass::Off, 6144);
         m.model = Some("iPhone19,4".into());
         m.target_type = Some("V68".into());
@@ -1437,10 +1434,8 @@ mod memory_class_tests {
         m.large_format_phone = true;
         m.duo_inner = true;
         m.display_scale = 3;
-        m.display_rotation = 270;
-        let tree = m.tree().unwrap();
-        assert_eq!(tree.find("chosen").unwrap().get("display-rotation").unwrap().value, 270u32.to_le_bytes());
-        let product = tree.find("product").unwrap();
+        let product = m.tree().unwrap().find("product").unwrap().clone();
         assert_eq!(product.get("island-notch-location").unwrap().value, 0x90u32.to_le_bytes());
     }
+
 }

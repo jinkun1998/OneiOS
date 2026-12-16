@@ -459,13 +459,13 @@ fn policy_device_for_selects_iphone19_4_and_keeps_iphone18_2_default() {
         let adt = d.get("adt").unwrap();
         assert_eq!(int_of(adt.get("product").unwrap(), "artwork-device-subtype"), 2034);
     }
-    let native = config::device_for(None, Some("device-iphone19,4-native.toml"), None).unwrap();
-    let native_display = native.get("display").unwrap();
+    let inner = config::device_for(None, Some("device-iphone19,4-inner.toml"), None).unwrap();
+    let inner_display = inner.get("display").unwrap();
     assert_eq!(
-        (int_of(native_display, "width"), int_of(native_display, "height"), int_of(native_display, "scale")),
-        (1878, 2670, 3)
+        (int_of(inner_display, "width"), int_of(inner_display, "height"), int_of(inner_display, "scale")),
+        (2670, 1878, 3)
     );
-    assert_eq!(native_display.get("points").cloned().unwrap(), Value::List(vec![Value::Int(626), Value::Int(890)]));
+    assert_eq!(inner_display.get("points").cloned().unwrap(), Value::List(vec![Value::Int(890), Value::Int(626)]));
     assert!(config::device_for(None, Some("iPhone99,9"), None).is_err());
 }
 

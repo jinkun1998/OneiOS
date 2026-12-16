@@ -4139,7 +4139,9 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         (None, false, false)
     };
     let folded = crate::input::lid_closed().unwrap_or(false);
-    let cover_session = session && backend == DisplayBackend::Shm && folded;
+    let cover_session = session
+        && backend == DisplayBackend::Shm
+        && c.cover_layout(if known { panel.as_ref() } else { None }, folded);
     let mode = c.display_mode_for_fold(if known { panel.as_ref() } else { None }, cover_session);
     if cover_session {
         if let Some(cover) = c.cover_resolution {

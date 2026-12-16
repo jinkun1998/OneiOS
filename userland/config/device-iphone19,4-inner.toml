@@ -1,5 +1,5 @@
-# The native iPhone Duo guest profile used by opt-in `duo-layout=inner` on Galaxy Z Fold4.
-# Read by root tweaks (`oneios-tool image tweaks --config userland/config --device device-iphone19,4-native.toml`).
+# The corrected inner guest profile used by opt-in `duo-layout=inner` on Galaxy Z Fold4.
+# Read by root tweaks (`oneios-tool image tweaks --config userland/config --device device-iphone19,4-inner.toml`).
 
 [device]
 product = "iPhone19,4"
@@ -12,12 +12,12 @@ os = "iOS"
 version = "27.2.1"
 
 [display]
-# iPhone Duo's native inner display: 1878x2670 at 430 ppi. The V68 device tree's inner display uses rotation 270, so
-# the opened device presents its regular-width landscape UI and right-edge control rail.
-width = 1878
-height = 2670
+# iPhone Duo's native landscape inner frame: 2670x1878 at 430 ppi. Fold4's near-square inner panel shows it with
+# top/bottom letterboxing, preserving Duo's regular-width layout and right-edge controls without cropping.
+width = 2670
+height = 1878
 scale = 3
-points = [626, 890]
+points = [890, 626]
 ppi = 430
 orientation = "landscape"
 refresh_hz = 120
@@ -69,8 +69,8 @@ baseband = "DT has baseband node; omit without modem so CommCenter does not abor
 ProductType = "iPhone19,4"
 DeviceClass = "iPhone"
 DeviceClassNumber = "1"
-"main-screen-width" = "1878"
-"main-screen-height" = "2670"
+"main-screen-width" = "2670"
+"main-screen-height" = "1878"
 "main-screen-scale" = "3"
 ArtworkDeviceSubType = "2034"
 

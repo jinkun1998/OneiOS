@@ -19,8 +19,8 @@ https://github.com/user-attachments/assets/f8e98ebb-fdb5-4bd8-8a6a-9f1b3f9132be
 | **Zero-copy `kgsl-vbo`** | ✅ works | [`gpu3d_kgsl_vbo.rs`](../runtime/xnuhost/src/gpu3d_kgsl_vbo.rs) (`Route 2A`, `/dev/dma_heap/system` `4 MiB` chunks + per-ctx VBO + async background `unbind_worker`); `unbacked 0, refused 0, not retired 0`, peak `KGSL kernel_max 1.50–1.88 MiB` | Phone-booted (Boots 25–27) & `gpu3d_kgsl_vbo::tests` (12/12) |
 | **ARMv9.5 CSSC (`v95`)** | ✅ works | `mlock2(MLOCK_ONFAULT)` `2 MiB` trampoline + `48 MiB` shadow + `12 MiB` subcache pools (`cssc_fd`); `+0/+0` unlowered traps | Phone-booted (Boot 21+) |
 | **Inner & Cover Displays** | ✅ works | Inner `1812x2176@120` presents `2007x2412@3x` (`669x804` pt) BGRX sRGB via chunked AHB direct copy (`XHDC`/`XHDB` `961–1025 x 4 MiB` chunks, `display-ack=send`) + non-direct `scanout_write_gen` elision; `0` fallback copies after startup. The `flip` hinge state moves the SurfaceControl layer between inner stack `0` and cover stack `1` (`904x2316`), refits the frame and resumes posting | Phone-booted (Boots 26–27, 202) & `oneios-display` (61/61) |
-| **Compact Cover Layout** | host-tested only | Opt-in `cover-resolution=1170x2532` starts a folded Fold4 session at `390x844` points with `scale=3`, so iOS uses its phone-width idiom on the `904x2316` cover panel. It does not yet reflow after unfolding | Parallels host tests; phone A/B pending |
-| **Native Duo Inner Layout** | host-tested only | Opt-in `duo-layout=inner` uses iPhone Duo's native `1878x2670` inner display at `scale=3`, publishes rotation `270` and island location `0x90`, and leaves out the Fold4-adapted portrait D77, split-status-bar, portrait Home Screen and portrait page-slot patches. The fitted output uses no stretching. The matching `device-iphone19,4-native.toml` root-tweak profile keeps the default adapted image unchanged. It does not yet reflow after a live hinge move | Parallels host tests; phone A/B pending |
+| **Compact Cover Layout** | ✅ works | Opt-in `cover-resolution=1170x2532` automatically selects Fold4's phone-shaped `904x2316` cover panel and starts at `390x844` points with `scale=3`. The native phone fixups replace Fold4's portrait D77 patches; iOS reported `screenType D63`, `main display width 1170 height 2532`, and `390x844@3x`. It does not yet reflow after unfolding | Phone-booted; Parallels host tests |
+| **Native Duo Inner Layout** | ✅ works | Opt-in `duo-layout=inner` uses iPhone Duo's native `2670x1878` landscape frame at `scale=3`, publishes the island location and leaves out the Fold4-adapted portrait patches, so SpringBoard selects Duo's regular-width landscape layout and right-edge control rail. Fold4's near-square panel shows top/bottom letterboxing without cropping. iOS reported `screenType D77`, `main display width 1878 height 2670 framebuffer width 2670 height 1878`, and `890x626@3x`. The earlier `1878x2670` rotation attempt was phone-booted but rejected: the helper scaled it to `1531x2176` inside the `1812x2176` panel, leaving side bars and a square, cut-off-looking UI. The corrected mode does not yet reflow after a live hinge move | Phone-booted; Parallels host tests |
 | **Touch & S Pen** | ✅ works | `sec_touchscreen` (`event14`) & `sec_e-pen` (`event17`) with pressure (`0..4095`), distance (`0..255`), and tilt | Phone-booted |
 | **Wi-Fi & AirDrop/AirPlay** | ✅ works | `wlan0` AF_PACKET + vendor HIDL `ISupplicant`, `wifip2pd` / `airplayd` enabled | Phone-booted |
 | **Bluetooth** | ✅ works | Android 12 vendor HIDL `IBluetoothHci@1.0`; controller initializes cleanly and receives LE advertising packets | Phone-booted |
@@ -717,12 +717,14 @@ capability. The tested values are not a Fold4 default because they did not beat 
   transaction. The helper allocates no display buffer during a hinge switch and logs the transition elapsed time.
 - Compact cover mode: [`de9547c8`](https://github.com/jinkun1998/OneiOS/commit/de9547c8) adds opt-in
   `cover-resolution=1170x2532` for a session started folded, plus hinge-before-hello protocol handling and focused
-  tests. Parallels host checks passed: `xnuhost` `413/413`, display `62/62` plus `24` displayctl checks, switch catalog
-  `11/11`, and clippy for the changed crates. Phone A/B timing and layout remain required before making either the
-  Fold4's measured default.
-- Native Duo inner profile: [`264c404b`](https://github.com/jinkun1998/OneiOS/commit/264c404b) adds opt-in `duo-layout=inner`, the native `1878x2670` inner frame, rotation
-  `270`, island location `0x90`, and the native-only V68 fixup set. Focused `xnuhost`, `xnuloader` and switch-catalog
-  tests passed on Parallels. Phone boot and live fold/unfold reflow remain unproved; the adapted default is unchanged.
+  tests. The corrected mode detects Fold4's `904x2316` cover panel by ratio, uses the native phone fixups, and
+  phone-booted as `390x844@3x` with SpringBoard `screenType D63`.
+- Native Duo inner profile: [`264c404b`](https://github.com/jinkun1998/OneiOS/commit/264c404b) first added opt-in
+  `duo-layout=inner`. Its `1878x2670` rotation attempt was phone-booted, but the helper fitted it to `1531x2176`
+  inside the `1812x2176` panel and the owner rejected the square, cut-off-looking UI. The corrected mode uses the
+  native `2670x1878` landscape frame, which preserves Duo's right-edge controls and letterboxes on Fold4's near-square
+  inner panel without cropping. It phone-booted as `890x626@3x` with SpringBoard `screenType D77`; live fold/unfold
+  reflow remains unproved, and the adapted default is unchanged.
 
 ---
 

@@ -2339,7 +2339,7 @@ oneios-tool phone backlight status            # the panel's level, max_brightnes
 oneios-tool phone inject tap X Y              # a finger tap written into the touch screen's evdev node (percent; x across, y down)
 oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe of STEPS moves over MS ms (a page flick by default)
 oneios-tool phone device-state [0..5]        # print or set Android's foldable device state (CLOSED, TENT, HALF_OPENED, OPENED)
-oneios-tool phone hinge folded|unfolded      # move the Fold4's flip switch during an open session; xnuhost and the display helper switch panels
+oneios-tool phone hinge folded|unfolded      # move the Fold4's flip switch before or during a session; a folded boot starts on the cover panel
 oneios-tool phone exercise                   # run the repeatable Fold4 ten-gesture UI workload in an open session; prints touch-to-frame p50/p95/max and each action's result
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
@@ -2808,10 +2808,11 @@ from it (Boot 15f). Points are percents (x across, y down).
 
 **`phone device-state [0..5]`, `phone hinge folded|unfolded`, `phone exercise` (2026-12-15).** `device-state`
 prints Android's foldable state or sets `CLOSED` (`0`), `TENT` (`1`), `HALF_OPENED` (`2`), `OPENED` (`3`) through
-Android's own service. `hinge` is the Fold4-specific switch used during an open session: it finds the evdev node named
-`flip` and changes `SW_LID`; xnuhost reports the state to the display helper, which moves its SurfaceControl layer
-between the inner display and stack `0` and the cover display and stack `1`. Boot 202 proved folded and unfolded in
-both directions. `exercise` runs the same repeatable ten-gesture workload as `cycle --exercise` in an already-open
+Android's own service. `hinge` is the Fold4-specific switch: it finds the evdev node named `flip` and changes
+`SW_LID`. Before a session, it selects the boot's starting panel and guest layout; during a session, xnuhost reports
+the state to the display helper, which moves its SurfaceControl layer between the inner display and stack `0` and the
+cover display and stack `1`. Boot 202 proved folded and unfolded in both directions. `exercise` runs the same
+repeatable ten-gesture workload as `cycle --exercise` in an already-open
 session: unlock, page and Control Center swipes, app launch, three scrolls and app close, two seconds apart. It
 reads the session log after the last gesture and prints measured touch-to-frame p50/p95/max plus each action's
 result, so a standalone A/B run needs no second command.
@@ -3997,7 +3998,7 @@ oneios-tool image tweaks boot-check --data DATA_VOLUME [--root OS_TREE] [--ignor
 ```
 
 `apply`'s options are `roottweak apply`'s (`--group`, `--no-group`, `--keep`, `--disable`, `--scale 2|3`, `--build`,
-`--device iPhone18,2|iPhone19,4|device-iphone19,4-native.toml`,
+`--device iPhone18,2|iPhone19,4|device-iphone19,4-inner.toml`,
 `--any-version`, `--helpers`, `--metal-plugin`, `--metal-plugin-unchecked`, `--metal-client`, `--camera-plugin`,
 `--appos`, `--no-setup|migration|watchdogs|awake|coreanimation`, `--lighter-visuals`, `--plain-keybag`,
 `--keep-recover-on-crash`, `--config`), a later one over an earlier one as argparse has it. `hook` reads what

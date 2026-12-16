@@ -268,7 +268,13 @@ pub fn recv_hello(fd: BorrowedFd<'_>, timeout_ms: i32) -> Result<Frame> {
     let got = loop {
         match sys::recv_packet(fd, &mut packet, 0) {
             Err(Errno(libc::EINTR)) => continue,
-            r => break r?,
+            r => {
+                let got = r?;
+                if Message::parse(&packet[..got.length.min(Message::BYTES)]).is_some_and(|m| m.is(Kind::Hinge)) {
+                    continue;
+                }
+                break got;
+            }
         }
     };
     // Every descriptor that came is ours to close (dropped); the first is the frame.

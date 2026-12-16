@@ -665,6 +665,16 @@ fn test_panel_report() {
     assert_eq!(recv_message(b.as_fd()), Message::new(Kind::Panel, 1440, 3120, 120, 1));
 }
 
+#[test]
+fn test_hinge_before_hello() {
+    let (client, server) = sys::seqpacket_pair().unwrap();
+    let frame = memfd("test-frame", 64 * 48 * 4).unwrap();
+    Message::new(Kind::Hinge, 1, 0, 0, 0).send(server.as_fd(), &[], 0).unwrap();
+    send_hello(server.as_fd(), 64, 48, 256, FORMAT_BGRX, frame.as_fd()).unwrap();
+    let hello = recv_hello(client.as_fd(), 1000).unwrap();
+    assert_eq!((hello.width, hello.height, hello.stride), (64, 48, 256));
+}
+
 /// The first post waits for SESSION/ready (2026-11-15: the layer covers the OneOS boot screen, and the frames before
 /// ready are black or the console): held while it is missing, not once it is there, never without a session.
 #[test]

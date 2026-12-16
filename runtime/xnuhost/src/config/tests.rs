@@ -1425,6 +1425,45 @@ fn display_mode() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn cover_resolution() {
+    let dir = testdir("cover-resolution");
+    let image = image_set(&dir, "image");
+    let path = format!("{image}/xnuhost.conf");
+    write(&path, "cover-resolution=1170x2532\n");
+    let pm = |width, height, hz| PanelMode { width, height, hz };
+    let base = ["--image", &image, "--mode", "bench", "--set", "host-device=none"];
+
+    let mut c = Config::new();
+    assert!(c.cover_resolution.is_none());
+    assert!(c.set("cover-resolution", "1170x2532").is_ok());
+    assert_eq!(c.cover_resolution, Some(pm(1170, 2532, 0)));
+    c.width = 2007;
+    c.height = 2412;
+    assert_eq!(c.display_mode_for_fold(Some(&pm(904, 2316, 120)), true), pm(1170, 2532, 120));
+    assert_eq!(c.display_mode_for_fold(Some(&pm(1812, 2176, 120)), false), pm(2007, 2412, 120));
+    for bad in ["", "1170", "1170x", "x2532", "0x2532", "1170x0", "1170x2532@120", "20000x2532"] {
+        assert!(c.set("cover-resolution", bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(c.cover_resolution, Some(pm(1170, 2532, 0)));
+
+    let c = run(&base).unwrap();
+    assert_eq!(c.cover_resolution, Some(pm(1170, 2532, 0)));
+    let c = run(&[
+        "--image",
+        &image,
+        "--mode",
+        "bench",
+        "--set",
+        "host-device=none",
+        "--set",
+        "cover-resolution=1080x2400",
+    ])
+    .unwrap();
+    assert_eq!(c.cover_resolution, Some(pm(1080, 2400, 0)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // ---- the host phone (onebridges::hw, host_device_layer; docs/hardware.md "The host device") -------------------------
 // Each known phone's defaults under the command line and the image set, an unknown phone, a forced one, detection off;
 // and the proof that the S24 Ultra's entry and an unknown phone finish to exactly the config of detection off (today's).
@@ -2565,9 +2604,10 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 15] = [
+    const LOOSE: [&str; 16] = [
         "host-device",
         "panel-fallback",
+        "cover-resolution",
         "text-fixup",
         "camera-model",
         "clusters",

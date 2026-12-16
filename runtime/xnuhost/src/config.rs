@@ -530,6 +530,7 @@ const GIVEN_KEYS: &[&str] = &[
     "display",
     "display-format",
     "panel-fallback",
+    "cover-resolution",
     "scale",
     "scale-fixup",
     "corner-radius",
@@ -749,6 +750,9 @@ pub struct Config {
     /// bench run) instead of PANEL_*, for a phone whose panel is not the S24 Ultra's (the Galaxy S25 and A56:
     /// 1080x2340@120). None: unset; hz 0: not given.
     pub panel_fallback: Option<PanelMode>,
+    /// cover-resolution=WxH: the guest frame used when a foldable session starts folded. None: unset; the normal
+    /// inner-display frame is used. The refresh rate stays the panel's.
+    pub cover_resolution: Option<PanelMode>,
     /// UI scale, pixels per point: 3 (480x1040 points, the default) or 2 (720x1560)
     pub scale: u32,
     /// the QuartzCore text fixups a scale of 3 needs (scale_fixups): on by default
@@ -1266,6 +1270,7 @@ impl Config {
             height: 0,
             hz: 0,
             panel_fallback: None,
+            cover_resolution: None,
             scale: 3,
             scale_fixup: true,
             corner_radius: 0,
@@ -1498,6 +1503,9 @@ impl Config {
             }
             // WxH or WxH@HZ: the mode a session assumes when the panel cannot be read (panel_fallback)
             "panel-fallback" => self.panel_fallback = Some(panel_fallback(value).ok_or(BadSetting)?),
+            "cover-resolution" => {
+                self.cover_resolution = Some(panel_fallback(value).filter(|m| m.hz == 0).ok_or(BadSetting)?)
+            }
             "scale" => {
                 let scale = parse::atoi(value) as u32;
                 fmt_ok(scale == 2 || scale == 3)?;
@@ -2135,6 +2143,7 @@ impl Config {
         }
         // panel-fallback: the command line's, else the image set's, else the host phone's
         self.panel_fallback = self.panel_fallback.or(image.panel_fallback).or(device.panel_fallback);
+        take!(self, image, "cover-resolution", cover_resolution);
         take!(self, image, "display-direct", display_direct);
         take!(self, image, "display-format", display_format);
         // The KMS back end scans out 32-bit pixels: half floats only go to a display helper (shm) or nowhere.
@@ -2796,6 +2805,19 @@ impl Config {
         }
         if self.hz != 0 {
             mode.hz = self.hz;
+        }
+        mode
+    }
+
+    /// The guest's mode for the current fold state. A folded session uses cover-resolution= when it is set; an
+    /// unfolded session and a session without it keep the normal display mode.
+    pub fn display_mode_for_fold(&self, panel: Option<&PanelMode>, folded: bool) -> PanelMode {
+        let mut mode = self.display_mode(panel);
+        if folded {
+            if let Some(cover) = self.cover_resolution {
+                mode.width = cover.width;
+                mode.height = cover.height;
+            }
         }
         mode
     }

@@ -4138,7 +4138,14 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
     } else {
         (None, false, false)
     };
-    let mode = c.display_mode(if known { panel.as_ref() } else { None });
+    let folded = crate::input::lid_closed().unwrap_or(false);
+    let cover_session = session && backend == DisplayBackend::Shm && folded;
+    let mode = c.display_mode_for_fold(if known { panel.as_ref() } else { None }, cover_session);
+    if cover_session {
+        if let Some(cover) = c.cover_resolution {
+            logi!("display: cover-resolution={}x{} selected for the folded session", cover.width, cover.height);
+        }
+    }
     let format = c.display_format.pixels();
     let bpp = pixels::bpp(format);
     let (width, height) = (mode.width, mode.height);
@@ -4177,7 +4184,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         present_ahb: c.display_present_ahb,
         ack_send: c.display_ack_send,
         headless: AtomicBool::new(false),
-        folded: AtomicBool::new(crate::input::lid_closed().unwrap_or(false)),
+        folded: AtomicBool::new(folded),
         drm_wake: drm.as_ref().and_then(|_| {
             // SAFETY: a new eventfd of ours, owned from here on.
             let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };

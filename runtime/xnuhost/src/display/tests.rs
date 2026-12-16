@@ -61,7 +61,13 @@ fn helper(path: PathBuf, report: (u32, u32, u32)) -> Option<(u32, u32, u32, u32,
     xhd::send_panel(fd.as_fd(), report.0, report.1, report.2, 0).ok()?;
     dsys::poll_one(fd.as_fd(), libc::POLLIN, 15000, true).ok()?;
     let mut packet = [0u8; Message::BYTES];
-    let got = dsys::recv_packet(fd.as_fd(), &mut packet, 0).ok()?;
+    let got = loop {
+        let got = dsys::recv_packet(fd.as_fd(), &mut packet, 0).ok()?;
+        if Message::parse(&packet[..got.length.min(Message::BYTES)]).is_some_and(|m| m.is(Kind::Hinge)) {
+            continue;
+        }
+        break got;
+    };
     let m = Message::parse(&packet[..got.length]).filter(|m| m.is(Kind::Hello))?;
     let (size, _) = dsys::file_size(got.fds.first()?.as_fd()).ok()?;
     Some((m.a, m.b, m.c, m.d, size))
@@ -335,7 +341,7 @@ fn the_serial_post_option() {
                 let fd = xhd::connect(&path, 3000, &xhd::no_stop).ok()?;
                 xhd::send_panel(fd.as_fd(), 1440, 3120, 120, 0).ok()?;
                 let mut kinds = Vec::new();
-                while kinds.len() < 3 && !kinds.contains(&Kind::Flush) {
+                while !kinds.contains(&Kind::Flush) {
                     let revents = dsys::poll_one(fd.as_fd(), libc::POLLIN, 15000, true).ok()?;
                     if revents == 0 {
                         break;
@@ -353,9 +359,9 @@ fn the_serial_post_option() {
             init(&c).expect("display init");
             let kinds = helper.join().unwrap().expect("the helper's messages");
             let want = if options != 0 {
-                vec![Kind::Hello, Kind::Options, Kind::Flush]
+                vec![Kind::Hinge, Kind::Hello, Kind::Options, Kind::Flush]
             } else {
-                vec![Kind::Hello, Kind::Flush]
+                vec![Kind::Hinge, Kind::Hello, Kind::Flush]
             };
             assert_eq!(kinds, want);
         });

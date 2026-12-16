@@ -426,6 +426,18 @@ pub const SWITCHES: &[Switch] = &[
              (sheng-vsync-grid=1). The 120 fps A/B switch.",
         )
     },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "display",
+        ..text(
+            conf("duo-layout", Kind::Choice(&["adapted", "inner"]), "adapted", Some("adapted")),
+            "Display",
+            "iPhone Duo inner layout",
+            "adapted: keep the Fold4-specific portrait D77 layout. inner: use iPhone Duo's native 1878x2670 inner \
+             display, landscape rotation and native status/navigation provider. A folded cover session with \
+             cover-resolution= keeps the compact phone layout.",
+        )
+    },
     text(
         conf("decoder", Kind::Choice(&["auto", "off"]), "auto", Some("off")),
         "Video",

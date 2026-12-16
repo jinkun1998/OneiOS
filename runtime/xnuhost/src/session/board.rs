@@ -902,6 +902,16 @@ impl Session {
         if is_duo {
             machine.target_sub_type = Some(format!("{guest_target}AP"));
             machine.large_format_phone = true;
+            let folded = crate::input::lid_closed().unwrap_or(false);
+            machine.duo_inner = config.duo_inner_layout(folded);
+            if machine.duo_inner {
+                machine.display_rotation = 270;
+            }
+            logi!(
+                "display: duo-layout={} (rotation={})",
+                if machine.duo_inner { "inner" } else { "adapted" },
+                machine.display_rotation
+            );
             if config.identity.is_empty() {
                 for arg in duo_identity_boot_args(guest_target, audio_tuning, machine.cameras != 0) {
                     let key = arg.split('=').next().unwrap_or("");
@@ -993,11 +1003,12 @@ impl Session {
         // Signed text the kernel changes at page-in (/chosen text-fixups): the configured ones, and what the UI scale
         // needs.
         if config.scale_fixup {
-            config::scale_fixups(
-                self.image_set.as_ref().map(|s| s.build.as_str()),
-                config.scale,
-                &mut config.text_fixups,
-            );
+            let build = self.image_set.as_ref().map(|s| s.build.as_str());
+            if config.duo_inner_layout(crate::input::lid_closed().unwrap_or(false)) {
+                config::duo_inner_scale_fixups(build, config.scale, &mut config.text_fixups);
+            } else {
+                config::scale_fixups(build, config.scale, &mut config.text_fixups);
+            }
         }
         // iOS 16.5: CoreImage's OpenGL ES fallback answers no context (no GL driver here; docs/gpu.md). Not with the
         // A56's OpenGL ES (its bundle in this boot's gpuaddon and oneios-gpu-amd-gl=1 in the guest's boot arguments,

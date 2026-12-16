@@ -93,7 +93,7 @@ so those archives keep their own names.
   (1440x3120 on the Galaxy S24 Ultra; `--width/--height` for another, `docs/booter.md` 2.8), 32 bit B,G,R,X. The
   guest renders every pixel of the panel; nothing is scaled between its frame and the glass. One layer
   (`IOMFBNumLayers` `MaxNumLayers` 1). A surface of scattered 4 KiB pages has 4388 backing entries at this size.
-- **Scale.** `/chosen display-scale` = 3 or 2 and `display-rotation` = 0. xnuhost writes both into the device
+- **Scale.** `/chosen display-scale` = 3 or 2 and `display-rotation` = 0 (`270` for opt-in `duo-layout=inner`). xnuhost writes both into the device
   tree and passes `offline-legacy-unit-scale=N`; the probe finds the words there and checks they are that value
   (`scale status 0` in the log). 3 (the default) is 480x1040 points, 2 is 720x1560; the pixels are the same.
   The value is xnuhost's `scale` (`--set scale=2`, or the image set's `overlay/userland/xnuhost.conf`).

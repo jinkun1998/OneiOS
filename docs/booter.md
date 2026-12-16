@@ -75,6 +75,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--width W --height H`, `--hz N` (or `width=`, `height=`, `hz=` in the image set's `xnuhost.conf`) | the display helper's report of the panel | the guest's display mode (section 2.8); for a PC run or another panel |
 | `--set panel-fallback=WxH[@HZ]` (or `panel-fallback=` in `xnuhost.conf`) | 1440x3120@120 | the mode assumed only where the panel cannot be read (no helper report in time, no DRM panel; a bench run): section 2.8 step 4. For a phone whose panel is not the S24 Ultra's: the Galaxy S25 and A56 are 1080x2340@120 (`docs/s25.md`, `docs/a56.md`). A read panel still wins |
 | `--set cover-resolution=WxH` (or `cover-resolution=` in `xnuhost.conf`) | none | Opt-in: the guest frame used when a foldable SHM session starts with its lid closed. The refresh rate stays the panel's. `1170x2532` with `scale=3` gives the compact `390x844`-point phone idiom; the helper scales it to the `904x2316` cover panel. The setting is off by default and does not reflow the guest after the hinge moves: an unfolded session keeps the same frame until it restarts |
+| `--set duo-layout=adapted\|inner` (or `duo-layout=` in `xnuhost.conf`) | `adapted` | Opt-in `inner`: use iPhone Duo's native `1878x2670` inner display at `scale=3`, publish `/chosen display-rotation=270` and `/product island-notch-location=0x90`, and use only the native V68 preferred-scale and watchdog patches. The Fold4-adapted portrait D77, split-status-bar, portrait Home Screen and portrait page-slot patches are left out, so SpringBoard can select the native regular-width landscape layout and right-edge control rail. `adapted` keeps the existing `2007x2412` portrait layout. A folded session with `cover-resolution=` keeps the compact phone cover layout. Rebuild the image with `oneios-tool image tweaks --device device-iphone19,4-native.toml` so its root tweaks publish the same native dimensions. This does not reflow the guest after a live hinge move |
 | `--set display-direct=0` (or `display-direct=0` in `xnuhost.conf`) | 1 | 0: xnuhost copies every frame into the memfd, even for a helper that can copy from guest RAM (section 2.8, direct frames) |
 | `--set display-post=apart\|serial` (or in `xnuhost.conf`) | apart | serial: the display helper reads no frame until it has posted the last, the one loop before 2026-11-24 (section 2.8, docs/switches.md) |
 | `--set display-present=ahb\|window` (or in `xnuhost.conf`) | ahb | ahb: the display helper posts into write-only AHardwareBuffers on a child of its layer (no CPU cache maintenance of the whole buffer at each lock and post; it falls back to the window by itself when they cannot be had); window: it locks and posts the layer's window as before 2026-11-25 (section 2.8, docs/switches.md) |
@@ -2020,6 +2021,9 @@ The default stays `0` until a phone A/B proves the startup and touch effect; `0`
   5. For a foldable SHM session that starts folded, `cover-resolution=WxH` replaces the frame's width and height while
      keeping the selected refresh rate. Without it, the folded session keeps the normal inner-display frame and only
      the helper's fitted output changes.
+   6. `duo-layout=inner` replaces an unfolded session's frame with iPhone Duo's native `1878x2670` inner display. The
+      helper fits that frame into the Fold4 inner panel without stretching. A folded session with `cover-resolution=`
+      uses the compact cover frame instead.
 
   The log says which: `display: the mode is the configured one ...`, `display: the display helper reports the panel at
   1440x3120, 120 Hz`, `display: the built-in panel's largest DRM mode is ...`, or `... were not read (...): 1440x3120 at
@@ -2033,7 +2037,7 @@ The default stays `0` until a phone A/B proves the startup and touch effect; `0`
 
   | Place | What reads it |
   |---|---|
-  | `/chosen display-scale` (and `display-rotation` 0) | MobileGestalt's `main-screen-scale`; the display driver checks it |
+  | `/chosen display-scale` and `display-rotation` (`0`, or `270` for `duo-layout=inner`) | MobileGestalt's `main-screen-scale`; the display driver checks the scale |
   | `/product artwork-scale-factor` | the artwork scale (the identity tree's 3 is replaced) |
   | `/chosen/xnuhost display-width`, `display-height`, `display-scale`, `display-hz` | the mode as xnuhost has it, for the hosted kernel |
   | boot arguments `offline-legacy-unit-scale=N`, `sheng-vsync=HZ`, `sheng-vsync-fixed=1` (when `hz > 60`) | the display driver: its scale policy; the vsync tick and the refresh properties. Added unless the command line has them (`sheng-vsync-fixed=0` explicitly opts into `sheng-vsync-min..HZ`) |

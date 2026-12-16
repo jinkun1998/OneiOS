@@ -1399,6 +1399,19 @@ fn display_mode() {
     let mut only_duo = TextFixups::default();
     scale_fixups(Some("24B91034"), 3, &mut only_duo);
     assert_eq!(only_duo.entries().len(), 14);
+    let mut native_duo = TextFixups::default();
+    duo_inner_scale_fixups(Some("24B91034"), 3, &mut native_duo);
+    assert_eq!(
+        native_duo.entries(),
+        [
+            "dyld_shared_cache_arm64e_x1.01,3f27f6c,0809c411,080dc411",
+            "dyld_shared_cache_arm64e_x1.01,3f27f7c,280080520895889a,680080521f2003d5",
+            "dyld_shared_cache_arm64e_x1.17,49d36e0,f50300aa40020037,150080d21f2003d5",
+        ]
+    );
+    duo_inner_scale_fixups(Some("24B156"), 3, &mut native_duo);
+    duo_inner_scale_fixups(Some("24B91034"), 2, &mut native_duo);
+    assert_eq!(native_duo.entries().len(), 3);
     one(&mut c.text_fixups);
     scale_fixups(Some("24B91034"), 2, &mut c.text_fixups);
     assert_eq!(c.text_fixups.len_bytes(), 17);
@@ -1461,6 +1474,75 @@ fn cover_resolution() {
     ])
     .unwrap();
     assert_eq!(c.cover_resolution, Some(pm(1080, 2400, 0)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duo_inner_layout() {
+    let pm = |width, height, hz| PanelMode { width, height, hz };
+    let mut c = Config::new();
+    assert_eq!(c.duo_layout, DuoLayout::Adapted);
+    assert!(c.set("duo-layout", "inner").is_ok());
+    assert_eq!(c.duo_layout, DuoLayout::Inner);
+    assert!(c.set("duo-layout", "landscape").is_err());
+    assert_eq!(c.display_mode(Some(&pm(1812, 2176, 120))), pm(1878, 2670, 120));
+    assert!(c.duo_inner_layout(false));
+
+    c.cover_resolution = Some(pm(1170, 2532, 0));
+    assert_eq!(c.display_mode_for_fold(Some(&pm(904, 2316, 120)), true), pm(1170, 2532, 120));
+    assert!(!c.duo_inner_layout(true));
+    assert_eq!(c.display_mode_for_fold(Some(&pm(1812, 2176, 120)), false), pm(1878, 2670, 120));
+
+    let dir = testdir("duo-inner-layout");
+    let image = image_set(&dir, "image");
+    write(format!("{image}/xnuhost.conf"), "duo-layout=inner\n");
+    let merged = run(&[
+        "--image",
+        &image,
+        "--mode",
+        "bench",
+        "--set",
+        "host-device=none",
+    ])
+    .unwrap();
+    assert_eq!(merged.duo_layout, DuoLayout::Inner);
+    assert_eq!(merged.display_mode(Some(&pm(1812, 2176, 120))), pm(1878, 2670, 120));
+    let fold4 = run(&[
+        "--image",
+        &image,
+        "--mode",
+        "bench",
+        "--set",
+        "host-device=galaxy-zfold4",
+        "--set",
+        "duo-layout=inner",
+    ])
+    .unwrap();
+    assert_eq!(fold4.display_mode(Some(&pm(1812, 2176, 120))), pm(1878, 2670, 120));
+    assert!(run(&[
+        "--image",
+        &image,
+        "--mode",
+        "bench",
+        "--width",
+        "1878",
+        "--height",
+        "2670",
+        "--set",
+        "duo-layout=inner",
+    ])
+    .is_err());
+    assert!(run(&[
+        "--image",
+        &image,
+        "--mode",
+        "bench",
+        "--scale",
+        "2",
+        "--set",
+        "duo-layout=inner",
+    ])
+    .is_err());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2270,7 +2352,8 @@ fn the_switches() {
     assert!(line.contains(" wifi-joined-scan=plain ") && line.contains(" gpu-blob-entries=16384 "), "{line}");
     assert!(
         line.contains(
-            " display-post=serial display-present=window display-ack=send decoder=off decoder-codecs=vp9,av1 astc=0 "
+            " display-post=serial display-present=window display-ack=send duo-layout=adapted decoder=off \
+             decoder-codecs=vp9,av1 astc=0 "
         ),
         "{line}"
     );

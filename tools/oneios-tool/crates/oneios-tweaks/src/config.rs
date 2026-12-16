@@ -12,10 +12,12 @@ use std::path::Path;
 
 const DEVICE: &str = include_str!("../../../../../userland/config/device-iphone18,2.toml");
 const DEVICE_IPHONE19_4: &str = include_str!("../../../../../userland/config/device-iphone19,4.toml");
+const DEVICE_IPHONE19_4_NATIVE: &str = include_str!("../../../../../userland/config/device-iphone19,4-native.toml");
 const DAEMONS: &str = include_str!("../../../../../userland/config/daemons.toml");
 const PREFS: &str = include_str!("../../../../../userland/config/prefs.toml");
 pub const DEVICE_NAME: &str = "device-iphone18,2.toml";
 pub const DEVICE_IPHONE19_4_NAME: &str = "device-iphone19,4.toml";
+pub const DEVICE_IPHONE19_4_NATIVE_NAME: &str = "device-iphone19,4-native.toml";
 pub const SCALES: [i64; 2] = [2, 3];
 
 fn text(name: &str, dir: Option<&Path>, built_in: &str) -> Result<String> {
@@ -59,7 +61,15 @@ pub fn to_plist(v: &toml::Value) -> Result<P> {
 
 /// True if `selector` names a built-in device profile (`iPhone18,2` or `iPhone19,4`).
 pub fn has_device_profile(selector: &str) -> bool {
-    matches!(selector, "iPhone18,2" | "device-iphone18,2.toml" | "iPhone19,4" | "device-iphone19,4.toml" | "24B91034")
+    matches!(
+        selector,
+        "iPhone18,2"
+            | "device-iphone18,2.toml"
+            | "iPhone19,4"
+            | "device-iphone19,4.toml"
+            | "device-iphone19,4-native.toml"
+            | "24B91034"
+    )
 }
 
 /// Map a build ID to its non-default device profile selector, when the build uniquely targets one.
@@ -74,6 +84,7 @@ fn device_profile(selector: Option<&str>) -> Result<(&'static str, &'static str)
     match selector {
         None | Some("iPhone18,2") | Some("device-iphone18,2.toml") => Ok((DEVICE_NAME, DEVICE)),
         Some("iPhone19,4") | Some("device-iphone19,4.toml") | Some("24B91034") => Ok((DEVICE_IPHONE19_4_NAME, DEVICE_IPHONE19_4)),
+        Some("device-iphone19,4-native.toml") => Ok((DEVICE_IPHONE19_4_NATIVE_NAME, DEVICE_IPHONE19_4_NATIVE)),
         Some(other) => bail!(Refused(format!("unknown device profile {other:?}; expected iPhone18,2 or iPhone19,4"))),
     }
 }

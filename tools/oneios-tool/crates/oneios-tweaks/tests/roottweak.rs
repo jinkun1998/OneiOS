@@ -454,11 +454,18 @@ fn policy_device_for_selects_iphone19_4_and_keeps_iphone18_2_default() {
         let d = config::device_for(None, Some(sel), None).unwrap();
         assert_eq!(str_of(d.get("device").unwrap(), "product"), "iPhone19,4");
         let disp = d.get("display").unwrap();
-        assert_eq!((int_of(disp, "width"), int_of(disp, "height"), int_of(disp, "scale")), (1812, 2176, 2));
-        assert_eq!(disp.get("points").cloned().unwrap(), Value::List(vec![Value::Int(906), Value::Int(1088)]));
+        assert_eq!((int_of(disp, "width"), int_of(disp, "height"), int_of(disp, "scale")), (1878, 2256, 3));
+        assert_eq!(disp.get("points").cloned().unwrap(), Value::List(vec![Value::Int(626), Value::Int(752)]));
         let adt = d.get("adt").unwrap();
         assert_eq!(int_of(adt.get("product").unwrap(), "artwork-device-subtype"), 2034);
     }
+    let native = config::device_for(None, Some("device-iphone19,4-native.toml"), None).unwrap();
+    let native_display = native.get("display").unwrap();
+    assert_eq!(
+        (int_of(native_display, "width"), int_of(native_display, "height"), int_of(native_display, "scale")),
+        (1878, 2670, 3)
+    );
+    assert_eq!(native_display.get("points").cloned().unwrap(), Value::List(vec![Value::Int(626), Value::Int(890)]));
     assert!(config::device_for(None, Some("iPhone99,9"), None).is_err());
 }
 
@@ -469,10 +476,11 @@ fn apply_auto_selects_iphone19_4_for_24b91034_build() {
     assert_eq!(c.apply_in("sealed", &[]), 0, "{}", c.log);
     let contract = json::load(c.out.join("boot-contract.json")).unwrap();
     assert_eq!(str_of(contract.get("device").unwrap(), "product"), "iPhone19,4");
-    assert_eq!(int_of(contract.get("display").unwrap(), "width"), 1812);
-    assert_eq!(int_of(contract.get("display").unwrap(), "scale"), 2);
+    assert_eq!(int_of(contract.get("display").unwrap(), "width"), 1878);
+    assert_eq!(int_of(contract.get("display").unwrap(), "height"), 2256);
+    assert_eq!(int_of(contract.get("display").unwrap(), "scale"), 3);
     let conf = fs::read_to_string(c.out.join("xnuhost.conf")).unwrap();
-    assert!(conf.contains("scale=2\n"), "{conf}");
+    assert!(conf.contains("scale=3\n"), "{conf}");
 }
 
 #[test]

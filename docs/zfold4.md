@@ -20,6 +20,7 @@ https://github.com/user-attachments/assets/f8e98ebb-fdb5-4bd8-8a6a-9f1b3f9132be
 | **ARMv9.5 CSSC (`v95`)** | ✅ works | `mlock2(MLOCK_ONFAULT)` `2 MiB` trampoline + `48 MiB` shadow + `12 MiB` subcache pools (`cssc_fd`); `+0/+0` unlowered traps | Phone-booted (Boot 21+) |
 | **Inner & Cover Displays** | ✅ works | Inner `1812x2176@120` presents `2007x2412@3x` (`669x804` pt) BGRX sRGB via chunked AHB direct copy (`XHDC`/`XHDB` `961–1025 x 4 MiB` chunks, `display-ack=send`) + non-direct `scanout_write_gen` elision; `0` fallback copies after startup. The `flip` hinge state moves the SurfaceControl layer between inner stack `0` and cover stack `1` (`904x2316`), refits the frame and resumes posting | Phone-booted (Boots 26–27, 202) & `oneios-display` (61/61) |
 | **Compact Cover Layout** | host-tested only | Opt-in `cover-resolution=1170x2532` starts a folded Fold4 session at `390x844` points with `scale=3`, so iOS uses its phone-width idiom on the `904x2316` cover panel. It does not yet reflow after unfolding | Parallels host tests; phone A/B pending |
+| **Native Duo Inner Layout** | host-tested only | Opt-in `duo-layout=inner` uses iPhone Duo's native `1878x2670` inner display at `scale=3`, publishes rotation `270` and island location `0x90`, and leaves out the Fold4-adapted portrait D77, split-status-bar, portrait Home Screen and portrait page-slot patches. The fitted output uses no stretching. The matching `device-iphone19,4-native.toml` root-tweak profile keeps the default adapted image unchanged. It does not yet reflow after a live hinge move | Parallels host tests; phone A/B pending |
 | **Touch & S Pen** | ✅ works | `sec_touchscreen` (`event14`) & `sec_e-pen` (`event17`) with pressure (`0..4095`), distance (`0..255`), and tilt | Phone-booted |
 | **Wi-Fi & AirDrop/AirPlay** | ✅ works | `wlan0` AF_PACKET + vendor HIDL `ISupplicant`, `wifip2pd` / `airplayd` enabled | Phone-booted |
 | **Bluetooth** | ✅ works | Android 12 vendor HIDL `IBluetoothHci@1.0`; controller initializes cleanly and receives LE advertising packets | Phone-booted |
@@ -719,6 +720,9 @@ capability. The tested values are not a Fold4 default because they did not beat 
   tests. Parallels host checks passed: `xnuhost` `413/413`, display `62/62` plus `24` displayctl checks, switch catalog
   `11/11`, and clippy for the changed crates. Phone A/B timing and layout remain required before making either the
   Fold4's measured default.
+- Native Duo inner profile: this commit adds opt-in `duo-layout=inner`, the native `1878x2670` inner frame, rotation
+  `270`, island location `0x90`, and the native-only V68 fixup set. Focused `xnuhost`, `xnuloader` and switch-catalog
+  tests passed on Parallels. Phone boot and live fold/unfold reflow remain unproved; the adapted default is unchanged.
 
 ---
 

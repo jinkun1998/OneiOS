@@ -214,6 +214,11 @@ named!(
     DisplayFormat { Bgrx8 = "bgrx", Rgba16f = "rgba16f" }
 );
 named!(
+    /// duo-layout=: adapted (the default) keeps the Fold4-specific portrait D77 layout; inner uses iPhone Duo's
+    /// native 1878x2670 inner display and landscape orientation.
+    DuoLayout { Adapted = "adapted", Inner = "inner" }
+);
+named!(
     /// gpu=: auto (3D when the host has KGSL, udmabuf and a dma heap; on an amdgpu host without KGSL, the amdgpu
     /// renderer when the gpuaddon carries OneiOSRadeonMetal and its self-test passes), 3d (or do not start), 2d.
     Gpu { Auto = "auto", ThreeD = "3d", TwoD = "2d" }
@@ -531,6 +536,7 @@ const GIVEN_KEYS: &[&str] = &[
     "display-format",
     "panel-fallback",
     "cover-resolution",
+    "duo-layout",
     "scale",
     "scale-fixup",
     "corner-radius",
@@ -753,6 +759,8 @@ pub struct Config {
     /// cover-resolution=WxH: the guest frame used when a foldable session starts folded. None: unset; the normal
     /// inner-display frame is used. The refresh rate stays the panel's.
     pub cover_resolution: Option<PanelMode>,
+    /// duo-layout=: adapted (the default) or inner (the native iPhone Duo inner display).
+    pub duo_layout: DuoLayout,
     /// UI scale, pixels per point: 3 (480x1040 points, the default) or 2 (720x1560)
     pub scale: u32,
     /// the QuartzCore text fixups a scale of 3 needs (scale_fixups): on by default
@@ -1271,6 +1279,7 @@ impl Config {
             hz: 0,
             panel_fallback: None,
             cover_resolution: None,
+            duo_layout: DuoLayout::Adapted,
             scale: 3,
             scale_fixup: true,
             corner_radius: 0,
@@ -1506,6 +1515,7 @@ impl Config {
             "cover-resolution" => {
                 self.cover_resolution = Some(panel_fallback(value).filter(|m| m.hz == 0).ok_or(BadSetting)?)
             }
+            "duo-layout" => self.duo_layout = named(DuoLayout::parse(value))?,
             "scale" => {
                 let scale = parse::atoi(value) as u32;
                 fmt_ok(scale == 2 || scale == 3)?;
@@ -2144,6 +2154,16 @@ impl Config {
         // panel-fallback: the command line's, else the image set's, else the host phone's
         self.panel_fallback = self.panel_fallback.or(image.panel_fallback).or(device.panel_fallback);
         take!(self, image, "cover-resolution", cover_resolution);
+        take!(self, image, "duo-layout", duo_layout);
+        if self.duo_layout == DuoLayout::Inner {
+            if self.width != 0 || self.height != 0 || image.width != 0 || image.height != 0 {
+                return Err(ConfigError::new("duo-layout=inner owns width and height"));
+            }
+            if (self.given("scale") && self.scale != 3) || (image.given("scale") && image.scale != 3) {
+                return Err(ConfigError::new("duo-layout=inner requires scale=3"));
+            }
+            self.scale = 3;
+        }
         take!(self, image, "display-direct", display_direct);
         take!(self, image, "display-format", display_format);
         // The KMS back end scans out 32-bit pixels: half floats only go to a display helper (shm) or nowhere.
@@ -2806,6 +2826,10 @@ impl Config {
         if self.hz != 0 {
             mode.hz = self.hz;
         }
+        if self.duo_layout == DuoLayout::Inner {
+            mode.width = 1878;
+            mode.height = 2670;
+        }
         mode
     }
 
@@ -2820,6 +2844,12 @@ impl Config {
             }
         }
         mode
+    }
+
+    /// Whether this boot uses iPhone Duo's native inner layout. A folded boot with cover-resolution= uses the compact
+    /// straight-phone cover layout instead.
+    pub fn duo_inner_layout(&self, folded: bool) -> bool {
+        self.duo_layout == DuoLayout::Inner && !(folded && self.cover_resolution.is_some())
     }
 }
 
@@ -3288,6 +3318,24 @@ pub fn scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFixups) {
     }
 }
 
+/// The @3x fixups for iPhone Duo's native inner display: preferredScale and the FBProcess watchdog fix stay; the
+/// Fold4-adapted D77, split-status-bar, portrait Home Screen and portrait page-slot patches do not. With the native
+/// 1878x2670 frame, SpringBoard must select the Duo's own landscape layout rather than the adapted portrait one.
+pub fn duo_inner_scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFixups) {
+    if scale != 3 || build != Some("24B91034") {
+        return;
+    }
+    let Some((_, fixups)) = SCALE_FIXUPS_3X.iter().find(|(b, _)| *b == "24B91034") else {
+        return;
+    };
+    for index in [0, 1, 13] {
+        let Some(fixup) = fixups.get(index) else { continue };
+        if !list.push_within(fixup, TEXT_FIXUPS_SIZE) {
+            break;
+        }
+    }
+}
+
 /// Whether the guest's boot arguments give the Galaxy A56's processes OpenGL ES: oneios-gpu-amd-gl=1, the first
 /// oneios-gpu-amd-gl= word, as the kernel's PE_parse_boot_argn reads it (docs/a56-gpu.md 4a: the accelerator then names
 /// OneiOSRadeonGL as IOGLESBundleName for every process).
@@ -3526,6 +3574,7 @@ impl Config {
             "display-post" => (if self.display_post_serial { "serial" } else { "apart" }).to_string(),
             "display-ack" => (if self.display_ack_send { "send" } else { "done" }).to_string(),
             "display-present" => (if self.display_present_ahb { "ahb" } else { "window" }).to_string(),
+            "duo-layout" => self.duo_layout.as_str().to_string(),
             "decoder" => self.decoder.as_str().to_string(),
             "decoder-codecs" => oneencoder::switches::codecs_text(self.decoder_codecs),
             "astc" => on(self.astc),

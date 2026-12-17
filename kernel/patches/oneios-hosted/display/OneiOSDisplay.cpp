@@ -277,7 +277,7 @@ static void oneios_display_probe_secondary(void)
     IODeviceMemory *mem = IODeviceMemory::withRange(oneios_secondary_video.v_baseAddr, oneios_secondary_video.v_rowBytes * h);
     OSArray *ranges = OSArray::withCapacity(1);
     bool ok = false;
-    if (display1 && nub1 && mem && ranges && parent && nub1->init()) {
+    if (display1 && nub1 && mem && ranges && parent && display1->init() && nub1->init()) {
         ranges->setObject(mem);
         nub1->setDeviceMemory(ranges);
         nub1->setName("NativeGOPFramebuffer1");

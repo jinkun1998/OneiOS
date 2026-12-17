@@ -1426,7 +1426,7 @@ fn display_mode() {
     assert_eq!(cover.entries().len(), 3);
     one(&mut c.text_fixups);
     scale_fixups(Some("24B91034"), 2, &mut c.text_fixups);
-    assert_eq!(c.text_fixups.len_bytes(), 17);
+    assert_eq!(c.text_fixups.len_bytes(), 747);
     // every build's entries: whole-instruction or <=16-byte page-local replacements in a dyld_shared_cache_arm64e* slice
     for (build, fixups) in SCALE_FIXUPS_3X {
         let want_count = if *build == "24B91034" { 14 } else { 2 };
@@ -1517,7 +1517,7 @@ fn duo_inner_layout() {
     let fold4_defaults = run(&["--image", &image, "--mode", "bench", "--set", "host-device=galaxy-zfold4"]).unwrap();
     assert_eq!(fold4_defaults.duo_layout, DuoLayout::Adapted);
     assert_eq!(fold4_defaults.cover_resolution, Some(pm(904, 2316, 0)));
-    assert_eq!(fold4_defaults.display_mode(Some(&pm(1812, 2176, 120))), pm(2007, 2412, 120));
+    assert_eq!(fold4_defaults.display_mode(Some(&pm(1812, 2176, 120))), pm(1338, 1608, 120));
     assert_eq!(fold4_defaults.display_mode_for_fold(Some(&pm(904, 2316, 120)), true), pm(904, 2316, 120));
     write(format!("{image}/xnuhost.conf"), "duo-layout=inner\n");
     let merged = run(&["--image", &image, "--mode", "bench", "--set", "host-device=none"]).unwrap();

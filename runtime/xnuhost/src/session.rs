@@ -866,6 +866,10 @@ pub fn main() -> i32 {
             ) = before_refresh;
         }
     }
+    let cover_layout = config.cover_resolution.is_some_and(|cover| cover.width == s.fb.0 && cover.height == s.fb.1);
+    if (cover_layout || config.duo_inner_layout(cover_layout)) && config.scale == 2 {
+        config.scale = 3;
+    }
     // The display driver's scale, refresh rate and fixed-rate flag go on the kernel's command line (a value given
     // there stays).
     if config::display_boot_args(

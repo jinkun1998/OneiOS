@@ -3348,6 +3348,18 @@ pub const SCALE_FIXUPS_3X: &[(&str, &[&str])] = &[
 /// A scale of 2 is what the code gives unchanged. The entries are the image set's build's (SCALE_FIXUPS_3X; none for
 /// a build not there). The kernel applies a fixup only where the original bytes match. Appends to `list` what fits.
 pub fn scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFixups) {
+    if scale == 2 && build == Some("24B91034") {
+        let Some((_, fixups)) = SCALE_FIXUPS_3X.iter().find(|(b, _)| *b == "24B91034") else {
+            return;
+        };
+        for index in [2, 3, 6, 7, 8, 9, 10, 11, 12, 13] {
+            let Some(fixup) = fixups.get(index) else { continue };
+            if !list.push_within(fixup, TEXT_FIXUPS_SIZE) {
+                break;
+            }
+        }
+        return;
+    }
     if scale != 3 {
         return;
     }

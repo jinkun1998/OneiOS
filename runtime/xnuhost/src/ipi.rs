@@ -77,11 +77,9 @@ pub fn send(target: u32, sgi: u32) -> bool {
     gic::send_sgi(target as usize, 0);
     IMMEDIATE.fetch_add(1, Ordering::Relaxed);
     SENT.fetch_add(1, Ordering::Relaxed);
-    if action == Action::ImmediateStart {
-        if !start_worker() || !arm_timer(delay_us) {
-            FAILED.fetch_add(1, Ordering::Relaxed);
-            deliver_pending();
-        }
+    if action == Action::ImmediateStart && (!start_worker() || !arm_timer(delay_us)) {
+        FAILED.fetch_add(1, Ordering::Relaxed);
+        deliver_pending();
     }
     true
 }
@@ -102,6 +100,7 @@ fn start_worker() -> bool {
     if WORKER_STARTED.swap(true, Ordering::AcqRel) {
         return true;
     }
+    // SAFETY: valid clock id and flags for timerfd_create(2); return value is checked below.
     let fd = unsafe { libc::syscall(libc::SYS_timerfd_create, libc::CLOCK_MONOTONIC, libc::O_CLOEXEC) };
     if fd < 0 {
         WORKER_STARTED.store(false, Ordering::Release);
@@ -112,6 +111,7 @@ fn start_worker() -> bool {
     if xh_core::thread::spawn("xnuhost-ipi", move || worker(fd)).is_err() {
         TIMER_FD.store(-1, Ordering::Release);
         WORKER_STARTED.store(false, Ordering::Release);
+        // SAFETY: fd was created above and is not owned by any worker thread after spawn failed.
         unsafe { libc::close(fd) };
         return false;
     }
@@ -127,6 +127,7 @@ fn arm_timer(delay_us: u32) -> bool {
         it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
         it_value: libc::timespec { tv_sec: 0, tv_nsec: i64::from(delay_us) * 1_000 },
     };
+    // SAFETY: fd is a valid timerfd, spec is a valid itimerspec pointer, and old_value is null.
     unsafe {
         libc::syscall(
             libc::SYS_timerfd_settime,
@@ -141,6 +142,7 @@ fn arm_timer(delay_us: u32) -> bool {
 fn worker(fd: i32) {
     let mut expirations = 0u64;
     loop {
+        // SAFETY: fd is our owned timerfd and expirations is a valid 8-byte buffer.
         let read = unsafe { libc::read(fd, (&mut expirations as *mut u64).cast(), std::mem::size_of::<u64>()) };
         if read == std::mem::size_of::<u64>() as isize {
             deliver_pending();
@@ -154,6 +156,7 @@ fn worker(fd: i32) {
     }
     let _ = TIMER_FD.compare_exchange(fd, -1, Ordering::AcqRel, Ordering::Acquire);
     WORKER_STARTED.store(false, Ordering::Release);
+    // SAFETY: fd is owned exclusively by this worker thread and TIMER_FD has been cleared.
     unsafe { libc::close(fd) };
 }
 

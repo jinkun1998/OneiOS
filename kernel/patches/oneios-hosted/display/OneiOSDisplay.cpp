@@ -270,7 +270,7 @@ static void oneios_display_probe_secondary(void)
     oneios_secondary_video.v_width = w;
     oneios_secondary_video.v_height = h;
     oneios_secondary_video.v_rowBytes = static_cast<unsigned long>(w) * 4;
-    oneios_secondary_video.v_display = 0;
+    oneios_secondary_video.v_display = 1;
 
     IOService *display1 = native_legacy_display_allocate();
     IOPlatformDevice *nub1 = new IOPlatformDevice;
@@ -308,8 +308,27 @@ static void oneios_display_probe_secondary(void)
             if (probed) attached = display1->attach(nub1);
             if (attached) started = display1->start(nub1);
             if (started) {
+                if (OSDictionary *stride = OSDictionary::withCapacity(2)) {
+                    if (OSNumber *n = OSNumber::withNumber(64ULL, 32)) {
+                        stride->setObject("StrideLinearHorizontal", n);
+                        stride->setObject("StrideLinearVertical", n);
+                        n->release();
+                    }
+                    display1->setProperty("DisplayPipeStrideRequirements", stride);
+                    stride->release();
+                }
+                if (OSDictionary *align = OSDictionary::withCapacity(1)) {
+                    if (OSNumber *n = OSNumber::withNumber(64ULL, 32)) {
+                        align->setObject("PlaneBaseAlignmentLinear", n);
+                        n->release();
+                    }
+                    display1->setProperty("DisplayPipePlaneBaseAlignment", align);
+                    align->release();
+                }
+                oneios_display_properties(display1);
                 display1->setPowerState(1, display1);
-                IOLog("oneios-display: secondary display1 %ux%u started on scanout 1\n", w, h);
+                display1->registerService();
+                IOLog("oneios-display: secondary display1 %ux%u started and registered on scanout 1\n", w, h);
             } else {
                 oneios_secondary_display = nullptr;
             }
@@ -330,7 +349,6 @@ static void oneios_display_probe_secondary(void)
         if (dtAttached && dtParent) nub1->detachFromParent(dtParent, gIODTPlane);
         if (nubStarted) nub1->stop(parent);
         if (nubAttached) nub1->detach(parent);
-        OSSafeReleaseNULL(display1);
         OSSafeReleaseNULL(nub1);
     }
     OSSafeReleaseNULL(dtParent);

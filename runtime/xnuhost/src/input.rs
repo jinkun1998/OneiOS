@@ -852,6 +852,10 @@ fn reader_main(mut devices: Devices, stop: Arc<OwnedFd>) {
                         if closed { "folded" } else { "unfolded" },
                         lifted
                     );
+                    if let Some(src) = devices.sources.first() {
+                        virtio_input::event(&src.sink, EV_SW, SW_LID, i32::from(closed));
+                        virtio_input::event(&src.sink, EV_SYN, SYN_REPORT, 0);
+                    }
                     crate::display::set_folded(closed);
                 }
             } else {

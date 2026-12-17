@@ -691,6 +691,11 @@ pub fn is_headless() -> bool {
     DISPLAY.get().is_some_and(|d| d.backend == DisplayBackend::Shm && d.headless.load(Ordering::Acquire))
 }
 
+/// Current foldable hinge state (`true` = folded / cover, `false` = unfolded / inner).
+pub fn is_folded() -> bool {
+    DISPLAY.get().is_some_and(|d| d.folded.load(Ordering::Acquire))
+}
+
 /// The foldable's hinge moved: the display helper switches to the cover or inner physical display.
 pub fn set_folded(folded: bool) {
     let Some(d) = DISPLAY.get() else { return };

@@ -1206,6 +1206,7 @@ pub struct Gpu {
     width: u32,
     height: u32,
     secondary: Option<(u32, u32)>,
+    primary_is_cover: bool,
     b: Option<Box<dyn Gpu3d>>,
     board: Arc<dyn Board>,
     /// Read-locked by concurrent 3D commands (`work_concurrent`); write-locked before `core` on teardown.
@@ -1451,10 +1452,17 @@ impl Gpu {
             return RESP_OK_NODATA;
         }
         let scan = if is_primary { c.scan } else { c.scan2 };
+        if self.secondary.is_some() {
+            let want_primary = crate::display::is_folded() == self.primary_is_cover;
+            if want_primary != is_primary {
+                return RESP_OK_NODATA;
+            }
+        }
         if !rect.ok(scan.width, scan.height) {
             return RESP_ERR_INVALID_PARAMETER;
         }
-        let (w, hgt) = rect.clip(d.width, d.height);
+        let (clip_w, clip_h) = if self.secondary.is_some() { (scan.width, scan.height) } else { (d.width, d.height) };
+        let (w, hgt) = rect.clip(clip_w, clip_h);
         if w == 0 || hgt == 0 {
             return RESP_OK_NODATA;
         }
@@ -3209,6 +3217,7 @@ fn create_in_dual(
         width,
         height,
         secondary,
+        primary_is_cover: secondary.is_some_and(|(sw, _)| width < sw),
         b,
         board,
         submit_gate: RwLock::new(()),

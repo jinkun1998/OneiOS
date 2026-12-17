@@ -439,6 +439,17 @@ pub const SWITCHES: &[Switch] = &[
              cover-resolution=904x2316, fills the physical buffer with a custom narrow Duo D77 grid.",
         )
     },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "display",
+        ..text(
+            conf("duo-dual-display", Kind::Choice(&["0", "1"]), "0", Some("0")),
+            "Display",
+            "iPhone Duo dual-display scanouts",
+            "0: single-display boot (default). 1: emit /product/display0 and /product/display1 in the device tree \
+             and expose two virtio-gpu scanouts for dual-display foldable testing.",
+        )
+    },
     text(
         conf("decoder", Kind::Choice(&["auto", "off"]), "auto", Some("off")),
         "Video",

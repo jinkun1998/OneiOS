@@ -927,6 +927,7 @@ pub(crate) fn blob_rows_bgrx(
 struct Core {
     res: Vec<Resource>,
     scanout_resource: u32,
+    scanout2_resource: u32,
     first_frame: bool,
     /// 3D: the blobs (None: the 2D device)
     blobs: Option<HashMap<u32, Blob>>,
@@ -942,6 +943,7 @@ struct Core {
     noted_made: u64,
     noted_unref: u64,
     scan: Scan,
+    scan2: Scan,
     post: Option<Post>,
     display_seq: u64,
     last_posted_blob: u32,
@@ -1203,6 +1205,7 @@ impl Lanes {
 pub struct Gpu {
     width: u32,
     height: u32,
+    secondary: Option<(u32, u32)>,
     b: Option<Box<dyn Gpu3d>>,
     board: Arc<dyn Board>,
     /// Read-locked by concurrent 3D commands (`work_concurrent`); write-locked before `core` on teardown.
@@ -1442,10 +1445,13 @@ impl Gpu {
     /// display: handed to a helper that copies them itself (work() posts it), else copied here.
     fn flush_blob(&self, c: &mut Core, id: u32, rect: &Rect) -> u32 {
         let Some(d) = self.board.frame() else { return RESP_OK_NODATA };
-        if id != c.scanout_resource || c.scan.width == 0 {
+        let is_primary = id == c.scanout_resource && c.scan.width != 0;
+        let is_secondary = !is_primary && self.secondary.is_some() && id == c.scanout2_resource && c.scan2.width != 0;
+        if !is_primary && !is_secondary {
             return RESP_OK_NODATA;
         }
-        if !rect.ok(c.scan.width, c.scan.height) {
+        let scan = if is_primary { c.scan } else { c.scan2 };
+        if !rect.ok(scan.width, scan.height) {
             return RESP_ERR_INVALID_PARAMETER;
         }
         let (w, hgt) = rect.clip(d.width, d.height);
@@ -1453,7 +1459,10 @@ impl Gpu {
             return RESP_OK_NODATA;
         }
         let entries = std::mem::take(&mut c.blobs.as_mut().unwrap().get_mut(&id).unwrap().entries);
+        let saved_scan = c.scan;
+        c.scan = scan;
         let status = self.flush_blob_rows(c, &d, &entries, id, rect, w, hgt);
+        c.scan = saved_scan;
         c.blobs.as_mut().unwrap().get_mut(&id).unwrap().entries = entries;
         status
     }
@@ -1797,12 +1806,18 @@ impl Gpu {
                 }
                 let rect = Rect::decode(body);
                 let v = |i: usize| le::u32(body, 16 + i * 4);
-                if v(0) != 0 {
+                let scanout = v(0);
+                if scanout != 0 && !(scanout == 1 && self.secondary.is_some()) {
                     return Some(RESP_ERR_INVALID_SCANOUT_ID);
                 }
                 if v(1) == 0 {
-                    c.scanout_resource = 0;
-                    c.scan.width = 0;
+                    if scanout == 0 {
+                        c.scanout_resource = 0;
+                        c.scan.width = 0;
+                    } else {
+                        c.scanout2_resource = 0;
+                        c.scan2.width = 0;
+                    }
                     c.last_posted_blob = 0;
                     return Some(RESP_OK_NODATA);
                 }
@@ -1982,6 +1997,10 @@ impl Gpu {
             c.scanout_resource = 0;
             c.scan.width = 0;
         }
+        if c.scanout2_resource == id {
+            c.scanout2_resource = 0;
+            c.scan2.width = 0;
+        }
         if c.last_posted_blob == id {
             c.last_posted_blob = 0;
         }
@@ -1994,6 +2013,10 @@ impl Gpu {
         let Some(i) = c.find(id) else { return RESP_ERR_INVALID_RESOURCE_ID };
         if c.scanout_resource == id {
             c.scanout_resource = 0;
+        }
+        if c.scanout2_resource == id {
+            c.scanout2_resource = 0;
+            c.scan2.width = 0;
         }
         if c.last_posted_blob == id {
             c.last_posted_blob = 0;
@@ -2039,6 +2062,11 @@ impl Gpu {
                 resp[HDR..HDR + 16 * 24].fill(0);
                 for (i, v) in [0, 0, self.width, self.height, 1, 0].iter().enumerate() {
                     resp[HDR + i * 4..HDR + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                if let Some((sw, sh)) = self.secondary {
+                    for (i, v) in [0, 0, sw, sh, 1, 0].iter().enumerate() {
+                        resp[HDR + 24 + i * 4..HDR + 24 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
                 }
                 *resp_size = HDR + 16 * 24;
                 RESP_OK_DISPLAY_INFO
@@ -2099,11 +2127,16 @@ impl Gpu {
                 }
                 let rect = Rect::decode(body);
                 let (scanout, id) = (a(4), a(5));
-                if scanout != 0 {
+                if scanout != 0 && !(scanout == 1 && self.secondary.is_some()) {
                     return RESP_ERR_INVALID_SCANOUT_ID;
                 }
                 if id == 0 {
-                    c.scanout_resource = 0; // scanout disabled
+                    if scanout == 0 {
+                        c.scanout_resource = 0; // scanout disabled
+                    } else {
+                        c.scanout2_resource = 0;
+                        c.scan2.width = 0;
+                    }
                     c.last_posted_blob = 0;
                     return RESP_OK_NODATA;
                 }
@@ -2111,8 +2144,13 @@ impl Gpu {
                 if !rect.ok(c.res[i].width, c.res[i].height) {
                     return RESP_ERR_INVALID_PARAMETER;
                 }
-                c.scanout_resource = id;
-                c.scan.width = 0;
+                if scanout == 0 {
+                    c.scanout_resource = id;
+                    c.scan.width = 0;
+                } else {
+                    c.scanout2_resource = id;
+                    c.scan2.width = 0;
+                }
                 c.last_posted_blob = 0;
                 RESP_OK_NODATA
             }
@@ -2159,8 +2197,9 @@ impl Gpu {
                     return RESP_ERR_INVALID_PARAMETER;
                 }
                 let d = self.board.frame();
+                let is_scanout = id == c.scanout_resource || (self.secondary.is_some() && id == c.scanout2_resource);
                 if let Some(d) =
-                    d.filter(|_| id == c.scanout_resource && c.res[i].dbpp == pixels::bpp(self.display_format()))
+                    d.filter(|_| is_scanout && c.res[i].dbpp == pixels::bpp(self.display_format()))
                 {
                     let (w, hgt) = rect.clip(d.width, d.height);
                     let r = &c.res[i];
@@ -2243,7 +2282,9 @@ impl Gpu {
     fn teardown(&self, c: &mut Core) {
         c.res.clear();
         c.scanout_resource = 0;
+        c.scanout2_resource = 0;
         c.scan.width = 0;
+        c.scan2.width = 0;
         c.last_posted_blob = 0;
         c.last_posted_rect = Rect::default();
         c.last_posted_gen = 0;
@@ -3029,9 +3070,15 @@ impl virtio::Device for Gpu {
     }
 
     fn config_read(&self, _dev: &Virtio<Self>, offset: u32, _size: u32) -> u32 {
-        // events_read, events_clear, num_scanouts = 1, num_capsets
+        // events_read, events_clear, num_scanouts = 1 (or 2 when dual), num_capsets
         match offset {
-            8 => 1,
+            8 => {
+                if self.secondary.is_some() {
+                    2
+                } else {
+                    1
+                }
+            }
             12 => self.b.as_deref().map_or(0, |b| b.capset_count()),
             _ => 0,
         }
@@ -3065,7 +3112,19 @@ pub fn create(base: u64, spi: u32, width: u32, height: u32) -> Option<GpuDev> {
 /// The virtio-gpu device with 3D (features VIRGL, RESOURCE_BLOB, CONTEXT_INIT, CREATE_GUEST_HANDLE; capsets from
 /// `b`). With `b` None it is [`create`]'s 2D device.
 pub fn create_3d(base: u64, spi: u32, width: u32, height: u32, b: Option<Box<dyn Gpu3d>>) -> Option<GpuDev> {
-    create_with(base, spi, width, height, b, Arc::new(Machine))
+    create_3d_dual(base, spi, width, height, None, b)
+}
+
+/// [`create_3d`] with an optional secondary scanout `(width, height)` for dual-display foldables.
+pub fn create_3d_dual(
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    secondary: Option<(u32, u32)>,
+    b: Option<Box<dyn Gpu3d>>,
+) -> Option<GpuDev> {
+    create_in_dual(virtio::Registry::global(), base, spi, width, height, secondary, b, Arc::new(Machine))
 }
 
 /// [`create_3d`] on a given board (a test's).
@@ -3090,6 +3149,20 @@ pub fn create_in(
     b: Option<Box<dyn Gpu3d>>,
     board: Arc<dyn Board>,
 ) -> Option<GpuDev> {
+    create_in_dual(registry, base, spi, width, height, None, b, board)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_in_dual(
+    registry: &virtio::Registry,
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    secondary: Option<(u32, u32)>,
+    b: Option<Box<dyn Gpu3d>>,
+    board: Arc<dyn Board>,
+) -> Option<GpuDev> {
     let three_d = b.is_some();
     let wake = if three_d {
         // SAFETY: a new eventfd of ours.
@@ -3105,6 +3178,7 @@ pub fn create_in(
     let core = Core {
         res: Vec::new(),
         scanout_resource: 0,
+        scanout2_resource: 0,
         first_frame: false,
         blobs: three_d.then(HashMap::new),
         creating_blobs: HashSet::new(),
@@ -3116,6 +3190,7 @@ pub fn create_in(
         noted_made: 0,
         noted_unref: 0,
         scan: Scan::default(),
+        scan2: Scan::default(),
         post: None,
         display_seq: 0,
         last_posted_blob: 0,
@@ -3133,6 +3208,7 @@ pub fn create_in(
     let gpu = Gpu {
         width,
         height,
+        secondary,
         b,
         board,
         submit_gate: RwLock::new(()),
@@ -4523,5 +4599,43 @@ mod concurrent_tests {
         assert!(p_c < p_a && p_a < p_s && p_s < p_u, "unexpected ordering for res=500 lifecycle: {ev:?}");
         drop(ev);
         shutdown(&h.dev);
+    }
+
+    #[test]
+    fn dual_scanout_display_info_and_set_scanout() {
+        use xh_core::virtio::Device as _;
+        testing::install();
+        let ram = GuestRam::new(1 << 20);
+        let board = Arc::new(TestBoard::default());
+        board.display(904, 2316, 904 * 4, BGRX8);
+        let reg = virtio::Registry::new();
+        let dev = create_in_dual(&reg, 0, 0, 904, 2316, Some((2007, 2412)), None, board).unwrap();
+        assert_eq!(dev.device().config_read(&dev, 8, 4), 2);
+        let mut d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+        let (req, resp) = (0x30000usize, 0x31000usize);
+        ram.fill(req, 0, 64);
+        ram.set_u32(req, CMD_GET_DISPLAY_INFO);
+        let resp_len = (HDR + 16 * 24) as u32;
+        d.send(0, &[(ram.pa(req), HDR as u32, false), (ram.pa(resp), resp_len, true)], false);
+        d.kick(0);
+        assert!(d.reap(0).is_some());
+        assert_eq!(ram.u32(resp), RESP_OK_DISPLAY_INFO);
+        assert_eq!(ram.u32(resp + HDR + 8), 904);
+        assert_eq!(ram.u32(resp + HDR + 12), 2316);
+        assert_eq!(ram.u32(resp + HDR + 16), 1);
+        assert_eq!(ram.u32(resp + HDR + 24 + 8), 2007);
+        assert_eq!(ram.u32(resp + HDR + 24 + 12), 2412);
+        assert_eq!(ram.u32(resp + HDR + 24 + 16), 1);
+        // SET_SCANOUT_BLOB with resource=0 disables scanout 0 and 1, rejects scanout 2.
+        for (scanout, want) in [(0, RESP_OK_NODATA), (1, RESP_OK_NODATA), (2, RESP_ERR_INVALID_SCANOUT_ID)] {
+            ram.fill(req, 0, 96);
+            ram.set_u32(req, CMD_SET_SCANOUT_BLOB);
+            ram.set_u32(req + HDR + 16, scanout);
+            d.send(0, &[(ram.pa(req), (HDR + 16 + 56) as u32, false), (ram.pa(resp), HDR as u32, true)], false);
+            d.kick(0);
+            assert!(d.reap(0).is_some());
+            assert_eq!(ram.u32(resp), want);
+        }
+        shutdown(&dev);
     }
 }

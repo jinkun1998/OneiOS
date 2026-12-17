@@ -803,7 +803,17 @@ impl Session {
         }
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
-        let gpu_dev = virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu).ok_or(BootFailed)?;
+        let secondary = if config.duo_dual_display {
+            let sec = config
+                .cover_resolution
+                .filter(|cover| cover.width != fb_width || cover.height != fb_height)
+                .map_or((config.width, config.height), |cover| (cover.width, cover.height));
+            logi!("display: virtio-gpu dual scanouts enabled: scanout0={fb_width}x{fb_height}, scanout1={}x{}", sec.0, sec.1);
+            Some(sec)
+        } else {
+            None
+        };
+        let gpu_dev = virtio_gpu::create_3d_dual(base, spi, fb_width, fb_height, secondary, gpu).ok_or(BootFailed)?;
         self.gpu = Some(gpu_dev);
         slots.add(DeviceKind::Gpu);
         // The hardware backend of each bridge (hw-backend, onebridges::hw): set before any of them opens.

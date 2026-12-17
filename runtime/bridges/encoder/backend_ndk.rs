@@ -401,10 +401,14 @@ impl<C: Codec> Session for CodecSession<C> {
     }
 
     fn poll(&mut self, buf: &mut [u8]) -> Result<Polled, i32> {
+        self.poll_with_config(buf).map(|(unit, _)| unit)
+    }
+
+    fn poll_with_config(&mut self, buf: &mut [u8]) -> Result<(Polled, bool), i32> {
         let mut info = BufferInfo::default();
         let ix = self.codec.dequeue_output(&mut info, 0);
         if matches!(ix, INFO_TRY_AGAIN_LATER | INFO_OUTPUT_FORMAT_CHANGED | INFO_OUTPUT_BUFFERS_CHANGED) {
-            return Ok(Polled::default());
+            return Ok((Polled::default(), false));
         }
         if ix < 0 {
             return Err(libc::EIO);
@@ -426,7 +430,8 @@ impl<C: Codec> Session for CodecSession<C> {
         }
         p.eos = info.flags & BUFFER_FLAG_END_OF_STREAM != 0;
         self.codec.release_output(ix);
-        result.map(|()| p)
+        let config_only = info.flags & (BUFFER_FLAG_CODEC_CONFIG | BUFFER_FLAG_KEY_FRAME) == BUFFER_FLAG_CODEC_CONFIG;
+        result.map(|()| (p, config_only))
     }
 
     fn coding(&self) -> Coding {
@@ -1054,6 +1059,29 @@ mod tests {
 
     /// A 2x2 NV12 frame: Y 1 2 3 4, then one chroma pair 5 6.
     const NV12_2X2: [u8; 6] = [1, 2, 3, 4, 5, 6];
+
+    #[test]
+    fn standalone_headers_leave_the_first_picture_outstanding() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+        let (writer, mut receiver) = UnixStream::pair().unwrap();
+        receiver.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let link = Arc::new(Mutex::new(std::fs::File::from(std::os::fd::OwnedFd::from(writer))));
+        let mut s = CodecSession::new(Fake::default(), Layout::new(1, 1, 2, 2, 2, 2), Coding::Eight);
+        let mut buf = [0u8; 32];
+        for (flags, byte, count) in [
+            (BUFFER_FLAG_CODEC_CONFIG, 0x67, 0),
+            (BUFFER_FLAG_KEY_FRAME | BUFFER_FLAG_CODEC_CONFIG, 0x65, 1),
+            (0, 0x41, 1),
+        ] {
+            s.codec.outputs.push((vec![byte], BufferInfo { size: 1, flags, ..Default::default() }));
+            assert_eq!(crate::helper::after_feed(&link, 17, &mut s, &mut buf), count);
+            let msg = crate::link::EncMsg::receive(&mut receiver).unwrap();
+            assert_eq!((msg.session, msg.len), (17, 1));
+            std::io::Read::read_exact(&mut receiver, &mut buf[..1]).unwrap();
+            assert_eq!(buf[0], byte);
+        }
+    }
 
     #[test]
     fn a_frame_and_the_end() {

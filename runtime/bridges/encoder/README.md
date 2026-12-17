@@ -468,3 +468,4 @@ N ms`), MediaCodec's output format, and `encctl: decode ...: 120 of 120 frames d
   `resolve_codec_params_still_hevc_vs_streaming_video`, `open_payload_round_trip_and_legacy_fallback`,
   `streaming_controls_and_force_key_flow_end_to_end`, `streaming_h264_through_the_helper_process`), host + Android
   `cargo clippy -D warnings`, and `aarch64-linux-android` release binary build.
+- **Late-output polling & standalone codec-config headers (2026-12-17, upstream `7fda41b7` / `ef2b2534`)**: `oneios-encoder` tracks pending fed pictures per session and polls with `OUT_WAIT_MS` (`[2, 64]` ms) while waiting for MediaCodec output. `Session::poll_with_config` distinguishes standalone `BUFFER_FLAG_CODEC_CONFIG` packets (without `BUFFER_FLAG_KEY_FRAME`) so config headers are forwarded without decrementing the pending picture count (`standalone_headers_leave_the_first_picture_outstanding`).

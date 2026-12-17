@@ -130,6 +130,11 @@ pub trait Session: Send {
     fn drain(&mut self) -> Result<(), i32>;
     /// One coded access unit, Annex-B (start codes), into `buf`, or an errno.
     fn poll(&mut self, buf: &mut [u8]) -> Result<Polled, i32>;
+    /// The helper also needs to know if this is a standalone codec configuration.
+    /// It forwards those bytes, but the submitted picture is still outstanding.
+    fn poll_with_config(&mut self, buf: &mut [u8]) -> Result<(Polled, bool), i32> {
+        self.poll(buf).map(|unit| (unit, false))
+    }
     /// How this session codes its pictures.
     fn coding(&self) -> Coding {
         Coding::Eight

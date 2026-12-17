@@ -2319,7 +2319,7 @@ impl Config {
             let fold4_gpu_args = if self.gpu_kgsl == GpuKgsl::Svm {
                 "oneios-bb-block-mib=4 oneios-bb-reserve-ms=5000 oneios-bb-bo-cache-mb=16 oneios-idle-dl-fps=1"
             } else {
-                "oneios-bb-block-mib=48 oneios-bb-idle-ms=60000 oneios-bb-idle-max-mib=512 oneios-bb-bo-cache-mb=128 oneios-bo-cache-idle=0 oneios-idle-dl-fps=1"
+                "oneios-bb-block-mib=32 oneios-bb-idle-ms=15000 oneios-bb-idle-max-mib=256 oneios-bb-bo-cache-mb=96 oneios-bo-cache-idle=0 oneios-idle-dl-fps=1"
             };
             if add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, fold4_gpu_args).is_err() {
                 return Err(ConfigError::new(format!(
@@ -4139,13 +4139,13 @@ mod tests_xiaomi_mi_a3 {
             "oneios-display-trim-layers=1",
             "oneios-edge-pullback=1",
             "oneios-als-spu=0",
-            "oneios-disable-jobs-add=@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced",
+            "oneios-disable-jobs-add=@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced,com.apple.stocks.widget,com.apple.PerfPowerServices,com.apple.healthd,com.apple.healthappd",
         ];
         let fold4_vbo_defaults = [
-            "oneios-bb-block-mib=48",
-            "oneios-bb-idle-ms=60000",
-            "oneios-bb-idle-max-mib=512",
-            "oneios-bb-bo-cache-mb=128",
+            "oneios-bb-block-mib=32",
+            "oneios-bb-idle-ms=15000",
+            "oneios-bb-idle-max-mib=256",
+            "oneios-bb-bo-cache-mb=96",
             "oneios-bo-cache-idle=0",
         ];
         let fold4_svm_defaults = ["oneios-bb-block-mib=4", "oneios-bb-reserve-ms=5000", "oneios-bb-bo-cache-mb=16"];
@@ -4328,10 +4328,10 @@ mod tests_xiaomi_mi_a3 {
         assert!(words(&c.boot_args).any(|w| w == "oneios-protect-runs=1"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-display-trim-layers=1"), "{}", c.boot_args);
         for want in [
-            "oneios-bb-block-mib=48",
-            "oneios-bb-idle-ms=60000",
-            "oneios-bb-idle-max-mib=512",
-            "oneios-bb-bo-cache-mb=128",
+            "oneios-bb-block-mib=32",
+            "oneios-bb-idle-ms=15000",
+            "oneios-bb-idle-max-mib=256",
+            "oneios-bb-bo-cache-mb=96",
             "oneios-bo-cache-idle=0",
         ] {
             assert!(words(&c.boot_args).any(|w| w == want), "missing {want} on auto/vbo: {}", c.boot_args);
@@ -4340,13 +4340,13 @@ mod tests_xiaomi_mi_a3 {
             "--host-device",
             "galaxy-zfold4",
             "--set",
-            "boot-args-add=oneios-bb-block-mib=32 oneios-bo-cache-idle=1",
+            "boot-args-add=oneios-bb-block-mib=16 oneios-bo-cache-idle=1",
         ]);
-        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-block-mib=32"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-block-mib=16"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-bo-cache-idle=1"), "{}", c.boot_args);
-        assert!(!c.boot_args.contains("oneios-bb-block-mib=48"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("oneios-bb-block-mib=32"), "{}", c.boot_args);
         assert!(!c.boot_args.contains("oneios-bo-cache-idle=0"), "{}", c.boot_args);
-        for want in ["oneios-bb-idle-ms=60000", "oneios-bb-idle-max-mib=512", "oneios-bb-bo-cache-mb=128"] {
+        for want in ["oneios-bb-idle-ms=15000", "oneios-bb-idle-max-mib=256", "oneios-bb-bo-cache-mb=96"] {
             assert!(words(&c.boot_args).any(|w| w == want), "missing {want} on auto/vbo: {}", c.boot_args);
         }
         let c = finish(&[

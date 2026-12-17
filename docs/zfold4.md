@@ -700,6 +700,11 @@ capability. The tested values are not a Fold4 default because they did not beat 
 
 **Changelog**
 
+- Fold4 layout, cover input and brightness: [`f7e14507`](https://github.com/jinkun1998/OneiOS/commit/f7e14507) keeps
+  the adapted `2007x2412` portrait D77 layout on the inner panel, gives the cover its exact `904x2316` buffer with the
+  narrow Duo grid, grabs `sec_touchscreen2` in takeover, and mirrors `panel1-backlight` from `panel0-backlight`.
+  Phone proof: inner `1811x2176` with no bars, cover `904x2316` shown 1:1. Parallels host proof: focused touch and
+  mirrored-brightness tests pass; the phone disconnected before the new touch/brightness runtime could boot.
 - Targeted scheduling: [`0bce59f9`](https://github.com/jinkun1998/OneiOS/commit/0bce59f9) adds hosted patch 0137 and
   `cpu-named-nice`, proving that a named iOS process can be demoted without being disabled. Parallels host checks
   passed (`44/44` kernel tests, 11 CPU tests, 42 config tests and 18 ABI/header tests). Phone-proved in Boots 240–244;
@@ -726,8 +731,8 @@ capability. The tested values are not a Fold4 default because they did not beat 
   inner panel without cropping. It phone-booted as `890x626@3x` with SpringBoard `screenType D77`; live fold/unfold
   reflow remains unproved, and the adapted default is unchanged.
 - Automatic layout selection: [`7df271a0`](https://github.com/jinkun1998/OneiOS/commit/7df271a0) chooses Fold4's
-  near-square inner panel (`2007x2412`, adapted portrait D77) or phone-shaped cover panel (`904x2316`, custom Duo `D77`) from the
-  helper's panel ratio. The cover fills its whole physical buffer with a narrow grid, and `phone hinge` can set
+  near-square inner panel (`2007x2412`, adapted portrait D77) or phone-shaped cover panel (`904x2316`, custom Duo
+  `D77`) from the helper's panel ratio. The cover fills its whole physical buffer with a narrow grid, and `phone hinge` can set
   the starting fold state before boot. Parallels host checks passed; both layouts were phone-booted. The
   repository-matching baseline kernel `d3b71797276532a3` was also phone-booted with `display-rotation=0`,
   `scale status 0`, and the `2670x1878` inner frame.

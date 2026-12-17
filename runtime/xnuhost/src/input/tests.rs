@@ -93,7 +93,7 @@ fn which_touchscreen() {
 
 #[test]
 fn fold4_cover_panel_and_hinge() {
-    // The cover panel is taken only beside the native panel, read only; the S24 Ultra rules above are unchanged.
+    // The cover panel is taken only beside the native panel; the S24 Ultra rules above are unchanged.
     assert!(accept_cover_touch(Some("sec_touchscreen2"), true, true));
     assert!(!accept_cover_touch(Some("sec_touchscreen2"), true, false));
     assert!(!accept_cover_touch(Some("sec_touchscreen2"), false, true));
@@ -101,6 +101,10 @@ fn fold4_cover_panel_and_hinge() {
     assert!(!accept_cover_touch(Some("HUAWEI Band 11-F88"), true, true));
     assert!(!accept_cover_touch(None, true, true));
     assert!(!accept_touch(Some("sec_touchscreen2"), true, false, true)); // as before: not the primary panel
+    assert!(source_active(false, false));
+    assert!(!source_active(false, true));
+    assert!(source_active(true, true));
+    assert!(!source_active(true, false));
     assert!(is_lid_device(Some("flip"), true));
     assert!(!is_lid_device(Some("flip"), false));
     assert!(!is_lid_device(Some("gpio-keys"), true));
@@ -149,13 +153,16 @@ fn the_grab_lines_and_one_release() {
     );
     // The release runs once, whichever of stop() and the devices' drop comes first: a descriptor that is no evdev device
     // (the release fails and says so), then nothing more; a stop with no reader changes nothing.
-    let (a, _b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET).expect("a socket pair");
+    let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET).expect("a socket pair");
     EXCLUSIVE.store(a.as_raw_fd(), Ordering::Release);
-    drop(Devices { sources: Vec::new(), pen: None, lid: None, lid_closed: false });
+    EXCLUSIVE_COVER.store(b.as_raw_fd(), Ordering::Release);
+    drop(Devices { sources: Vec::new(), pen: None, lid: None, lid_closed: false, cover_active: false });
     assert_eq!(EXCLUSIVE.load(Ordering::Acquire), -1);
+    assert_eq!(EXCLUSIVE_COVER.load(Ordering::Acquire), -1);
     release_exclusive();
     stop();
     assert_eq!(EXCLUSIVE.load(Ordering::Acquire), -1);
+    assert_eq!(EXCLUSIVE_COVER.load(Ordering::Acquire), -1);
 }
 
 #[test]

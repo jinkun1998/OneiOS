@@ -31,6 +31,10 @@ The bridge is Rust (`mod.rs`, `session.rs`, `brightctl.rs`, `tests.rs`, `test_in
 **The backlight class device, written as root**: `/sys/class/backlight/panel/brightness` (Samsung's name for the
 panel's device; `panel0-backlight`, Qualcomm's name, is tried next, then any device there).
 
+`Options::mirror_panel_name` (`ONEIOS_BRIGHT_MIRROR_PANEL`) opens a second named class device and writes every
+level to both. Fold4 uses `panel0-backlight` as the primary and `panel1-backlight` as the mirror, so the inner and
+cover panels keep the same brightness across a live hinge move. Each node's saved value is restored at close.
+
 | Route | Verdict |
 |---|---|
 | Backlight sysfs node as root | **Chosen.** It is the kernel's own interface to the panel driver, under every other route. It needs no process: not system_server (gone in a session), not surfaceflinger or the composer (the return restarts both), no binder. A write is one `pwrite` from xnuhost, so nothing lives outside the session's cgroup and SIGKILL leaves nothing behind but the last level. |

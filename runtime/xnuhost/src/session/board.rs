@@ -1006,7 +1006,9 @@ impl Session {
             let cover_layout = config
                 .cover_resolution
                 .is_some_and(|cover| cover.width == fb_width && cover.height == fb_height);
-            if config.native_layout(cover_layout) {
+            if cover_layout {
+                config::cover_duo_scale_fixups(build, config.scale, &mut config.text_fixups);
+            } else if config.duo_inner_layout(cover_layout) {
                 config::duo_native_scale_fixups(build, config.scale, &mut config.text_fixups);
             } else {
                 config::scale_fixups(build, config.scale, &mut config.text_fixups);

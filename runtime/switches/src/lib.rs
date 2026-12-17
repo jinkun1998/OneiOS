@@ -433,9 +433,10 @@ pub const SWITCHES: &[Switch] = &[
             conf("duo-layout", Kind::Choice(&["adapted", "inner"]), "adapted", Some("adapted")),
             "Display",
             "iPhone Duo inner layout",
-            "adapted: keep the Fold4-specific portrait D77 layout. inner: use iPhone Duo's native 2670x1878 landscape \
-             frame and native right-edge controls. Fold4's phone-shaped cover panel is detected automatically and, with \
-             cover-resolution=, keeps the compact native phone layout.",
+            "adapted: keep the Fold4-specific portrait D77 layout that fills the inner panel. inner: opt into iPhone \
+             Duo's native 2670x1878 landscape frame and right-edge controls, which letterbox on Fold4's near-square \
+             inner panel. Fold4's phone-shaped cover panel is detected automatically and, with \
+             cover-resolution=904x2316, fills the physical buffer with a custom narrow Duo D77 grid.",
         )
     },
     text(

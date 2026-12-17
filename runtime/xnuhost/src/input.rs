@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Touch and side keys, read from /dev/input/event*. In the default session (session-mode=hosted) zygote and
 //! system_server are gone and nothing is grabbed, so the switcher's Volume Up + Down readers keep receiving keys.
-//! touch-exclusive=1 is different: only Samsung's native sec_touchscreen is EVIOCGRABbed, in two cases:
+//! touch-exclusive=1 is different: Samsung's native touchscreens are EVIOCGRABbed, in two cases:
 //!   - the bench+SHM preview (Android still runs underneath: no tap may reach it), where `read_keys` is false and no
 //!     side-key device is opened at all;
 //!   - session-mode=takeover (the opt-in Android takeover, docs/booter.md 2.9d: the touchscreen is iOS's alone), where
@@ -149,6 +149,8 @@ pub struct Source<S> {
     pub sent_id: [i32; SLOTS],
     /// a second panel's coordinates onto the guest's axis range (the Fold4's cover panel); None: sent as read
     pub remap: Option<Remap>,
+    /// This source is the Fold4's cover panel, not the primary inner panel.
+    pub cover: bool,
     merged_at: u64,
     pub timing: Timing,
 }
@@ -336,6 +338,7 @@ impl<S: EventSink> Source<S> {
             drops: 0,
             sent_id: [-1; SLOTS],
             remap: None,
+            cover: false,
             merged_at: 0,
             timing: Timing::default(),
         }
@@ -624,6 +627,7 @@ struct Devices {
     /// the foldable's hinge switch (read only, never grabbed) and whether it said folded at the last look
     lid: Option<std::os::fd::OwnedFd>,
     lid_closed: bool,
+    cover_active: bool,
 }
 
 impl Drop for Devices {
@@ -635,18 +639,30 @@ impl Drop for Devices {
 /// The grabbed touchscreen's descriptor (-1: none). Its owner is the reader's [`Devices`]; whichever of [`stop`] and
 /// the devices' drop comes first releases the grab, once (the descriptor stays open until the drop, after both).
 static EXCLUSIVE: AtomicI32 = AtomicI32::new(-1);
+static EXCLUSIVE_COVER: AtomicI32 = AtomicI32::new(-1);
 
 /// The grab released, once: its line, or why the release failed (the descriptor's close ends it then).
 fn release_exclusive() {
     let fd = EXCLUSIVE.swap(-1, Ordering::AcqRel);
-    if fd < 0 {
-        return;
+    if fd >= 0 {
+        if !evdev::grab(fd, false) {
+            xh_core::loge!("input: touch-exclusive: explicit release failed: {}", std::io::Error::last_os_error());
+        } else {
+            logi!("input: touch-exclusive: sec_touchscreen released to Android");
+        }
     }
-    if !evdev::grab(fd, false) {
-        xh_core::loge!("input: touch-exclusive: explicit release failed: {}", std::io::Error::last_os_error());
-    } else {
-        logi!("input: touch-exclusive: sec_touchscreen released to Android");
+    let cover = EXCLUSIVE_COVER.swap(-1, Ordering::AcqRel);
+    if cover >= 0 {
+        if !evdev::grab(cover, false) {
+            xh_core::loge!("input: touch-exclusive: cover release failed: {}", std::io::Error::last_os_error());
+        } else {
+            logi!("input: touch-exclusive: sec_touchscreen2 released to Android");
+        }
     }
+}
+
+fn source_active(cover_active: bool, source_cover: bool) -> bool {
+    source_cover == cover_active
 }
 
 /// The line of the grab: the bench preview's, or the takeover's (the side keys read).
@@ -823,6 +839,7 @@ fn reader_main(mut devices: Devices, stop: Arc<OwnedFd>) {
                     batch[..count].iter().rev().find(|e| e.kind == EV_SW && e.code == SW_LID).map(|e| e.value != 0);
                 if let Some(closed) = closed.filter(|&c| c != devices.lid_closed) {
                     devices.lid_closed = closed;
+                    devices.cover_active = closed;
                     let lifted = devices
                         .sources
                         .iter_mut()
@@ -838,7 +855,10 @@ fn reader_main(mut devices: Devices, stop: Arc<OwnedFd>) {
                     crate::display::set_folded(closed);
                 }
             } else {
-                devices.sources[i].feed(&batch[..count], now_ns, now_counter, hz);
+                let source = &devices.sources[i];
+                if source_active(devices.cover_active, source.cover) {
+                    devices.sources[i].feed(&batch[..count], now_ns, now_counter, hz);
+                }
             }
         }
     }
@@ -858,7 +878,7 @@ pub fn start(
     touch_exclusive: bool,
     read_keys: bool,
 ) -> Result<(), Failed> {
-    let mut devices = Devices { sources: Vec::new(), pen: None, lid: None, lid_closed: false };
+    let mut devices = Devices { sources: Vec::new(), pen: None, lid: None, lid_closed: false, cover_active: false };
     let mut have_touch = false;
     // The Z Fold4's cover panel (read only) and the guest's axis range of the primary panel it is scaled to.
     let mut cover: Option<(String, std::os::fd::OwnedFd, evdev::AbsInfo, evdev::AbsInfo)> = None;
@@ -895,7 +915,7 @@ pub fn start(
         }
         // The Fold4's cover panel: kept aside until the primary panel's range is known (event numbers vary, the cover
         // panel's came first), never with the exclusive grab (that takes the primary panel only).
-        if touch && !touch_exclusive && cover.is_none() {
+        if touch && cover.is_none() {
             let mut props = [0u8; 8];
             let direct = evdev::props(raw, &mut props) && evdev::bit(&props, ev::INPUT_PROP_DIRECT as usize);
             if accept_cover_touch(Some(&name), direct, native_touch) {
@@ -1001,8 +1021,20 @@ pub fn start(
     // The cover panel, once the primary panel's range is known: its coordinates onto that range; read only.
     if let (Some((path, fd, x, y)), Some((gx, gy)), true) = (cover, guest_xy, devices.sources.len() < MAX_DEVICES - 1) {
         let monotonic = evdev::clock_monotonic(fd.as_raw_fd());
+        if touch_exclusive && read_keys {
+            let raw = fd.as_raw_fd();
+            if !evdev::grab(raw, true) {
+                xh_core::loge!(
+                    "input: touch-exclusive: EVIOCGRAB {path} \"sec_touchscreen2\" refused: {}; guest will not boot",
+                    std::io::Error::last_os_error()
+                );
+                return Err(Failed);
+            }
+            EXCLUSIVE_COVER.store(raw, Ordering::Release);
+            logi!("input: touch-exclusive: sec_touchscreen2 grabbed; the cover touch belongs to iOS");
+        }
         logi!(
-            "input: {} \"sec_touchscreen2\" touch (cover panel x {}..{}, y {}..{} scaled onto x {}..{}, y {}..{}), read only{}",
+            "input: {} \"sec_touchscreen2\" touch (cover panel x {}..{}, y {}..{} scaled onto x {}..{}, y {}..{}), {}{}",
             path,
             x.minimum,
             x.maximum,
@@ -1012,13 +1044,16 @@ pub fn start(
             gx.1,
             gy.0,
             gy.1,
+            if touch_exclusive && read_keys { "grabbed" } else { "read only" },
             if monotonic { "" } else { "; event times not on CLOCK_MONOTONIC" }
         );
         let mut s = Source::new(dev.clone(), "touch", true);
         s.fd = Some(fd);
         s.read_state = Some(read_state);
         s.remap = Some(Remap { x: ((x.minimum, x.maximum), gx), y: ((y.minimum, y.maximum), gy) });
+        s.cover = true;
         devices.sources.push(s);
+        devices.cover_active = width < 1200;
     }
     if touch_exclusive && !have_touch {
         xh_core::loge!("input: touch-exclusive: native sec_touchscreen not available; guest will not boot");

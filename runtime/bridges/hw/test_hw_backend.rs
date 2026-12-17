@@ -78,6 +78,8 @@ fn host_device() {
                     | "scale"
                     | "return-graceful-ms"
                     | "astc"
+                    | "cover-resolution"
+                    | "duo-layout"
                     | "pen"
                     | "encoder"
                     | "encoder-10bit"
@@ -239,6 +241,7 @@ fn host_device() {
                 "width=2007",
                 "height=2412",
                 "scale=3",
+                "cover-resolution=904x2316",
                 "display-ack=send",
                 "return-graceful-ms=4000",
                 "pen=auto",

@@ -76,6 +76,8 @@ pub struct Options {
     pub backend: Backend,
     /// Preferred backlight class device name (e.g. "panel1-backlight" on a folded device), checked first.
     pub panel_name: Option<String>,
+    /// A second backlight class device kept at the same level (the Fold4's other physical panel).
+    pub mirror_panel_name: Option<String>,
     pub trace: Option<TraceFn>,
 }
 
@@ -101,6 +103,7 @@ impl Options {
             pen_ic: env_u32("ONEIOS_PEN_IC", 0) == 1,
             hold_off: env_u32("ONEIOS_BRIGHTNESS_HOLD_OFF", 0) == 1,
             panel_name: std::env::var("ONEIOS_BRIGHT_PANEL").ok().filter(|v| !v.is_empty()),
+            mirror_panel_name: std::env::var("ONEIOS_BRIGHT_MIRROR_PANEL").ok().filter(|v| !v.is_empty()),
             ..Options::default()
         }
     }
@@ -122,6 +125,8 @@ pub struct Info {
     pub als: bool,
     /// The brightness file.
     pub node: String,
+    /// The mirrored panel's brightness node, when one was opened.
+    pub mirror_node: String,
     /// The event device.
     pub als_node: String,
     pub max_brightness: u32,
@@ -181,12 +186,16 @@ struct Touch {
 /// What the panel worker shares with the session.
 struct Panel {
     file: Option<File>,
+    mirror_file: Option<File>,
     floor: u32,
     ceiling: u32,
     /// The node's value written last.
     written: AtomicU32,
     /// The brightness file's path, for the log.
     node: String,
+    mirror_node: String,
+    mirror_saved: u32,
+    mirror_max: u32,
     /// Writes to it that failed since the last one that did not (logged at the first and every 64th).
     failures: AtomicU32,
     /// Options.hold_off (ONEIOS_BRIGHTNESS_HOLD_OFF=1).
@@ -211,26 +220,41 @@ impl Panel {
             return;
         }
         self.trace("panel", &value.to_string());
-        let text = format!("{value}\n");
-        if let Some(file) = &self.file {
+        let mut ok = true;
+        for (file, node, max) in
+            [(&self.file, &self.node, u32::MAX), (&self.mirror_file, &self.mirror_node, self.mirror_max)]
+        {
+            let Some(file) = file else { continue };
+            let value = value.min(max);
+            let text = format!("{value}\n");
             match file.write_at(text.as_bytes(), 0) {
-                Ok(n) if n == text.len() => {
-                    self.written.store(value, Ordering::Relaxed);
-                    self.failures.store(0, Ordering::Relaxed);
-                }
+                Ok(n) if n == text.len() => {}
                 // Always on, and cheap: the first failure and every 64th after it (a fade writes every 16 ms). A
                 // failed panel write was silent, so a dark or stuck panel had no line saying why (the S25+ fork,
                 // Clysmic590/OneIOS-s25plus ddb13693). `written` stays, so the next write of the value tries again.
                 result => {
+                    ok = false;
                     if self.failures.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
                         let why = match result {
                             Err(e) => xh_core::sys::error_text(&e),
                             Ok(n) => format!("{n} of {} bytes written", text.len()),
                         };
-                        br_error!("brightness: panel write {} <- {value}: {why}", self.node);
+                        br_error!("brightness: panel write {node} <- {value}: {why}");
                     }
                 }
             }
+        }
+        if ok {
+            self.written.store(value, Ordering::Relaxed);
+            self.failures.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn restore_mirror(&self) {
+        let Some(file) = &self.mirror_file else { return };
+        let text = format!("{}\n", self.mirror_saved);
+        if let Err(e) = file.write_at(text.as_bytes(), 0) {
+            br_error!("brightness: mirror panel restore {} failed: {}", self.mirror_node, xh_core::sys::error_text(&e));
         }
     }
 
@@ -406,6 +430,9 @@ impl Bright {
             found = panel_find(&dir, pref);
         }
         let mut file = None;
+        let mut mirror_file = None;
+        let mut mirror_saved = 0;
+        let mut mirror_max = 0;
         let mut panel_error = io::Error::from_raw_os_error(libc::ENOENT);
         let mut bl_power_node: Option<PathBuf> = None;
         match found {
@@ -425,6 +452,25 @@ impl Bright {
             }
             Err(e) => panel_error = e,
         }
+        if let Some(mirror_name) = o.mirror_panel_name.as_deref() {
+            match panel_at(&dir, mirror_name) {
+                Some((node, max)) if node.display().to_string() != info.node => {
+                    match read_u32(&node).and_then(|saved| Ok((saved, OpenOptions::new().write(true).open(&node)?))) {
+                        Ok((saved, opened)) => {
+                            info.mirror_node = node.display().to_string();
+                            mirror_saved = saved;
+                            mirror_max = max;
+                            mirror_file = Some(opened);
+                        }
+                        Err(e) => {
+                            br_error!("brightness: mirror panel {}: {}", node.display(), xh_core::sys::error_text(&e))
+                        }
+                    }
+                }
+                Some((node, _)) => br_error!("brightness: mirror panel {} is the primary panel", node.display()),
+                None => br_error!("brightness: mirror panel {mirror_name} is missing under {}", dir.display()),
+            }
+        }
         if file.is_some() {
             // Samsung's doubled ranges end at the manual maximum; the treble backend takes the class device's range
             // whole.
@@ -435,10 +481,14 @@ impl Bright {
         }
         let panel = Arc::new(Panel {
             file,
+            mirror_file,
             floor: info.floor,
             ceiling: info.ceiling,
             written: AtomicU32::new(info.saved),
             node: info.node.clone(),
+            mirror_node: info.mirror_node.clone(),
+            mirror_saved,
+            mirror_max,
             failures: AtomicU32::new(0),
             hold_off: o.hold_off,
             state: Mutex::new(State {
@@ -469,6 +519,9 @@ impl Bright {
             ext: None,
             shut: AtomicBool::new(false),
         };
+        if !bright.info.mirror_node.is_empty() {
+            br_info!("brightness: mirror panel: {} follows {}", bright.info.mirror_node, bright.info.node);
+        }
         let b = &mut bright;
         let mut bl_unblanked: Option<(PathBuf, u32, Result<(), String>)> = None;
         let mut bl_reapplied = false;
@@ -831,6 +884,7 @@ impl Bright {
             // node's value.
             self.panel.written.store(u32::MAX, Ordering::Relaxed);
             self.panel.write(self.info.start);
+            self.panel.restore_mirror();
         }
         if self.info.touch_nodes != 0 || self.info.pen_nodes != 0 {
             self.panel.touch_power(true); // after the backlight; the return finds the ICs awake
@@ -1018,10 +1072,14 @@ mod panel_write_tests {
     fn panel(file: File, node: &str) -> Panel {
         Panel {
             file: Some(file),
+            mirror_file: None,
             floor: 1,
             ceiling: 255,
             written: AtomicU32::new(0),
             node: node.into(),
+            mirror_node: String::new(),
+            mirror_saved: 0,
+            mirror_max: 0,
             failures: AtomicU32::new(0),
             hold_off: false,
             state: Mutex::new(State {
@@ -1071,6 +1129,27 @@ mod panel_write_tests {
         assert!(p.written.load(Ordering::Relaxed) == 43 && p.failures.load(Ordering::Relaxed) == 0);
         assert!(fs::read_to_string(&node).unwrap().starts_with("43\n")); // at offset 0, as sysfs takes it
         drop(log);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mirror_panel_follows_and_restores() {
+        let dir = std::env::temp_dir().join(format!("oneios-bright-mirror-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let primary = dir.join("panel0-brightness");
+        let mirror = dir.join("panel1-brightness");
+        fs::write(&primary, "10\n").unwrap();
+        fs::write(&mirror, "20\n").unwrap();
+        let mut p = panel(OpenOptions::new().write(true).open(&primary).unwrap(), &primary.display().to_string());
+        p.mirror_file = Some(OpenOptions::new().write(true).open(&mirror).unwrap());
+        p.mirror_node = mirror.display().to_string();
+        p.mirror_saved = 20;
+        p.mirror_max = 255;
+        p.write(42);
+        assert_eq!(fs::read_to_string(&primary).unwrap(), "42\n");
+        assert_eq!(fs::read_to_string(&mirror).unwrap(), "42\n");
+        p.restore_mirror();
+        assert_eq!(fs::read_to_string(&mirror).unwrap(), "20\n");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -74,8 +74,8 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | (checked and changed by `oneios-tool conf` / `phone conf`, 2026-11-25 / 2026-11-29) | | `oneios-tool conf show\|check\|set\|unset\|write\|restore FILE` reads an `xnuhost.conf` (C blanks trimmed, `#` comments, `KEY=VALUE`) and changes one switch at a time with every other line kept, a kernel switch as a word of the one `boot-args-add=` line; every value is checked against the switch catalog `runtime/switches` (crate `oneios-switches`), which also makes the `switches:` line and which `config::tests::the_catalog` checks against this parser. `oneios-tool phone conf show\|push\|set\|unset\|clear` edits `<stage>/config/xnuhost.conf` directly on the phone without touching `image/` or `manifest.json` ([tools/oneios-tool/README.md](../tools/oneios-tool/README.md) "switches and conf" and "phone") |
 | `--width W --height H`, `--hz N` (or `width=`, `height=`, `hz=` in the image set's `xnuhost.conf`) | the display helper's report of the panel | the guest's display mode (section 2.8); for a PC run or another panel |
 | `--set panel-fallback=WxH[@HZ]` (or `panel-fallback=` in `xnuhost.conf`) | 1440x3120@120 | the mode assumed only where the panel cannot be read (no helper report in time, no DRM panel; a bench run): section 2.8 step 4. For a phone whose panel is not the S24 Ultra's: the Galaxy S25 and A56 are 1080x2340@120 (`docs/s25.md`, `docs/a56.md`). A read panel still wins |
-| `--set cover-resolution=WxH` (or `cover-resolution=` in `xnuhost.conf`) | none | Opt-in: the guest frame used for Fold4's phone-shaped cover panel. The helper's panel dimensions decide automatically (`904x2316`, ratio `0.39`); the lid is the fallback when the panel is unknown. The refresh rate stays the panel's. `1170x2532` with `scale=3` gives the compact `390x844`-point phone idiom, and the cover uses the native phone fixups instead of Fold4's portrait D77 patches. The setting is off by default and does not reflow the guest after the hinge moves: an unfolded session keeps the same frame until it restarts |
-| `--set duo-layout=adapted\|inner` (or `duo-layout=` in `xnuhost.conf`) | `adapted` | Opt-in `inner`: use iPhone Duo's native `2670x1878` landscape frame at `scale=3`, publish its island location, and use only the native V68 preferred-scale and watchdog patches. The Fold4-adapted portrait D77, split-status-bar, portrait Home Screen and portrait page-slot patches are left out, so SpringBoard selects Duo's regular-width landscape layout and right-edge control rail. Fold4's near-square inner panel shows the landscape frame with top/bottom letterboxing, without cropping. `adapted` keeps the Fold4 portrait layout. With `cover-resolution=`, the phone-shaped cover panel automatically uses the compact straight-phone layout and the same native fixups. Rebuild the image with `oneios-tool image tweaks --device device-iphone19,4-inner.toml` so its root tweaks publish the same dimensions. This does not reflow the guest after a live hinge move |
+| `--set cover-resolution=WxH` (or `cover-resolution=` in `xnuhost.conf`) | none | The guest frame used for Fold4's phone-shaped cover panel. The helper's panel dimensions decide automatically (`904x2316`, ratio `0.39`); the lid is the fallback when the panel is unknown. The refresh rate stays the panel's. Fold4 defaults to `904x2316` with `scale=3` (`301x772` points), so the guest frame and physical cover buffer are the same size: no fitted square or bars. The cover keeps Duo's `D77` layout with a custom `288x768` portrait canvas (fewer icon columns); landscape swaps it to `768x288` (fewer rows). The setting does not reflow the guest after a live hinge move: an unfolded session keeps the same frame until it restarts |
+| `--set duo-layout=adapted\|inner` (or `duo-layout=` in `xnuhost.conf`) | `adapted` | Opt-in `inner`: use iPhone Duo's native `2670x1878` landscape frame at `scale=3`, publish its island location, and use only the native V68 preferred-scale and watchdog patches. The Fold4-adapted portrait D77, split-status-bar, portrait Home Screen and portrait page-slot patches are left out, so SpringBoard selects Duo's regular-width landscape layout and right-edge control rail. Fold4's near-square inner panel shows the landscape frame with top/bottom letterboxing, without cropping. `adapted` keeps the Fold4 portrait layout. With `cover-resolution=`, the phone-shaped cover panel automatically uses the full physical `904x2316` buffer and a custom narrow Duo `D77` grid. Rebuild the image with `oneios-tool image tweaks --device device-iphone19,4-inner.toml` so its root tweaks publish the same dimensions. This does not reflow the guest after a live hinge move |
 | `--set display-direct=0` (or `display-direct=0` in `xnuhost.conf`) | 1 | 0: xnuhost copies every frame into the memfd, even for a helper that can copy from guest RAM (section 2.8, direct frames) |
 | `--set display-post=apart\|serial` (or in `xnuhost.conf`) | apart | serial: the display helper reads no frame until it has posted the last, the one loop before 2026-11-24 (section 2.8, docs/switches.md) |
 | `--set display-present=ahb\|window` (or in `xnuhost.conf`) | ahb | ahb: the display helper posts into write-only AHardwareBuffers on a child of its layer (no CPU cache maintenance of the whole buffer at each lock and post; it falls back to the window by itself when they cannot be had); window: it locks and posts the layer's window as before 2026-11-25 (section 2.8, docs/switches.md) |
@@ -2020,15 +2020,16 @@ The default stays `0` until a phone A/B proves the startup and touch effect; `0`
      device's own `panel-fallback=` makes it the panel's size. A rate-less report takes the fallback's rate.
   5. For a foldable SHM session on Fold4's phone-shaped cover panel, `cover-resolution=WxH` replaces the frame's
      width and height while keeping the selected refresh rate. The helper's `904x2316` report selects it
-     automatically; the lid is only the fallback when the panel is unknown. Without it, the folded session keeps the
-     normal inner-display frame and only the helper's fitted output changes.
+     automatically; the lid is only the fallback when the panel is unknown. Fold4's default is the same
+     `904x2316`, so the cover uses its whole physical buffer. SpringBoard keeps the Duo `D77` layout with custom
+     narrow portrait and short-landscape grid metrics.
   6. `duo-layout=inner` replaces an unfolded session's frame with iPhone Duo's native `2670x1878` landscape display.
      The helper fits that frame into the Fold4 inner panel without stretching or cropping. A phone-shaped cover
-     session with `cover-resolution=` uses the compact cover frame and native phone fixups instead.
+     session with `cover-resolution=` uses the full physical cover frame and custom Duo `D77` fixups instead.
 
   The log says which: `display: the mode is the configured one ...`, `display: the display helper reports the panel at
   1440x3120, 120 Hz`, `display: the built-in panel's largest DRM mode is ...`, or `... were not read (...): 1440x3120 at
-  120 Hz assumed` (with `(panel-fallback=)` or `(the S24 Ultra's; panel-fallback= sets another phone's)` after it), then `display: shm, guest frame 1440x3120 at 120 Hz, @3x (480x1040 points)`. A folded compact session adds `display: cover-resolution=1170x2532 selected for the folded session`. The stride of the frame
+  120 Hz assumed` (with `(panel-fallback=)` or `(the S24 Ultra's; panel-fallback= sets another phone's)` after it), then `display: shm, guest frame 1440x3120 at 120 Hz, @3x (480x1040 points)`. A Fold4 cover session adds `display: cover-resolution=904x2316 selected for the folded session`. The stride of the frame
   is the width times 4 (5760 bytes; 8 with `display-format=rgba16f`); the `stride` in the helper's `first frame posted` line is the layer buffer's, in
   pixels, and is whatever gralloc aligned the width to. Tested on the PC against a stand-in helper
   (the C `tests/test_display_mode.c`, now `src/display/tests.rs`); not yet run on the phone.
@@ -2378,7 +2379,7 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   C's line names `host_device.c`, the file it had). A forced `host-device=NAME` is that row. On takeover-default rows,
   `mode=bench` and `--no-input` stay `hosted` unless `session-mode=takeover` is passed explicitly.
 - **The touchscreen grab:** `touch-exclusive` turns on (unless `touch-exclusive=` was given): `EVIOCGRAB` of the native
-  `sec_touchscreen` only (`input::exclusive_touch_allowed`; C `xh_input_exclusive_touch_allowed`), so nothing else on
+  `sec_touchscreen` (and Fold4's native `sec_touchscreen2` cover panel in takeover), so nothing else on
   the phone reads it while iOS has it. The side keys are read as in every session and never grabbed (`input::start`'s
   `read_keys`, from `Config::reads_side_keys`; C `xh_input_start`'s; only the bench preview, `mode=bench` with
   `bridges=0`, leaves them out). The grab ends with `input::stop` (C `xh_input_stop`), any exit, a SIGKILL, and the
@@ -2388,7 +2389,8 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   once (whichever of the stop and the reader's end comes first; an atomic holds the descriptor); the stop path
   (`session.rs` `end_session`, run once, from the main thread or the stop watch) calls it, and so do the two failed
   starts after the input began (the boot's, the first vCPU's), which the C left to the exit. A grab that the kernel
-  refuses ends the start (`input: touch-exclusive: EVIOCGRAB ... refused`), which is a return like any exit.
+  refuses ends the start (`input: touch-exclusive: EVIOCGRAB ... refused`), which is a return like any exit. Fold4's
+  cover source is active only while the cover panel is active; the inner source is active only while unfolded.
 - Nothing else of xnuhost changes: the bridges, the CPU placement, the RAM, the display are the session's. The mode's
   other parts are the fork's (its stops of Android's services, the CPU cap from the cell at 50 C, the chord and the
   in-place return, the restart only where that cannot work: [oneos/interface.md](../oneos/interface.md) 4a); xnuhost
@@ -2407,8 +2409,9 @@ takeover (session-mode=takeover; galaxy-s24-ultra allows it): the native touchsc
 are read, never grabbed; Android's services stopped by the switch: takeover-stops=default; the switch's CPU cap, its
 stops and the way back are the OneOS fork's` (`takeover-stops=` as given, else `default`); `hw: touch: ... exclusive touch requested (session-mode=takeover: sec_touchscreen grab,
 the side keys read and never grabbed)`; `input: touch-exclusive: sec_touchscreen grabbed (session-mode=takeover; the side
-keys are read, never grabbed); Android input hidden until release`; at the stop `input: touch-exclusive: sec_touchscreen
-released to Android`. (The bench preview's grab line says `grabbed for the bench preview`.)
+keys are read, never grabbed); Android input hidden until release`; on Fold4, `input: touch-exclusive:
+sec_touchscreen2 grabbed; the cover touch belongs to iOS`; at the stop both touchscreen lines say they were released
+to Android. (The bench preview's grab line says `grabbed for the bench preview`.)
 
 **`xnuhost --prop-wait SECONDS NAME=VALUE...`** (takeover-stages, 2026-11-23; `runtime/xnuhost/src/propwait.rs`, run
 by `session::main` before anything of a session, in both modes). The OneOS stop loop's wait (stage 2a of the plan): it

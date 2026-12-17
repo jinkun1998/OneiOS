@@ -1412,6 +1412,25 @@ fn display_mode() {
     duo_native_scale_fixups(Some("24B156"), 3, &mut inner);
     duo_native_scale_fixups(Some("24B91034"), 2, &mut inner);
     assert_eq!(inner.entries().len(), 3);
+    let mut cover = TextFixups::default();
+    cover_duo_scale_fixups(Some("24B91034"), 3, &mut cover);
+    assert_eq!(
+        cover.entries(),
+        [
+            "dyld_shared_cache_arm64e_x1.01,3f27f6c,0809c411,080dc411",
+            "dyld_shared_cache_arm64e_x1.01,3f27f7c,280080520895889a,680080521f2003d5",
+            "dyld_shared_cache_arm64e_x1.17,4a29ef4,20060034,1f2003d5",
+            "dyld_shared_cache_arm64e_x1.17,49d36e0,f50300aa40020037,150080d21f2003d5",
+            "dyld_shared_cache_arm64e_x1.17,4a2a750,c8990d90084143f90041c03d6002803d,480ee8d20911e8d2682600a91f2003d5",
+            "dyld_shared_cache_arm64e_x1.17,4e0e908,00000000008054400000000000306240,00000000000038400000000000003840",
+            "dyld_shared_cache_arm64e_x1.17,4e0e918,0000000000606b400000000000306240,00000000000068400000000000003840",
+            "dyld_shared_cache_arm64e_x1.17,4e0e954,0080544000003840,0000384000003840",
+            "dyld_shared_cache_arm64e_x1.17,4e0e964,00a0664000006840,0000684000006840",
+        ]
+    );
+    cover_duo_scale_fixups(Some("24B156"), 3, &mut cover);
+    cover_duo_scale_fixups(Some("24B91034"), 2, &mut cover);
+    assert_eq!(cover.entries().len(), 9);
     one(&mut c.text_fixups);
     scale_fixups(Some("24B91034"), 2, &mut c.text_fixups);
     assert_eq!(c.text_fixups.len_bytes(), 17);
@@ -1494,11 +1513,26 @@ fn duo_inner_layout() {
     assert_eq!(c.display_mode_for_fold(Some(&pm(1812, 2176, 120)), true), pm(2670, 1878, 120));
     assert_eq!(c.display_mode_for_fold(None, true), pm(1170, 2532, 120));
     assert!(!c.duo_inner_layout(true));
-    assert!(c.native_layout(true));
     assert_eq!(c.display_mode_for_fold(Some(&pm(1812, 2176, 120)), false), pm(2670, 1878, 120));
 
     let dir = testdir("duo-inner-layout");
     let image = image_set(&dir, "image");
+    let fold4_defaults = run(&[
+        "--image",
+        &image,
+        "--mode",
+        "bench",
+        "--set",
+        "host-device=galaxy-zfold4",
+    ])
+    .unwrap();
+    assert_eq!(fold4_defaults.duo_layout, DuoLayout::Adapted);
+    assert_eq!(fold4_defaults.cover_resolution, Some(pm(904, 2316, 0)));
+    assert_eq!(fold4_defaults.display_mode(Some(&pm(1812, 2176, 120))), pm(2007, 2412, 120));
+    assert_eq!(
+        fold4_defaults.display_mode_for_fold(Some(&pm(904, 2316, 120)), true),
+        pm(904, 2316, 120)
+    );
     write(format!("{image}/xnuhost.conf"), "duo-layout=inner\n");
     let merged = run(&[
         "--image",
@@ -1548,7 +1582,7 @@ fn duo_inner_layout() {
     ])
     .is_err());
     write(format!("{image}/xnuhost.conf"), "duo-layout=inner\nscale=2\n");
-    assert!(run(&[
+    let forced_scale = run(&[
         "--image",
         &image,
         "--mode",
@@ -1556,8 +1590,11 @@ fn duo_inner_layout() {
         "--scale",
         "3",
     ])
-    .is_ok());
-    assert!(run(&["--image", &image, "--mode", "bench"]).is_err());
+    .unwrap();
+    assert_eq!(forced_scale.scale, 3);
+    let image_scale = run(&["--image", &image, "--mode", "bench"]).unwrap();
+    assert_eq!(image_scale.scale, 3);
+    assert!(run(&["--image", &image, "--mode", "bench", "--scale", "2"]).is_err());
     let _ = fs::remove_dir_all(&dir);
 }
 

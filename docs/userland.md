@@ -66,8 +66,10 @@ and inner `display-rotation = 270`), leaving `device-iphone18,2.toml` (`iPhone18
 The default `device-iphone19,4.toml` keeps the Fold4-adapted display. The opt-in
 `device-iphone19,4-inner.toml` selects iPhone Duo's native `2670x1878` landscape panel (`890x626` points at `scale=3`,
 430 ppi) for a `duo-layout=inner` image A/B. It publishes the island location but no display rotation. Fold4's
-phone-shaped cover panel is selected automatically with `cover-resolution=1170x2532` (`390x844` points), and both
-native layouts use only the preferred-scale and watchdog fixups, not Fold4's portrait D77 patches.
+phone-shaped cover panel is selected automatically with `cover-resolution=904x2316` (`301x772` points), filling
+the physical buffer. The cover keeps Duo's `D77` screen type with custom `288x768` portrait metrics (fewer icon
+columns) and the landscape swap (fewer rows), while the inner screen keeps the Fold4-adapted portrait D77 layout
+that fills the near-square panel.
 24B156's IPSW device tree for v54ap differs from 24A446's in four values none of which `device-iphone18,2.toml` states
 [F: `xnuloader-inspect adt` of both]; no 24B156 root has been read here (its OS volume was not fetched) [U]. Any other root that is not iOS 27.0.1 is refused (`--any-version`), except iOS 16.5
 (20F66), the Galaxy A56's userland (docs/a56.md, 2026-11-23): its tweaks apply with a line that says so, and its

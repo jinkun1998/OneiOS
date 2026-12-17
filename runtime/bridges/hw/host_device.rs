@@ -491,8 +491,7 @@ static TABLE: [HostDevice; 11] = [
     },
     // Galaxy Z Fold4 (SM-F936*, q4q, SM8475 / taro; profiles/host-galaxy-zfold4-sm8475.toml). [F] live Fold4
     // (SM-F936B, Android 16 / kernel 5.10.252) hardware checks and takeover session logs (2026-12-01..2026-12-07):
-    // 1812x2176@120 inner display (guest 2007x2412@3x so StatusBar AxisAlignableSplit2007 and 669x804pt aspect 1.2018
-    // match 1812x2176 aspect 1.2009 edge-to-edge without zoomed icons/labels or dock overlap), sec_touchscreen + sec_e-pen,
+    // 1812x2176@120 inner display (guest 2670x1878@3x for iPhone Duo's native landscape D77 layout), sec_touchscreen + sec_e-pen,
     // MediaCodec encoder/decoder, first passive SoC thermal trip at 110.0 C (ONEIOS_THERMAL_SOC_TRIPS=1,
     // ONEIOS_THERMAL_SOC_SAMPLES=3), clean in-place return to One UI on VolUp+VolDown. Zero-copy KGSL VBO
     // (`kgsl-vbo`, default when `gpu-kgsl=auto|vbo`) uses < 2 MiB KGSL kernel pages instead of 1536 MiB `kgsl-svm`,
@@ -532,6 +531,7 @@ static TABLE: [HostDevice; 11] = [
             "width=2007",
             "height=2412",
             "scale=3",
+            "cover-resolution=904x2316",
             "display-ack=send",
             "return-graceful-ms=4000",
             "pen=auto",

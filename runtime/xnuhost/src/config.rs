@@ -2153,16 +2153,25 @@ impl Config {
         }
         // panel-fallback: the command line's, else the image set's, else the host phone's
         self.panel_fallback = self.panel_fallback.or(image.panel_fallback).or(device.panel_fallback);
+        if !self.given("cover-resolution") && !image.given("cover-resolution") && device.given("cover-resolution") {
+            self.cover_resolution = device.cover_resolution;
+        }
+        if !self.given("duo-layout") && !image.given("duo-layout") && device.given("duo-layout") {
+            self.duo_layout = device.duo_layout;
+        }
         take!(self, image, "cover-resolution", cover_resolution);
         take!(self, image, "duo-layout", duo_layout);
+        let command_line_scale = self.given("scale");
         take!(self, image, "scale", scale);
         if self.duo_layout == DuoLayout::Inner {
             if self.width != 0 || self.height != 0 || image.width != 0 || image.height != 0 {
                 return Err(ConfigError::new("duo-layout=inner owns width and height"));
             }
-            if self.scale != 3 {
+            if command_line_scale && self.scale != 3 {
                 return Err(ConfigError::new("duo-layout=inner requires scale=3"));
             }
+            // Duo's inner layout owns its UI scale too: an older image's scale=2 must not leave the mutable config as
+            // the only way to boot the native layout.
             self.scale = 3;
         }
         take!(self, image, "display-direct", display_direct);
@@ -2859,11 +2868,6 @@ impl Config {
         self.duo_layout == DuoLayout::Inner && !cover
     }
 
-    /// Whether this boot uses the native iPhone layout fixups. The inner screen keeps Duo's native landscape metrics;
-    /// the cover keeps the standard phone metrics and leaves Fold4's portrait D77 patches out.
-    pub fn native_layout(&self, cover: bool) -> bool {
-        cover || self.duo_inner_layout(cover)
-    }
 }
 
 /// Fold4's cover panel is phone-shaped, while its inner panel is near-square. A ratio below 0.55 identifies the cover
@@ -2906,6 +2910,8 @@ fn device_key(key: &str) -> bool {
             | "width"
             | "height"
             | "scale"
+            | "cover-resolution"
+            | "duo-layout"
             | "return-graceful-ms"
             | "astc"
             | "pen"
@@ -3351,6 +3357,39 @@ pub fn duo_native_scale_fixups(build: Option<&str>, scale: u32, list: &mut TextF
     };
     for index in [0, 1, 13] {
         let Some(fixup) = fixups.get(index) else { continue };
+        if !list.push_within(fixup, TEXT_FIXUPS_SIZE) {
+            break;
+        }
+    }
+}
+
+/// The @3x fixups for Fold4's narrow cover in iPhone Duo's D77 layout. The cover keeps the physical panel's
+/// 904x2316 framebuffer, but its portrait canvas is only 288 points wide (rather than Duo's 626), so SpringBoard's
+/// native D77 grid chooses fewer icon columns. Landscape swaps that canvas to 768x288 and chooses fewer rows. The
+/// preferred-scale and watchdog fixes stay; Fold4's wide adapted D77 metrics and split-status-bar changes do not.
+pub fn cover_duo_scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFixups) {
+    if scale != 3 || build != Some("24B91034") {
+        return;
+    }
+    let Some((_, fixups)) = SCALE_FIXUPS_3X.iter().find(|(b, _)| *b == "24B91034") else {
+        return;
+    };
+    for index in [0, 1, 2, 13] {
+        let Some(fixup) = fixups.get(index) else { continue };
+        if !list.push_within(fixup, TEXT_FIXUPS_SIZE) {
+            return;
+        }
+    }
+    for fixup in [
+        // SBHScreenTypeMetrics(D77): portrait 288x768 points, swapped by SpringBoard in landscape.
+        "dyld_shared_cache_arm64e_x1.17,4a2a750,c8990d90084143f90041c03d6002803d,480ee8d20911e8d2682600a91f2003d5",
+        // D77 standard portrait insets: top/left 24, bottom 192, right 24.
+        "dyld_shared_cache_arm64e_x1.17,4e0e908,00000000008054400000000000306240,00000000000038400000000000003840",
+        "dyld_shared_cache_arm64e_x1.17,4e0e918,0000000000606b400000000000306240,00000000000068400000000000003840",
+        // D77 zoomed portrait insets: top 24 and bottom 192.
+        "dyld_shared_cache_arm64e_x1.17,4e0e954,0080544000003840,0000384000003840",
+        "dyld_shared_cache_arm64e_x1.17,4e0e964,00a0664000006840,0000684000006840",
+    ] {
         if !list.push_within(fixup, TEXT_FIXUPS_SIZE) {
             break;
         }

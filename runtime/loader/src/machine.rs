@@ -958,6 +958,9 @@ impl Machine {
         } else if self.large_format_phone {
             product.put_str("product-name", "iPhone Duo");
             product.put_str("product-description", "iPhone Duo");
+            if let Some(id) = &self.product_id {
+                product.put("product-id", id);
+            }
             let sub = self.model.as_deref().unwrap_or("iPhone19,4");
             product.put_str("sub-product-type", sub);
             product.put_str("fdr-product-type", sub);
@@ -1436,6 +1439,24 @@ mod memory_class_tests {
         m.display_scale = 3;
         let product = m.tree().unwrap().find("product").unwrap().clone();
         assert_eq!(product.get("island-notch-location").unwrap().value, 0x90u32.to_le_bytes());
+    }
+
+    #[test]
+    fn duo_large_format_identity_writes_product_id_when_set() {
+        let mut m = machine(MemoryClass::Off, 6144);
+        m.model = Some("iPhone19,4".into());
+        m.target_type = Some("V68".into());
+        m.target_sub_type = Some("V68AP".into());
+        m.large_format_phone = true;
+        assert!(m.tree().unwrap().find("product").unwrap().get("product-id").is_none());
+
+        let id = [0x19; 20];
+        m.product_id = Some(id);
+        let tree = m.tree().unwrap();
+        let product = tree.find("product").unwrap();
+        assert_eq!(product.get("product-id").unwrap().value, id);
+        assert_eq!(product.get("product-name").unwrap().value, b"iPhone Duo\0");
+        assert_eq!(product.get("product-description").unwrap().value, b"iPhone Duo\0");
     }
 
 }

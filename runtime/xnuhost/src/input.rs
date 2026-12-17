@@ -1028,6 +1028,7 @@ pub fn start(
                     "input: touch-exclusive: EVIOCGRAB {path} \"sec_touchscreen2\" refused: {}; guest will not boot",
                     std::io::Error::last_os_error()
                 );
+                release_exclusive();
                 return Err(Failed);
             }
             EXCLUSIVE_COVER.store(raw, Ordering::Release);

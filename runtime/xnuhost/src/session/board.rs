@@ -957,7 +957,7 @@ impl Session {
         } else if config.identity.is_empty() {
             let motion_on = has_motion_dev || motion_boot_arg_on(&config.boot_args);
             let legacy_wake_gesture = config.product_id && motion_on && kernel_has_legacy_wake_gesture(&image);
-            let set_product_id = config.product_id && !legacy_wake_gesture;
+            let set_product_id = config.product_id && !is_duo && !legacy_wake_gesture;
             if set_product_id {
                 machine.product_id = Some(config::IOS27_PRODUCT_ID);
             }
@@ -967,6 +967,8 @@ impl Session {
                 if set_product_id {
                     config::IOS27_PRODUCT_ID.iter().map(|b| format!("{b:02x}")).collect::<String>()
                         + " (the iPhone18,2's)"
+                } else if is_duo {
+                    "skipped: iPhone19,4/V68 must not receive iPhone18,2's product-id".to_string()
                 } else if legacy_wake_gesture {
                     "skipped: kernel still advertises {0xff0c, 3} Wake Gesture beside oneios-motion (pre-6cc8538f kernel; update the kernel to avoid SpringBoard's CMWakeGestureManager SIGABRT reboot)".to_string()
                 } else {

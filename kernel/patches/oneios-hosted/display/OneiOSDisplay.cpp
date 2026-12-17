@@ -107,6 +107,13 @@ static bool displayEnabled()
 // The display's switches: a boot argument wins; an absent one has the value below while the display is on.
 boolean_t oneios_display_boot_arg(const char *name, void *value, int size)
 {
+    if (oneios_probing_secondary && name && !strcmp(name, "offline-legacy-unit-scale")) {
+        if (value && size >= static_cast<int>(sizeof(uint32_t))) {
+            uint32_t zero = 0;
+            memcpy(value, &zero, sizeof zero);
+        }
+        return TRUE;
+    }
     if (PE_parse_boot_argn(name, value, size)) return TRUE;
     static const struct { const char *name; uint32_t value; } defaults[] = {
         {"offline-legacy-phase", 4},        // the original framebuffer class published as the system's display
@@ -273,7 +280,7 @@ static void oneios_display_probe_secondary(void)
     oneios_secondary_video.v_display = 1;
 
     IOService *display1 = native_legacy_display_allocate();
-    IOPlatformDevice *nub1 = new IOPlatformDevice;
+    IOService *nub1 = new IOService;
     IOService *parent = IOService::getResourceService();
     IODeviceMemory *mem = IODeviceMemory::withRange(oneios_secondary_video.v_baseAddr, oneios_secondary_video.v_rowBytes * h);
     OSArray *ranges = OSArray::withCapacity(1);

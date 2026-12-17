@@ -106,6 +106,9 @@ to the brightness bridge's listener (`Bright::als_feed`: a change of a tenth or 
 - **Close:** at xnuhost's stop every stream is disabled and the sockets closed (a SIGKILL closes them too).
 - **A failed socket** (the hub's restart, `ENETRESET`): that sensor streams no more, one error line. [I] An ADSP restart
   during a session is rare; the next session finds it again.
+- **Discovery isolation & SUID validation (2026-12-17, upstream `568bb541`)**: `Hub::open` closes each temporary discovery
+  socket and opens a fresh QRTR client for the selected SUID so late discovery indications cannot trigger `NOT_AVAILABLE` /
+  `INVALID_STATE` error events on the streaming socket; `take_inner` also validates the report's source SUID.
 
 **CPU:** about 125 wake-ups a second of the bridge's thread while iOS's display is on (50 accelerometer, 50 gyroscope,
 25 magnetometer reports; the light a few a second at most), each a `recvfrom` and a protobuf parse of under 200 bytes,

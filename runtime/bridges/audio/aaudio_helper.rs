@@ -704,6 +704,7 @@ pub struct Helper {
     in_want_channels: AtomicU32,
     /// The microphone's start number (fix-mic-open-thread, 2026-12-06): each START and STOP of the input moves it; the
     /// thread that opens a stream keeps it only if the number is still its own (a STOP during a slow open closes it).
+    out_gen: AtomicU64,
     in_gen: AtomicU64,
 }
 
@@ -959,6 +960,7 @@ impl Helper {
             in_reconnects_since_read: AtomicU32::new(0),
             in_want_rate: AtomicU32::new(RATE),
             in_want_channels: AtomicU32::new(1),
+            out_gen: AtomicU64::new(0),
             in_gen: AtomicU64::new(0),
         })
     }
@@ -1916,7 +1918,18 @@ impl Helper {
 
     fn stop_dir(&self, output: bool) {
         let d = if output {
-            self.dir(true)
+            let mut out = locked(&self.out);
+            self.out_gen.fetch_add(1, Ordering::AcqRel);
+            let d = out.take();
+            drop(out);
+            if d.is_none() {
+                if let Some(t) = locked(&self.out_thread).take() {
+                    if !t.is_finished() {
+                        eprintln!("oneios-audio: speaker stopped while it opened: closed when AAudio's open returns");
+                    }
+                }
+            }
+            d
         } else {
             // The microphone's open runs on its own thread (start_mic): a new number under the lock that thread takes
             // to put its stream in place, so an open still inside AAudio closes its stream when it returns. That
@@ -1972,12 +1985,16 @@ impl Helper {
 
     /// The guest's STOP of the speaker: the stream plays silence and stays open for linger_s.
     fn pause_output(&self) {
-        if self.dir(true).is_none() || !self.ring().guest_on {
-            return;
-        }
-        self.out_report("stopped by the guest");
-        self.ring().guest_on = false; // the writer plays what the ring holds, then silence
+        let was_on = {
+            let mut r = self.ring();
+            let was = r.guest_on;
+            r.guest_on = false; // the writer plays what the ring holds, then silence
+            was
+        };
         *locked(&self.idle_since) = time::monotonic_s();
+        if self.dir(true).is_some() && was_on {
+            self.out_report("stopped by the guest");
+        }
     }
 
     /// A stream on (the guest's START); 0 or an errno.
@@ -2006,6 +2023,10 @@ impl Helper {
             r.count = 0;
             r.priming = true;
             r.restart();
+            if !prefill {
+                drop(r);
+                return self.start_speaker(rate, channels);
+            }
         } else {
             self.in_sent.store(0, Ordering::Relaxed);
             self.in_lost.store(0, Ordering::Relaxed);
@@ -2062,6 +2083,58 @@ impl Helper {
     /// (`microphone open` 5 s after the START); the main loop read nothing from xnuhost meanwhile, so the speaker's
     /// socket filled (31680 frames dropped) and xnuhost's STOP of the microphone found it full and was lost: the
     /// microphone then ran for 4500 s, its periods filling a socket nobody read, and Voice Memos got only silence.
+    fn start_speaker(self: &Arc<Helper>, rate: u32, channels: u32) -> i32 {
+        let mine = self.out_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let me = Arc::clone(self);
+        match xh_core::thread::spawn("audio-writer", move || me.speaker_thread(mine, rate, channels)) {
+            Ok(t) => {
+                *locked(&self.out_thread) = Some(t);
+                demote_realtime();
+                0
+            }
+            Err(_) => libc::EAGAIN,
+        }
+    }
+
+    /// The speaker's thread: open and start the stream asynchronously so the main socket loop never stalls
+    /// on AAudio's open, keep it only if no STOP/close came meanwhile (`out_gen`), then run the writer.
+    fn speaker_thread(self: Arc<Helper>, mine: u64, rate: u32, channels: u32) {
+        let Some(stream) = self.open_stream(true, rate, channels, false) else {
+            if self.out_gen.load(Ordering::Acquire) == mine {
+                self.report(true, libc::EIO);
+            }
+            return;
+        };
+        self.host_volume_full();
+        {
+            let mut r = self.ring();
+            let up = if r.continuous && self.settings.target_env_ms == 0 { 5 } else { 0 };
+            r.target = ms_frames(r.target_ms + up);
+            r.window_late_max = 0.0;
+            r.window_periods = 0;
+        }
+        let written = stream.frames_written().max(0) as u64;
+        let d = Arc::new(Dir {
+            burst: usable_burst(stream.frames_per_burst()),
+            channels: stream.channel_count() as u32,
+            stream,
+            run: AtomicBool::new(true),
+            frames: AtomicU64::new(written),
+            started: Mutex::new(time::monotonic_s()),
+        });
+        {
+            let mut out = locked(&self.out);
+            if self.out_gen.load(Ordering::Acquire) != mine {
+                drop(out);
+                d.stream.request_stop();
+                d.stream.close();
+                return;
+            }
+            *out = Some(Arc::clone(&d));
+        }
+        self.writer(d);
+    }
+
     fn start_mic(self: &Arc<Helper>, rate: u32, channels: u32) -> i32 {
         let mine = self.in_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let me = Arc::clone(self);
@@ -2116,10 +2189,10 @@ impl Helper {
         self.reader(d);
     }
 
-    fn put_pcm(&self, dir: &Dir, pcm: &[i16], frames: u32) {
+    fn put_pcm(&self, dir: Option<&Dir>, pcm: &[i16], frames: u32) {
         // what AAudio holds that is not yet presented (None: no timestamp)
-        let pipeline = dir.pipeline_frames();
-        let queued = (dir.stream.frames_written() - dir.stream.frames_read()).max(0);
+        let pipeline = dir.and_then(|d| d.pipeline_frames());
+        let queued = dir.map_or(0, |d| (d.stream.frames_written() - d.stream.frames_read()).max(0));
         let mut r = self.ring();
         r.stats.r#in += u64::from(frames);
         if !r.guest_on {
@@ -2127,12 +2200,11 @@ impl Helper {
         }
         let ahead = pipeline.map(|p| p + i64::from(r.count));
         let now = time::monotonic_s();
-        let low = if r.out_path == OutPath::MmapShared {
-            i64::from(dir.burst)
-        } else if r.continuous {
-            i64::from(ms_frames(2))
-        } else {
-            r.pulls.ahead(now).unwrap_or(i64::from(dir.burst / 2))
+        let low = match dir {
+            Some(d) if r.out_path == OutPath::MmapShared => i64::from(d.burst),
+            Some(_) if r.continuous => i64::from(ms_frames(2)),
+            Some(d) => r.pulls.ahead(now).unwrap_or(i64::from(d.burst / 2)),
+            None => i64::from(ms_frames(2)),
         };
         let remaining = i64::from(r.count) + queued;
         r.guest_period(frames, ahead, remaining, low);
@@ -2410,10 +2482,11 @@ impl Helper {
                 AU_PCM => {
                     let frames = (((got - AU_HEADER) / 4) as u32).min(h.value);
                     if output && frames != 0 {
-                        if let Some(dir) = self.dir(true) {
+                        let dir = self.dir(true);
+                        if dir.is_some() || self.ring().guest_on {
                             pcm_buf.clear();
                             pcm_buf.extend(super::proto::samples(&packet[AU_HEADER..AU_HEADER + frames as usize * 4]));
-                            self.put_pcm(&dir, &pcm_buf, frames);
+                            self.put_pcm(dir.as_deref(), &pcm_buf, frames);
                         }
                     }
                 }

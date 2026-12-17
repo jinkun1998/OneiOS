@@ -233,20 +233,20 @@ fn samples_reach_the_listeners_and_are_counted() {
     // a gyro sample first (kept, no frame), then two accel samples (two frames)
     let gyro =
         sns_report(&ACC, &[(1025, Writer::new().float(1, 0.5).float(1, 0.0).float(1, -0.5).varint(2, 3).done())]);
-    h.take(Kind::Gyro, None, &gyro, &mut m, &listeners);
-    h.take(Kind::Accel, None, &hx(DATA_ACCEL), &mut m, &listeners);
+    h.take(Kind::Gyro, ACC, None, &gyro, &mut m, &listeners);
+    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &listeners);
     let got = frames.lock().unwrap().clone();
     assert_eq!(got.len(), 2);
     assert!(got[0].have_gyro && got[0].gyro == [0.5, 0.0, -0.5] && (got[0].accel[1] - 9.80665).abs() < 1e-4);
     let light_msg = sns_report(&ACC, &[(1025, Writer::new().float(1, 312.5).done())]);
-    h.take(Kind::Light, None, &light_msg, &mut m, &listeners);
+    h.take(Kind::Light, ACC, None, &light_msg, &mut m, &listeners);
     assert_eq!(*lux.lock().unwrap(), [312_500]);
     let c = &h.counts;
     assert_eq!((c.samples[0].load(Relaxed), c.samples[1].load(Relaxed), c.samples[3].load(Relaxed)), (2, 1, 1));
     assert_eq!((c.frames.load(Relaxed), c.dropped.load(Relaxed), c.last_millilux.load(Relaxed)), (1, 1, 312_500));
     // an attribute event or an empty sample is no sample
     let empty = Listeners::default();
-    h.take(Kind::Light, None, &sns_report(&ACC, &[(128, vec![]), (1025, vec![])]), &mut m, &empty);
+    h.take(Kind::Light, ACC, None, &sns_report(&ACC, &[(128, vec![]), (1025, vec![])]), &mut m, &empty);
     assert_eq!(c.samples[3].load(Relaxed), 1);
     // the stats line says the minute's counts
     let log = crate::log::Capture::start();
@@ -320,10 +320,11 @@ fn barometer_and_proximity_decode_units_and_rates() {
     };
     let mut m = Motion::default();
     let p_msg = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, Writer::new().float(1, 1013.25).varint(2, 3).done())]);
-    h.take(Kind::Pressure, None, &p_msg, &mut m, &listeners);
-    h.take(Kind::Proximity, None, &sns_report(&ACC, &[(sns::MSG_PROXIMITY_EVENT, near_pb)]), &mut m, &listeners);
+    h.take(Kind::Pressure, ACC, None, &p_msg, &mut m, &listeners);
+    h.take(Kind::Proximity, ACC, None, &sns_report(&ACC, &[(sns::MSG_PROXIMITY_EVENT, near_pb)]), &mut m, &listeners);
     h.take(
         Kind::Proximity,
+        ACC,
         Some((0.0, 5.0)),
         &sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, Writer::new().float(1, 5.0).float(1, 18.0).done())]),
         &mut m,
@@ -428,4 +429,23 @@ fn take_with_limiter_updates_accel_even_when_rate_limited() {
     assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 2);
     assert_eq!(h.counts.frames.load(Relaxed), 1);
     assert_eq!(h.counts.dropped.load(Relaxed), 0);
+}
+
+#[test]
+fn mismatched_report_suid_is_ignored() {
+    let h = hub();
+    let frames = Arc::new(Mutex::new(Vec::<Motion>::new()));
+    let f = frames.clone();
+    let listeners = Listeners {
+        motion: Some(Arc::new(move |m| {
+            f.lock().unwrap().push(*m);
+            true
+        })),
+        ..Listeners::default()
+    };
+    let mut m = Motion::default();
+    let other_suid = Suid { low: 0xdead_beef, high: 0xcafe_babe };
+    h.take(Kind::Accel, other_suid, None, &hx(DATA_ACCEL), &mut m, &listeners);
+    assert!(frames.lock().unwrap().is_empty());
+    assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 0);
 }

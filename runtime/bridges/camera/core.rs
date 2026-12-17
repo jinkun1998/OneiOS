@@ -62,11 +62,92 @@ pub fn backend_by_name(name: Option<&str>) -> Option<Box<dyn Backend>> {
 #[cfg(target_os = "android")]
 fn auto_backend() -> Box<dyn Backend> {
     // With One UI's framework running, cameraserver's own way (it keeps its book of who has the camera). In a
-    // session cameraserver refuses every client (no permission service): the HAL.
+    // session cameraserver refuses every client (no permission service): the HAL, falling back to NDK when the
+    // provider has no AIDL ICameraProvider (e.g. Android 12L HIDL-only vendors).
     if system_server_running() {
-        Box::new(crate::backend_ndk::NdkBackend::default())
+        Box::new(FallbackBackend::new(
+            Box::new(crate::backend_ndk::NdkBackend::default()),
+            Box::new(crate::backend_hal::HalBackend::default()),
+        ))
     } else {
-        Box::new(crate::backend_hal::HalBackend::default())
+        Box::new(FallbackBackend::new(
+            Box::new(crate::backend_hal::HalBackend::default()),
+            Box::new(crate::backend_ndk::NdkBackend::default()),
+        ))
+    }
+}
+
+/// Tries `primary` on `list()`, falling back to `secondary` if `primary` fails or returns 0 cameras.
+struct FallbackBackend {
+    primary: Box<dyn Backend>,
+    secondary: Box<dyn Backend>,
+    use_secondary: bool,
+}
+
+impl FallbackBackend {
+    fn new(primary: Box<dyn Backend>, secondary: Box<dyn Backend>) -> Self {
+        Self { primary, secondary, use_secondary: false }
+    }
+
+    fn active(&self) -> &dyn Backend {
+        if self.use_secondary { &*self.secondary } else { &*self.primary }
+    }
+
+    fn active_mut(&mut self) -> &mut dyn Backend {
+        if self.use_secondary { &mut *self.secondary } else { &mut *self.primary }
+    }
+}
+
+impl Backend for FallbackBackend {
+    fn name(&self) -> &'static str {
+        self.active().name()
+    }
+
+    fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+        let first = self.primary.list(max);
+        match &first {
+            Ok(cams) if !cams.is_empty() => {
+                self.use_secondary = false;
+                return first;
+            }
+            Ok(_) => cam_log!("{}: 0 cameras — trying {} fallback", self.primary.name(), self.secondary.name()),
+            Err(e) => cam_log!(
+                "{}: {} — trying {} fallback",
+                self.primary.name(),
+                strerror(*e),
+                self.secondary.name()
+            ),
+        }
+        match self.secondary.list(max) {
+            Ok(cams) if !cams.is_empty() => {
+                self.use_secondary = true;
+                Ok(cams)
+            }
+            Ok(_) => first,
+            Err(e) => {
+                if first.is_ok() { Err(e) } else { first }
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        camera: &CamInfo,
+        width: i32,
+        height: i32,
+        fps_lo: i32,
+        fps_hi: i32,
+        sink: Arc<dyn FrameSink>,
+    ) -> Result<(), i32> {
+        self.active_mut().start(camera, width, height, fps_lo, fps_hi, sink)
+    }
+
+    fn stop(&mut self) {
+        self.active_mut().stop();
+    }
+
+    fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
+        self.active_mut().set_torch(camera, level_milli)
     }
 }
 
@@ -644,5 +725,59 @@ mod tests {
         assert_eq!(core.torch_level(), 1000);
         assert_eq!(core.set_torch(0, 0), Ok(()));
         assert_eq!(core.torch_level(), 0);
+    }
+
+    struct StubBackend {
+        name: &'static str,
+        cams: Result<Vec<CamInfo>, i32>,
+    }
+
+    impl Backend for StubBackend {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn list(&mut self, _max: usize) -> Result<Vec<CamInfo>, i32> {
+            self.cams.clone()
+        }
+        fn start(
+            &mut self,
+            _camera: &CamInfo,
+            _width: i32,
+            _height: i32,
+            _fps_lo: i32,
+            _fps_hi: i32,
+            _sink: Arc<dyn FrameSink>,
+        ) -> Result<(), i32> {
+            Ok(())
+        }
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn fallback_backend_uses_secondary_when_primary_fails_or_empty() {
+        let mut fb = FallbackBackend::new(
+            Box::new(StubBackend { name: "hal", cams: Err(libc::ENOENT) }),
+            Box::new(TestBackend::default()),
+        );
+        let cams = fb.list(8).unwrap();
+        assert!(!cams.is_empty());
+        assert_eq!(fb.name(), "test");
+
+        let mut fb_empty = FallbackBackend::new(
+            Box::new(StubBackend { name: "hal", cams: Ok(Vec::new()) }),
+            Box::new(TestBackend::default()),
+        );
+        assert!(!fb_empty.list(8).unwrap().is_empty());
+        assert_eq!(fb_empty.name(), "test");
+    }
+
+    #[test]
+    fn fallback_backend_keeps_primary_when_available() {
+        let mut fb = FallbackBackend::new(
+            Box::new(TestBackend::default()),
+            Box::new(StubBackend { name: "ndk", cams: Err(libc::ENOENT) }),
+        );
+        assert!(!fb.list(8).unwrap().is_empty());
+        assert_eq!(fb.name(), "test");
     }
 }

@@ -98,6 +98,7 @@ struct Knobs {
     mic_disconnect_once: bool,
     /// An input open takes this long inside AAudio (S24 Ultra Boot 15b: about 5 s in a session).
     mic_open_delay_s: f64,
+    speaker_open_delay_s: f64,
 }
 
 impl Knobs {
@@ -129,6 +130,7 @@ impl Knobs {
             mic_short_chunk: 0,
             mic_disconnect_once: false,
             mic_open_delay_s: 0.0,
+            speaker_open_delay_s: 0.0,
         }
     }
 }
@@ -451,6 +453,10 @@ impl AAudio for FakeAAudio {
         let delay = self.0.k().mic_open_delay_s;
         if !r.output && delay > 0.0 {
             nap_s(delay); // the knobs' lock is not held: the speaker's opens go on meanwhile
+        }
+        let spk_delay = self.0.k().speaker_open_delay_s;
+        if r.output && spk_delay > 0.0 {
+            nap_s(spk_delay);
         }
         let mut k = self.0.k();
         if !r.output {
@@ -1526,5 +1532,18 @@ fn mic_slow_open_does_not_block_and_stop_during_open_closes() {
     run.header(AU_STOP, false, 0, 0);
     run.down();
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+#[test]
+fn speaker_open_does_not_block_stop() {
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    fake.k().speaker_open_delay_s = 0.25;
+    let run = Run::up(&fake, "60");
+    let t0 = time::monotonic_s();
+    run.header(AU_START, true, 2, 48000);
+    run.header(AU_STOP, true, 0, 0);
+    assert!(time::monotonic_s() - t0 < 0.1, "AU_START + AU_STOP should not block on AAudio open");
+    run.down();
     std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
 }

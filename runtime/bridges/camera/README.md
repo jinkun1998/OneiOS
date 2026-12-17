@@ -35,7 +35,7 @@ tests/host.sh               # the whole workspace; CI runs it
 | `backend_ndk.rs` | Camera2 NDK (`ACameraManager`, `AImageReader`, YUV_420_888) through cameraserver; starts the process's binder threads (`android.rs`); a logical camera's hidden physical cameras (the telephotos) as physical streams; every callback counted and printed |
 | `backend_hal.rs`, `backend_hal/ffi.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/*`, AIDL) discovered from VINTF manifests (`internal/0` first, then VINTF instances, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` overrides; `docs/treble.md`), called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`) |
 | `android.rs` | the platform symbols found with `dlsym` (`platform_symbol`), the binder thread pool (`binder_threads`) |
-| `core.rs` | one stream: the back end's picture converted to NV12 straight into the ring; the test back end (a moving picture) |
+| `core.rs` | one stream: the back end's picture converted to NV12 straight into the ring; `FallbackBackend` (`auto` tries `hal` <-> `ndk` when the primary yields 0 cameras / `ENOENT`); the test back end (a moving picture) |
 | `ring.rs` | the frame ring: a memfd, 4 places of 1920x1080 NV12, a lock per place so a reader never takes a torn frame |
 | `convert.rs` | three-plane YUV to NV12 (planar, NV12 and NV21 layouts, row padding), NV12 to RGB/BGRA (BT.601 full range), PNG |
 | `meta.rs` | Android's `camera_metadata` buffer read without its library; which camera is which lens; size and rate choice |

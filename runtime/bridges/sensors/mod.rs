@@ -561,6 +561,17 @@ impl Hub {
                 }
             }
             let (suid, attrs) = cands.swap_remove(pick);
+            // Discovery requests can still produce indications after their first answer. Close
+            // their client before opening the client used for sensor configs and samples.
+            drop(s.socket);
+            s.socket = match Socket::open() {
+                Ok(socket) => socket,
+                Err(e) => {
+                    br_error!("sensors: {}: stream socket: {}", kind.name(), xh_core::sys::error_text(&e));
+                    continue;
+                }
+            };
+            s.txn = 1;
             s.suid = suid;
             s.on_change = matches!(kind, Kind::Light | Kind::Proximity)
                 || attrs.as_ref().is_some_and(|a| a.stream_type == Some(sns::STREAM_ON_CHANGE));
@@ -772,7 +783,7 @@ impl Hub {
                     }
                     let kind = s.kind;
                     let range = s.attrs.as_ref().and_then(|a| a.range);
-                    self.take_inner(kind, range, &buf[..p.len], &mut m, &listeners, Some(&mut last_motion_emit));
+                    self.take_inner(kind, s.suid, range, &buf[..p.len], &mut m, &listeners, Some(&mut last_motion_emit));
                 }
             }
             if Instant::now() >= next_stats {
@@ -797,8 +808,8 @@ impl Hub {
 
     /// One datagram of a sensor's socket (unthrottled test helper).
     #[cfg(test)]
-    fn take(&self, kind: Kind, range: Option<(f32, f32)>, d: &[u8], m: &mut Motion, listeners: &Listeners) {
-        self.take_inner(kind, range, d, m, listeners, None);
+    fn take(&self, kind: Kind, suid: Suid, range: Option<(f32, f32)>, d: &[u8], m: &mut Motion, listeners: &Listeners) {
+        self.take_inner(kind, suid, range, d, m, listeners, None);
     }
 
     /// One datagram of a sensor's socket with an explicit motion rate-limiter state (for unit tests).
@@ -813,13 +824,14 @@ impl Hub {
         last_motion_emit: Option<&mut Option<Instant>>,
     ) {
         let listeners = Listeners { motion: motion.cloned(), light: light.cloned(), ..Listeners::default() };
-        self.take_inner(kind, None, d, m, &listeners, last_motion_emit);
+        self.take_inner(kind, Suid::default(), None, d, m, &listeners, last_motion_emit);
     }
 
     /// One datagram of a sensor's socket, optionally rate-limiting guest motion frames to `self.hz`.
     fn take_inner(
         &self,
         kind: Kind,
+        suid: Suid,
         range: Option<(f32, f32)>,
         d: &[u8],
         m: &mut Motion,
@@ -833,12 +845,24 @@ impl Hub {
                 }
             }
             Some(Sns::Report { payload, .. }) => {
-                let Some((_, events)) = sns::events(payload) else { return };
+                let Some((from, events)) = sns::events(payload) else { return };
+                if suid != Suid::default() && from != suid {
+                    for e in events.iter().filter(|e| e.msg_id == sns::MSG_ERROR_EVENT) {
+                        if let Some(code) = sns::error_event(e.payload) {
+                            br_info!(
+                                "sensors: SSC error event {code} ({}) from SUID {from} on the {} client (stream SUID {suid})",
+                                sns::error_name(code),
+                                kind.name()
+                            );
+                        }
+                    }
+                    return;
+                }
                 for e in events {
                     if e.msg_id == sns::MSG_ERROR_EVENT {
                         match sns::error_event(e.payload) {
                             Some(code) => br_info!(
-                                "sensors: {}: the hub's error event {code} ({})",
+                                "sensors: {}: the hub's error event {code} ({}) from stream SUID {suid}",
                                 kind.name(),
                                 sns::error_name(code)
                             ),

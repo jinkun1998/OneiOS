@@ -184,8 +184,7 @@ fn recv(fd: RawFd, buf: &mut [u8], flags: i32) -> Result<usize, i32> {
 /// One nonblocking socket batch. Derive the iovecs from a mutable borrow
 /// for the syscall; only read the packet slots once the kernel has returned.
 fn recv_packet_batch(fd: RawFd, buffers: &mut [u8]) -> Result<(usize, impl Iterator<Item = &[u8]>), i32> {
-    let (slots, _) = buffers.as_chunks_mut::<RX_SLOT_LEN>();
-    let mut slots = slots.iter_mut();
+    let mut slots = buffers.chunks_exact_mut(RX_SLOT_LEN);
     let mut iovecs: [libc::iovec; RX_BATCH] = std::array::from_fn(|_| {
         let buffer = slots.next().expect("RX_BATCH packet slots");
         libc::iovec { iov_base: buffer.as_mut_ptr().cast(), iov_len: buffer.len() }
@@ -209,7 +208,7 @@ fn recv_packet_batch(fd: RawFd, buffers: &mut [u8]) -> Result<(usize, impl Itera
     let count = n as usize;
     Ok((
         count,
-        buffers.as_chunks::<RX_SLOT_LEN>().0.iter().zip(msgs).take(count).filter_map(|(slot, msg)| {
+        buffers.chunks_exact(RX_SLOT_LEN).zip(msgs).take(count).filter_map(|(slot, msg)| {
             if msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
                 return None;
             }

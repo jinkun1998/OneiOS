@@ -783,7 +783,15 @@ impl Hub {
                     }
                     let kind = s.kind;
                     let range = s.attrs.as_ref().and_then(|a| a.range);
-                    self.take_inner(kind, s.suid, range, &buf[..p.len], &mut m, &listeners, Some(&mut last_motion_emit));
+                    self.take_inner(
+                        kind,
+                        s.suid,
+                        range,
+                        &buf[..p.len],
+                        &mut m,
+                        &listeners,
+                        Some(&mut last_motion_emit),
+                    );
                 }
             }
             if Instant::now() >= next_stats {
@@ -828,6 +836,7 @@ impl Hub {
     }
 
     /// One datagram of a sensor's socket, optionally rate-limiting guest motion frames to `self.hz`.
+    #[allow(clippy::too_many_arguments)]
     fn take_inner(
         &self,
         kind: Kind,

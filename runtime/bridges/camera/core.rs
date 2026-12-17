@@ -78,26 +78,37 @@ fn auto_backend() -> Box<dyn Backend> {
 }
 
 /// Tries `primary` on `list()`, falling back to `secondary` if `primary` fails or returns 0 cameras.
+#[cfg(any(target_os = "android", test))]
 struct FallbackBackend {
     primary: Box<dyn Backend>,
     secondary: Box<dyn Backend>,
     use_secondary: bool,
 }
 
+#[cfg(any(target_os = "android", test))]
 impl FallbackBackend {
     fn new(primary: Box<dyn Backend>, secondary: Box<dyn Backend>) -> Self {
         Self { primary, secondary, use_secondary: false }
     }
 
     fn active(&self) -> &dyn Backend {
-        if self.use_secondary { &*self.secondary } else { &*self.primary }
+        if self.use_secondary {
+            &*self.secondary
+        } else {
+            &*self.primary
+        }
     }
 
     fn active_mut(&mut self) -> &mut dyn Backend {
-        if self.use_secondary { &mut *self.secondary } else { &mut *self.primary }
+        if self.use_secondary {
+            &mut *self.secondary
+        } else {
+            &mut *self.primary
+        }
     }
 }
 
+#[cfg(any(target_os = "android", test))]
 impl Backend for FallbackBackend {
     fn name(&self) -> &'static str {
         self.active().name()
@@ -111,12 +122,7 @@ impl Backend for FallbackBackend {
                 return first;
             }
             Ok(_) => cam_log!("{}: 0 cameras — trying {} fallback", self.primary.name(), self.secondary.name()),
-            Err(e) => cam_log!(
-                "{}: {} — trying {} fallback",
-                self.primary.name(),
-                strerror(*e),
-                self.secondary.name()
-            ),
+            Err(e) => cam_log!("{}: {} — trying {} fallback", self.primary.name(), strerror(*e), self.secondary.name()),
         }
         match self.secondary.list(max) {
             Ok(cams) if !cams.is_empty() => {
@@ -125,7 +131,11 @@ impl Backend for FallbackBackend {
             }
             Ok(_) => first,
             Err(e) => {
-                if first.is_ok() { Err(e) } else { first }
+                if first.is_ok() {
+                    Err(e)
+                } else {
+                    first
+                }
             }
         }
     }

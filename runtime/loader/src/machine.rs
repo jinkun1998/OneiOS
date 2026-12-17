@@ -1458,5 +1458,4 @@ mod memory_class_tests {
         assert_eq!(product.get("product-name").unwrap().value, b"iPhone Duo\0");
         assert_eq!(product.get("product-description").unwrap().value, b"iPhone Duo\0");
     }
-
 }

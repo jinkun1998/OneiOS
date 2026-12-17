@@ -28,6 +28,7 @@ public final class OneiOSDisplay {
     private static final String[] DATASPACE_NAMES = {"auto", "unknown", "srgb", "p3", "scrgb", "scrgb-linear"};
     private static final int[] DATASPACES = {-1, 0, 142671872, 143261696, 411107328, 406913024};
     private static final int TOP = Integer.MAX_VALUE - 1;
+    private static final int POWER_MODE_OFF = 0;
     private static final int POWER_MODE_NORMAL = 2;
     private static Class<?> SC, TX;
 
@@ -170,6 +171,10 @@ public final class OneiOSDisplay {
         Panel panel = panel(transaction, takeover && projection, takeover, logical, folded);
         Panel innerPanel = panel(transaction, false, false, logical, false);
         Panel coverPanel = panel(transaction, false, false, logical, true);
+        Panel inactivePanel = folded ? innerPanel : coverPanel;
+        if (inactivePanel.token != null && shouldPowerOffOther(panel.id, inactivePanel.id, takeover)) {
+            powerOff(inactivePanel.token, inactivePanel.id);
+        }
         log("reporting the panel to xnuhost: " + panel.width + "x" + panel.height + " at " + panel.hz + " Hz"
             + " (physical display " + panel.id + ", layer stack " + panel.stack + ", "
             + (folded ? "folded" : "unfolded") + ")");
@@ -242,8 +247,12 @@ public final class OneiOSDisplay {
                 int next = nHinge(handle);
                 if (next < 0) break;
                 folded = next > 0;
+                Panel previousPanel = panel;
                 panel = folded ? coverPanel : innerPanel;
                 powerOn(panel.token);
+                if (previousPanel.token != null && shouldPowerOffOther(panel.id, previousPanel.id, takeover)) {
+                    powerOff(previousPanel.token, previousPanel.id);
+                }
                 log("hinge: " + (folded ? "folded" : "unfolded") + "; switching to physical display "
                     + panel.id + ", layer stack " + panel.stack);
             }
@@ -474,6 +483,23 @@ public final class OneiOSDisplay {
             return true;
         } catch (Throwable refused) {
             log("the display power mode could not be set (" + refused + ")");
+            return false;
+        }
+    }
+
+    /** Only powers off a distinct secondary panel in takeover mode (single-panel devices keep activeId == otherId). */
+    static boolean shouldPowerOffOther(long activeId, long otherId, boolean takeover) {
+        return takeover && activeId != 0 && otherId != 0 && activeId != otherId;
+    }
+
+    private static boolean powerOff(Object token, long id) {
+        try {
+            Class<?> binder = Class.forName("android.os.IBinder");
+            SC.getMethod("setDisplayPowerMode", binder, int.class).invoke(null, token, POWER_MODE_OFF);
+            log("asked surfaceflinger for display power mode OFF on inactive physical display " + id);
+            return true;
+        } catch (Throwable refused) {
+            log("the inactive display power mode could not be set (" + refused + ")");
             return false;
         }
     }

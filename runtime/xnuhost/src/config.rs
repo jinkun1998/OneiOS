@@ -3366,7 +3366,8 @@ pub fn duo_native_scale_fixups(build: Option<&str>, scale: u32, list: &mut TextF
 /// The @3x fixups for Fold4's narrow cover in iPhone Duo's D77 layout. The cover keeps the physical panel's
 /// 904x2316 framebuffer, but its portrait canvas is only 288 points wide (rather than Duo's 626), so SpringBoard's
 /// native D77 grid chooses fewer icon columns. Landscape swaps that canvas to 768x288 and chooses fewer rows. The
-/// preferred-scale and watchdog fixes stay; Fold4's wide adapted D77 metrics and split-status-bar changes do not.
+/// preferred-scale, portrait single-slot page, and watchdog fixes stay; Fold4's wide adapted D77 metrics and
+/// split-status-bar changes do not.
 pub fn cover_duo_scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFixups) {
     if scale != 3 || build != Some("24B91034") {
         return;
@@ -3374,7 +3375,7 @@ pub fn cover_duo_scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFi
     let Some((_, fixups)) = SCALE_FIXUPS_3X.iter().find(|(b, _)| *b == "24B91034") else {
         return;
     };
-    for index in [0, 1, 2, 13] {
+    for index in [0, 1, 2, 10, 11, 12, 13] {
         let Some(fixup) = fixups.get(index) else { continue };
         if !list.push_within(fixup, TEXT_FIXUPS_SIZE) {
             return;

@@ -60,6 +60,15 @@ public final class TestModes {
               "folded: the smaller cover panel");
         check(OneiOSDisplay.pickDisplay(new int[]{1440}, new int[]{3120}, true) == 0,
               "one physical display: unchanged when folded");
+        check(OneiOSDisplay.shouldPowerOffOther(100L, 200L, true),
+              "takeover dual-panel powers off distinct inactive display");
+        check(!OneiOSDisplay.shouldPowerOffOther(100L, 100L, true),
+              "single-panel display never powers itself off");
+        check(!OneiOSDisplay.shouldPowerOffOther(100L, 200L, false),
+              "hosted mode leaves inactive display power to Android");
+        check(!OneiOSDisplay.shouldPowerOffOther(0L, 200L, true)
+              && !OneiOSDisplay.shouldPowerOffOther(100L, 0L, true),
+              "unknown physical display id is not powered off");
         System.out.println("display mode tests: " + checks + " checks, " + failures + " failed");
         System.exit(failures == 0 ? 0 : 1);
     }

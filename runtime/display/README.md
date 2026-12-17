@@ -354,6 +354,8 @@ adb shell su -c 'rm -rf /data/local/tmp/oneios-display-test'
 ```
 
 If the helper hangs, `displayctl` ends it 3 s after the test; if `displayctl` itself is killed,
+- **Hinge switching & inactive-panel blanking (`OneiOSDisplay.java`).** On dual-panel devices in takeover mode, `OneiOSDisplay` powers off (`POWER_MODE_OFF`) the distinct inactive physical display at session start and after each hinge transition (`shouldPowerOffOther`), preventing an inactive panel from retaining a stale frame.
+
 `adb shell su -c 'pkill -f OneiOSDisplay'` removes the layer.
 
 **Wide colour (`--format rgba16f`).** The same bars in half floats, and in the lowest quarter of the screen eight

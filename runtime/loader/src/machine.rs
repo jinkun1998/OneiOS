@@ -204,6 +204,8 @@ pub struct Machine {
     /// panel's refresh rate. /chosen/xnuhost carries all four for the hosted kernel's display driver.
     pub display_width: u32,
     pub display_height: u32,
+    pub display1_width: u32,
+    pub display1_height: u32,
     pub display_scale: u32,
     pub display_hz: u32,
     /// The panel's rounded corners in points (0 = say nothing): /product display-corner-radius, two little-endian
@@ -321,6 +323,8 @@ impl Default for Machine {
             astc: false,
             display_width: 0,
             display_height: 0,
+            display1_width: 0,
+            display1_height: 0,
             display_scale: 0,
             display_hz: 0,
             corner_radius: 0,
@@ -877,6 +881,10 @@ impl Machine {
                 host.put_u32("display-height", self.display_height);
                 host.put_u32("display-scale", self.display_scale);
                 host.put_u32("display-hz", self.display_hz);
+            }
+            if self.duo_dual_display && self.display1_width != 0 && self.display1_height != 0 {
+                host.put_u32("display1-width", self.display1_width);
+                host.put_u32("display1-height", self.display1_height);
             }
         }
         Ok(())
@@ -1477,9 +1485,16 @@ mod memory_class_tests {
         assert!(m.tree().unwrap().find("product").unwrap().child("display0").is_none());
 
         m.duo_dual_display = true;
+        m.host_vector = 0x1000;
+        m.host_io_size = 0x1000;
+        m.display1_width = 2007;
+        m.display1_height = 2412;
         let tree = m.tree().unwrap();
         let product = tree.find("product").unwrap();
         assert_eq!(product.child("display0").unwrap().get("surface-type").unwrap().value, 1u32.to_le_bytes());
         assert_eq!(product.child("display1").unwrap().get("surface-type").unwrap().value, 2u32.to_le_bytes());
+        let host = tree.find("chosen").unwrap().child("xnuhost").unwrap();
+        assert_eq!(host.get("display1-width").unwrap().value, 2007u32.to_le_bytes());
+        assert_eq!(host.get("display1-height").unwrap().value, 2412u32.to_le_bytes());
     }
 }

@@ -913,6 +913,14 @@ impl Session {
             machine.target_sub_type = Some(format!("{guest_target}AP"));
             machine.large_format_phone = true;
             machine.duo_dual_display = config.duo_dual_display;
+            if config.duo_dual_display {
+                let sec = config
+                    .cover_resolution
+                    .filter(|cover| cover.width != fb_width || cover.height != fb_height)
+                    .map_or((config.width, config.height), |cover| (cover.width, cover.height));
+                machine.display1_width = sec.0;
+                machine.display1_height = sec.1;
+            }
             let cover_layout =
                 config.cover_resolution.is_some_and(|cover| cover.width == fb_width && cover.height == fb_height);
             let inner_layout = config.duo_inner_layout(cover_layout);

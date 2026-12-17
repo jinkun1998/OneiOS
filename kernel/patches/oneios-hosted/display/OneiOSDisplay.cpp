@@ -25,6 +25,7 @@
 // BSD-2-Clause-Patent).
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSBoolean.h>
@@ -68,6 +69,8 @@ volatile uint32_t oneios_display_clients, oneios_display_swaps[2], oneios_displa
 void native_legacy_display_probe(void);
 void native_legacy_display_late_probe(void);
 boolean_t oneios_display_boot_arg(const char *name, void *value, int size);
+int oneios_display_console(PE_Video *video);
+extern IOService *oneios_secondary_display;
 bool oneios_display_parent_bound(void);
 void oneios_display_parent_slide(void);
 void oneios_display_client_seen(IOReturn status, int pid, uint32_t type, IOUserClient *client);
@@ -78,6 +81,20 @@ bool oneios_display_wide(void);
 
 static void oneios_display_power_on(void);
 static void oneios_display_properties(IOService *display);
+static void oneios_display_probe_secondary(void);
+
+extern "C" IOService *oneios_secondary_display = nullptr;
+static bool oneios_probing_secondary = false;
+static PE_Video oneios_secondary_video = {};
+
+extern "C" int oneios_display_console(PE_Video *video)
+{
+    if (oneios_probing_secondary && video) {
+        *video = oneios_secondary_video;
+        return 0;
+    }
+    return PE_current_console(video);
+}
 
 static bool displayEnabled()
 {
@@ -213,6 +230,84 @@ void native_legacy_display_late_probe(void)
             }
         }
         oneios_display_properties(display);
+        oneios_display_probe_secondary();
+    }
+}
+
+extern "C" IOService *native_legacy_display_allocate(void);
+
+static uint32_t readChosenU32(IORegistryEntry *entry, const char *name)
+{
+    if (!entry) return 0;
+    OSData *data = OSDynamicCast(OSData, entry->getProperty(name));
+    if (!data || data->getLength() < sizeof(uint32_t)) return 0;
+    uint32_t v = 0;
+    memcpy(&v, data->getBytesNoCopy(), sizeof v);
+    return v;
+}
+
+static void oneios_display_probe_secondary(void)
+{
+    IORegistryEntry *disp1 = IORegistryEntry::fromPath("/product/display1", gIODTPlane);
+    if (!disp1) return;
+    OSSafeReleaseNULL(disp1);
+
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen/xnuhost", gIODTPlane);
+    const uint32_t w = readChosenU32(chosen, "display1-width");
+    const uint32_t h = readChosenU32(chosen, "display1-height");
+    OSSafeReleaseNULL(chosen);
+    if (!w || !h || w > 16384 || h > 16384) {
+        IOLog("oneios-display: secondary display1 skipped (invalid size %ux%u)\n", w, h);
+        return;
+    }
+    PE_Video base = {};
+    if (PE_current_console(&base) || !base.v_baseAddr) {
+        IOLog("oneios-display: secondary display1 skipped (no base console)\n");
+        return;
+    }
+    oneios_secondary_video = base;
+    oneios_secondary_video.v_width = w;
+    oneios_secondary_video.v_height = h;
+    oneios_secondary_video.v_rowBytes = static_cast<unsigned long>(w) * 4;
+
+    IOService *display1 = native_legacy_display_allocate();
+    IOPlatformDevice *nub1 = new IOPlatformDevice;
+    IOService *parent = IOService::getResourceService();
+    IODeviceMemory *mem = IODeviceMemory::withRange(oneios_secondary_video.v_baseAddr, oneios_secondary_video.v_rowBytes * h);
+    OSArray *ranges = OSArray::withCapacity(1);
+    bool ok = false;
+    if (display1 && nub1 && mem && ranges && parent && nub1->init()) {
+        ranges->setObject(mem);
+        nub1->setDeviceMemory(ranges);
+        nub1->setName("NativeGOPFramebuffer1");
+        if (nub1->attach(parent) && nub1->start(parent)) {
+            if (IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane)) {
+                const char type[] = "display-subsystem";
+                if (OSData *data = OSData::withBytes(type, sizeof type)) {
+                    nub1->setProperty("device_type", data);
+                    data->release();
+                }
+                nub1->setName("gop-display1", gIODTPlane);
+                nub1->attachToParent(dtParent, gIODTPlane);
+                dtParent->release();
+            }
+            oneios_probing_secondary = true;
+            SInt32 score = 0;
+            if (display1->probe(nub1, &score) == display1 && display1->attach(nub1) && display1->start(nub1)) {
+                oneios_secondary_display = display1;
+                display1->setPowerState(1, display1);
+                ok = true;
+                IOLog("oneios-display: secondary display1 %ux%u started on scanout 1\n", w, h);
+            }
+            oneios_probing_secondary = false;
+        }
+    }
+    OSSafeReleaseNULL(ranges);
+    OSSafeReleaseNULL(mem);
+    if (!ok) {
+        IOLog("oneios-display: secondary display1 %ux%u failed to start\n", w, h);
+        OSSafeReleaseNULL(display1);
+        OSSafeReleaseNULL(nub1);
     }
 }
 

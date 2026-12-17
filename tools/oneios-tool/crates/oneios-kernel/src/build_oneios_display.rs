@@ -368,7 +368,8 @@ pub fn main() -> Result<()> {
     let legacy = out.join("NativeLegacyDisplay.cpp");
     gen::write_text(&legacy, &staged_vsync(staged_legacy(gen::read_text(&display.join("NativeLegacyDisplay.cpp"))?)?)?)?;
     let native = compile_cpp(&legacy,
-                             &flags(&["-I", &out_s, "-I", &display_s, "-DPE_parse_boot_argn=oneios_display_boot_arg"]))?;
+                             &flags(&["-I", &out_s, "-I", &display_s, "-DPE_parse_boot_argn=oneios_display_boot_arg",
+                                      "-DPE_current_console=oneios_display_console"]))?;
     let bound = bind(&gen::read_bytes(&native)?, &abi)?;
     let staged = out.join("LegacyDisplayProbe.cpp");
     let mut objects = vec![late(native)?, late(compile_cpp(&display.join("NativeGOPPresenter.cpp"), &flags(&["-I", &display_s]))?)?];

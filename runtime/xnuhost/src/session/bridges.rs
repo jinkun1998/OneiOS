@@ -1285,9 +1285,14 @@ impl Bridges {
             }
         }
         // The light: the sensor hub's front sensor when it has one (sensors=auto|ssc); with sensors=ssc and none, no light
-        // at all (the rear one gives 0 lux on the S24); else the rear evdev sensor as before.
-        let hub_light = sensors.as_ref().is_some_and(|(h, _)| h.has(SensorKind::Light));
-        if hub_light {
+        // at all (the rear one gives 0 lux on the S24); else the rear evdev sensor as before. If oneios-als-spu=0 is set
+        // (e.g. Fold4's under-display TCS3407 which reads 0 lux when folded), disable ALS completely for manual brightness.
+        let als_off = config.boot_args.split_ascii_whitespace().any(|w| w == "oneios-als-spu=0");
+        let hub_light = !als_off && sensors.as_ref().is_some_and(|(h, _)| h.has(SensorKind::Light));
+        if als_off {
+            bright.no_als = true;
+            logi!("brightness: light sensor off: oneios-als-spu=0 (manual brightness only)");
+        } else if hub_light {
             let n = sensors.as_ref().map_or(0, |(h, _)| h.found().lights);
             bright.als_external =
                 Some(format!("the sensor hub's ambient_light (SSC, on change; {n} light sensor(s) there)"));

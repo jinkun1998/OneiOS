@@ -3379,38 +3379,12 @@ pub fn duo_native_scale_fixups(build: Option<&str>, scale: u32, list: &mut TextF
     }
 }
 
-/// The @3x fixups for Fold4's narrow cover in iPhone Duo's D77 layout. The cover keeps the physical panel's
-/// 904x2316 framebuffer, but its portrait canvas is only 288 points wide (rather than Duo's 626), so SpringBoard's
-/// native D77 grid chooses fewer icon columns. Landscape swaps that canvas to 768x288 and chooses fewer rows. The
-/// preferred-scale, portrait single-slot page, and watchdog fixes stay; Fold4's wide adapted D77 metrics and
-/// split-status-bar changes do not.
+/// The @3x fixups for Fold4's narrow cover (`904x2316@3x`, `301x772 pt`). Forcing wide `D77` (`626x890 pt`) metrics
+/// onto the `301 pt` cover screen broke Home Screen touch, clipped Control Center to the right half, and overlapped
+/// Search with the Dock. Delegating to `duo_native_scale_fixups` (`[0, 1, 13]` = `@3x` preferredScale + `FBProcess`
+/// watchdog decline) lets iOS 27.2.1 (`24B91034`) natively use straight-phone cover metrics.
 pub fn cover_duo_scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFixups) {
-    if scale != 3 || build != Some("24B91034") {
-        return;
-    }
-    let Some((_, fixups)) = SCALE_FIXUPS_3X.iter().find(|(b, _)| *b == "24B91034") else {
-        return;
-    };
-    for index in [0, 1, 2, 10, 11, 12, 13] {
-        let Some(fixup) = fixups.get(index) else { continue };
-        if !list.push_within(fixup, TEXT_FIXUPS_SIZE) {
-            return;
-        }
-    }
-    for fixup in [
-        // SBHScreenTypeMetrics(D77): portrait 288x768 points, swapped by SpringBoard in landscape.
-        "dyld_shared_cache_arm64e_x1.17,4a2a750,c8990d90084143f90041c03d6002803d,480ee8d20911e8d2682600a91f2003d5",
-        // D77 standard portrait insets: top/left 24, bottom 224 (clears Search pill), right 24.
-        "dyld_shared_cache_arm64e_x1.17,4e0e908,00000000008054400000000000306240,00000000000038400000000000003840",
-        "dyld_shared_cache_arm64e_x1.17,4e0e918,0000000000606b400000000000306240,0000000000006c400000000000003840",
-        // D77 zoomed portrait insets: top 24 and bottom 224.
-        "dyld_shared_cache_arm64e_x1.17,4e0e954,0080544000003840,0000384000003840",
-        "dyld_shared_cache_arm64e_x1.17,4e0e964,00a0664000006840,00006c4000006840",
-    ] {
-        if !list.push_within(fixup, TEXT_FIXUPS_SIZE) {
-            break;
-        }
-    }
+    duo_native_scale_fixups(build, scale, list);
 }
 
 /// Whether the guest's boot arguments give the Galaxy A56's processes OpenGL ES: oneios-gpu-amd-gl=1, the first
@@ -4146,10 +4120,11 @@ mod tests_xiaomi_mi_a3 {
         // 512 MiB idle cap / 128 MiB BO cache / `oneios-bo-cache-idle=0` on zero-copy `gpu-kgsl=auto|vbo`; tighter
         // 4 MiB blocks / 5 s reserve / 16 MiB BO cache on `gpu-kgsl=svm`),
         // omits both for gpu=2d, always applies Fold4 `boot-args-add` (`oneios-cpufreq-classes=0x3c8`,
-        // `oneios-malloc-reclaim=backboardd,SpringBoard`, `oneios-icons-generation=8`,
+        // `oneios-malloc-reclaim=backboardd,SpringBoard`, `oneios-icons-generation=9`,
         // `oneios-icons-jetsam-limit=256`, `oneios-gpu-role=1`,
         // `oneios-protect-runs=1`, `oneios-display-trim-layers=1`, `oneios-edge-pullback=1`,
-        // `oneios-disable-jobs-add=com.apple.chronod,com.apple.ap.promotedcontentd,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced`),
+        // `oneios-als-spu=0`,
+        // `oneios-disable-jobs-add=@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced`),
         // defaults display-ack=send, Fold4 RAM fit terms
         // (`ram-gpu-reserve=256M`), gpu-level=hold, gpu-anim-hold-ms=1500, cpu-ui-hold-ms=20,
         // ipi-coalesce-us=64, cpu-core-ctl-unisolate=1, cpu-walt-tune=1, takeover-swappiness=10,
@@ -4157,13 +4132,14 @@ mod tests_xiaomi_mi_a3 {
         let fold4_boot_args = [
             "oneios-cpufreq-classes=0x3c8",
             "oneios-malloc-reclaim=backboardd,SpringBoard",
-            "oneios-icons-generation=8",
+            "oneios-icons-generation=9",
             "oneios-icons-jetsam-limit=256",
             "oneios-gpu-role=1",
             "oneios-protect-runs=1",
             "oneios-display-trim-layers=1",
             "oneios-edge-pullback=1",
-            "oneios-disable-jobs-add=@chronod,@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced",
+            "oneios-als-spu=0",
+            "oneios-disable-jobs-add=@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced",
         ];
         let fold4_vbo_defaults = [
             "oneios-bb-block-mib=48",
@@ -4347,7 +4323,7 @@ mod tests_xiaomi_mi_a3 {
         assert!(!c.boot_args.contains("oneios-gpu-role=1"), "{}", c.boot_args);
         assert!(!c.boot_args.contains("oneios-bb-reserve-ms=45000"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-malloc-reclaim=backboardd,SpringBoard"), "{}", c.boot_args);
-        assert!(words(&c.boot_args).any(|w| w == "oneios-icons-generation=8"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-icons-generation=9"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-icons-jetsam-limit=256"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-protect-runs=1"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-display-trim-layers=1"), "{}", c.boot_args);

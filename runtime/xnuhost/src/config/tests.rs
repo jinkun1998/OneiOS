@@ -1420,26 +1420,10 @@ fn display_mode() {
     assert_eq!(inner.entries().len(), 3);
     let mut cover = TextFixups::default();
     cover_duo_scale_fixups(Some("24B91034"), 3, &mut cover);
-    assert_eq!(
-        cover.entries(),
-        [
-            "dyld_shared_cache_arm64e_x1.01,3f27f6c,0809c411,080dc411",
-            "dyld_shared_cache_arm64e_x1.01,3f27f7c,280080520895889a,680080521f2003d5",
-            "dyld_shared_cache_arm64e_x1.17,4a29ef4,20060034,1f2003d5",
-            "dyld_shared_cache_arm64e_x1.17,4d0b360,1f0900f1,5f0c00f1",
-            "dyld_shared_cache_arm64e_x1.17,4c7c6d4,1f0900f1,5f0c00f1",
-            "dyld_shared_cache_arm64e_x1.36,557501c,1f0500f1,5f0800f1",
-            "dyld_shared_cache_arm64e_x1.17,49d36e0,f50300aa40020037,150080d21f2003d5",
-            "dyld_shared_cache_arm64e_x1.17,4a2a750,c8990d90084143f90041c03d6002803d,480ee8d20911e8d2682600a91f2003d5",
-            "dyld_shared_cache_arm64e_x1.17,4e0e908,00000000008054400000000000306240,00000000000038400000000000003840",
-            "dyld_shared_cache_arm64e_x1.17,4e0e918,0000000000606b400000000000306240,00000000000068400000000000003840",
-            "dyld_shared_cache_arm64e_x1.17,4e0e954,0080544000003840,0000384000003840",
-            "dyld_shared_cache_arm64e_x1.17,4e0e964,00a0664000006840,0000684000006840",
-        ]
-    );
+    assert_eq!(cover.entries(), inner.entries());
     cover_duo_scale_fixups(Some("24B156"), 3, &mut cover);
     cover_duo_scale_fixups(Some("24B91034"), 2, &mut cover);
-    assert_eq!(cover.entries().len(), 12);
+    assert_eq!(cover.entries().len(), 3);
     one(&mut c.text_fixups);
     scale_fixups(Some("24B91034"), 2, &mut c.text_fixups);
     assert_eq!(c.text_fixups.len_bytes(), 17);

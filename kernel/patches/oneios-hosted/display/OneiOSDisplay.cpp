@@ -293,13 +293,26 @@ static void oneios_display_probe_secondary(void)
                 dtParent->release();
             }
             oneios_probing_secondary = true;
+            const uint64_t saved_obj = native_legacy_object;
+            const uint32_t saved_w = native_legacy_gop_width;
+            const uint32_t saved_h = native_legacy_gop_height;
+            const uint64_t saved_phys = native_legacy_gop_physical;
+            const uint64_t saved_bytes = native_legacy_gop_bytes;
+            native_legacy_object = reinterpret_cast<uintptr_t>(display1);
+            oneios_secondary_display = display1;
             SInt32 score = 0;
             if (display1->probe(nub1, &score) == display1 && display1->attach(nub1) && display1->start(nub1)) {
-                oneios_secondary_display = display1;
                 display1->setPowerState(1, display1);
                 ok = true;
                 IOLog("oneios-display: secondary display1 %ux%u started on scanout 1\n", w, h);
+            } else {
+                oneios_secondary_display = nullptr;
             }
+            native_legacy_object = saved_obj;
+            native_legacy_gop_width = saved_w;
+            native_legacy_gop_height = saved_h;
+            native_legacy_gop_physical = saved_phys;
+            native_legacy_gop_bytes = saved_bytes;
             oneios_probing_secondary = false;
         }
     }

@@ -190,6 +190,7 @@ pub struct Machine {
     /// large-format-phone without an identity tree (iPhone Duo / V68: 2034 artwork subtype,
     /// large-format-phone=1, supports-apple-pencil=1, ui-pip=1, APPLE11 featureset)
     pub large_format_phone: bool,
+    pub duo_dual_display: bool,
     /// iPhone Duo's native landscape inner display rather than the Fold4-adapted portrait layout.
     pub duo_inner: bool,
     /// /product artwork-display-gamut, default "P3" (with an identity) or "sRGB"
@@ -314,6 +315,7 @@ impl Default for Machine {
             target_type: None,
             target_sub_type: None,
             large_format_phone: false,
+            duo_dual_display: false,
             duo_inner: false,
             display_gamut: None,
             astc: false,
@@ -978,6 +980,12 @@ impl Machine {
             if self.duo_inner {
                 product.put_u32("island-notch-location", 0x90);
             }
+            if self.duo_dual_display {
+                let d0 = product.add("display0");
+                d0.put_u32("surface-type", 1); // .cover
+                let d1 = product.add("display1");
+                d1.put_u32("surface-type", 2); // .inner
+            }
             product.put_str("graphics-featureset-class", "APPLE11");
             set_featuresets(
                 product,
@@ -1457,5 +1465,21 @@ mod memory_class_tests {
         assert_eq!(product.get("product-id").unwrap().value, id);
         assert_eq!(product.get("product-name").unwrap().value, b"iPhone Duo\0");
         assert_eq!(product.get("product-description").unwrap().value, b"iPhone Duo\0");
+    }
+
+    #[test]
+    fn duo_dual_display_emits_display0_and_display1() {
+        let mut m = machine(MemoryClass::Off, 6144);
+        m.model = Some("iPhone19,4".into());
+        m.target_type = Some("V68".into());
+        m.target_sub_type = Some("V68AP".into());
+        m.large_format_phone = true;
+        assert!(m.tree().unwrap().find("product").unwrap().child("display0").is_none());
+
+        m.duo_dual_display = true;
+        let tree = m.tree().unwrap();
+        let product = tree.find("product").unwrap();
+        assert_eq!(product.child("display0").unwrap().get("surface-type").unwrap().value, 1u32.to_le_bytes());
+        assert_eq!(product.child("display1").unwrap().get("surface-type").unwrap().value, 2u32.to_le_bytes());
     }
 }

@@ -902,14 +902,20 @@ impl Session {
         if is_duo {
             machine.target_sub_type = Some(format!("{guest_target}AP"));
             machine.large_format_phone = true;
-            let cover_layout = config
-                .cover_resolution
-                .is_some_and(|cover| cover.width == fb_width && cover.height == fb_height);
+            machine.duo_dual_display = config.duo_dual_display;
+            let cover_layout =
+                config.cover_resolution.is_some_and(|cover| cover.width == fb_width && cover.height == fb_height);
             let inner_layout = config.duo_inner_layout(cover_layout);
             machine.duo_inner = inner_layout;
             logi!(
                 "display: layout={}",
-                if cover_layout { "cover" } else if inner_layout { "inner" } else { "adapted" }
+                if cover_layout {
+                    "cover"
+                } else if inner_layout {
+                    "inner"
+                } else {
+                    "adapted"
+                }
             );
             if config.identity.is_empty() {
                 for arg in duo_identity_boot_args(guest_target, audio_tuning, machine.cameras != 0) {
@@ -1003,9 +1009,8 @@ impl Session {
         // needs.
         if config.scale_fixup {
             let build = self.image_set.as_ref().map(|s| s.build.as_str());
-            let cover_layout = config
-                .cover_resolution
-                .is_some_and(|cover| cover.width == fb_width && cover.height == fb_height);
+            let cover_layout =
+                config.cover_resolution.is_some_and(|cover| cover.width == fb_width && cover.height == fb_height);
             if cover_layout {
                 config::cover_duo_scale_fixups(build, config.scale, &mut config.text_fixups);
             } else if config.duo_inner_layout(cover_layout) {
@@ -1368,10 +1373,7 @@ fn audio_tuning_for<'a>(model: &str, target: &'a str) -> &'a str {
 }
 
 fn duo_identity_boot_args(target: &str, audio_tuning: &str, has_camera: bool) -> Vec<String> {
-    let mut args = vec![
-        format!("oneios-disable-allowed={target}"),
-        format!("oneios-audio-tunings={audio_tuning}"),
-    ];
+    let mut args = vec![format!("oneios-disable-allowed={target}"), format!("oneios-audio-tunings={audio_tuning}")];
     if has_camera {
         args.push(format!("oneios-cmcapture-model={target}"));
     }
@@ -1457,11 +1459,7 @@ mod tests {
         );
         assert_eq!(
             duo_identity_boot_args("V68", "AID8029", true),
-            [
-                "oneios-disable-allowed=V68",
-                "oneios-audio-tunings=AID8029",
-                "oneios-cmcapture-model=V68"
-            ]
+            ["oneios-disable-allowed=V68", "oneios-audio-tunings=AID8029", "oneios-cmcapture-model=V68"]
         );
     }
 

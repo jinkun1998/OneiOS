@@ -182,7 +182,13 @@ fn settings_and_sizes() {
     assert!(d.set("data-store", "data.img,seed.img").is_ok());
     assert_eq!(
         d.disks[1],
-        DiskConfig { path: "data.img".into(), writable: true, map_reads: false, data_store: true, seed: "seed.img".into() }
+        DiskConfig {
+            path: "data.img".into(),
+            writable: true,
+            map_reads: false,
+            data_store: true,
+            seed: "seed.img".into()
+        }
     );
     for _ in 0..4 {
         assert!(d.set("disk-rw", "x").is_ok());
@@ -1507,6 +1513,10 @@ fn duo_inner_layout() {
     assert!(c.set("duo-layout", "inner").is_ok());
     assert_eq!(c.duo_layout, DuoLayout::Inner);
     assert!(c.set("duo-layout", "landscape").is_err());
+    assert!(!c.duo_dual_display);
+    assert!(c.set("duo-dual-display", "1").is_ok() && c.duo_dual_display);
+    assert!(c.set("duo-dual-display", "0").is_ok() && !c.duo_dual_display);
+    assert!(c.set("duo-dual-display", "2").is_err());
     assert_eq!(c.display_mode(Some(&pm(1812, 2176, 120))), pm(2670, 1878, 120));
     assert!(c.duo_inner_layout(false));
 
@@ -1520,45 +1530,18 @@ fn duo_inner_layout() {
 
     let dir = testdir("duo-inner-layout");
     let image = image_set(&dir, "image");
-    let fold4_defaults = run(&[
-        "--image",
-        &image,
-        "--mode",
-        "bench",
-        "--set",
-        "host-device=galaxy-zfold4",
-    ])
-    .unwrap();
+    let fold4_defaults = run(&["--image", &image, "--mode", "bench", "--set", "host-device=galaxy-zfold4"]).unwrap();
     assert_eq!(fold4_defaults.duo_layout, DuoLayout::Adapted);
     assert_eq!(fold4_defaults.cover_resolution, Some(pm(904, 2316, 0)));
     assert_eq!(fold4_defaults.display_mode(Some(&pm(1812, 2176, 120))), pm(2007, 2412, 120));
-    assert_eq!(
-        fold4_defaults.display_mode_for_fold(Some(&pm(904, 2316, 120)), true),
-        pm(904, 2316, 120)
-    );
+    assert_eq!(fold4_defaults.display_mode_for_fold(Some(&pm(904, 2316, 120)), true), pm(904, 2316, 120));
     write(format!("{image}/xnuhost.conf"), "duo-layout=inner\n");
-    let merged = run(&[
-        "--image",
-        &image,
-        "--mode",
-        "bench",
-        "--set",
-        "host-device=none",
-    ])
-    .unwrap();
+    let merged = run(&["--image", &image, "--mode", "bench", "--set", "host-device=none"]).unwrap();
     assert_eq!(merged.duo_layout, DuoLayout::Inner);
     assert_eq!(merged.display_mode(Some(&pm(1812, 2176, 120))), pm(2670, 1878, 120));
-    let fold4 = run(&[
-        "--image",
-        &image,
-        "--mode",
-        "bench",
-        "--set",
-        "host-device=galaxy-zfold4",
-        "--set",
-        "duo-layout=inner",
-    ])
-    .unwrap();
+    let fold4 =
+        run(&["--image", &image, "--mode", "bench", "--set", "host-device=galaxy-zfold4", "--set", "duo-layout=inner"])
+            .unwrap();
     assert_eq!(fold4.display_mode(Some(&pm(1812, 2176, 120))), pm(2670, 1878, 120));
     assert!(run(&[
         "--image",
@@ -1573,27 +1556,9 @@ fn duo_inner_layout() {
         "duo-layout=inner",
     ])
     .is_err());
-    assert!(run(&[
-        "--image",
-        &image,
-        "--mode",
-        "bench",
-        "--scale",
-        "2",
-        "--set",
-        "duo-layout=inner",
-    ])
-    .is_err());
+    assert!(run(&["--image", &image, "--mode", "bench", "--scale", "2", "--set", "duo-layout=inner",]).is_err());
     write(format!("{image}/xnuhost.conf"), "duo-layout=inner\nscale=2\n");
-    let forced_scale = run(&[
-        "--image",
-        &image,
-        "--mode",
-        "bench",
-        "--scale",
-        "3",
-    ])
-    .unwrap();
+    let forced_scale = run(&["--image", &image, "--mode", "bench", "--scale", "3"]).unwrap();
     assert_eq!(forced_scale.scale, 3);
     let image_scale = run(&["--image", &image, "--mode", "bench"]).unwrap();
     assert_eq!(image_scale.scale, 3);
@@ -2407,7 +2372,7 @@ fn the_switches() {
     assert!(line.contains(" wifi-joined-scan=plain ") && line.contains(" gpu-blob-entries=16384 "), "{line}");
     assert!(
         line.contains(
-            " display-post=serial display-present=window display-ack=send duo-layout=adapted decoder=off \
+            " display-post=serial display-present=window display-ack=send duo-layout=adapted duo-dual-display=0 decoder=off \
              decoder-codecs=vp9,av1 astc=0 "
         ),
         "{line}"
@@ -3637,10 +3602,8 @@ fn ram_backing_and_gpu_kgsl_parse_and_merge() {
     write(img.join("xnuhost.conf"), "ram-backing=dma-heap\ngpu-kgsl=vbo\n");
     let image = img.to_str().unwrap().to_owned();
     let data_str = data.to_str().unwrap().to_owned();
-    let base_args: Vec<String> = ["xnuhost", "--image", &image, "--data", &data_str, "--ram", "4G"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let base_args: Vec<String> =
+        ["xnuhost", "--image", &image, "--data", &data_str, "--ram", "4G"].into_iter().map(str::to_owned).collect();
     let mut cfg = Config::new();
     cfg.args(&base_args).unwrap();
     cfg.finish_with(&|| true).unwrap();

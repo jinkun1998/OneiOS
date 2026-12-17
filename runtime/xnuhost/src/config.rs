@@ -537,6 +537,7 @@ const GIVEN_KEYS: &[&str] = &[
     "panel-fallback",
     "cover-resolution",
     "duo-layout",
+    "duo-dual-display",
     "scale",
     "scale-fixup",
     "corner-radius",
@@ -761,6 +762,8 @@ pub struct Config {
     pub cover_resolution: Option<PanelMode>,
     /// duo-layout=: adapted (the default) or inner (the native iPhone Duo landscape inner display).
     pub duo_layout: DuoLayout,
+    /// duo-dual-display=0|1 (0): opt-in DeviceTree /product/display0 (.cover) and /product/display1 (.inner) for Duo.
+    pub duo_dual_display: bool,
     /// UI scale, pixels per point: 3 (480x1040 points, the default) or 2 (720x1560)
     pub scale: u32,
     /// the QuartzCore text fixups a scale of 3 needs (scale_fixups): on by default
@@ -1280,6 +1283,7 @@ impl Config {
             panel_fallback: None,
             cover_resolution: None,
             duo_layout: DuoLayout::Adapted,
+            duo_dual_display: false,
             scale: 3,
             scale_fixup: true,
             corner_radius: 0,
@@ -1516,6 +1520,13 @@ impl Config {
                 self.cover_resolution = Some(panel_fallback(value).filter(|m| m.hz == 0).ok_or(BadSetting)?)
             }
             "duo-layout" => self.duo_layout = named(DuoLayout::parse(value))?,
+            "duo-dual-display" => {
+                self.duo_dual_display = match value {
+                    "1" => true,
+                    "0" => false,
+                    _ => return Err(SetError::BadValue),
+                };
+            }
             "scale" => {
                 let scale = parse::atoi(value) as u32;
                 fmt_ok(scale == 2 || scale == 3)?;
@@ -1723,7 +1734,13 @@ impl Config {
                     Some(seed) => text(seed, 512)?,
                     None => String::new(),
                 };
-                self.disks.push(DiskConfig { path: path.to_owned(), writable, map_reads: false, data_store: key == "data-store", seed });
+                self.disks.push(DiskConfig {
+                    path: path.to_owned(),
+                    writable,
+                    map_reads: false,
+                    data_store: key == "data-store",
+                    seed,
+                });
             }
             _ => return Err(SetError::UnknownKey),
         }
@@ -2161,6 +2178,7 @@ impl Config {
         }
         take!(self, image, "cover-resolution", cover_resolution);
         take!(self, image, "duo-layout", duo_layout);
+        take!(self, image, "duo-dual-display", duo_dual_display);
         let command_line_scale = self.given("scale");
         take!(self, image, "scale", scale);
         if self.duo_layout == DuoLayout::Inner {
@@ -2859,15 +2877,13 @@ impl Config {
     /// Fold4's cover is 904x2316 (a phone-shaped ratio), while its inner panel is 1812x2176 (near-square). The lid is
     /// the fallback when the panel is unknown.
     pub fn cover_layout(&self, panel: Option<&PanelMode>, folded: bool) -> bool {
-        self.cover_resolution.is_some()
-            && (panel.is_some_and(cover_panel_ratio) || (panel.is_none() && folded))
+        self.cover_resolution.is_some() && (panel.is_some_and(cover_panel_ratio) || (panel.is_none() && folded))
     }
 
     /// Whether this boot uses iPhone Duo's native landscape inner layout.
     pub fn duo_inner_layout(&self, cover: bool) -> bool {
         self.duo_layout == DuoLayout::Inner && !cover
     }
-
 }
 
 /// Fold4's cover panel is phone-shaped, while its inner panel is near-square. A ratio below 0.55 identifies the cover
@@ -3384,12 +3400,12 @@ pub fn cover_duo_scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFi
     for fixup in [
         // SBHScreenTypeMetrics(D77): portrait 288x768 points, swapped by SpringBoard in landscape.
         "dyld_shared_cache_arm64e_x1.17,4a2a750,c8990d90084143f90041c03d6002803d,480ee8d20911e8d2682600a91f2003d5",
-        // D77 standard portrait insets: top/left 24, bottom 192, right 24.
+        // D77 standard portrait insets: top/left 24, bottom 224 (clears Search pill), right 24.
         "dyld_shared_cache_arm64e_x1.17,4e0e908,00000000008054400000000000306240,00000000000038400000000000003840",
-        "dyld_shared_cache_arm64e_x1.17,4e0e918,0000000000606b400000000000306240,00000000000068400000000000003840",
-        // D77 zoomed portrait insets: top 24 and bottom 192.
+        "dyld_shared_cache_arm64e_x1.17,4e0e918,0000000000606b400000000000306240,0000000000006c400000000000003840",
+        // D77 zoomed portrait insets: top 24 and bottom 224.
         "dyld_shared_cache_arm64e_x1.17,4e0e954,0080544000003840,0000384000003840",
-        "dyld_shared_cache_arm64e_x1.17,4e0e964,00a0664000006840,0000684000006840",
+        "dyld_shared_cache_arm64e_x1.17,4e0e964,00a0664000006840,00006c4000006840",
     ] {
         if !list.push_within(fixup, TEXT_FIXUPS_SIZE) {
             break;
@@ -3636,6 +3652,7 @@ impl Config {
             "display-ack" => (if self.display_ack_send { "send" } else { "done" }).to_string(),
             "display-present" => (if self.display_present_ahb { "ahb" } else { "window" }).to_string(),
             "duo-layout" => self.duo_layout.as_str().to_string(),
+            "duo-dual-display" => (if self.duo_dual_display { "1" } else { "0" }).to_string(),
             "decoder" => self.decoder.as_str().to_string(),
             "decoder-codecs" => oneencoder::switches::codecs_text(self.decoder_codecs),
             "astc" => on(self.astc),
@@ -4208,7 +4225,11 @@ mod tests_xiaomi_mi_a3 {
             assert!(boot.len() < BOOT_ARGS_SIZE, "fold4 full boot_args overflow: {}", boot.len());
             let mut old_kernel_boot = boot.clone();
             let dropped = fit_old_kernel(&mut old_kernel_boot, BOOT_ARGS_SIZE_OLD_KERNEL).unwrap();
-            assert!(old_kernel_boot.len() < BOOT_ARGS_SIZE_OLD_KERNEL, "old-kernel fit overflow: {}", old_kernel_boot.len());
+            assert!(
+                old_kernel_boot.len() < BOOT_ARGS_SIZE_OLD_KERNEL,
+                "old-kernel fit overflow: {}",
+                old_kernel_boot.len()
+            );
             assert!(dropped.iter().any(|label| label == "com.apple.siriinferenced"), "{dropped:?}");
             assert!(!old_kernel_boot.contains("com.apple.siriinferenced"), "{old_kernel_boot}");
             for want in fold4_boot_args.iter().chain(fold4_vbo_defaults.iter()).copied() {
@@ -4447,9 +4468,7 @@ mod tests_xiaomi_mi_a3 {
             "--set".to_owned(),
             "ram-max=2G".to_owned(),
         ];
-        no_meminfo
-            .args_with_env(&no_meminfo_args, |_| None)
-            .unwrap();
+        no_meminfo.args_with_env(&no_meminfo_args, |_| None).unwrap();
         no_meminfo.finish_with(&|| true).unwrap();
         assert_eq!(no_meminfo.ram_bytes, 2 << 30);
 

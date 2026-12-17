@@ -1314,6 +1314,10 @@ impl Helper {
                 self.aaudio.result_text(rc)
             );
             stream.close();
+            if output && out_path != OutPath::Legacy && !self.mmap_dead.swap(true, Ordering::Relaxed) {
+                eprintln!("oneios-audio: speaker: MMAP stream failed to start; falling back to a legacy mixer track");
+                return self.open_stream(true, rate, channels, prefill);
+            }
             return None;
         }
         Some(stream)

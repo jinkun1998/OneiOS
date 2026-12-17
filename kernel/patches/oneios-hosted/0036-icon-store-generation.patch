@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8614,6 +8614,110 @@
+@@ -8614,6 +8614,112 @@
  	vnode_put(vp);
  	return error;
  }
@@ -61,7 +61,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			}
 +			for (unsigned j = 0; j < n; ++j) {
 +				const size_t length = strlen(files[j]);
-+				if (length <= 7 || strcmp(files[j] + length - 7, ".isdata")) {
++				const bool is_icon = length > 7 && !strcmp(files[j] + length - 7, ".isdata");
++				const bool is_index = !strcmp(files[j], "store.index") || !strcmp(files[j], "__cache_info__");
++				if (!is_icon && !is_index) {
 +					continue;
 +				}
 +				snprintf(path, 256, "%s/%s/%s", base, dirs[i], files[j]);

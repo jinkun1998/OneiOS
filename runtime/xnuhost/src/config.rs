@@ -4120,7 +4120,7 @@ mod tests_xiaomi_mi_a3 {
         // 512 MiB idle cap / 128 MiB BO cache / `oneios-bo-cache-idle=0` on zero-copy `gpu-kgsl=auto|vbo`; tighter
         // 4 MiB blocks / 5 s reserve / 16 MiB BO cache on `gpu-kgsl=svm`),
         // omits both for gpu=2d, always applies Fold4 `boot-args-add` (`oneios-cpufreq-classes=0x3c8`,
-        // `oneios-malloc-reclaim=backboardd,SpringBoard`, `oneios-icons-generation=9`,
+        // `oneios-malloc-reclaim=backboardd,SpringBoard`, `oneios-icons-generation=10`,
         // `oneios-icons-jetsam-limit=256`, `oneios-gpu-role=1`,
         // `oneios-protect-runs=1`, `oneios-display-trim-layers=1`, `oneios-edge-pullback=1`,
         // `oneios-als-spu=0`,
@@ -4132,7 +4132,7 @@ mod tests_xiaomi_mi_a3 {
         let fold4_boot_args = [
             "oneios-cpufreq-classes=0x3c8",
             "oneios-malloc-reclaim=backboardd,SpringBoard",
-            "oneios-icons-generation=9",
+            "oneios-icons-generation=10",
             "oneios-icons-jetsam-limit=256",
             "oneios-gpu-role=1",
             "oneios-protect-runs=1",
@@ -4323,7 +4323,7 @@ mod tests_xiaomi_mi_a3 {
         assert!(!c.boot_args.contains("oneios-gpu-role=1"), "{}", c.boot_args);
         assert!(!c.boot_args.contains("oneios-bb-reserve-ms=45000"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-malloc-reclaim=backboardd,SpringBoard"), "{}", c.boot_args);
-        assert!(words(&c.boot_args).any(|w| w == "oneios-icons-generation=9"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-icons-generation=10"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-icons-jetsam-limit=256"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-protect-runs=1"), "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-display-trim-layers=1"), "{}", c.boot_args);

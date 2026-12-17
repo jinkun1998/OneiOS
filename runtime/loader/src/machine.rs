@@ -985,9 +985,7 @@ impl Machine {
             product.put_u32("artwork-device-subtype", subtype);
             product.put_str("artwork-display-gamut", self.display_gamut.as_deref().unwrap_or("sRGB"));
             product.put_str("artwork-dynamic-displaymode", "0");
-            if self.duo_inner {
-                product.put_u32("island-notch-location", 0x90);
-            }
+            product.put_u32("island-notch-location", 0x90);
             if self.duo_dual_display {
                 let d0 = product.add("display0");
                 d0.put_u32("surface-type", 1); // .cover
@@ -1436,7 +1434,7 @@ mod memory_class_tests {
         assert_eq!(prod.get("ui-pip").unwrap().value, 1u32.to_le_bytes());
         assert_eq!(prod.get("artwork-device-subtype").unwrap().value, 2034u32.to_le_bytes());
         assert_eq!(prod.get("graphics-featureset-class").unwrap().value, b"APPLE11\0");
-        assert!(prod.get("island-notch-location").is_none());
+        assert_eq!(prod.get("island-notch-location").unwrap().value, 0x90u32.to_le_bytes());
 
         let base_prod = base.child("product").unwrap();
         assert!(base_prod.child("display0").is_none() && base_prod.child("display1").is_none());

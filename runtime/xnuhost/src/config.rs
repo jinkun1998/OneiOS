@@ -4140,6 +4140,7 @@ mod tests_xiaomi_mi_a3 {
             "oneios-edge-pullback=1",
             "oneios-als-spu=0",
             "oneios-disable-jobs-add=@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced,com.apple.stocks.widget,com.apple.PerfPowerServices,com.apple.healthd,com.apple.healthappd",
+            "oneios-disable-extensions=StocksWidget.appex",
         ];
         let fold4_vbo_defaults = [
             "oneios-bb-block-mib=32",

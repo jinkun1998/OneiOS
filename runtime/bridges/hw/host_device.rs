@@ -86,7 +86,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 21] = [
+static TABLE: [HostDevice; 22] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -762,6 +762,29 @@ static TABLE: [HostDevice; 21] = [
             "ram-session-reserve=2048M",
         ],
         env: NONE,
+        takeover: false,
+    },
+    // Galaxy Z Fold4 (SM-F936*, q4q, SM8475 / Adreno 730). Foldable profile targeting the inner 1812x2176@120
+    // and cover 904x2316@120 panels with iPhone Duo (24B91034, V68AP).
+    HostDevice {
+        name: "galaxy-zfold4",
+        label: "Galaxy Z Fold4 (SM-F936, SM8475)",
+        models: &["SM-F936"],
+        devices: &["q4q"],
+        socs: &[],
+        platforms: &[],
+        config: &[
+            "ipsw-profile=24B91034",
+            "panel-fallback=1812x2176@120",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1500",
+            "cpu-ui-hold-ms=20",
+            "sensors-hz=25",
+            "ram-session-reserve=1536M",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
     // Galaxy Z Fold5 (SM-F946*, q5q, SM8550 / Adreno 740). Experimental foldable profile targeting the inner unfolded

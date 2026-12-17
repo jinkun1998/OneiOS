@@ -532,6 +532,7 @@ static TABLE: [HostDevice; 11] = [
             "height=2412",
             "scale=3",
             "cover-resolution=904x2316",
+            "corner-radius=34",
             "display-ack=send",
             "return-graceful-ms=4000",
             "pen=auto",

@@ -106,6 +106,7 @@ fn host_device() {
                     || v.starts_with("ONEIOS_THERMAL_SOC_TRIPS=")
                     || v.starts_with("ONEIOS_THERMAL_SOC_SAMPLES=")
                     || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL=")
+                    || v.starts_with("ONEIOS_AUDIO_KEEP_OPEN=")
                     || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
                     || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")
                     || v.starts_with("ONEIOS_CPU_ALL_P=")
@@ -275,6 +276,7 @@ fn host_device() {
                 "ONEIOS_THERMAL_SOC_SAMPLES=3",
                 "ONEIOS_CPU_FAST_FIRST=1",
                 "ONEIOS_CPU_PIN_CORE_CTL=1",
+                "ONEIOS_AUDIO_KEEP_OPEN=1",
             ]
             && fold4.takeover
     );

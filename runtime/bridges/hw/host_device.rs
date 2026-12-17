@@ -561,6 +561,7 @@ static TABLE: [HostDevice; 11] = [
             "ONEIOS_THERMAL_SOC_SAMPLES=3",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
+            "ONEIOS_AUDIO_KEEP_OPEN=1",
         ],
         takeover: true,
     },

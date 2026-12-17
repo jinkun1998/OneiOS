@@ -283,6 +283,8 @@ pub struct Settings {
     /// the host table sets it: there a stream started underfilled took 480 of 576 frames and never moved FramesRead
     /// or gave a timestamp (YMGPwcca/OneiOS 7cf70ce7, 4dd7242c). A guest START's stream is never prefilled.
     pub probe_prefill: bool,
+    /// ONEIOS_AUDIO_KEEP_OPEN=1: keep the AU_PROBE speaker stream open across idle periods (never close on linger).
+    pub keep_open: bool,
 }
 
 fn env_ms(name: &str, fallback: u32, low: u32, high: u32) -> u32 {
@@ -312,6 +314,7 @@ impl Settings {
                 _ => MmapWant::Off,
             },
             probe_prefill: env_ms("ONEIOS_AUDIO_PROBE_PREFILL", 0, 0, 1) == 1,
+            keep_open: env_ms("ONEIOS_AUDIO_KEEP_OPEN", 0, 0, 1) == 1,
         }
     }
 }
@@ -2403,15 +2406,19 @@ impl Helper {
         } else {
             "shared (only with system_server)"
         };
+        let linger_text = if s.keep_open {
+            "forever (ONEIOS_AUDIO_KEEP_OPEN=1)".to_owned()
+        } else {
+            format!("{} s", s.linger_s)
+        };
         eprintln!(
             "oneios-audio: ready: performance mode {}, MMAP {mmap} (a blocking writer at SCHED_OTHER, uclamp.min {}: no \
              data callback, no realtime thread), AAudio buffer {buffer}, ring {} ms, target {target_text} (at most 80, \
-             down 5 ms per {} s without an underrun), linger {} s",
+             down 5 ms per {} s without an underrun), linger {linger_text}",
             perf_name(s.perf_mode),
             s.uclamp_min,
             frames_ms(RING_FRAMES),
             s.target_decay_s,
-            s.linger_s
         );
         let mut packet = vec![0u8; AU_HEADER + AU_MAX_FRAMES as usize * 4];
         let mut pcm_buf = Vec::with_capacity(AU_MAX_FRAMES as usize * 2);
@@ -2437,9 +2444,9 @@ impl Helper {
             let mut wait = libc::pollfd { fd: self.sock.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
             if unsafe { libc::poll(&mut wait, 1, poll_ms) } == 0 {
-                // a quiet second: close a stream that lingered long enough
+                // a quiet second: close a stream that lingered long enough (unless keep_open is set)
                 let lingered = time::monotonic_s() - *locked(&self.idle_since) >= f64::from(s.linger_s);
-                if self.dir(true).is_some() && !self.ring().guest_on && lingered {
+                if !s.keep_open && self.dir(true).is_some() && !self.ring().guest_on && lingered {
                     self.stop_dir(true);
                     eprintln!("oneios-audio: speaker closed after {} s of silence", s.linger_s);
                 }
@@ -2477,7 +2484,7 @@ impl Helper {
                     }
                 }
                 AU_STOP => {
-                    if output && s.linger_s != 0 {
+                    if output && (s.keep_open || s.linger_s != 0) {
                         self.pause_output();
                     } else {
                         self.stop_dir(output);

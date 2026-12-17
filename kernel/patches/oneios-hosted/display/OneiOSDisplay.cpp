@@ -270,27 +270,30 @@ static void oneios_display_probe_secondary(void)
     oneios_secondary_video.v_width = w;
     oneios_secondary_video.v_height = h;
     oneios_secondary_video.v_rowBytes = static_cast<unsigned long>(w) * 4;
+    oneios_secondary_video.v_display = 0;
 
     IOService *display1 = native_legacy_display_allocate();
     IOPlatformDevice *nub1 = new IOPlatformDevice;
     IOService *parent = IOService::getResourceService();
     IODeviceMemory *mem = IODeviceMemory::withRange(oneios_secondary_video.v_baseAddr, oneios_secondary_video.v_rowBytes * h);
     OSArray *ranges = OSArray::withCapacity(1);
-    bool ok = false;
+    IORegistryEntry *dtParent = nullptr;
+    bool nubAttached = false, nubStarted = false, dtAttached = false, probed = false, attached = false, started = false;
     if (display1 && nub1 && mem && ranges && parent && display1->init() && nub1->init()) {
         ranges->setObject(mem);
         nub1->setDeviceMemory(ranges);
         nub1->setName("NativeGOPFramebuffer1");
-        if (nub1->attach(parent) && nub1->start(parent)) {
-            if (IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane)) {
-                const char type[] = "display-subsystem";
-                if (OSData *data = OSData::withBytes(type, sizeof type)) {
-                    nub1->setProperty("device_type", data);
-                    data->release();
+        nubAttached = nub1->attach(parent);
+        if (nubAttached) nubStarted = nub1->start(parent);
+        if (nubStarted) {
+            dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+            const char type[] = "display-subsystem";
+            if (OSData *data = OSData::withBytes(type, sizeof type)) {
+                if (dtParent && nub1->setProperty("device_type", data)) {
+                    nub1->setName("gop-display1", gIODTPlane);
+                    dtAttached = nub1->attachToParent(dtParent, gIODTPlane);
                 }
-                nub1->setName("gop-display1", gIODTPlane);
-                nub1->attachToParent(dtParent, gIODTPlane);
-                dtParent->release();
+                data->release();
             }
             oneios_probing_secondary = true;
             const uint64_t saved_obj = native_legacy_object;
@@ -301,9 +304,11 @@ static void oneios_display_probe_secondary(void)
             native_legacy_object = reinterpret_cast<uintptr_t>(display1);
             oneios_secondary_display = display1;
             SInt32 score = 0;
-            if (display1->probe(nub1, &score) == display1 && display1->attach(nub1) && display1->start(nub1)) {
+            probed = dtAttached && display1->probe(nub1, &score) == display1;
+            if (probed) attached = display1->attach(nub1);
+            if (attached) started = display1->start(nub1);
+            if (started) {
                 display1->setPowerState(1, display1);
-                ok = true;
                 IOLog("oneios-display: secondary display1 %ux%u started on scanout 1\n", w, h);
             } else {
                 oneios_secondary_display = nullptr;
@@ -318,11 +323,17 @@ static void oneios_display_probe_secondary(void)
     }
     OSSafeReleaseNULL(ranges);
     OSSafeReleaseNULL(mem);
-    if (!ok) {
-        IOLog("oneios-display: secondary display1 %ux%u failed to start\n", w, h);
+    if (!started) {
+        IOLog("oneios-display: secondary display1 %ux%u failed (dt=%u probe=%u attach=%u start=%u)\n",
+              w, h, dtAttached, probed, attached, started);
+        if (attached) display1->detach(nub1);
+        if (dtAttached && dtParent) nub1->detachFromParent(dtParent, gIODTPlane);
+        if (nubStarted) nub1->stop(parent);
+        if (nubAttached) nub1->detach(parent);
         OSSafeReleaseNULL(display1);
         OSSafeReleaseNULL(nub1);
     }
+    OSSafeReleaseNULL(dtParent);
 }
 
 // The display is on: said to the family the way the power manager says it.

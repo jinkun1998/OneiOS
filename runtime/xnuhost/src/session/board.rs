@@ -304,7 +304,17 @@ impl Session {
         // window's end and the framebuffer, which the hosted kernel lets a task map (0024-gpu-pool.patch,
         // hosted_pa_in_gpu_pool, up to 64 MiB): GPU_POOL_BYTES + MEDIA_POOL_BYTES must stay under that.
         let (fb_width, fb_height) = (self.fb.0, self.fb.1);
-        let fb_bytes = (fb_width as u64 * fb_height as u64 * 4 + 0x1f_ffff) & !0x1f_ffff;
+        let primary_fb_bytes = (fb_width as u64 * fb_height as u64 * 4 + 0x1f_ffff) & !0x1f_ffff;
+        let fb_bytes = if config.duo_dual_display {
+            let (sw, sh) = config
+                .cover_resolution
+                .filter(|cover| cover.width != fb_width || cover.height != fb_height)
+                .map_or((config.width, config.height), |cover| (cover.width, cover.height));
+            let sec_bytes = (sw as u64 * sh as u64 * 4 + 0x1f_ffff) & !0x1f_ffff;
+            primary_fb_bytes.max(sec_bytes)
+        } else {
+            primary_fb_bytes
+        };
         // An amdgpu host without KGSL (the Galaxy A56) under gpu=auto whose kernel's gpuaddon has no A56 plug-in is laid
         // out as gpu=2d: no GPU pool, the window and device tree of today's 2D session (gpu3d_amdgpu::early_2d). The
         // addon read here is kept for the GPU's choice and the kernel's sidecar below.

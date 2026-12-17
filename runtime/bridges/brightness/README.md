@@ -123,7 +123,7 @@ a level set while off, the close after an off (One UI's value and the IC on). `r
 channel's `OB_BRIGHT_POWER`. Not run on the phone; whether backboardd calls `RequestPowerChange` at the lock in
 this guest is what the next boot's `ONEIOS BACKLIGHT: display off: backboardd[N] asked its framebuffer` says.
 
-- Which nodes: every `/sys/class/sec/tsp*/enabled` whose `input/name` is `sec_touchscreen`. Never the touchpad's,
+- Which nodes: every `/sys/class/sec/tsp*/enabled` whose `input/name` is `sec_touchscreen` or `sec_touchscreen2` (foldable cover). Never the touchpad's,
   whatever the folder is called; nothing under `/sys/power`. The pen's only as below.
 - **The S Pen's IC (2026-11-22).** With `ONEIOS_PEN_IC=1` (xnuhost sets it when it gives iOS the host's pen, `pen=auto`;
   options `pen_ic`) the bridge also takes `/sys/class/sec/sec_epen/enabled`, Samsung's Wacom driver's node of the same

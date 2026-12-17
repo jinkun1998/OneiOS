@@ -750,3 +750,42 @@ fn treble_reapplies_brightness_and_unblanks_bl_power() {
     assert_eq!(get(&qcom, "bl_power"), 4);
     b.close();
 }
+
+#[test]
+fn touch_find_includes_cover_touchscreen2() {
+    let tmp = Tmp::new("touch2");
+    let sec = tmp.path("sec");
+    let panel = tmp.path("panel0-backlight");
+    fs::create_dir_all(&panel).unwrap();
+    put(&panel, "max_brightness", "255\n");
+    put(&panel, "brightness", "128\n");
+    touch_node(&sec, "tsp1", "sec_touchscreen\n", false);
+    touch_node(&sec, "tsp2", "sec_touchscreen2\n", false);
+    touch_node(&sec, "tsp_pen", "sec_e-pen\n", false);
+    touch_node(&sec, "tsp_pad", "sec_touchpad\n", false);
+    let b = Bright::open(&Options {
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(sec.clone()),
+        ..Options::default()
+    })
+    .unwrap();
+    assert_eq!(b.info().touch_nodes, 2);
+    assert!(get(&sec, "tsp1/enabled") == 2 && get(&sec, "tsp2/enabled") == 2);
+    b.display(false, None);
+    for _ in 0..500 {
+        if get(&sec, "tsp1/enabled") == 1 && get(&sec, "tsp2/enabled") == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!((get(&sec, "tsp1/enabled"), get(&sec, "tsp2/enabled")), (1, 1));
+    b.display(true, None);
+    for _ in 0..500 {
+        if get(&sec, "tsp1/enabled") == 2 && get(&sec, "tsp2/enabled") == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!((get(&sec, "tsp1/enabled"), get(&sec, "tsp2/enabled")), (2, 2));
+    assert!(get(&sec, "tsp_pen/enabled") == 0 && get(&sec, "tsp_pad/enabled") == 0);
+}

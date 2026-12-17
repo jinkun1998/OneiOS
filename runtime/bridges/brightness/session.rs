@@ -991,14 +991,17 @@ fn panel_find_named(dir: &Path, preferred: Option<&str>) -> io::Result<(PathBuf,
     Err(io::Error::from_raw_os_error(libc::ENOENT))
 }
 
-/// The touch ICs: every <dir>/tsp*/enabled whose input/name is sec_touchscreen. Not the pen (sec_e-pen), not the
-/// touchpad, whatever their folders are called.
+/// The touch ICs: every <dir>/tsp*/enabled whose input/name is sec_touchscreen or sec_touchscreen2 (foldable cover).
+/// Not the pen (sec_e-pen), not the touchpad, whatever their folders are called.
 fn touch_find(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
     entries
         .flatten()
         .filter(|e| e.file_name().as_encoded_bytes().starts_with(b"tsp"))
-        .filter(|e| read_head(&e.path().join("input/name"), 39).is_ok_and(|n| first_line(&n) == "sec_touchscreen"))
+        .filter(|e| {
+            read_head(&e.path().join("input/name"), 39)
+                .is_ok_and(|n| matches!(first_line(&n), "sec_touchscreen" | "sec_touchscreen2"))
+        })
         .map(|e| e.path().join("enabled"))
         .filter(|p| writable(p))
         .take(TOUCH_MAX)

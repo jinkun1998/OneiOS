@@ -101,10 +101,13 @@ fn fold4_cover_panel_and_hinge() {
     assert!(!accept_cover_touch(Some("HUAWEI Band 11-F88"), true, true));
     assert!(!accept_cover_touch(None, true, true));
     assert!(!accept_touch(Some("sec_touchscreen2"), true, false, true)); // as before: not the primary panel
-    assert!(source_active(false, false));
-    assert!(!source_active(false, true));
-    assert!(source_active(true, true));
-    assert!(!source_active(true, false));
+    assert!(source_active(false, true, false));
+    assert!(!source_active(false, true, true));
+    assert!(source_active(true, true, true));
+    assert!(!source_active(true, true, false));
+    // Side-key devices (power, volume / return chord) stay active regardless of fold state.
+    assert!(source_active(false, false, false));
+    assert!(source_active(true, false, false));
     assert!(is_lid_device(Some("flip"), true));
     assert!(!is_lid_device(Some("flip"), false));
     assert!(!is_lid_device(Some("gpio-keys"), true));

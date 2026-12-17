@@ -661,8 +661,8 @@ fn release_exclusive() {
     }
 }
 
-fn source_active(cover_active: bool, source_cover: bool) -> bool {
-    source_cover == cover_active
+fn source_active(cover_active: bool, source_touch: bool, source_cover: bool) -> bool {
+    !source_touch || source_cover == cover_active
 }
 
 /// The line of the grab: the bench preview's, or the takeover's (the side keys read).
@@ -856,7 +856,7 @@ fn reader_main(mut devices: Devices, stop: Arc<OwnedFd>) {
                 }
             } else {
                 let source = &devices.sources[i];
-                if source_active(devices.cover_active, source.cover) {
+                if source_active(devices.cover_active, source.touch, source.cover) {
                     devices.sources[i].feed(&batch[..count], now_ns, now_counter, hz);
                 }
             }
@@ -880,7 +880,7 @@ pub fn start(
 ) -> Result<(), Failed> {
     let mut devices = Devices { sources: Vec::new(), pen: None, lid: None, lid_closed: false, cover_active: false };
     let mut have_touch = false;
-    // The Z Fold4's cover panel (read only) and the guest's axis range of the primary panel it is scaled to.
+    // The Z Fold4's cover panel and the guest's axis range of the primary panel it is scaled to.
     let mut cover: Option<(String, std::os::fd::OwnedFd, evdev::AbsInfo, evdev::AbsInfo)> = None;
     let mut guest_xy: Option<((i32, i32), (i32, i32))> = None;
     let native_touch = native_touch_present();
@@ -913,8 +913,8 @@ pub fn start(
                 continue;
             }
         }
-        // The Fold4's cover panel: kept aside until the primary panel's range is known (event numbers vary, the cover
-        // panel's came first), never with the exclusive grab (that takes the primary panel only).
+        // The Fold4's cover panel: kept aside until the primary panel's range is known (event numbers vary; the cover
+        // panel can come first). Takeover grabs it alongside sec_touchscreen once the primary range is known.
         if touch && cover.is_none() {
             let mut props = [0u8; 8];
             let direct = evdev::props(raw, &mut props) && evdev::bit(&props, ev::INPUT_PROP_DIRECT as usize);
@@ -1018,7 +1018,7 @@ pub fn start(
         s.read_state = Some(read_state);
         devices.sources.push(s);
     }
-    // The cover panel, once the primary panel's range is known: its coordinates onto that range; read only.
+    // The cover panel, once the primary panel's range is known: its coordinates onto that range (grabbed in takeover).
     if let (Some((path, fd, x, y)), Some((gx, gy)), true) = (cover, guest_xy, devices.sources.len() < MAX_DEVICES - 1) {
         let monotonic = evdev::clock_monotonic(fd.as_raw_fd());
         if touch_exclusive && read_keys {
@@ -1053,7 +1053,7 @@ pub fn start(
         s.remap = Some(Remap { x: ((x.minimum, x.maximum), gx), y: ((y.minimum, y.maximum), gy) });
         s.cover = true;
         devices.sources.push(s);
-        devices.cover_active = width < 1200;
+        devices.cover_active = devices.lid_closed || width < 1200;
     }
     if touch_exclusive && !have_touch {
         xh_core::loge!("input: touch-exclusive: native sec_touchscreen not available; guest will not boot");

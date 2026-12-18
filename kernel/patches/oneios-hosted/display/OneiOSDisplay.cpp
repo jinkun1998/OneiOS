@@ -196,6 +196,19 @@ void native_legacy_display_probe(void)
           native_legacy_meta_status, native_legacy_object_size, native_legacy_parent_match, native_legacy_init_result);
 }
 
+static void oneios_display_set_v68_ids(IOService *display, uint32_t index, const char *uuid)
+{
+    if (!display || !uuid) return;
+    if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(index), 32)) {
+        display->setProperty("display-index", n);
+        n->release();
+    }
+    if (OSString *s = OSString::withCString(uuid)) {
+        display->setProperty("framebuffer-identifier", s);
+        s->release();
+    }
+}
+
 void native_legacy_display_late_probe(void)
 {
     if (!displayEnabled()) return;
@@ -219,6 +232,10 @@ void native_legacy_display_late_probe(void)
         // dictionaries from IOMobileFramebuffer to align linear display surfaces. Publishing 64 matches Adreno 750's
         // 64-byte fd6_layout linear pitch alignment and silences backboardd's missing-property warnings.
         if (display) {
+            if (IORegistryEntry *disp1 = IORegistryEntry::fromPath("/product/display1", gIODTPlane)) {
+                OSSafeReleaseNULL(disp1);
+                oneios_display_set_v68_ids(display, 0, "1C896A2B-F0D7-405C-8D0F-66E4B80AD044");
+            }
             if (OSDictionary *stride = OSDictionary::withCapacity(2)) {
                 if (OSNumber *n = OSNumber::withNumber(64ULL, 32)) {
                     stride->setObject("StrideLinearHorizontal", n);
@@ -332,6 +349,7 @@ static void oneios_display_probe_secondary(void)
                     display1->setProperty("DisplayPipePlaneBaseAlignment", align);
                     align->release();
                 }
+                oneios_display_set_v68_ids(display1, 1, "BF0DC480-5EE2-4EC1-B02B-C75E94759832");
                 oneios_display_properties(display1);
                 display1->setPowerState(1, display1);
                 display1->registerService();

@@ -1077,6 +1077,12 @@ pub fn start(
         logi!("input: no touchscreen or key device under /dev/input");
         return Ok(());
     }
+    if devices.lid.is_some() {
+        if let Some(src) = devices.sources.first() {
+            virtio_input::event(&src.sink, EV_SW, SW_LID, i32::from(devices.lid_closed));
+            virtio_input::event(&src.sink, EV_SYN, SYN_REPORT, 0);
+        }
+    }
     let stop = match stop_event() {
         Ok(fd) => Arc::new(fd),
         Err(e) => {

@@ -304,12 +304,13 @@ impl Session {
         // window's end and the framebuffer, which the hosted kernel lets a task map (0024-gpu-pool.patch,
         // hosted_pa_in_gpu_pool, up to 64 MiB): GPU_POOL_BYTES + MEDIA_POOL_BYTES must stay under that.
         let (fb_width, fb_height) = (self.fb.0, self.fb.1);
-        let primary_fb_bytes = (fb_width as u64 * fb_height as u64 * 4 + 0x1f_ffff) & !0x1f_ffff;
-        let fb_bytes = if config.duo_dual_display {
-            let (sw, sh) = config
-                .cover_resolution
-                .filter(|cover| cover.width != fb_width || cover.height != fb_height)
-                .map_or((config.width, config.height), |cover| (cover.width, cover.height));
+        let dual_layout = dual_scanout_layout(config, fb_width, fb_height);
+        let ((p_w, p_h, p_scale), secondary_spec) = match dual_layout {
+            Some((primary, secondary)) => (primary, Some(secondary)),
+            None => ((fb_width, fb_height, config.scale), None),
+        };
+        let primary_fb_bytes = (p_w as u64 * p_h as u64 * 4 + 0x1f_ffff) & !0x1f_ffff;
+        let fb_bytes = if let Some((sw, sh, _)) = secondary_spec {
             let sec_bytes = (sw as u64 * sh as u64 * 4 + 0x1f_ffff) & !0x1f_ffff;
             primary_fb_bytes.max(sec_bytes)
         } else {
@@ -813,17 +814,11 @@ impl Session {
         }
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
-        let secondary = if config.duo_dual_display {
-            let sec = config
-                .cover_resolution
-                .filter(|cover| cover.width != fb_width || cover.height != fb_height)
-                .map_or((config.width, config.height), |cover| (cover.width, cover.height));
-            logi!("display: virtio-gpu dual scanouts enabled: scanout0={fb_width}x{fb_height}, scanout1={}x{}", sec.0, sec.1);
-            Some(sec)
-        } else {
-            None
-        };
-        let gpu_dev = virtio_gpu::create_3d_dual(base, spi, fb_width, fb_height, secondary, gpu).ok_or(BootFailed)?;
+        let secondary = secondary_spec.map(|(sw, sh, _)| {
+            logi!("display: virtio-gpu dual scanouts enabled: scanout0={p_w}x{p_h}, scanout1={sw}x{sh}");
+            (sw, sh)
+        });
+        let gpu_dev = virtio_gpu::create_3d_dual(base, spi, p_w, p_h, secondary, gpu).ok_or(BootFailed)?;
         self.gpu = Some(gpu_dev);
         slots.add(DeviceKind::Gpu);
         // The hardware backend of each bridge (hw-backend, onebridges::hw): set before any of them opens.
@@ -923,13 +918,10 @@ impl Session {
             machine.target_sub_type = Some(format!("{guest_target}AP"));
             machine.large_format_phone = true;
             machine.duo_dual_display = config.duo_dual_display;
-            if config.duo_dual_display {
-                let sec = config
-                    .cover_resolution
-                    .filter(|cover| cover.width != fb_width || cover.height != fb_height)
-                    .map_or((config.width, config.height), |cover| (cover.width, cover.height));
-                machine.display1_width = sec.0;
-                machine.display1_height = sec.1;
+            if let Some((sw, sh, s_scale)) = secondary_spec {
+                machine.display1_width = sw;
+                machine.display1_height = sh;
+                machine.display1_scale = s_scale;
             }
             let cover_layout =
                 config.cover_resolution.is_some_and(|cover| cover.width == fb_width && cover.height == fb_height);
@@ -1017,9 +1009,9 @@ impl Session {
         machine.model_number = config.identity_model.clone();
         machine.udid_version = config.identity_udid_version;
         logi!("{identity}");
-        machine.display_width = fb_width;
-        machine.display_height = fb_height;
-        machine.display_scale = config.scale;
+        machine.display_width = p_w;
+        machine.display_height = p_h;
+        machine.display_scale = p_scale;
         machine.display_hz = self.fb.2;
         machine.corner_radius = config.corner_radius;
         machine.artwork_subtype = config.artwork_subtype;
@@ -1189,7 +1181,7 @@ impl Session {
         }
 
         let m = mem::state();
-        let video = [self.boot_fb_pa, 1, fb_width as u64 * 4, fb_width as u64, fb_height as u64, 32];
+        let video = [self.boot_fb_pa, 1, p_w as u64 * 4, p_w as u64, p_h as u64, 32];
         // Hosted kernel patch 0136 (upstream 0130): a 4096-byte command line when the collection exports its length;
         // an older kernel keeps the 1024-byte boot_args, and the line is made to fit it (config::fit_old_kernel).
         let long_boot_args = !config.legacy_boot_args
@@ -1410,6 +1402,23 @@ fn duo_identity_boot_args(target: &str, audio_tuning: &str, has_camera: bool) ->
     args
 }
 
+fn dual_scanout_layout(config: &Config, fb_width: u32, fb_height: u32) -> Option<((u32, u32, u32), (u32, u32, u32))> {
+    if !config.duo_dual_display {
+        return None;
+    }
+    let Some(cover) = config.cover_resolution else {
+        return Some(((fb_width, fb_height, config.scale), (config.width, config.height, config.scale)));
+    };
+    let cover_scale = if cover.width <= 800 { 2 } else { 3 };
+    let primary = (cover.width, cover.height, cover_scale);
+    let secondary = if fb_width != cover.width || fb_height != cover.height {
+        (fb_width, fb_height, config.scale)
+    } else {
+        (config.width, config.height, if config.width <= 1400 { 2 } else { config.scale })
+    };
+    Some((primary, secondary))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1518,5 +1527,25 @@ mod tests {
         assert_eq!(discover_a64_table("", &img_s, ""), Some((cfg_tbl.to_string_lossy().into_owned(), false)));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dual_scanout_layout_keeps_cover_on_scanout0_and_inner_on_scanout1() {
+        let mut cfg = Config::new();
+        cfg.duo_dual_display = true;
+        cfg.width = 1088;
+        cfg.height = 1308;
+        cfg.scale = 2;
+        cfg.cover_resolution = Some(crate::config::PanelMode { width: 750, height: 1920, hz: 120 });
+
+        // Unfolded boot: active panel is 1088x1308@2x, scanout0 must still be Cover 750x1920@2x.
+        assert_eq!(dual_scanout_layout(&cfg, 1088, 1308), Some(((750, 1920, 2), (1088, 1308, 2))));
+
+        // Folded boot: active panel is 750x1920@2x, scanout1 must still be Inner 1088x1308@2x.
+        assert_eq!(dual_scanout_layout(&cfg, 750, 1920), Some(((750, 1920, 2), (1088, 1308, 2))));
+
+        // Disabled -> None.
+        cfg.duo_dual_display = false;
+        assert_eq!(dual_scanout_layout(&cfg, 1338, 1608), None);
     }
 }

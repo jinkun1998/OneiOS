@@ -67,3 +67,14 @@ static bool oneios_side_key(unsigned code, int32_t value) {
     oneios_buttons_publish();
     return true;
 }
+
+enum { ONEIOS_EV_SW = 5, ONEIOS_SW_LID = 0 };
+volatile uint32_t oneios_hid_lid_closed = 0;
+volatile uint64_t oneios_hid_lid_events = 0;
+
+static bool oneios_lid_switch(unsigned code, int32_t value) {
+    if (code != ONEIOS_SW_LID) return false;
+    oneios_hid_lid_closed = value ? 1u : 0u;
+    oneios_hid_lid_events = oneios_hid_lid_events + 1;
+    return true;
+}

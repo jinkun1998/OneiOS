@@ -2592,3 +2592,21 @@ fn slow_completion_signals_only_the_ready_fast_dependency() {
     assert_eq!(lanes.fast_wait_res, 0);
     assert_eq!(lanes.fast_waiting, 1);
 }
+
+#[test]
+fn dual_scanout_routing_and_never_black_fallback() {
+    let stale = 600_000_000;
+    let fresh = 100_000_000;
+    // Preferred scanout always presents.
+    assert!(Gpu::should_present_dual_scanout(true, true, 1_000_000_000, 1_000_000_000, 900_000_000));
+    assert!(Gpu::should_present_dual_scanout(false, false, 1_000_000_000, 900_000_000, 1_000_000_000));
+    // Non-preferred is dropped while preferred is fresh.
+    assert!(!Gpu::should_present_dual_scanout(false, true, 1_000_000_000, 1_000_000_000 - fresh, 1_000_000_000));
+    assert!(!Gpu::should_present_dual_scanout(true, false, 1_000_000_000, 1_000_000_000, 1_000_000_000 - fresh));
+    // Preferred never flushed (0) -> fallback presents so screen is never black.
+    assert!(Gpu::should_present_dual_scanout(true, false, 1_000_000_000, 1_000_000_000, 0));
+    assert!(Gpu::should_present_dual_scanout(false, true, 1_000_000_000, 0, 1_000_000_000));
+    // Preferred stale (>= 500 ms) -> fallback presents.
+    assert!(Gpu::should_present_dual_scanout(true, false, 1_000_000_000, 1_000_000_000, 1_000_000_000 - stale));
+    assert!(Gpu::should_present_dual_scanout(false, true, 1_000_000_000, 1_000_000_000 - stale, 1_000_000_000));
+}

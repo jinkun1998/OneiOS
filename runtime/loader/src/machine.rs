@@ -206,6 +206,7 @@ pub struct Machine {
     pub display_height: u32,
     pub display1_width: u32,
     pub display1_height: u32,
+    pub display1_scale: u32,
     pub display_scale: u32,
     pub display_hz: u32,
     /// The panel's rounded corners in points (0 = say nothing): /product display-corner-radius, two little-endian
@@ -325,6 +326,7 @@ impl Default for Machine {
             display_height: 0,
             display1_width: 0,
             display1_height: 0,
+            display1_scale: 0,
             display_scale: 0,
             display_hz: 0,
             corner_radius: 0,
@@ -885,6 +887,8 @@ impl Machine {
             if self.duo_dual_display && self.display1_width != 0 && self.display1_height != 0 {
                 host.put_u32("display1-width", self.display1_width);
                 host.put_u32("display1-height", self.display1_height);
+                let s1 = if self.display1_scale != 0 { self.display1_scale } else { self.display_scale.max(1) };
+                host.put_u32("display1-scale", s1);
             }
         }
         Ok(())
@@ -985,12 +989,24 @@ impl Machine {
             product.put_u32("artwork-device-subtype", subtype);
             product.put_str("artwork-display-gamut", self.display_gamut.as_deref().unwrap_or("sRGB"));
             product.put_str("artwork-dynamic-displaymode", "0");
-            product.put_u32("island-notch-location", 0x90);
+            if self.duo_inner {
+                product.put_u32("island-notch-location", 0x90);
+            }
             if self.duo_dual_display {
+                let s0 = self.display_scale.max(1);
+                let s1 = if self.display1_scale != 0 { self.display1_scale } else { s0 };
                 let d0 = product.add("display0");
                 d0.put_u32("surface-type", 1); // .cover
+                d0.put_u32("display-index", 0);
+                d0.put_u32("display-scale", s0);
+                d0.put_u32("display-rotation", 0);
+                d0.put_str("framebuffer-identifier", "1C896A2B-F0D7-405C-8D0F-66E4B80AD044");
                 let d1 = product.add("display1");
                 d1.put_u32("surface-type", 2); // .inner
+                d1.put_u32("display-index", 1);
+                d1.put_u32("display-scale", s1);
+                d1.put_u32("display-rotation", 0);
+                d1.put_str("framebuffer-identifier", "BF0DC480-5EE2-4EC1-B02B-C75E94759832");
             }
             product.put_str("graphics-featureset-class", "APPLE11");
             set_featuresets(
@@ -1434,7 +1450,7 @@ mod memory_class_tests {
         assert_eq!(prod.get("ui-pip").unwrap().value, 1u32.to_le_bytes());
         assert_eq!(prod.get("artwork-device-subtype").unwrap().value, 2034u32.to_le_bytes());
         assert_eq!(prod.get("graphics-featureset-class").unwrap().value, b"APPLE11\0");
-        assert_eq!(prod.get("island-notch-location").unwrap().value, 0x90u32.to_le_bytes());
+        assert!(prod.get("island-notch-location").is_none());
 
         let base_prod = base.child("product").unwrap();
         assert!(base_prod.child("display0").is_none() && base_prod.child("display1").is_none());
@@ -1485,14 +1501,33 @@ mod memory_class_tests {
         m.duo_dual_display = true;
         m.host_vector = 0x1000;
         m.host_io_size = 0x1000;
-        m.display1_width = 2007;
-        m.display1_height = 2412;
+        m.display_scale = 3;
+        m.display1_width = 1338;
+        m.display1_height = 1608;
+        m.display1_scale = 2;
         let tree = m.tree().unwrap();
         let product = tree.find("product").unwrap();
-        assert_eq!(product.child("display0").unwrap().get("surface-type").unwrap().value, 1u32.to_le_bytes());
-        assert_eq!(product.child("display1").unwrap().get("surface-type").unwrap().value, 2u32.to_le_bytes());
+        let d0 = product.child("display0").unwrap();
+        assert_eq!(d0.get("surface-type").unwrap().value, 1u32.to_le_bytes());
+        assert_eq!(d0.get("display-index").unwrap().value, 0u32.to_le_bytes());
+        assert_eq!(d0.get("display-scale").unwrap().value, 3u32.to_le_bytes());
+        assert_eq!(d0.get("display-rotation").unwrap().value, 0u32.to_le_bytes());
+        assert_eq!(
+            d0.get("framebuffer-identifier").unwrap().value,
+            b"1C896A2B-F0D7-405C-8D0F-66E4B80AD044\0"
+        );
+        let d1 = product.child("display1").unwrap();
+        assert_eq!(d1.get("surface-type").unwrap().value, 2u32.to_le_bytes());
+        assert_eq!(d1.get("display-index").unwrap().value, 1u32.to_le_bytes());
+        assert_eq!(d1.get("display-scale").unwrap().value, 2u32.to_le_bytes());
+        assert_eq!(d1.get("display-rotation").unwrap().value, 0u32.to_le_bytes());
+        assert_eq!(
+            d1.get("framebuffer-identifier").unwrap().value,
+            b"BF0DC480-5EE2-4EC1-B02B-C75E94759832\0"
+        );
         let host = tree.find("chosen").unwrap().child("xnuhost").unwrap();
-        assert_eq!(host.get("display1-width").unwrap().value, 2007u32.to_le_bytes());
-        assert_eq!(host.get("display1-height").unwrap().value, 2412u32.to_le_bytes());
+        assert_eq!(host.get("display1-width").unwrap().value, 1338u32.to_le_bytes());
+        assert_eq!(host.get("display1-height").unwrap().value, 1608u32.to_le_bytes());
+        assert_eq!(host.get("display1-scale").unwrap().value, 2u32.to_le_bytes());
     }
 }

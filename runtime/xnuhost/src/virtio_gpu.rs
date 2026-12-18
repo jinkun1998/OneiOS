@@ -928,6 +928,9 @@ struct Core {
     res: Vec<Resource>,
     scanout_resource: u32,
     scanout2_resource: u32,
+    last_primary_flush_ns: u64,
+    last_secondary_flush_ns: u64,
+    active_scanout: u8,
     first_frame: bool,
     /// 3D: the blobs (None: the 2D device)
     blobs: Option<HashMap<u32, Blob>>,
@@ -1442,6 +1445,22 @@ impl Gpu {
         status
     }
 
+    const DUAL_SCANOUT_STALE_NS: u64 = 500_000_000;
+
+    pub(crate) fn should_present_dual_scanout(
+        is_primary: bool,
+        want_primary: bool,
+        now_ns: u64,
+        last_primary_ns: u64,
+        last_secondary_ns: u64,
+    ) -> bool {
+        if is_primary == want_primary {
+            return true;
+        }
+        let preferred_last = if want_primary { last_primary_ns } else { last_secondary_ns };
+        preferred_last == 0 || now_ns.saturating_sub(preferred_last) >= Self::DUAL_SCANOUT_STALE_NS
+    }
+
     /// RESOURCE_FLUSH of a blob: when it is the scanout (SET_SCANOUT_BLOB), its rows go from the guest's pages to the
     /// display: handed to a helper that copies them itself (work() posts it), else copied here.
     fn flush_blob(&self, c: &mut Core, id: u32, rect: &Rect) -> u32 {
@@ -1453,9 +1472,27 @@ impl Gpu {
         }
         let scan = if is_primary { c.scan } else { c.scan2 };
         if self.secondary.is_some() {
+            let now_ns = time::monotonic_ns();
+            if is_primary {
+                c.last_primary_flush_ns = now_ns;
+            } else {
+                c.last_secondary_flush_ns = now_ns;
+            }
             let want_primary = crate::display::is_folded() == self.primary_is_cover;
-            if want_primary != is_primary {
+            if !Self::should_present_dual_scanout(
+                is_primary,
+                want_primary,
+                now_ns,
+                c.last_primary_flush_ns,
+                c.last_secondary_flush_ns,
+            ) {
                 return RESP_OK_NODATA;
+            }
+            let scanout_idx = if is_primary { 0 } else { 1 };
+            if c.active_scanout != scanout_idx {
+                c.active_scanout = scanout_idx;
+                let why = if is_primary == want_primary { "preferred" } else { "fallback" };
+                logi!("display: dual scanout active -> scanout{} ({}x{}, {})", scanout_idx, scan.width, scan.height, why);
             }
         }
         if !rect.ok(scan.width, scan.height) {
@@ -3187,6 +3224,9 @@ fn create_in_dual(
         res: Vec::new(),
         scanout_resource: 0,
         scanout2_resource: 0,
+        last_primary_flush_ns: 0,
+        last_secondary_flush_ns: 0,
+        active_scanout: 0xff,
         first_frame: false,
         blobs: three_d.then(HashMap::new),
         creating_blobs: HashSet::new(),

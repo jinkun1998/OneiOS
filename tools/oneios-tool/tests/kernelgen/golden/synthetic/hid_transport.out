@@ -3,6 +3,7 @@
 // OneiOS (build-oneios-hid.py): a side key's event, OneiOSSideKeys.inc at the end of this file; a touch
 // frame's scan time, OneiOSTouchTime.inc after it.
 static bool oneios_side_key(unsigned code, int32_t value);
+static bool oneios_lid_switch(unsigned code, int32_t value);
 static void oneios_touch_scan(int32_t value);
 static void oneios_touch_frame_begin(void);
 static void oneios_touch_frame_end(void);
@@ -23,6 +24,7 @@ struct droidvm_input_desc { uint64_t address;
 // (before anchor 2)
     if (e->type == EV_SYN) return e->code == SYN_REPORT;
     if (e->type == EV_KEY && oneios_side_key(e->code, e->value)) return false;   // OneiOS: any device's side keys
+    if (e->type == 5 && oneios_lid_switch(e->code, e->value)) return false;      // OneiOS: EV_SW / SW_LID hinge posture
     if (e->type == 4 && e->code == 5) { oneios_touch_scan(e->value); return false; }   // OneiOS: EV_MSC / MSC_TIMESTAMP
 // (before anchor 3)
                 else { oneios_touch_frame_begin(); touch_frame(); oneios_touch_frame_end(); }   // OneiOS: the scan time

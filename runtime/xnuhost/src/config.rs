@@ -2319,7 +2319,7 @@ impl Config {
             let fold4_gpu_args = if self.gpu_kgsl == GpuKgsl::Svm {
                 "oneios-bb-block-mib=4 oneios-bb-reserve-ms=5000 oneios-bb-bo-cache-mb=16 oneios-idle-dl-fps=1"
             } else {
-                "oneios-bb-block-mib=32 oneios-bb-idle-ms=15000 oneios-bb-idle-max-mib=256 oneios-bb-bo-cache-mb=96 oneios-bo-cache-idle=0 oneios-idle-dl-fps=1"
+                "oneios-bb-block-mib=32 oneios-bb-idle-ms=15000 oneios-bb-idle-max-mib=384 oneios-bb-bo-cache-mb=128 oneios-bo-cache-idle=0 oneios-idle-dl-fps=1"
             };
             if add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, fold4_gpu_args).is_err() {
                 return Err(ConfigError::new(format!(
@@ -4157,8 +4157,8 @@ mod tests_xiaomi_mi_a3 {
         let fold4_vbo_defaults = [
             "oneios-bb-block-mib=32",
             "oneios-bb-idle-ms=15000",
-            "oneios-bb-idle-max-mib=256",
-            "oneios-bb-bo-cache-mb=96",
+            "oneios-bb-idle-max-mib=384",
+            "oneios-bb-bo-cache-mb=128",
             "oneios-bo-cache-idle=0",
         ];
         let fold4_svm_defaults = ["oneios-bb-block-mib=4", "oneios-bb-reserve-ms=5000", "oneios-bb-bo-cache-mb=16"];
@@ -4179,7 +4179,7 @@ mod tests_xiaomi_mi_a3 {
             let c = finish(extra);
             assert_eq!(c.host.map(|h| h.0.name), Some("galaxy-zfold4"));
             assert_eq!(c.corner_radius, 34);
-            assert!(c.display_ack_send, "fold4 defaults display-ack=send: {}", c.host_line);
+            assert!(!c.display_ack_send, "fold4 defaults display-ack=copied: {}", c.host_line);
             assert_eq!(c.ram_tasks, 360);
             assert_eq!(c.ram_tasks_awake, 240);
             assert_eq!(c.ram_task_cost, 2 << 20);
@@ -4199,7 +4199,7 @@ mod tests_xiaomi_mi_a3 {
             assert!(c.boot_args.len() <= 1023, "boot_args overflow: {}", c.boot_args.len());
             let mut boot = c.boot_args.clone();
             display_boot_args(&mut boot, BOOT_ARGS_SIZE, 3, 120, DisplayFormat::Bgrx8, c.display_ack_send).unwrap();
-            assert!(words(&boot).any(|w| w == "sheng-vsync-grid=1"), "{boot}");
+            assert!(!words(&boot).any(|w| w == "sheng-vsync-grid=1"), "{boot}");
             timebase_boot_arg(&mut boot, BOOT_ARGS_SIZE, 19_200_000).unwrap();
             view_boot_args(&mut boot, BOOT_ARGS_SIZE, 12 << 30, 6 << 30).unwrap();
             add_boot_args(
@@ -4262,7 +4262,7 @@ mod tests_xiaomi_mi_a3 {
             &["--host-device", "galaxy-zfold4", "--gpu", "2d", "--set", "gpu-kgsl=svm"][..],
         ] {
             let c = finish(extra);
-            assert!(c.display_ack_send, "fold4 keeps display-ack=send with gpu=2d");
+            assert!(!c.display_ack_send, "fold4 defaults display-ack=copied with gpu=2d");
             assert_eq!(c.ram_tasks, 360);
             assert_eq!(c.ram_tasks_awake, 240);
             assert_eq!(c.ram_task_cost, 2 << 20);
@@ -4344,8 +4344,8 @@ mod tests_xiaomi_mi_a3 {
         for want in [
             "oneios-bb-block-mib=32",
             "oneios-bb-idle-ms=15000",
-            "oneios-bb-idle-max-mib=256",
-            "oneios-bb-bo-cache-mb=96",
+            "oneios-bb-idle-max-mib=384",
+            "oneios-bb-bo-cache-mb=128",
             "oneios-bo-cache-idle=0",
         ] {
             assert!(words(&c.boot_args).any(|w| w == want), "missing {want} on auto/vbo: {}", c.boot_args);
@@ -4360,7 +4360,7 @@ mod tests_xiaomi_mi_a3 {
         assert!(words(&c.boot_args).any(|w| w == "oneios-bo-cache-idle=1"), "{}", c.boot_args);
         assert!(!c.boot_args.contains("oneios-bb-block-mib=32"), "{}", c.boot_args);
         assert!(!c.boot_args.contains("oneios-bo-cache-idle=0"), "{}", c.boot_args);
-        for want in ["oneios-bb-idle-ms=15000", "oneios-bb-idle-max-mib=256", "oneios-bb-bo-cache-mb=96"] {
+        for want in ["oneios-bb-idle-ms=15000", "oneios-bb-idle-max-mib=384", "oneios-bb-bo-cache-mb=128"] {
             assert!(words(&c.boot_args).any(|w| w == want), "missing {want} on auto/vbo: {}", c.boot_args);
         }
         let c = finish(&[

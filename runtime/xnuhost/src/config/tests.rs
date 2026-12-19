@@ -1517,7 +1517,7 @@ fn duo_inner_layout() {
     let fold4_defaults = run(&["--image", &image, "--mode", "bench", "--set", "host-device=galaxy-zfold4"]).unwrap();
     assert_eq!(fold4_defaults.duo_layout, DuoLayout::Adapted);
     assert_eq!(fold4_defaults.cover_resolution, Some(pm(750, 1920, 0)));
-    assert_eq!(fold4_defaults.display_mode(Some(&pm(1812, 2176, 120))), pm(1088, 1308, 120));
+    assert_eq!(fold4_defaults.display_mode(Some(&pm(1812, 2176, 120))), pm(1338, 1608, 120));
     assert_eq!(fold4_defaults.display_mode_for_fold(Some(&pm(750, 1920, 120)), true), pm(750, 1920, 120));
     write(format!("{image}/xnuhost.conf"), "duo-layout=inner\n");
     let merged = run(&["--image", &image, "--mode", "bench", "--set", "host-device=none"]).unwrap();

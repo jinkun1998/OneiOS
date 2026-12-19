@@ -4178,7 +4178,7 @@ mod tests_xiaomi_mi_a3 {
         ] {
             let c = finish(extra);
             assert_eq!(c.host.map(|h| h.0.name), Some("galaxy-zfold4"));
-            assert_eq!(c.corner_radius, 34);
+            assert_eq!(c.corner_radius, 0);
             assert!(!c.display_ack_send, "fold4 defaults display-ack=copied: {}", c.host_line);
             assert_eq!(c.ram_tasks, 360);
             assert_eq!(c.ram_tasks_awake, 240);

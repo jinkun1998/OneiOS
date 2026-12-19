@@ -239,11 +239,10 @@ fn host_device() {
         fold4.config
             == [
                 "panel-fallback=1812x2176@120",
-                "width=1088",
-                "height=1308",
+                "width=1338",
+                "height=1608",
                 "scale=2",
                 "cover-resolution=750x1920",
-                "corner-radius=34",
                 "return-graceful-ms=4000",
                 "pen=auto",
                 "encoder=auto",

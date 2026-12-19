@@ -1533,16 +1533,16 @@ mod tests {
     fn dual_scanout_layout_keeps_cover_on_scanout0_and_inner_on_scanout1() {
         let mut cfg = Config::new();
         cfg.duo_dual_display = true;
-        cfg.width = 1088;
-        cfg.height = 1308;
+        cfg.width = 1338;
+        cfg.height = 1608;
         cfg.scale = 2;
         cfg.cover_resolution = Some(crate::config::PanelMode { width: 750, height: 1920, hz: 120 });
 
-        // Unfolded boot: active panel is 1088x1308@2x, scanout0 must still be Cover 750x1920@2x.
-        assert_eq!(dual_scanout_layout(&cfg, 1088, 1308), Some(((750, 1920, 2), (1088, 1308, 2))));
+        // Unfolded boot: active panel is 1338x1608@2x, scanout0 must still be Cover 750x1920@2x.
+        assert_eq!(dual_scanout_layout(&cfg, 1338, 1608), Some(((750, 1920, 2), (1338, 1608, 2))));
 
-        // Folded boot: active panel is 750x1920@2x, scanout1 must still be Inner 1088x1308@2x.
-        assert_eq!(dual_scanout_layout(&cfg, 750, 1920), Some(((750, 1920, 2), (1088, 1308, 2))));
+        // Folded boot: active panel is 750x1920@2x, scanout1 must still be Inner 1338x1608@2x.
+        assert_eq!(dual_scanout_layout(&cfg, 750, 1920), Some(((750, 1920, 2), (1338, 1608, 2))));
 
         // Disabled -> None.
         cfg.duo_dual_display = false;

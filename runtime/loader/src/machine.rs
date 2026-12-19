@@ -719,6 +719,10 @@ impl Machine {
             }
             if let Some(sub) = &self.target_sub_type {
                 root.put_str("target-sub-type", sub);
+                if self.duo_dual_display && !sub.is_empty() && sub.len() + 1 < 160 - 32 {
+                    compatible.extend_from_slice(sub.as_bytes());
+                    compatible.push(0);
+                }
             }
         }
         compatible.extend_from_slice(b"oneios,xnuhost\0");
@@ -1506,6 +1510,7 @@ mod memory_class_tests {
         m.display1_height = 1608;
         m.display1_scale = 2;
         let tree = m.tree().unwrap();
+        assert_eq!(tree.get("compatible").unwrap().value, b"V68AP\0oneios,xnuhost\0");
         let product = tree.find("product").unwrap();
         let d0 = product.child("display0").unwrap();
         assert_eq!(d0.get("surface-type").unwrap().value, 1u32.to_le_bytes());

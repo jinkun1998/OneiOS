@@ -213,7 +213,7 @@ void native_legacy_display_probe(void)
           native_legacy_meta_status, native_legacy_object_size, native_legacy_parent_match, native_legacy_init_result);
 }
 
-static void oneios_display_set_v68_ids(IOService *display, uint32_t index, const char *uuid)
+static void oneios_display_set_v68_ids(IOService *display, uint32_t index, const char *uuid, bool isPrimary)
 {
     if (!display || !uuid) return;
     if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(index), 32)) {
@@ -222,7 +222,12 @@ static void oneios_display_set_v68_ids(IOService *display, uint32_t index, const
     }
     if (OSString *s = OSString::withCString(uuid)) {
         display->setProperty("framebuffer-identifier", s);
+        display->setProperty("IOMFBUUID", s);
         s->release();
+    }
+    if (OSNumber *p = OSNumber::withNumber(isPrimary ? 1ULL : 0ULL, 32)) {
+        display->setProperty("primary", p);
+        p->release();
     }
 }
 
@@ -252,7 +257,20 @@ void native_legacy_display_late_probe(void)
             if (IORegistryEntry *disp1 = IORegistryEntry::fromPath("/product/display1", gIODTPlane)) {
                 OSSafeReleaseNULL(disp1);
                 oneios_has_dual_display = true;
-                oneios_display_set_v68_ids(display, 0, "1C896A2B-F0D7-405C-8D0F-66E4B80AD044");
+                oneios_display_set_v68_ids(display, 0, "1C896A2B-F0D7-405C-8D0F-66E4B80AD044", false);
+                if (IOService *nub0 = display->getProvider()) {
+                    const char compat0[] = "disp0,t8160";
+                    if (OSData *cd = OSData::withBytes(compat0, sizeof compat0)) {
+                        nub0->setProperty("compatible", cd);
+                        cd->release();
+                    }
+                    const uint32_t st0 = 1;
+                    if (OSData *sd = OSData::withBytes(&st0, sizeof st0)) {
+                        nub0->setProperty("surface-type", sd);
+                        sd->release();
+                    }
+                    nub0->setName("disp0", gIODTPlane);
+                }
             }
             if (OSDictionary *stride = OSDictionary::withCapacity(2)) {
                 if (OSNumber *n = OSNumber::withNumber(64ULL, 32)) {
@@ -342,6 +360,12 @@ static void oneios_display_probe_secondary(void)
                         nub1->setProperty("surface-type", sd);
                         sd->release();
                     }
+                    const uint32_t prim = 1;
+                    if (OSData *pd = OSData::withBytes(&prim, sizeof prim)) {
+                        nub1->setProperty("primary", pd);
+                        pd->release();
+                    }
+                    nub1->setName("dispsec");
                     nub1->setName("dispsec", gIODTPlane);
                     dtAttached = nub1->attachToParent(dtParent, gIODTPlane);
                 }
@@ -377,7 +401,7 @@ static void oneios_display_probe_secondary(void)
                     display1->setProperty("DisplayPipePlaneBaseAlignment", align);
                     align->release();
                 }
-                oneios_display_set_v68_ids(display1, 1, "BF0DC480-5EE2-4EC1-B02B-C75E94759832");
+                oneios_display_set_v68_ids(display1, 1, "BF0DC480-5EE2-4EC1-B02B-C75E94759832", true);
                 oneios_display_properties(display1);
                 display1->setPowerState(1, display1);
                 display1->registerService();

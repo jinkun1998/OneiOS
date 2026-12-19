@@ -1405,13 +1405,15 @@ fn display_mode() {
     let mut only_duo = TextFixups::default();
     scale_fixups(Some("24B91034"), 2, &mut only_duo);
     let f2 = only_duo.entries();
-    assert_eq!(f2.len(), 13);
+    assert_eq!(f2.len(), 20);
     assert_eq!(
         f2[0],
         "dyld_shared_cache_arm64e_x1.36,43f9674,00d4e17e880500d0098d46fd0020691e,02106f1e2108621e00d4e17e0820601e"
     );
+    assert_eq!(f2[1], "dyld_shared_cache_arm64e_x1.36,43f9928,019946fd,0190671e");
     assert!(only_duo.len_bytes() <= TEXT_FIXUPS_SIZE);
     assert!(!f[1..].iter().any(|e| e.contains(",43f9674,")));
+    assert!(!f[1..].iter().any(|e| e.contains(",43f9928,")));
     let mut only_duo = TextFixups::default();
     scale_fixups(Some("24B91034"), 3, &mut only_duo);
     assert_eq!(only_duo.entries().len(), 14);
@@ -1436,7 +1438,8 @@ fn display_mode() {
     assert_eq!(cover.entries().len(), 3);
     one(&mut c.text_fixups);
     scale_fixups(Some("24B91034"), 2, &mut c.text_fixups);
-    assert_eq!(c.text_fixups.len_bytes(), 966);
+    assert_eq!(c.text_fixups.entries().len(), 21);
+    assert!(c.text_fixups.len_bytes() <= TEXT_FIXUPS_SIZE);
     // every build's entries: whole-instruction or <=16-byte page-local replacements in a dyld_shared_cache_arm64e* slice
     for (build, fixups) in SCALE_FIXUPS_3X {
         let want_count = if *build == "24B91034" { 14 } else { 2 };

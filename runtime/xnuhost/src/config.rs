@@ -35,8 +35,9 @@ pub const MAX_DISKS: usize = 6;
 pub const BOOT_ARGS_SIZE: usize = 4096;
 /// The command line of a kernel without hosted patch 0136 (`xnuloader::boot::BOOT_LINE_LENGTH`), its NUL included.
 pub const BOOT_ARGS_SIZE_OLD_KERNEL: usize = 1024;
-/// The text fixups' list at most, the NULs included (`char text_fixups[1024]`).
-pub const TEXT_FIXUPS_SIZE: usize = 1024;
+/// The text fixups' list at most, the NULs included (the kernel's `ubc_subr.c` reads `/chosen/text-fixups` via
+/// `SecureDTGetProperty` with no 1024-byte cap, up to `CS_TEXT_FIXUP_MAX = 32` entries).
+pub const TEXT_FIXUPS_SIZE: usize = 2048;
 
 // ---- the RAM -----------------------------------------------------------------------------------------------------
 const MIB: u64 = 1 << 20;
@@ -3368,6 +3369,22 @@ pub fn scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFixups) {
             "dyld_shared_cache_arm64e_x1.36,43f9674,00d4e17e880500d0098d46fd0020691e,02106f1e2108621e00d4e17e0820601e";
         if !list.push_within(SPLIT_WIDTH_2X, TEXT_FIXUPS_SIZE) {
             return;
+        }
+        // Compact @2x Duo split status bar: scale height padding (47 -> 28 pt) and fonts (16->12, 15->11, 17->13 pt)
+        // so the status bar matches real iPhone Duo proportions (~35 pt, ~1/23 of Fold4's 804 pt inner screen) instead of ~54 pt (1/15).
+        const STATUS_BAR_COMPACT_2X: &[&str] = &[
+            "dyld_shared_cache_arm64e_x1.36,43f9928,019946fd,0190671e", // ldr d1, [x8, #3376] (47.0) -> fmov d1, #28.0
+            "dyld_shared_cache_arm64e_x1.36,43f9968,0010661e,0010651e", // baseline height font: fmov d0, #16.0 -> #12.0
+            "dyld_shared_cache_arm64e_x1.36,43f99a8,0010661e,0010651e", // baseline fallback font: fmov d0, #16.0 -> #12.0
+            "dyld_shared_cache_arm64e_x1.36,43f9b84,00d0651e,00d0641e", // normalFont: fmov d0, #15.0 -> #11.0
+            "dyld_shared_cache_arm64e_x1.36,43f9be4,00d0651e,00d0641e", // emphasizedFont: fmov d0, #15.0 -> #11.0
+            "dyld_shared_cache_arm64e_x1.36,43f9c68,0010661e,0010651e", // expandedFont: fmov d0, #16.0 -> #12.0
+            "dyld_shared_cache_arm64e_x1.36,43f9d70,0030661e,0050651e", // pillFont: fmov d0, #17.0 -> #13.0
+        ];
+        for fixup in STATUS_BAR_COMPACT_2X {
+            if !list.push_within(fixup, TEXT_FIXUPS_SIZE) {
+                return;
+            }
         }
         for index in [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] {
             let Some(fixup) = fixups.get(index) else { continue };

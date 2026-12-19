@@ -2119,7 +2119,13 @@ impl Config {
         take!(self, image, "cpu-pin", cpu_pin);
         take!(self, image, "cpu-task-pin", cpu_task_pin);
         take!(self, image, "cpu-bg-nice", cpu_bg_nice);
+        if !self.given("cpu-bg-nice") && !image.given("cpu-bg-nice") && device.given("cpu-bg-nice") {
+            self.cpu_bg_nice = device.cpu_bg_nice;
+        }
         take!(self, image, "cpu-named-nice", cpu_named_nice);
+        if !self.given("cpu-named-nice") && !image.given("cpu-named-nice") && device.given("cpu-named-nice") {
+            self.cpu_named_nice = device.cpu_named_nice;
+        }
         take!(self, image, "cpu-core-ctl-unisolate", cpu_core_ctl_unisolate);
         if !self.given("cpu-core-ctl-unisolate")
             && !image.given("cpu-core-ctl-unisolate")

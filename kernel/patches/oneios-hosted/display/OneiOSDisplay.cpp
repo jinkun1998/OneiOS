@@ -87,6 +87,13 @@ static void oneios_display_probe_secondary(void);
 
 extern "C" IOService *oneios_secondary_display = nullptr;
 static bool oneios_probing_secondary = false;
+static bool oneios_has_dual_display = false;
+
+extern "C" bool oneios_display_is_main(const void *display, bool primary)
+{
+    if (!oneios_has_dual_display) return primary;
+    return primary && oneios_secondary_display && display == oneios_secondary_display;
+}
 static PE_Video oneios_secondary_video = {};
 
 extern "C" int oneios_display_console(PE_Video *video)
@@ -244,6 +251,7 @@ void native_legacy_display_late_probe(void)
         if (display) {
             if (IORegistryEntry *disp1 = IORegistryEntry::fromPath("/product/display1", gIODTPlane)) {
                 OSSafeReleaseNULL(disp1);
+                oneios_has_dual_display = true;
                 oneios_display_set_v68_ids(display, 0, "1C896A2B-F0D7-405C-8D0F-66E4B80AD044");
             }
             if (OSDictionary *stride = OSDictionary::withCapacity(2)) {

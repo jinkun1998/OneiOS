@@ -100,7 +100,10 @@ pub const SCANOUT: &[(&str, &str)] = &[
 pub const LEGACY: &[(&str, &str)] = &[
     ("extern \"C\" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);\n",
      concat!("extern \"C\" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);\n",
-             "extern \"C\" int oneios_display_console_for(const void *display, PE_Video *video);\n")),
+             "extern \"C\" int oneios_display_console_for(const void *display, PE_Video *video);\n",
+             "extern \"C\" bool oneios_display_is_main(const void *display, bool primary);\n")),
+    ("bool isMainDisplay() override {return primary;}",
+     "bool isMainDisplay() override {return oneios_display_is_main(this, primary);}"),
     ("if(!source || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress()",
      "if(!source || oneios_display_console_for(this,&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress()"),
     ("if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||",

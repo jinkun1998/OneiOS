@@ -3352,6 +3352,13 @@ pub fn scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFixups) {
         let Some((_, fixups)) = SCALE_FIXUPS_3X.iter().find(|(b, _)| *b == "24B91034") else {
             return;
         };
+        // AxisAlignableSplit matcher at 0x43f9674 compares |candidate.nativeDisplayWidth - screen.nativeDisplayWidth|.
+        // At @2x, Fold4 inner is 1338 px (1338.0 * 1.5 == 2007.0 bit-exact IEEE 754 double): fmov d2,#1.5; fmul d1,d1,d2; fabd d0,d0,d1; fcmp d0,#0.0.
+        const SPLIT_WIDTH_2X: &str =
+            "dyld_shared_cache_arm64e_x1.36,43f9674,00d4e17e880500d0098d46fd0020691e,02106f1e2108621e00d4e17e0820601e";
+        if !list.push_within(SPLIT_WIDTH_2X, TEXT_FIXUPS_SIZE) {
+            return;
+        }
         for index in [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] {
             let Some(fixup) = fixups.get(index) else { continue };
             if !list.push_within(fixup, TEXT_FIXUPS_SIZE) {

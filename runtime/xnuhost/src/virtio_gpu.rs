@@ -389,6 +389,7 @@ struct Post {
     blob: u32,
     rect: Rect,
     seq: u64,
+    scan: Scan,
 }
 
 /// The copy of each scanout flush, one log line per 10 s while frames come: `display: 10 s: flushes N, copy mean X us
@@ -1556,7 +1557,7 @@ impl Gpu {
         crate::frame_path::flush(start_ns / 1000);
         if direct_bgr {
             c.display_seq += 1;
-            c.post = Some(Post { blob: id, rect: clipped, seq: c.display_seq });
+            c.post = Some(Post { blob: id, rect: clipped, seq: c.display_seq, scan: c.scan });
             self.frame_shown(c, entries, true);
             return RESP_OK_NODATA;
         }
@@ -1898,11 +1899,17 @@ impl Gpu {
                     );
                 }
                 let new_scan = Scan { width: w, height: hh, format, stride, offset };
-                if v(1) != c.last_posted_blob || new_scan != c.scan {
+                let prev_scan = if scanout == 0 { c.scan } else { c.scan2 };
+                if v(1) != c.last_posted_blob || new_scan != prev_scan {
                     c.last_posted_blob = 0;
                 }
-                c.scanout_resource = v(1);
-                c.scan = new_scan;
+                if scanout == 0 {
+                    c.scanout_resource = v(1);
+                    c.scan = new_scan;
+                } else {
+                    c.scanout2_resource = v(1);
+                    c.scan2 = new_scan;
+                }
                 if let Some(b) = b {
                     b.note_scanout(v(1));
                 }
@@ -2602,7 +2609,7 @@ impl Gpu {
             let entries = std::mem::take(&mut c.blobs.as_mut().unwrap().get_mut(&post.blob).unwrap().entries);
             let r = post.rect;
             let done = self.done.get().expect("the device's done");
-            let s = c.scan;
+            let s = post.scan;
             let posted = self.board.post(
                 &entries,
                 s.offset as u64,
@@ -2614,7 +2621,10 @@ impl Gpu {
                 done,
             );
             if !posted {
+                let saved_scan = c.scan;
+                c.scan = s;
                 self.flush_copy(&mut c, &entries, &r);
+                c.scan = saved_scan;
                 c.last_posted_blob = 0;
             }
             c.blobs.as_mut().unwrap().get_mut(&post.blob).unwrap().entries = entries;

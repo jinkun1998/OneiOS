@@ -88,12 +88,14 @@ extern volatile uint64_t oneios_motion_frames, oneios_motion_reports[4];
 int oneios_als_spu_wrap(IORegistryEntry *driver);
 int oneios_prox_spu_wrap(IORegistryEntry *driver);
 int oneios_baro_spu_wrap(IORegistryEntry *driver);
+int oneios_hinge_spu_wrap(IORegistryEntry *driver);
 void oneios_als_spu_wrapped(IORegistryEntry *driver);
 void oneios_sensor_spu_wrapped(unsigned role, IORegistryEntry *driver);
 IOService *oneios_sensor_device(unsigned role);
 extern volatile uint32_t oneios_als_spu_install[3];
 extern volatile uint32_t oneios_prox_spu_install[3];
 extern volatile uint32_t oneios_baro_spu_install[3];
+extern volatile uint32_t oneios_hinge_spu_install[3];
 
 // DroidVMVirtioInput.c's counters: devices found and started, events, frames, finger sets published.
 extern volatile uint32_t droidvm_input_found, droidvm_input_started;
@@ -143,9 +145,10 @@ static uint32_t oneios_pen = 0;
 static uint32_t oneios_motion = 0;
 // oneios-als-spu=1 (default 0): the light sensor's event driver is wrapped (OneiOSALSDevice.cpp reads the same switch).
 static uint32_t oneios_als_spu = 0;
-// oneios-prox=1 / oneios-baro=1 (default 0): SPU proximity (0xff00/8) and barometer (0x20/0x31) HID services.
+// oneios-prox=1 / oneios-baro=1 / oneios-hinge=1 (default 0): SPU proximity, barometer, and hinge-angle HID services.
 static uint32_t oneios_prox = 0;
 static uint32_t oneios_baro = 0;
+static uint32_t oneios_hinge = 0;
 // The motion class registered (1), or why not: 2 the class name is taken, 3 the registration failed, 4 com.apple.driver.AppleSPU
 // is in the collection (its load would register a second AppleSPUHIDDevice); 0 not asked for.
 static uint32_t oneios_motion_registered = 0;
@@ -632,7 +635,8 @@ watchLightSensor(void)
 	IOService *als = oneios_sensor_device(0);
 	IOService *prox = oneios_prox ? oneios_sensor_device(1) : nullptr;
 	IOService *baro = oneios_baro ? oneios_sensor_device(2) : nullptr;
-	if (!als && !prox && !baro) {
+	IOService *hinge = oneios_hinge ? oneios_sensor_device(3) : nullptr;
+	if (!als && !prox && !baro && !hinge) {
 		return;
 	}
 	struct SensorWatch {
@@ -645,10 +649,11 @@ watchLightSensor(void)
 		IORegistryEntry *tried;
 		int (*wrapFn)(IORegistryEntry *);
 		volatile uint32_t *install;
-	} watches[3] = {
+	} watches[4] = {
 		{0, als, "ONEIOS ALS", "ambient light events", oneios_als_spu != 0, false, nullptr, oneios_als_spu_wrap, oneios_als_spu_install},
 		{1, prox, "ONEIOS PROX", "proximity events", oneios_prox != 0, false, nullptr, oneios_prox_spu_wrap, oneios_prox_spu_install},
 		{2, baro, "ONEIOS BARO", "atmospheric pressure events", oneios_baro != 0, false, nullptr, oneios_baro_spu_wrap, oneios_baro_spu_install},
+		{3, hinge, "ONEIOS HINGE", "hinge angle events", oneios_hinge != 0, false, nullptr, oneios_hinge_spu_wrap, oneios_hinge_spu_install},
 	};
 	char last[512] = "", now[512];
 	uint32_t waitedMs = 0;
@@ -754,10 +759,11 @@ oneios_hid_personalities(void)
 		{"SPU", 0xff00, 0x04},   // the SPU light sensor (oneios-als-spu=1)
 		{"SPU", 0xff00, 0x08},   // the SPU proximity sensor (oneios-prox=1)
 		{"SPU", 0x0020, 0x0031}, // the SPU barometer (oneios-baro=1)
+		{"SPU", 0xff0c, 0x0021}, // the SPU hinge-angle sensor (oneios-hinge=1)
 	};
 	uint32_t driverkit = 0;
 	PE_parse_boot_argn("oneios-hid-driverkit", &driverkit, sizeof(driverkit));
-	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(9);
+	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(10);
 	if (!drivers) {
 		IOLog("oneios-hid: no personalities added: the collection's own order (DriverKit first) decides the event driver\n");
 		return;
@@ -1023,6 +1029,7 @@ oneios_hid_input_start(void)
 	PE_parse_boot_argn("oneios-als-spu", &oneios_als_spu, sizeof(oneios_als_spu));
 	PE_parse_boot_argn("oneios-prox", &oneios_prox, sizeof(oneios_prox));
 	PE_parse_boot_argn("oneios-baro", &oneios_baro, sizeof(oneios_baro));
+	PE_parse_boot_argn("oneios-hinge", &oneios_hinge, sizeof(oneios_hinge));
 	if (!enabled || oneios_hid_stage) {
 		return;
 	}

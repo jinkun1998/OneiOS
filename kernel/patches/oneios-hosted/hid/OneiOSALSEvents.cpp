@@ -45,35 +45,43 @@ volatile uint32_t oneios_prox_spu_last_near;
 volatile uint32_t oneios_baro_spu_install[3];
 volatile uint64_t oneios_baro_spu_events[2];
 volatile uint32_t oneios_baro_spu_last_pa;
+volatile uint32_t oneios_hinge_spu_install[3];
+volatile uint64_t oneios_hinge_spu_events[2];
+volatile uint32_t oneios_hinge_spu_last_mdeg;
 const uint16_t *oneios_hid_driver_slots(unsigned *count) __attribute__((weak));
 int oneios_als_spu_wrap(IORegistryEntry *driver);
 int oneios_prox_spu_wrap(IORegistryEntry *driver);
 int oneios_baro_spu_wrap(IORegistryEntry *driver);
+int oneios_hinge_spu_wrap(IORegistryEntry *driver);
 }
 
 namespace {
-enum { kDispatch = 198, kGetType = 18, kSetType = 19, kGetInteger = 23, kSetInteger = 24, kGetFixed = 25, kSetFixed = 26 };
+enum { kDispatch = 198, kGetType = 18, kSetType = 19, kSetPhase = 21, kGetInteger = 23, kSetInteger = 24, kGetFixed = 25, kSetFixed = 26 };
 enum : uint32_t {
 	kIsBuiltIn = 0x4,
-	kAmbientLight = 12, kAccelerometer = 13, kProximity = 14, kAtmosphericPressure = 31,
+	kAmbientLight = 12, kAccelerometer = 13, kProximity = 14, kAtmosphericPressure = 31, kHingeAngle = 0x2c,
 	kAccelX = 0xD0000, kAccelY = 0xD0001, kAccelZ = 0xD0002,
 	kLevel = 0xC0000, kChannel0 = 0xC0001, kIlluminance = 0xC000B,
 	kProxMask = 0xE0000, kProxLevel = 0xE0001, kProxNearMask = 0x42, /* LargeBodyContact (0x02) | Receiver (0x40) */
 	kPressureLevel = 0x1F0000, kPressureSequence = 0x1F0001,
+	kHingePhaseChanged = 2,
+	kHingeMinAngle = 0x2C0001, kHingeMaxAngle = 0x2C0002, kHingeVelocity = 0x2C0003, kHingeState = 0x2C0004,
 };
 
 typedef void (*DispatchFn)(IOService *, OSObject *, IOOptionBits);
 
 #if __has_feature(ptrauth_calls)
-enum : uint16_t { kDivDispatch = 0x1134, kDivGetType = 0x8758, kDivSetType = 0x856b, kDivGetInteger = 0x02c5,
-	              kDivSetInteger = 0x130e, kDivGetFixed = 0xf637, kDivSetFixed = 0x6e23, kVptrDiscriminator = 0xcda1 };
+enum : uint16_t { kDivDispatch = 0x1134, kDivGetType = 0x8758, kDivSetType = 0x856b,
+	              kDivSetPhase = __builtin_ptrauth_string_discriminator("_ZN10IOHIDEvent8setPhaseEt"),
+	              kDivGetInteger = 0x02c5, kDivSetInteger = 0x130e, kDivGetFixed = 0xf637, kDivSetFixed = 0x6e23,
+	              kVptrDiscriminator = 0xcda1 };
 static_assert(__builtin_ptrauth_string_discriminator("_ZN10IOHIDEvent7setTypeEj") == kDivSetType, "setType's discriminator");
 static_assert(__builtin_ptrauth_string_discriminator("_ZN10IOHIDEvent7getTypeEv") == kDivGetType, "getType's discriminator");
 static_assert(__builtin_ptrauth_string_discriminator("_ZN10IOHIDEvent15getIntegerValueEjj") == kDivGetInteger, "getIntegerValue's discriminator");
 static_assert(__builtin_ptrauth_string_discriminator("_ZN10IOHIDEvent15setIntegerValueEjij") == kDivSetInteger, "setIntegerValue's discriminator");
 static_assert(__builtin_ptrauth_string_discriminator("_ZN10IOHIDEvent13getFixedValueEjj") == kDivGetFixed, "getFixedValue's discriminator");
 static_assert(__builtin_ptrauth_string_discriminator("_ZN10IOHIDEvent13setFixedValueEjij") == kDivSetFixed, "setFixedValue's discriminator");
-static DispatchFn originalAlsDispatch, originalProxDispatch, originalBaroDispatch;
+static DispatchFn originalAlsDispatch, originalProxDispatch, originalBaroDispatch, originalHingeDispatch;
 static void **
 vtableOf(void *object)
 {
@@ -90,8 +98,8 @@ call(void *object, unsigned slot, uint16_t diversity, A... args)
 	return reinterpret_cast<R (*)(void *, A...)>(function)(object, args...);
 }
 #else
-enum : uint16_t { kDivDispatch = 0, kDivGetType = 0, kDivSetType = 0, kDivGetInteger = 0, kDivSetInteger = 0, kDivGetFixed = 0, kDivSetFixed = 0 };
-static uintptr_t originalAlsDispatch, originalProxDispatch, originalBaroDispatch;
+enum : uint16_t { kDivDispatch = 0, kDivGetType = 0, kDivSetType = 0, kDivSetPhase = 0, kDivGetInteger = 0, kDivSetInteger = 0, kDivGetFixed = 0, kDivSetFixed = 0 };
+static uintptr_t originalAlsDispatch, originalProxDispatch, originalBaroDispatch, originalHingeDispatch;
 template <typename R, typename... A>
 static R
 call(void *object, unsigned slot, uint16_t, A... args)
@@ -271,8 +279,40 @@ oneios_prox_spu_wrap(IORegistryEntry *driver)
 	return wrapDriver(driver, &dispatchProx, &originalProxDispatch, oneios_prox_spu_install);
 }
 
+static void
+dispatchHinge(IOService *self, OSObject *event, IOOptionBits options)
+{
+	if (event && call<uint32_t>(event, kGetType, kDivGetType) == kAccelerometer) {
+		const uint32_t mdeg = oneios_hinge_spu_mdeg(whole(event, kAccelX), whole(event, kAccelY));
+		const uint32_t state = whole(event, kAccelZ);
+		const int32_t deg16 = oneios_hinge_deg_fixed16(mdeg);
+		call<void, uint32_t>(event, kSetType, kDivSetType, kHingeAngle);
+		call<void, uint16_t>(event, kSetPhase, kDivSetPhase, (uint16_t)kHingePhaseChanged);
+		call<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kDivSetInteger, kIsBuiltIn, 1, 0);
+		call<void, uint32_t, int32_t, IOOptionBits>(event, kSetFixed, kDivSetFixed, kHingeMinAngle, deg16, 0);
+		call<void, uint32_t, int32_t, IOOptionBits>(event, kSetFixed, kDivSetFixed, kHingeMaxAngle, deg16, 0);
+		call<void, uint32_t, int32_t, IOOptionBits>(event, kSetFixed, kDivSetFixed, kHingeVelocity, 0, 0);
+		call<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kDivSetInteger, kHingeState, (int32_t)state, 0);
+		oneios_hinge_spu_last_mdeg = mdeg;
+		oneios_hinge_spu_events[0] = oneios_hinge_spu_events[0] + 1;
+	} else {
+		oneios_hinge_spu_events[1] = oneios_hinge_spu_events[1] + 1;
+	}
+#if __has_feature(ptrauth_calls)
+	originalHingeDispatch(self, event, options);
+#else
+	reinterpret_cast<DispatchFn>(originalHingeDispatch)(self, event, options);
+#endif
+}
+
 extern "C" int
 oneios_baro_spu_wrap(IORegistryEntry *driver)
 {
 	return wrapDriver(driver, &dispatchBaro, &originalBaroDispatch, oneios_baro_spu_install);
+}
+
+extern "C" int
+oneios_hinge_spu_wrap(IORegistryEntry *driver)
+{
+	return wrapDriver(driver, &dispatchHinge, &originalHingeDispatch, oneios_hinge_spu_install);
 }

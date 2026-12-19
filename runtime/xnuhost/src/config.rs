@@ -4183,7 +4183,7 @@ mod tests_xiaomi_mi_a3 {
             "oneios-airfair-deadline=1",
             "oneios-prewarm=1",
             "oneios-prewarm-archive=1",
-            "oneios-background-processes=WidgetRenderer_Default,iconservicesagent,biomed,duetexpertd,mobileassetd,assetsubscriptiond,chronod,dasd",
+            "oneios-background-processes=WidgetRenderer_Default,iconservicesagent,biomed,duetexpertd,mobileassetd,assetsubscriptiond,chronod,dasd,cloudd,geod,destinationd,GeneralMapsWidget",
             "oneios-disable-jobs-add=@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced,com.apple.PerfPowerServices,com.apple.healthd,com.apple.healthappd,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd",
             "oneios-disable-extensions=StocksWidget.appex,NewsToday2.appex",
         ];

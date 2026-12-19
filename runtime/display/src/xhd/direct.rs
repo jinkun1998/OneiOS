@@ -151,6 +151,8 @@ pub struct Direct {
     pub options: u32,
     /// The foldable's hinge state: true folded (cover display), false unfolded (inner display).
     pub hinge: Option<bool>,
+    /// New guest frame `(width, height)` captured when `End::Resize` fires.
+    pub resized: Option<(u32, u32)>,
 }
 
 impl Direct {

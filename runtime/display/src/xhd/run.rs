@@ -494,12 +494,6 @@ fn read_loop(
         if direct.hinge != hinge {
             break End::Hinge;
         }
-        if let Some((sw, sh)) = direct.pending_size() {
-            if sw != f.width || sh != f.height {
-                eprintln!("oneios-display: guest frame resized {}x{} -> {}x{}", f.width, f.height, sw, sh);
-                break End::Resize;
-            }
-        }
         if hold {
             if ready_count > 0 {
                 held_flushes += 1;
@@ -517,6 +511,13 @@ fn read_loop(
         }
         if pending.w == 0 && direct.pending.is_none() {
             continue;
+        }
+        if let Some((sw, sh)) = direct.pending_size() {
+            if sw != f.width || sh != f.height {
+                direct.resized = Some((sw, sh));
+                eprintln!("oneios-display: guest frame resized {}x{} -> {}x{}", f.width, f.height, sw, sh);
+                break End::Resize;
+            }
         }
         let mut s = pipe.lock();
         s.options = direct.options;

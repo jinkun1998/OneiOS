@@ -730,7 +730,7 @@ pub extern "C" fn Java_OneiOSDisplay_nRun(
     let present = xhd::present::Present::new(window, Ahb::new(raw, c.hz, parent), f.format, env);
     let end = run::run(c.fd.as_fd(), f, &mut c.direct, &present, format, dataspace, ready, signal_fd, &stopping);
     if end == run::End::Resize {
-        if let Some((sw, sh)) = c.direct.pending_size() {
+        if let Some((sw, sh)) = c.direct.resized.take() {
             f.width = sw;
             f.height = sh;
             f.stride = sw * if f.format == xhd::FORMAT_RGBA16F { 8 } else { 4 };

@@ -324,7 +324,17 @@ static void oneios_display_probe_secondary(void)
             const char type[] = "display-subsystem";
             if (OSData *data = OSData::withBytes(type, sizeof type)) {
                 if (dtParent && nub1->setProperty("device_type", data)) {
-                    nub1->setName("gop-display1", gIODTPlane);
+                    const char compat[] = "dispsec,t8160";
+                    if (OSData *cd = OSData::withBytes(compat, sizeof compat)) {
+                        nub1->setProperty("compatible", cd);
+                        cd->release();
+                    }
+                    const uint32_t st = 2;
+                    if (OSData *sd = OSData::withBytes(&st, sizeof st)) {
+                        nub1->setProperty("surface-type", sd);
+                        sd->release();
+                    }
+                    nub1->setName("dispsec", gIODTPlane);
                     dtAttached = nub1->attachToParent(dtParent, gIODTPlane);
                 }
                 data->release();

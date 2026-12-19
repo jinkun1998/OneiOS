@@ -3352,7 +3352,7 @@ pub fn scale_fixups(build: Option<&str>, scale: u32, list: &mut TextFixups) {
         let Some((_, fixups)) = SCALE_FIXUPS_3X.iter().find(|(b, _)| *b == "24B91034") else {
             return;
         };
-        for index in [2, 3, 6, 7, 8, 9, 10, 11, 12, 13] {
+        for index in [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] {
             let Some(fixup) = fixups.get(index) else { continue };
             if !list.push_within(fixup, TEXT_FIXUPS_SIZE) {
                 break;
@@ -4151,8 +4151,8 @@ mod tests_xiaomi_mi_a3 {
             "oneios-display-trim-layers=1",
             "oneios-edge-pullback=1",
             "oneios-als-spu=0",
-            "oneios-disable-jobs-add=@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced,com.apple.stocks.widget,com.apple.PerfPowerServices,com.apple.healthd,com.apple.healthappd",
-            "oneios-disable-extensions=StocksWidget.appex",
+            "oneios-disable-jobs-add=@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced,com.apple.PerfPowerServices,com.apple.healthd,com.apple.healthappd",
+            "oneios-disable-extensions=StocksWidget.appex,NewsToday2.appex",
         ];
         let fold4_vbo_defaults = [
             "oneios-bb-block-mib=32",

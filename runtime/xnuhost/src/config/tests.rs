@@ -1426,7 +1426,7 @@ fn display_mode() {
     assert_eq!(cover.entries().len(), 3);
     one(&mut c.text_fixups);
     scale_fixups(Some("24B91034"), 2, &mut c.text_fixups);
-    assert_eq!(c.text_fixups.len_bytes(), 747);
+    assert_eq!(c.text_fixups.len_bytes(), 861);
     // every build's entries: whole-instruction or <=16-byte page-local replacements in a dyld_shared_cache_arm64e* slice
     for (build, fixups) in SCALE_FIXUPS_3X {
         let want_count = if *build == "24B91034" { 14 } else { 2 };

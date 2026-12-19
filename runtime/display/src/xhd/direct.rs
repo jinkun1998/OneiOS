@@ -279,6 +279,13 @@ impl Direct {
         }
     }
 
+    /// Validated `(width, height)` of the pending frame's slot without consuming `pending`.
+    pub(crate) fn pending_size(&self) -> Option<(u32, u32)> {
+        let w = self.walk().ok()?;
+        let (width, height) = (w.s.width, w.s.height);
+        (width > 0 && height > 0 && width <= super::MAX_SIDE && height <= super::MAX_SIDE).then_some((width, height))
+    }
+
     /// The rows of the pending frame's slot.
     pub(crate) fn walk(&self) -> Result<Walk<'_>> {
         let (Some(mem), Some(p)) = (&self.memory, self.pending) else { return Err(Errno(libc::EINVAL)) };

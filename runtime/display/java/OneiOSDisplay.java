@@ -38,6 +38,8 @@ public final class OneiOSDisplay {
     static final int CLOSED = 6;
     /** nRun's answer when xnuhost reported that the foldable's hinge moved. */
     static final int HINGE = 2;
+    /** nRun's answer when the guest frame dimensions changed (dual-display scanout switch). */
+    static final int RESIZE = 3;
     /** As many reconnections as xnuhost restarts the guest in place (XNUHOST_RESTARTS, session.rs guest_restart). */
     static final int RECONNECTS = 8;
 
@@ -242,6 +244,14 @@ public final class OneiOSDisplay {
                 }
                 if (takeover) nTakeoverServices();
                 result = nRun(handle, surface, layer, format, dataspace, ready);
+                if (result == RESIZE) {
+                    guest = nInfo(handle);
+                    quiet(surface, "release");
+                    quiet(queue, "destroy");
+                    queue = queue("OneiOS display", layer, guest[0], guest[1], format);
+                    surface = queue.getClass().getMethod("createSurface").invoke(queue);
+                    continue;
+                }
                 if (result != HINGE) break;
                 switchStartedNs = System.nanoTime();
                 int next = nHinge(handle);

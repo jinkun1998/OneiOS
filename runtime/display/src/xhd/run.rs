@@ -66,6 +66,7 @@ pub enum End {
     Closed = 0,
     Stopped = 1,
     Hinge = 2,
+    Resize = 3,
     LockFailed = -2,
     PollFailed = -3,
 }
@@ -379,6 +380,7 @@ fn run_with_direct_ahb(
         End::Closed => "the socket closed",
         End::Stopped => "asked to stop",
         End::Hinge => "the hinge moved",
+        End::Resize => "the guest frame resized",
         _ => "error",
     };
     eprintln!("oneios-display: {what} after {frames} frames");
@@ -491,6 +493,12 @@ fn read_loop(
         }
         if direct.hinge != hinge {
             break End::Hinge;
+        }
+        if let Some((sw, sh)) = direct.pending_size() {
+            if sw != f.width || sh != f.height {
+                eprintln!("oneios-display: guest frame resized {}x{} -> {}x{}", f.width, f.height, sw, sh);
+                break End::Resize;
+            }
         }
         if hold {
             if ready_count > 0 {

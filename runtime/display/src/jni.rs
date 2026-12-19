@@ -711,7 +711,7 @@ pub extern "C" fn Java_OneiOSDisplay_nRun(
     maybe_ensure_cfms_takeover_stub("nRun");
     // SAFETY: the Java half passes the handle nOpen gave it.
     let c = unsafe { context(handle) };
-    let Some(f) = c.frame.as_ref() else { return -1 };
+    let Some(f) = c.frame.as_mut() else { return -1 };
     let Some(window) = Window::from_surface(env, surface) else {
         eprintln!("oneios-display: no native window for the layer");
         return -1;
@@ -729,6 +729,13 @@ pub extern "C" fn Java_OneiOSDisplay_nRun(
     let parent = surface_control_from_java(env_jni, layer);
     let present = xhd::present::Present::new(window, Ahb::new(raw, c.hz, parent), f.format, env);
     let end = run::run(c.fd.as_fd(), f, &mut c.direct, &present, format, dataspace, ready, signal_fd, &stopping);
+    if end == run::End::Resize {
+        if let Some((sw, sh)) = c.direct.pending_size() {
+            f.width = sw;
+            f.height = sh;
+            f.stride = sw * if f.format == xhd::FORMAT_RGBA16F { 8 } else { 4 };
+        }
+    }
     drop(present); // the child hidden and let go, then the window
     end as Jint
 }

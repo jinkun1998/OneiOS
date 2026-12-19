@@ -256,7 +256,7 @@ fn host_device() {
                 "sensors-hz=25",
                 "gpu-level=hold",
                 "gpu-anim-hold-ms=1500",
-                "cpu-ui-hold-ms=20",
+                "cpu-ui-hold-ms=250",
                 "cpus=7",
                 "ipi-coalesce-us=64",
                 "cpu-core-ctl-unisolate=1",
@@ -264,7 +264,7 @@ fn host_device() {
                 "takeover-swappiness=10",
                 "thermal-cap-uclamp-max=640",
                 "thermal-cap-dwell-ms=60000",
-                "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=10 oneios-icons-jetsam-limit=256 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-als-spu=0 oneios-disable-jobs-add=@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced,com.apple.PerfPowerServices,com.apple.healthd,com.apple.healthappd oneios-disable-extensions=StocksWidget.appex,NewsToday2.appex",
+                "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=10 oneios-icons-jetsam-limit=256 oneios-gpu-role=1 oneios-protect-runs=1 oneios-display-trim-layers=1 oneios-edge-pullback=1 oneios-als-spu=0 oneios-airfair-deadline=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-background-processes=WidgetRenderer_Default,iconservicesagent,biomed,duetexpertd,mobileassetd,assetsubscriptiond,chronod,dasd oneios-disable-jobs-add=@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced,com.apple.PerfPowerServices,com.apple.healthd,com.apple.healthappd,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-disable-extensions=StocksWidget.appex,NewsToday2.appex",
             ]
     );
     assert!(fold4.config.contains(&"ram-gpu-reserve=256M"));

@@ -4158,7 +4158,11 @@ mod tests_xiaomi_mi_a3 {
             "oneios-display-trim-layers=1",
             "oneios-edge-pullback=1",
             "oneios-als-spu=0",
-            "oneios-disable-jobs-add=@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced,com.apple.PerfPowerServices,com.apple.healthd,com.apple.healthappd",
+            "oneios-airfair-deadline=1",
+            "oneios-prewarm=1",
+            "oneios-prewarm-archive=1",
+            "oneios-background-processes=WidgetRenderer_Default,iconservicesagent,biomed,duetexpertd,mobileassetd,assetsubscriptiond,chronod,dasd",
+            "oneios-disable-jobs-add=@promoted,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.momentsd,com.apple.siriinferenced,com.apple.PerfPowerServices,com.apple.healthd,com.apple.healthappd,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd",
             "oneios-disable-extensions=StocksWidget.appex,NewsToday2.appex",
         ];
         let fold4_vbo_defaults = [
@@ -4195,7 +4199,7 @@ mod tests_xiaomi_mi_a3 {
             assert_eq!(c.sensors_hz, 25);
             assert_eq!(c.gpu_level, GpuLevel::Hold);
             assert_eq!(c.gpu_anim_hold_ms, 1500);
-            assert_eq!(c.cpu_ui_hold_ms, 20);
+            assert_eq!(c.cpu_ui_hold_ms, 250);
             assert_eq!(c.ncpu, 7);
             assert_eq!(c.ipi_coalesce_us, 64);
             assert!(c.cpu_core_ctl_unisolate, "fold4 defaults cpu-core-ctl-unisolate=1: {}", c.host_line);
@@ -4203,7 +4207,7 @@ mod tests_xiaomi_mi_a3 {
             assert_eq!(c.takeover_swappiness, Some(10), "fold4 defaults takeover-swappiness=10: {}", c.host_line);
             assert_eq!(c.thermal_cap_uclamp_max, Some(640));
             assert_eq!(c.thermal_cap_dwell_ms, 60_000);
-            assert!(c.boot_args.len() <= 1023, "boot_args overflow: {}", c.boot_args.len());
+            assert!(c.boot_args.len() < BOOT_ARGS_SIZE, "boot_args overflow: {}", c.boot_args.len());
             let mut boot = c.boot_args.clone();
             display_boot_args(&mut boot, BOOT_ARGS_SIZE, 3, 120, DisplayFormat::Bgrx8, c.display_ack_send).unwrap();
             assert!(!words(&boot).any(|w| w == "sheng-vsync-grid=1"), "{boot}");
@@ -4278,7 +4282,7 @@ mod tests_xiaomi_mi_a3 {
             assert_eq!(c.sensors_hz, 25);
             assert_eq!(c.gpu_level, GpuLevel::Hold);
             assert_eq!(c.gpu_anim_hold_ms, 1500);
-            assert_eq!(c.cpu_ui_hold_ms, 20);
+            assert_eq!(c.cpu_ui_hold_ms, 250);
             assert_eq!(c.ncpu, 7);
             assert_eq!(c.ipi_coalesce_us, 64);
             assert!(c.cpu_core_ctl_unisolate, "fold4 keeps cpu-core-ctl-unisolate=1 with gpu=2d");

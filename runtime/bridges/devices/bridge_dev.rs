@@ -385,6 +385,15 @@ impl BridgeDevice {
             OB_BRIGHT_QUERY => {
                 self.bright_state(dev, b);
                 let send = sender(dev);
+                let h = LAST_HINGE.load(std::sync::atomic::Ordering::Acquire);
+                if h != 0 {
+                    let angle_mdeg = h as u32;
+                    let folded = ((h >> 32) & 1) as u32;
+                    let mut payload = [0u8; 16];
+                    payload[..4].copy_from_slice(&angle_mdeg.to_le_bytes());
+                    payload[4..8].copy_from_slice(&folded.to_le_bytes());
+                    send(OB_CH_BRIGHTNESS, OB_BRIGHT_HINGE, &payload);
+                }
                 // light readings from now on
                 b.listen(Some(Arc::new(move |s: &AlsSample| {
                     let als = ObBrightAls { millilux: s.millilux, clear: s.clear, ir: s.ir, uv: s.uv };
@@ -553,8 +562,14 @@ pub fn request_shutdown() -> bool {
     send_active(OB_CH_CONTROL, OB_CTL_SHUTDOWN, &[])
 }
 
-/// Forward a pressure or proximity reading using the brightness channel.
+static LAST_HINGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Forward a pressure, proximity, or hinge reading using the brightness channel.
 pub fn send_sensor(kind: u16, value: u32, raw: u32) {
+    if kind == OB_BRIGHT_HINGE {
+        let packed = (1u64 << 63) | (u64::from(raw) << 32) | u64::from(value);
+        LAST_HINGE.store(packed, std::sync::atomic::Ordering::Release);
+    }
     let mut payload = [0; 16];
     payload[..4].copy_from_slice(&value.to_le_bytes());
     payload[4..8].copy_from_slice(&raw.to_le_bytes());

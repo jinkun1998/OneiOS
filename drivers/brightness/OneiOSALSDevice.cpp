@@ -390,6 +390,10 @@ public:
 			uint32_t mdeg = 180000u, folded = 0;
 			if (oneios_hinge_read(&mdeg, &folded)) {
 				hingeReading(this, mdeg, folded);
+			} else {
+				fMillilux = 180000u;
+				fAux = 0u;
+				fHaveReading = true;
 			}
 			IOLog("ONEIOS HINGE: SPU hinge-angle service (0xff0c/0x21) published: Transport SPU, Built-In, VendorID 0x5ac (oneios-hinge=1)\n");
 		} else {

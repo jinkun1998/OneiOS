@@ -213,11 +213,11 @@ void native_legacy_display_probe(void)
           native_legacy_meta_status, native_legacy_object_size, native_legacy_parent_match, native_legacy_init_result);
 }
 
-static bool oneios_hinge_enabled(void)
+static bool oneios_duo_iomfb_meta_enabled(void)
 {
-    uint32_t hinge = 0;
-    PE_parse_boot_argn("oneios-hinge", &hinge, sizeof(hinge));
-    return hinge != 0;
+    uint32_t meta = 0;
+    PE_parse_boot_argn("oneios-duo-iomfb-meta", &meta, sizeof(meta));
+    return meta != 0;
 }
 
 static void oneios_display_set_v68_ids(IOService *display, uint32_t index, const char *uuid, bool isPrimary)
@@ -229,12 +229,12 @@ static void oneios_display_set_v68_ids(IOService *display, uint32_t index, const
     }
     if (OSString *s = OSString::withCString(uuid)) {
         display->setProperty("framebuffer-identifier", s);
-        if (oneios_hinge_enabled()) {
+        if (oneios_duo_iomfb_meta_enabled()) {
             display->setProperty("IOMFBUUID", s);
         }
         s->release();
     }
-    if (oneios_hinge_enabled()) {
+    if (oneios_duo_iomfb_meta_enabled()) {
         if (OSNumber *p = OSNumber::withNumber(isPrimary ? 1ULL : 0ULL, 32)) {
             display->setProperty("primary", p);
             p->release();
@@ -269,7 +269,7 @@ void native_legacy_display_late_probe(void)
                 OSSafeReleaseNULL(disp1);
                 oneios_has_dual_display = true;
                 oneios_display_set_v68_ids(display, 0, "1C896A2B-F0D7-405C-8D0F-66E4B80AD044", false);
-                if (oneios_hinge_enabled()) {
+                if (oneios_duo_iomfb_meta_enabled()) {
                     if (IOService *nub0 = display->getProvider()) {
                         const char compat0[] = "disp0,t8160";
                         if (OSData *cd = OSData::withBytes(compat0, sizeof compat0)) {
@@ -373,7 +373,7 @@ static void oneios_display_probe_secondary(void)
                         nub1->setProperty("surface-type", sd);
                         sd->release();
                     }
-                    if (oneios_hinge_enabled()) {
+                    if (oneios_duo_iomfb_meta_enabled()) {
                         const uint32_t prim = 1;
                         if (OSData *pd = OSData::withBytes(&prim, sizeof prim)) {
                             nub1->setProperty("primary", pd);

@@ -438,7 +438,7 @@ fn read_loop(
     sys::boost_pcore_fit_uclamp();
     let ready_name = ready.map_or(String::new(), |p| p.display().to_string());
     let whole = Rect::whole(f.width, f.height);
-    let mut pending = whole; // xnuhost's own damage (the memfd's flushes), not in the snapshot yet
+    let mut pending = if direct.is_mapped() { Rect::EMPTY } else { whole }; // xnuhost's own damage (the memfd's flushes), not in the snapshot yet
     let mut unposted = Rect::EMPTY; // read by a refused direct frame: goes with the next post
     let (mut held_flushes, mut direct_frames) = (0u64, 0u64);
     let (mut held, mut announced) = (false, false);
@@ -516,6 +516,7 @@ fn read_loop(
             if sw != f.width || sh != f.height {
                 direct.resized = Some((sw, sh));
                 eprintln!("oneios-display: guest frame resized {}x{} -> {}x{}", f.width, f.height, sw, sh);
+                answer(fd, direct, DONE_UNCHANGED);
                 break End::Resize;
             }
         }

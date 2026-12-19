@@ -137,12 +137,16 @@ static oneios_als_handler volatile obl_als_fn;
 static void * volatile obl_als_ctx;
 typedef void (*oneios_prox_handler)(void *context, uint32_t near, uint32_t raw);
 typedef void (*oneios_pressure_handler)(void *context, uint32_t pascals);
+typedef void (*oneios_hinge_handler)(void *context, uint32_t angle_mdeg, uint32_t folded);
 static volatile uint32_t obl_prox_seen, obl_prox_near, obl_prox_raw;
 static oneios_prox_handler volatile obl_prox_fn;
 static void * volatile obl_prox_ctx;
 static volatile uint32_t obl_baro_seen, obl_baro_pascals;
 static oneios_pressure_handler volatile obl_baro_fn;
 static void * volatile obl_baro_ctx;
+static volatile uint32_t obl_hinge_seen, obl_hinge_angle_mdeg, obl_hinge_folded;
+static oneios_hinge_handler volatile obl_hinge_fn;
+static void * volatile obl_hinge_ctx;
 
 /* ---- from the host (the bridge's worker thread) -------------------------------------------------- */
 
@@ -184,6 +188,16 @@ obl_from_host(void *context, uint16_t type, const uint8_t *payload, uint32_t len
 		oneios_pressure_handler fn = obl_baro_fn;
 		if (fn != NULL) {
 			fn(obl_baro_ctx, baro.pascals);
+		}
+	} else if (type == OB_BRIGHT_HINGE && length >= sizeof(struct oneios_ob_bright_hinge)) {
+		struct oneios_ob_bright_hinge hinge;
+		memcpy(&hinge, payload, sizeof(hinge));
+		__atomic_store_n(&obl_hinge_angle_mdeg, hinge.angle_mdeg, __ATOMIC_RELAXED);
+		__atomic_store_n(&obl_hinge_folded, hinge.folded ? 1u : 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&obl_hinge_seen, 1, __ATOMIC_RELEASE);
+		oneios_hinge_handler fn = obl_hinge_fn;
+		if (fn != NULL) {
+			fn(obl_hinge_ctx, hinge.angle_mdeg, hinge.folded ? 1u : 0u);
 		}
 	}
 }
@@ -247,6 +261,29 @@ oneios_pressure_listen(oneios_pressure_handler fn, void *context)
 	obl_baro_fn = NULL;
 	obl_baro_ctx = context;
 	obl_baro_fn = fn;
+}
+
+extern "C" bool
+oneios_hinge_read(uint32_t *angle_mdeg, uint32_t *folded)
+{
+	if (!__atomic_load_n(&obl_hinge_seen, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	if (angle_mdeg != NULL) {
+		*angle_mdeg = __atomic_load_n(&obl_hinge_angle_mdeg, __ATOMIC_RELAXED);
+	}
+	if (folded != NULL) {
+		*folded = __atomic_load_n(&obl_hinge_folded, __ATOMIC_RELAXED);
+	}
+	return true;
+}
+
+extern "C" void
+oneios_hinge_listen(oneios_hinge_handler fn, void *context)
+{
+	obl_hinge_fn = NULL;
+	obl_hinge_ctx = context;
+	obl_hinge_fn = fn;
 }
 
 /* ---- the service --------------------------------------------------------------------------------- */

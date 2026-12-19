@@ -857,6 +857,11 @@ fn reader_main(mut devices: Devices, stop: Arc<OwnedFd>) {
                         virtio_input::event(&src.sink, EV_SYN, SYN_REPORT, 0);
                     }
                     crate::display::set_folded(closed);
+                    crate::bridge_dev::send_sensor(
+                        onebridges::proto::OB_BRIGHT_HINGE,
+                        if closed { 0 } else { 180_000 },
+                        u32::from(closed),
+                    );
                 }
             } else {
                 let source = &devices.sources[i];
@@ -913,6 +918,11 @@ pub fn start(
                     if devices.lid_closed { "folded" } else { "unfolded" }
                 );
                 crate::display::set_folded(devices.lid_closed);
+                crate::bridge_dev::send_sensor(
+                    onebridges::proto::OB_BRIGHT_HINGE,
+                    if devices.lid_closed { 0 } else { 180_000 },
+                    u32::from(devices.lid_closed),
+                );
                 devices.lid = Some(fd);
                 continue;
             }

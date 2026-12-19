@@ -103,6 +103,7 @@ pub const OB_BRIGHT_ALS: u16 = 4; // host -> guest: struct ob_bright_als, when t
 pub const OB_BRIGHT_POWER: u16 = 5; // guest -> host: struct ob_bright_power, iOS's display on or off
 pub const OB_BRIGHT_PROXIMITY: u16 = 6;
 pub const OB_BRIGHT_PRESSURE: u16 = 7;
+pub const OB_BRIGHT_HINGE: u16 = 8;
 pub const OB_BRIGHT_LINEAR: u32 = 1; // ob_bright_set.flags: the level is a fraction of the light, not of the slider
 pub const OB_BRIGHT_HAS_PANEL: u32 = 1; // ob_bright_state.flags
 pub const OB_BRIGHT_HAS_ALS: u32 = 2;

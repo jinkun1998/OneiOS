@@ -86,7 +86,7 @@ enum {
   OB_BRIGHT_STATE = 3,                   // host -> guest: struct ob_bright_state
   OB_BRIGHT_ALS = 4,                     // host -> guest: struct ob_bright_als, when the light changes and every 2 s
   OB_BRIGHT_POWER = 5,                   // guest -> host: struct ob_bright_power, iOS's display on or off (its framebuffer's power request)
-  // 6 (OB_BRIGHT_PROXIMITY) and 7 (OB_BRIGHT_PRESSURE), host -> guest, are #defines with their payloads in
+  // 6 (OB_BRIGHT_PROXIMITY), 7 (OB_BRIGHT_PRESSURE) and 8 (OB_BRIGHT_HINGE), host -> guest, are #defines with their payloads in
   // drivers/brightness/oneios_als_hid.h (an enum entry here would clash with those macros); Rust: proto/bridge.rs.
 };
 enum { OB_BRIGHT_LINEAR = 1u };          // ob_bright_set.flags: the level is a fraction of the light, not of the slider

@@ -1377,6 +1377,15 @@ impl Bridges {
             } else {
                 None
             };
+            if have_bridge {
+                if let Some(closed) = crate::input::lid_closed() {
+                    bridge_dev::send_sensor(
+                        onebridges::proto::OB_BRIGHT_HINGE,
+                        if closed { 0 } else { 180_000 },
+                        u32::from(closed),
+                    );
+                }
+            }
             if hub.start_with(Listeners { motion, light, pressure, proximity }) {
                 logi!(
                     "sensors: streaming: {} (paused while iOS's display is off)",

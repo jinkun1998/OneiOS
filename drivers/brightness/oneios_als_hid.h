@@ -139,6 +139,15 @@ static inline int32_t oneios_als_spu_illuminance_fixed16(uint32_t lux, uint32_t 
 #ifndef OB_BRIGHT_PRESSURE
 #define OB_BRIGHT_PRESSURE  7u
 #endif
+#ifndef OB_BRIGHT_HINGE
+#define OB_BRIGHT_HINGE     8u
+#endif
+struct oneios_ob_bright_hinge {
+  uint32_t angle_mdeg; // hinge angle in millidegrees (0 = folded, 180000 = open flat)
+  uint32_t folded;     // 0 = unfolded (inner), 1 = folded (cover)
+  uint32_t flags;
+  uint32_t reserved;
+};
 struct oneios_ob_bright_proximity {
   uint32_t near;      // 0 = far, 1 = near
   uint32_t raw;       // raw ADC count from SSC

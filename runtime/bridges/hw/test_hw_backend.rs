@@ -96,6 +96,8 @@ fn host_device() {
                     | "sensors-hz"
                     | "cpu-core-ctl-unisolate"
                     | "cpu-walt-tune"
+                    | "cpu-bg-nice"
+                    | "cpu-named-nice"
                     | "takeover-swappiness"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");

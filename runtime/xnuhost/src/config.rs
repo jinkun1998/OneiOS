@@ -4005,6 +4005,24 @@ pub fn fit_old_kernel(args: &mut String, size: usize) -> Result<Vec<String>, NoR
     }
     dropped.reverse();
     if args.len() >= size {
+        for prefix in [
+            "oneios-background-processes=",
+            "oneios-disable-extensions=",
+            "oneios-prewarm=",
+            "oneios-prewarm-archive=",
+            "oneios-airfair-deadline=",
+        ] {
+            if args.len() < size {
+                break;
+            }
+            let before = list.len();
+            list.retain(|w| !w.starts_with(prefix));
+            if list.len() != before {
+                *args = list.join(" ");
+            }
+        }
+    }
+    if args.len() >= size {
         return Err(NoRoom);
     }
     Ok(dropped)

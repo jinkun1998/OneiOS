@@ -41,8 +41,14 @@ extern "C" bool oneios_virtio_gpu_offer_format(void *display, IOMemoryDescriptor
 }
 static bool oneiosOffer(void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height, uint32_t format) {
 // (before anchor 8)
-        pending = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid,
-                   format == 2 ? OneiOSHalf : 0, (oneios_secondary_display && service == oneios_secondary_display) ? 1u : 0u};
+Frame pending, pending1;
+        Frame frame = pending1.memory ? pending1 : pending;
+        if (pending1.memory) pending1 = {}; else pending = {};
+    const uint32_t sc = (oneios_secondary_display && display == oneios_secondary_display) ? 1u : 0u;
+    Frame &slot = sc ? pending1 : pending;
+    bool accepted = !slot.memory;
+        slot = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid,
+                format == 2 ? OneiOSHalf : 0, sc};
 // (before anchor 9)
-        if (!pending.memory && !bootDirty && !inFlight) {
+        if (!pending.memory && !pending1.memory && !bootDirty && !inFlight) {
 // (the end)

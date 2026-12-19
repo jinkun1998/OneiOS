@@ -98,6 +98,15 @@ pub const SCANOUT: &[(&str, &str)] = &[
 /// (explicit opt-in), `sheng-vsync-min=HZ` (OneiOSDisplay.cpp's default 60; 24 or 0: the family's 1/24 s) sets the
 /// longest interval to 1/HZ s. The kernel's log says the range once: `oneios-display: refresh range MIN..MAX Hz`.
 pub const LEGACY: &[(&str, &str)] = &[
+    ("extern \"C\" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);\n",
+     concat!("extern \"C\" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);\n",
+             "extern \"C\" int oneios_display_console_for(const void *display, PE_Video *video);\n")),
+    ("if(!source || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress()",
+     "if(!source || oneios_display_console_for(this,&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress()"),
+    ("if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||",
+     "if(oneios_display_console_for(this,&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||"),
+    ("PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||",
+     "oneios_display_console_for(this,&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||"),
     ("        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}\n",
      concat!("        unsigned oneiosFixed=0;PE_parse_boot_argn(\"sheng-vsync-fixed\",&oneiosFixed,sizeof(oneiosFixed));\n",
              "        if(fixed || locked==1 || oneiosFixed==1){words[2]=interval;words[3]=machTime;}\n",

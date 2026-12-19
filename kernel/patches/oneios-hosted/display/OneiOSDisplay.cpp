@@ -71,6 +71,7 @@ void native_legacy_display_probe(void);
 void native_legacy_display_late_probe(void);
 boolean_t oneios_display_boot_arg(const char *name, void *value, int size);
 int oneios_display_console(PE_Video *video);
+int oneios_display_console_for(const void *display, PE_Video *video);
 extern IOService *oneios_secondary_display;
 bool oneios_display_parent_bound(void);
 void oneios_display_parent_slide(void);
@@ -91,6 +92,15 @@ static PE_Video oneios_secondary_video = {};
 extern "C" int oneios_display_console(PE_Video *video)
 {
     if (oneios_probing_secondary && video) {
+        *video = oneios_secondary_video;
+        return 0;
+    }
+    return PE_current_console(video);
+}
+
+extern "C" int oneios_display_console_for(const void *display, PE_Video *video)
+{
+    if (video && (oneios_probing_secondary || (oneios_secondary_display && display == oneios_secondary_display))) {
         *video = oneios_secondary_video;
         return 0;
     }

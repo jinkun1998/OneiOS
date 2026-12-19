@@ -80,15 +80,24 @@ pub const SCANOUT: &[(&str, &str)] = &[
              "    return (format == 1 || format == 2) && oneiosOffer(display, memory, stride, width, height, format);\n",
              "}\n",
              "static bool oneiosOffer(void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height, uint32_t format) {\n")),
+    ("Frame pending;\n",
+     "Frame pending, pending1;\n"),
+    ("        Frame frame = pending; pending = {};\n",
+     concat!("        Frame frame = pending1.memory ? pending1 : pending;\n",
+             "        if (pending1.memory) pending1 = {}; else pending = {};\n")),
+    ("    bool accepted = !pending.memory;\n",
+     concat!("    const uint32_t sc = (oneios_secondary_display && display == oneios_secondary_display) ? 1u : 0u;\n",
+             "    Frame &slot = sc ? pending1 : pending;\n",
+             "    bool accepted = !slot.memory;\n")),
     ("        pending = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid};\n",
-     concat!("        pending = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid,\n",
-             "                   format == 2 ? OneiOSHalf : 0, (oneios_secondary_display && service == oneios_secondary_display) ? 1u : 0u};\n")),
+     concat!("        slot = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid,\n",
+             "                format == 2 ? OneiOSHalf : 0, sc};\n")),
     // OneiOS (2026-11-28, v0.1.47 S24 Ultra live boot): with droidvm_virtio_complete_on_post=0 and
     // droidvm_virtio_present_pipeline=1, sleeping here while a posted swap is still inFlight deadlocks IOMFB's
     // swap_wait_gated for 5 s ("CommandWake didn't happen even after 5 seconds") because land() at the top of the
     // loop never runs to retire the swap until another frame is offered. Loop back immediately to land() when inFlight.
     ("        if (!pending.memory && !bootDirty) {\n",
-     "        if (!pending.memory && !bootDirty && !inFlight) {\n"),
+     "        if (!pending.memory && !pending1.memory && !bootDirty && !inFlight) {\n"),
 ];
 
 /// NativeMobileDisplay's NativeLegacyDisplay.cpp (2026-11-25, fix/s24-fps-heat-camera; default fixed restored

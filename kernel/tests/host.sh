@@ -881,9 +881,10 @@ if command -v "${CC:-cc}" > /dev/null; then
 else
   echo "skipped: sensor HID descriptors (no ${CC:-cc})"
 fi
-grep -q 'uint32_t spu = 0, prox = 0, baro = 0;' drivers/brightness/OneiOSALSDevice.cpp &&
+grep -q 'uint32_t spu = 0, prox = 0, baro = 0, hinge = 0;' drivers/brightness/OneiOSALSDevice.cpp &&
   grep -q 'oneios-prox' kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp &&
   grep -q 'oneios-baro' kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp &&
+  grep -q 'oneios-hinge' kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp &&
   grep -q '0x6e23' kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp ||
   fail "SPU barometer/proximity: default-off gates (oneios-prox/oneios-baro=0) or PAC discriminator missing"
 ok "SPU barometer & proximity: opt-in boot-args default to 0, PAC discriminators pinned"

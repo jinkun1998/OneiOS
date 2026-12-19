@@ -1100,6 +1100,9 @@ fn boot_argument_helpers() {
     assert_eq!(safe, "-v owner-hide-vmm=wifip2pd,airplayd,cameracaptured");
     assert!(boot_args_hides_vmm_from(&safe, "airplayd"));
     assert!(!boot_args_hides_vmm_from(&safe, "audiomxd"));
+    let mut hinge = String::from("owner-hide-vmm=wifip2pd,airplayd");
+    assert_eq!(boot_args_hide_vmm_add(&mut hinge, 256, "locationd"), Ok(true));
+    assert_eq!(hinge, "owner-hide-vmm=wifip2pd,airplayd,locationd");
     assert!(boot_args_hides_vmm_from("owner-hide-vmm=wifip2pd,audiomxd,airplayd", "audiomxd"));
     // boot_args_hide_vmm_take: audiomxd leaves every list; entries of other names and neighbouring words stay.
     let mut t = String::from("-v owner-hide-vmm=wifip2pd,cameracaptured,audiomxd,airplayd wdt=-1");

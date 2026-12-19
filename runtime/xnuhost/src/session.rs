@@ -914,6 +914,16 @@ pub fn main() -> i32 {
              instead of the local speaker and stalls playback (Batch 12); take it out"
         );
     }
+    if config.boot_args.split(' ').any(|w| w == "oneios-hinge=1") {
+        match config::boot_args_hide_vmm_add(&mut config.boot_args, config::BOOT_ARGS_SIZE, "locationd") {
+            Ok(true) => logi!(
+                "boot arguments: owner-hide-vmm: locationd added (oneios-hinge=1: CLAngleNotifier skips opening \
+                 HID 0xff0c/0x21 when IsVirtualDevice is true)"
+            ),
+            Ok(false) => {}
+            Err(config::NoRoom) => loge!("boot arguments: no room to add locationd to owner-hide-vmm"),
+        }
+    }
     // bt-transport-override=N replaces the transport-encoding bluetoothd reads. Since 2026-11-23 the guest's Bluetooth
     // driver gives it 10 (in a VM its power init passes only with 10) and the kernel adds BT_HCI_TRANSPORT=H4:POSIX to
     // its environment (hosted 0087), which keeps its HCI on our transport: so 10 changes nothing, any other N makes its

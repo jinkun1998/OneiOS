@@ -1041,6 +1041,16 @@ impl Session {
                 config::scale_fixups(build, config.scale, &mut config.text_fixups);
             }
         }
+        if build == Some("24B91034") && config.boot_args.split(' ').any(|w| w == "oneios-hinge=1") {
+            // 24B91034 locationd CLAngleNotifier::isSupported() (0x10136fb04): bit-39 hardware-cap test
+            // `tbnz x0, #0x27, +0x14` at file offset 0x136fb18 -> `b +0x14` (`mov w0, #1; retabsppc`) so
+            // CLAngleNotifier instantiates and opens our ONEIOS HINGE SPU service {0xff0c, 0x21} without
+            // exposing V68AP in root `compatible` (which triggers locationd's missing aonsensed XPC loop).
+            const LOCATIOND_HINGE_SUPPORTED: &str = "locationd,136fb18,a00038b7,05000014";
+            if config.text_fixups.push_within(LOCATIOND_HINGE_SUPPORTED, config::TEXT_FIXUPS_SIZE) {
+                logi!("hinge: added locationd CLAngleNotifier::isSupported text fixup (oneios-hinge=1)");
+            }
+        }
         // iOS 16.5: CoreImage's OpenGL ES fallback answers no context (no GL driver here; docs/gpu.md). Not with the
         // A56's OpenGL ES (its bundle in this boot's gpuaddon and oneios-gpu-amd-gl=1 in the guest's boot arguments,
         // docs/a56-gpu.md 4a): the bundle answers CoreImage's EAGLContext (on radeonsi, or on softpipe without it), and

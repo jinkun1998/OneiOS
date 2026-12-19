@@ -2750,6 +2750,8 @@ impl Config {
             | "thermal-cap"
             | "cpu-core-ctl-unisolate"
             | "cpu-walt-tune"
+            | "cpu-bg-nice"
+            | "cpu-named-nice"
             | "takeover-swappiness"
             | "thermal-cap-dwell-ms"
             | "thermal-cap-uclamp-max"
@@ -2946,6 +2948,8 @@ fn device_key(key: &str) -> bool {
             | "sensors-hz"
             | "cpu-core-ctl-unisolate"
             | "cpu-walt-tune"
+            | "cpu-bg-nice"
+            | "cpu-named-nice"
             | "takeover-swappiness"
     ) || key.starts_with("hw-backend")
 }

@@ -259,10 +259,11 @@ static inline void oneios_prox_spu_report(uint32_t near, uint8_t report[ONEIOS_P
   report[1] = near ? 1u : 0u;
 }
 
-// ---- oneios-hinge=1: SPU hinge-angle sensor {0xff0c, 0x0021} (Apple Vendor Motion / Display Hinge Angle) ----------
-// Matches CLAngleNotifier in iOS 27.2.1 (24B91034) locationd: usage pair {0xff0c, 0x21}, kIOHIDEventTypeHingeAngle
-// (0x2c) with non-zero phase (Changed = 2), min/max angle in degrees (16.16 IOFixed, 0x2c0001/0x2c0002), velocity
-// (0x2c0003), and state (0x2c0004: 0 = closed, 2 = open flat). Uses the same Accelerometer 3D carrier as ALS/baro.
+// ---- oneios-hinge=1: SPU hinge-angle sensor {0xff0c, 0x0021} and {0x0020, 0x00e4} (Display Hinge Angle) ---------
+// Matches CLAngleNotifier in iOS 27.2.1 (24B91034) locationd: usage pairs {0xff0c, 0x21} and {0x20, 0xe4} ({32, 228}),
+// kIOHIDEventTypeHingeAngle (0x2c) with non-zero phase (Changed = 2), min/max angle in degrees (16.16 IOFixed,
+// 0x2c0001/0x2c0002), velocity (0x2c0003), and state (0x2c0004: 0 = closed, 2 = open flat). Uses the same
+// Accelerometer 3D carrier as ALS/baro.
 #define ONEIOS_HINGE_SPU_PAGE         0xff0cu
 #define ONEIOS_HINGE_SPU_USAGE        0x0021u
 #define ONEIOS_HINGE_SPU_INPUT_ID     1u
@@ -297,6 +298,10 @@ static const uint8_t oneios_hinge_spu_descriptor[] = {
   0x75, 0x20,                          //   Report Size (32)
   0x95, 0x01,                          //   Report Count (1)
   0xb1, 0x02,                          //   Feature (Data, Variable, Absolute)
+  0xc0,                                // End Collection
+  0x05, 0x20,                          // Usage Page (Sensor 0x20)
+  0x0a, 0xe4, 0x00,                    // Usage (0xe4: Mechanical: Hinge Angle, {32, 228})
+  0xa1, 0x01,                          // Collection (Application)
   0xc0,                                // End Collection
 };
 

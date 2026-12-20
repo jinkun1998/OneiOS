@@ -120,6 +120,12 @@ int main(void)
   oneios_prox_spu_report(1, prox);
   CHECK(prox[0] == ONEIOS_PROX_SPU_INPUT_ID && prox[1] == 1);
 
+  // SPU hinge angle (oneios-hinge=1): {0xff0c, 0x21} + secondary {0x20, 0xe4} ({32, 228}).
+  w = walk(oneios_hinge_spu_descriptor, sizeof oneios_hinge_spu_descriptor);
+  CHECK(!w.overrun && w.depth == 0);
+  CHECK(w.usage_first == (ONEIOS_HINGE_SPU_PAGE << 16 | ONEIOS_HINGE_SPU_USAGE));
+  CHECK(has(&w, 0x2000e4) && !has(&w, 0xff0c0003));
+
   printf("drivers: sensor HID descriptors (ALS, SPU ALS, Barometer, Proximity) %s\n", failures ? "FAILED" : "ok");
   return failures ? 1 : 0;
 }

@@ -2476,28 +2476,31 @@ mod machine {
             if t.dead() {
                 continue;
             }
-            let mut line = String::new();
-            let mut fp = st.x[29];
-            for _ in 0..14 {
-                if fp == 0 || fp & 7 != 0 {
-                    break;
-                }
-                let mut pair = [0u64; 2];
-                let local = libc::iovec { iov_base: pair.as_mut_ptr() as *mut libc::c_void, iov_len: 16 };
-                let remote = libc::iovec { iov_base: fp as usize as *mut libc::c_void, iov_len: 16 };
-                // SAFETY: reads 16 bytes of the task into `pair`.
-                if unsafe { libc::process_vm_readv(t.pid(), &local, 1, &remote, 1, 0) } != 16 {
-                    break;
-                }
-                line.push_str(&format!(" 0x{:x}", pair[1] & 0x7fff_ffff_ffff));
-                if pair[0] <= fp {
-                    break;
-                }
-                fp = pair[0];
+            log_user_frames(t.pid(), st.x[29], &format!("thread {} frames", s));
+        }
+    }
+
+    fn log_user_frames(pid: i32, mut fp: u64, prefix: &str) {
+        let mut line = String::new();
+        for _ in 0..16 {
+            if fp == 0 || fp & 7 != 0 {
+                break;
             }
-            if !line.is_empty() {
-                logi!("thread {} frames:{}", s, line);
+            let mut pair = [0u64; 2];
+            let local = libc::iovec { iov_base: pair.as_mut_ptr() as *mut libc::c_void, iov_len: 16 };
+            let remote = libc::iovec { iov_base: fp as usize as *mut libc::c_void, iov_len: 16 };
+            // SAFETY: reads 16 bytes of the task into `pair`.
+            if unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) } != 16 {
+                break;
             }
+            line.push_str(&format!(" 0x{:x}", pair[1] & 0x7fff_ffff_ffff));
+            if pair[0] <= fp {
+                break;
+            }
+            fp = pair[0];
+        }
+        if !line.is_empty() {
+            logi!("{}:{}", prefix, line);
         }
     }
 
@@ -3137,11 +3140,12 @@ mod machine {
         if outside || trap.kind == XH_TRAP_ILLEGAL || trap.kind == XH_TRAP_BRK {
             FATAL.fetch_add(1, Relaxed);
             if TOLD.fetch_add(1, Relaxed) < 64 {
+                let tid = word!(tp, tid).load(Acquire);
                 logi!(
                     "tasks: pid {} (tid {}): trap kind {} signal {} far 0x{:x} esr 0x{:x} access {} insn 0x{:x}; pc 0x{:x} \
                      lr 0x{:x} sp 0x{:x} fp 0x{:x} x0 0x{:x} x1 0x{:x} x2 0x{:x} x3 0x{:x} x8 0x{:x} x16 0x{:x} x17 0x{:x}",
                     t.pid(),
-                    word!(tp, tid).load(Acquire),
+                    tid,
                     trap.kind,
                     trap.signo,
                     trap.far,
@@ -3160,6 +3164,7 @@ mod machine {
                     state.x[16],
                     state.x[17]
                 );
+                log_user_frames(t.pid(), state.x[29], &format!("tasks: pid {} (tid {}) frames", t.pid(), tid));
             }
         }
         0

@@ -115,6 +115,7 @@ class OneiOSALSDevice : public IOHIDDevice {
 	OSDeclareDefaultStructors(OneiOSALSDevice)
 	IOWorkLoop *fLoop = nullptr;
 	IOTimerEventSource *fRepost = nullptr, *fMinute = nullptr;
+	uint32_t fHingeBootReplays = 0;
 	volatile uint32_t fMillilux = 0;      /* ALS: millilux; Proximity: 0/1 near; Barometer: pascals */
 	volatile uint32_t fAux = 0;           /* Proximity: raw ADC; Barometer: sequence */
 	volatile bool fHaveReading = false;
@@ -234,7 +235,16 @@ class OneiOSALSDevice : public IOHIDDevice {
 		if (self == nullptr) {
 			return;
 		}
-		source->setTimeoutMS(60000);
+		if (self->fRole == kRoleHinge && self->fHaveReading && self->fHingeBootReplays < 30) {
+			self->fHingeBootReplays++;
+			self->sendNow();
+			source->setTimeoutMS(10000);
+			if (self->fHingeBootReplays % 6 != 0) {
+				return;
+			}
+		} else {
+			source->setTimeoutMS(60000);
+		}
 		const uint64_t readings = self->fReadings;
 		const uint64_t events = self->fRole == kRoleProximity ? oneios_prox_spu_events[0]
 		    : self->fRole == kRoleBarometer ? oneios_baro_spu_events[0]

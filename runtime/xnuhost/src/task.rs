@@ -2481,8 +2481,10 @@ mod machine {
     }
 
     fn log_user_frames(pid: i32, mut fp: u64, prefix: &str) {
+        use std::os::unix::fs::FileExt;
         let mut line = String::new();
-        for _ in 0..16 {
+        let mut mem_file: Option<std::fs::File> = None;
+        for i in 0..16 {
             if fp == 0 || fp & 7 != 0 {
                 break;
             }
@@ -2490,8 +2492,29 @@ mod machine {
             let local = libc::iovec { iov_base: pair.as_mut_ptr() as *mut libc::c_void, iov_len: 16 };
             let remote = libc::iovec { iov_base: fp as usize as *mut libc::c_void, iov_len: 16 };
             // SAFETY: reads 16 bytes of the task into `pair`.
-            if unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) } != 16 {
-                break;
+            let n = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
+            if n != 16 {
+                let vm_err = errno();
+                if mem_file.is_none() {
+                    mem_file = std::fs::File::open(format!("/proc/{}/mem", pid)).ok();
+                }
+                let mut raw = [0u8; 16];
+                let mem_res = match mem_file.as_ref() {
+                    Some(f) => f.read_exact_at(&mut raw, fp),
+                    None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "open failed")),
+                };
+                match mem_res {
+                    Ok(()) => {
+                        pair[0] = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
+                        pair[1] = u64::from_ne_bytes(raw[8..16].try_into().unwrap());
+                    }
+                    Err(e) => {
+                        if i == 0 {
+                            logi!("{}: read failed at fp=0x{:x} (vm_readv errno={}, mem={})", prefix, fp, vm_err, e);
+                        }
+                        break;
+                    }
+                }
             }
             line.push_str(&format!(" 0x{:x}", pair[1] & 0x7fff_ffff_ffff));
             if pair[0] <= fp {

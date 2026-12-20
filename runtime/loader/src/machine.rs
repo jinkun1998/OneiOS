@@ -995,17 +995,31 @@ impl Machine {
             if self.duo_dual_display {
                 let s0 = self.display_scale.max(1);
                 let s1 = if self.display1_scale != 0 { self.display1_scale } else { s0 };
+                product.put_str("framebuffer-identifier", "1C896A2B-F0D7-405C-8D0F-66E4B80AD044");
+                let corner_bytes = |radii: [f32; 4]| -> [u8; 16] {
+                    let mut out = [0u8; 16];
+                    for (i, r) in radii.iter().enumerate() {
+                        out[i * 4..(i + 1) * 4].copy_from_slice(&r.to_le_bytes());
+                    }
+                    out
+                };
                 let d0 = product.add("display0");
                 d0.put_u32("surface-type", 1); // .cover
                 d0.put_u32("display-index", 0);
                 d0.put_u32("display-scale", s0);
                 d0.put_u32("display-rotation", 0);
+                d0.put_u32("has-prox", 1);
+                d0.put("display-corner-radius", &corner_bytes([8.0, 8.0, 59.0, 59.0]));
+                d0.put_str("chrome-identifier", "com.apple.dt.devicekit.chrome.phone15");
                 d0.put_str("framebuffer-identifier", "1C896A2B-F0D7-405C-8D0F-66E4B80AD044");
                 let d1 = product.add("display1");
                 d1.put_u32("surface-type", 2); // .inner
                 d1.put_u32("display-index", 1);
                 d1.put_u32("display-scale", s1);
                 d1.put_u32("display-rotation", 0);
+                d1.put_u32("has-prox", 1);
+                d1.put("display-corner-radius", &corner_bytes([55.0, 55.0, 55.0, 55.0]));
+                d1.put_str("chrome-identifier", "com.apple.dt.devicekit.chrome.phone14");
                 d1.put_str("framebuffer-identifier", "BF0DC480-5EE2-4EC1-B02B-C75E94759832");
             }
             product.put_str("graphics-featureset-class", "APPLE11");
@@ -1507,11 +1521,18 @@ mod memory_class_tests {
         m.display1_scale = 2;
         let tree = m.tree().unwrap();
         let product = tree.find("product").unwrap();
+        assert_eq!(
+            product.get("framebuffer-identifier").unwrap().value,
+            b"1C896A2B-F0D7-405C-8D0F-66E4B80AD044\0"
+        );
         let d0 = product.child("display0").unwrap();
         assert_eq!(d0.get("surface-type").unwrap().value, 1u32.to_le_bytes());
         assert_eq!(d0.get("display-index").unwrap().value, 0u32.to_le_bytes());
         assert_eq!(d0.get("display-scale").unwrap().value, 3u32.to_le_bytes());
         assert_eq!(d0.get("display-rotation").unwrap().value, 0u32.to_le_bytes());
+        assert_eq!(d0.get("has-prox").unwrap().value, 1u32.to_le_bytes());
+        assert_eq!(d0.get("display-corner-radius").unwrap().value.len(), 16);
+        assert_eq!(d0.get("chrome-identifier").unwrap().value, b"com.apple.dt.devicekit.chrome.phone15\0");
         assert_eq!(
             d0.get("framebuffer-identifier").unwrap().value,
             b"1C896A2B-F0D7-405C-8D0F-66E4B80AD044\0"
@@ -1521,6 +1542,9 @@ mod memory_class_tests {
         assert_eq!(d1.get("display-index").unwrap().value, 1u32.to_le_bytes());
         assert_eq!(d1.get("display-scale").unwrap().value, 2u32.to_le_bytes());
         assert_eq!(d1.get("display-rotation").unwrap().value, 0u32.to_le_bytes());
+        assert_eq!(d1.get("has-prox").unwrap().value, 1u32.to_le_bytes());
+        assert_eq!(d1.get("display-corner-radius").unwrap().value.len(), 16);
+        assert_eq!(d1.get("chrome-identifier").unwrap().value, b"com.apple.dt.devicekit.chrome.phone14\0");
         assert_eq!(
             d1.get("framebuffer-identifier").unwrap().value,
             b"BF0DC480-5EE2-4EC1-B02B-C75E94759832\0"

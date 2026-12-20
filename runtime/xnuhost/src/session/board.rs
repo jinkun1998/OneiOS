@@ -1042,14 +1042,27 @@ impl Session {
             }
         }
         if build == Some("24B91034") && config.boot_args.split(' ').any(|w| w == "oneios-hinge=1") {
-            // 24B91034 locationd CLAngleNotifier::isSupported() (0x10136fb04): bit-39 hardware-cap test
-            // `tbnz x0, #0x27, +0x14` at file offset 0x136fb18 -> `b +0x14` (`mov w0, #1; retabsppc`) so
-            // CLAngleNotifier instantiates and opens our ONEIOS HINGE SPU service {0xff0c, 0x21} without
-            // exposing V68AP in root `compatible` (which triggers locationd's missing aonsensed XPC loop).
-            const LOCATIOND_HINGE_SUPPORTED: &str = "locationd,136fb18,a00038b7,05000014";
-            if config.text_fixups.push_within(LOCATIOND_HINGE_SUPPORTED, config::TEXT_FIXUPS_SIZE) {
-                logi!("hinge: added locationd CLAngleNotifier::isSupported text fixup (oneios-hinge=1)");
+            // 24B91034 hinge/device-state capability checks: CoreMotion and locationd both test bit 39 (hinge
+            // angle) and bit 13 (device state) in the hardware-cap mask. Patching only locationd left
+            // CMAngleManager/CMDeviceStateManager unavailable inside SpringBoard and nearbyd, so nothing
+            // subscribed and CLAngleNotifier never opened our ONEIOS HINGE SPU service.
+            const HINGE_FIXUPS: &[&str] = &[
+                // locationd CLAngleNotifier::isSupported() (`tbnz x0, #0x27, +0x14` -> `b +0x14`)
+                "locationd,136fb18,a00038b7,05000014",
+                // locationd CLDeviceStateNotifier::isSupported() (`tbnz w0, #0xd, +0x14` -> `b +0x14`)
+                "locationd,a2e774,a0006837,05000014",
+                // CoreMotion CMAngleManager availability (`tbnz x0, #0x27, +0x14` -> `b +0x14`)
+                "dyld_shared_cache_arm64e_x1.09,745eae8,a00038b7,05000014",
+                // CoreMotion CMDeviceStateManager availability (`tbnz w0, #0xd, +0x14` -> `b +0x14`)
+                "dyld_shared_cache_arm64e_x1.09,75268f0,a0006837,05000014",
+            ];
+            let mut added = 0;
+            for fixup in HINGE_FIXUPS {
+                if config.text_fixups.push_within(fixup, config::TEXT_FIXUPS_SIZE) {
+                    added += 1;
+                }
             }
+            logi!("hinge: added {added} CoreMotion/locationd angle+devicestate text fixups (oneios-hinge=1)");
         }
         // iOS 16.5: CoreImage's OpenGL ES fallback answers no context (no GL driver here; docs/gpu.md). Not with the
         // A56's OpenGL ES (its bundle in this boot's gpuaddon and oneios-gpu-amd-gl=1 in the guest's boot arguments,

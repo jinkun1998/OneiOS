@@ -3388,3 +3388,10 @@ interrupt-disabled perf-hint path caused `Console I/O from interrupt-disabled co
 the name match and host priority. The measured latency regressed (`8/10`, p50 `337.0 ms`, p95 `472.8 ms`; repeat
 `5/10`, p50 `271.5 ms`, p95 `362.7 ms`), and a uclamp-only run was SIGKILLed under host pressure. The switch remains
 off by default; it is a proven diagnostic and tuning path, not a Fold4 default.
+
+### 0138 (`0138-sheng-exit-ubt.patch`, 2026-12-20)
+
+Calls `sheng_dump_user_backtrace(p->p_name)` (XNU's `copyin`-based user frame-pointer walker) on non-zero
+`sheng-exit:` exits of `SpringBoard`, `backboardd`, or `chronod` under `XNU_HOSTED && __arm64__`.
+Lasting diagnostic for catching Swift `_assertionFailure` / `SIGTRAP` callers directly from guest memory
+when host `process_vm_readv` cannot read the exiting task's stack page.

@@ -769,3 +769,6 @@
 # 0137 (2026-12-16): opt-in oneios-background-processes=NAME[,NAME...] marks named processes as background
 # for xnuhost scheduling without disabling them. README.md, "0137".
 0137-named-background-process.patch
+# 0138 (2026-12-20): dump user backtrace via sheng_dump_user_backtrace on non-zero sheng-exit of SpringBoard,
+# backboardd, or chronod. README.md, "0138".
+0138-sheng-exit-ubt.patch

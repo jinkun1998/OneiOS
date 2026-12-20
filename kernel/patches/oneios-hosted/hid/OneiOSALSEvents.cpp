@@ -393,10 +393,14 @@ dispatchHinge(IOService *self, OSObject *event, IOOptionBits options)
 static OSObject *
 copyHingeEvent(IOService *self, uint32_t type, OSObject *matching, IOOptionBits options)
 {
-	if (type == kHingeAngle || type == 0) {
-		if (OSObject *ev = retainLastHingeEvent()) {
-			return ev;
-		}
+	OSObject *ev = retainLastHingeEvent();
+	static bool logged = false;
+	if (!logged) {
+		logged = true;
+		IOLog("ONEIOS HINGE: copyEvent type=0x%x cached=%u\n", type, ev != nullptr);
+	}
+	if (ev) {
+		return ev;
 	}
 #if __has_feature(ptrauth_calls)
 	return originalHingeCopyEvent ? originalHingeCopyEvent(self, type, matching, options) : nullptr;

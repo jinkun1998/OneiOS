@@ -1043,14 +1043,17 @@ impl Session {
         }
         if build == Some("24B91034") && config.boot_args.split(' ').any(|w| w == "oneios-hinge=1") {
             // 24B91034 hinge-angle capability checks: both locationd CLAngleNotifier::isSupported() and
-            // CoreMotion CMAngleManager test bit 39 in the hardware-cap mask. DeviceState (bit 13, {65292, 34})
-            // is intentionally left off: we do not publish a {65292, 34} SPU service, and enabling it made
-            // SpringBoard stall retrying {65292, 34} and fall back to FullyClosed (0.0 deg) on boot.
+            // CoreMotion CMAngleManager test bit 39 in the hardware-cap mask, and SpringBoard's DevicePose
+            // gates subscribing to CMAngleManager on CoreMotion's CMDeviceStateManager availability (bit 13).
+            // locationd CLDeviceStateNotifier (a2e774) stays off so locationd's virtual [Crane] does not
+            // replace our SPU {65292, 33} service unnecessarily.
             const HINGE_FIXUPS: &[&str] = &[
                 // locationd CLAngleNotifier::isSupported() (`tbnz x0, #0x27, +0x14` -> `b +0x14`)
                 "locationd,136fb18,a00038b7,05000014",
                 // CoreMotion CMAngleManager availability (`tbnz x0, #0x27, +0x14` -> `b +0x14`)
                 "dyld_shared_cache_arm64e_x1.09,745eae8,a00038b7,05000014",
+                // CoreMotion CMDeviceStateManager availability (`tbnz w0, #0xd, +0x14` -> `b +0x14`)
+                "dyld_shared_cache_arm64e_x1.09,75268f0,a0006837,05000014",
             ];
             let mut added = 0;
             for fixup in HINGE_FIXUPS {
@@ -1058,7 +1061,7 @@ impl Session {
                     added += 1;
                 }
             }
-            logi!("hinge: added {added} CoreMotion/locationd angle text fixups (oneios-hinge=1)");
+            logi!("hinge: added {added} CoreMotion/locationd angle+pose text fixups (oneios-hinge=1)");
         }
         // iOS 16.5: CoreImage's OpenGL ES fallback answers no context (no GL driver here; docs/gpu.md). Not with the
         // A56's OpenGL ES (its bundle in this boot's gpuaddon and oneios-gpu-amd-gl=1 in the guest's boot arguments,

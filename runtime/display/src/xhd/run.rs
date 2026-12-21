@@ -311,7 +311,21 @@ fn run_with_direct_ahb(
 ) -> End {
     layer.set_geometry(f.width, f.height, format);
     set_dataspace(layer, dataspace);
-    let snapshot = if f.format == FORMAT_BGRX { Snapshot::new(f.width, f.height).ok() } else { None };
+    let (snapshot, initial_changed) = if f.format == FORMAT_BGRX {
+        match direct.last_snapshot.take() {
+            Some(snap) if snap.width == f.width && snap.height == f.height => {
+                let rect = if snap.has_reusable_frame() {
+                    Rect::new(0, 0, f.width, f.height)
+                } else {
+                    Rect::EMPTY
+                };
+                (Some(snap), rect)
+            }
+            _ => (Snapshot::new(f.width, f.height).ok(), Rect::EMPTY),
+        }
+    } else {
+        (None, Rect::EMPTY)
+    };
     if f.format == FORMAT_BGRX && snapshot.is_none() {
         eprintln!(
             "oneios-display: no memory for the snapshot: direct frames are refused (xnuhost copies them), the memfd is \
@@ -321,15 +335,15 @@ fn run_with_direct_ahb(
     let pipe = Pipe {
         shared: Mutex::new(Shared {
             snapshot,
-            changed: Rect::EMPTY,
-            changed_at: 0,
+            changed: initial_changed,
+            changed_at: if initial_changed.w != 0 { sys::now_us() } else { 0 },
             end: None,
             frames: 0,
             stats: Stats::new(sys::now_us(), sys::cpu_us()),
             buffers_seen: 0,
             forgotten: 0,
             held: None,
-            options: 0,
+            options: direct.options,
             direct_ahb: false,
             direct_job: None,
             direct_result: None,
@@ -375,7 +389,13 @@ fn run_with_direct_ahb(
         }
     });
     drop((wake_read, wake_write));
-    let frames = pipe.lock().frames;
+    let frames = {
+        let mut s = pipe.lock();
+        if end == End::Hinge {
+            direct.last_snapshot = s.snapshot.take();
+        }
+        s.frames
+    };
     let what = match end {
         End::Closed => "the socket closed",
         End::Stopped => "asked to stop",
@@ -1835,5 +1855,68 @@ mod tests {
             poster.join().unwrap()
         });
         assert_eq!(end, End::Closed);
+    }
+
+    #[test]
+    fn hinge_switch_reposts_last_frame_when_idle() {
+        let (mut g, helper, frame) = spawn_guest();
+        let px = pattern(7, g.bytes);
+        let mut d = Direct::new();
+
+        // First panel receives frame 1, then a Hinge message while idle.
+        let win1 = TestWin::new(usize::MAX);
+        let ahb1 = TestAhb::new(vec![BUFFER_RGBX_8888]);
+        let p1 = present::Present::new(win1, ahb1.clone(), FORMAT_BGRX, None);
+        let end1 = std::thread::scope(|s| {
+            let poster = s.spawn(|| {
+                run_with_direct_ahb(
+                    helper.as_fd(),
+                    &frame,
+                    &mut d,
+                    &p1,
+                    BUFFER_BGRA_8888,
+                    DATASPACE_SRGB,
+                    None,
+                    None,
+                    &|| false,
+                    false,
+                )
+            });
+            g.write_frame_and_send(1, &px);
+            assert_eq!(g.wait_done(1), 0);
+            ahb1.wait_posts(1);
+            assert_eq!(ahb1.st().posts[0].bytes, swapped(&px));
+            Message::new(Kind::Hinge, 1, 0, 0, 0).send(g.x.as_fd(), &[], 0).unwrap();
+            poster.join().unwrap()
+        });
+        assert_eq!(end1, End::Hinge);
+        assert!(d.last_snapshot.is_some());
+
+        // Second panel starts with no new guest frame: it immediately re-posts frame 1 from the saved snapshot.
+        let win2 = TestWin::new(usize::MAX);
+        let ahb2 = TestAhb::new(vec![BUFFER_RGBX_8888]);
+        let p2 = present::Present::new(win2, ahb2.clone(), FORMAT_BGRX, None);
+        let end2 = std::thread::scope(|s| {
+            let poster = s.spawn(|| {
+                run_with_direct_ahb(
+                    helper.as_fd(),
+                    &frame,
+                    &mut d,
+                    &p2,
+                    BUFFER_BGRA_8888,
+                    DATASPACE_SRGB,
+                    None,
+                    None,
+                    &|| false,
+                    false,
+                )
+            });
+            ahb2.wait_posts(1);
+            assert_eq!(ahb2.st().posts.len(), 1);
+            assert_eq!(ahb2.st().posts[0].bytes, swapped(&px));
+            drop(g);
+            poster.join().unwrap()
+        });
+        assert_eq!(end2, End::Closed);
     }
 }

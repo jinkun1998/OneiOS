@@ -527,6 +527,11 @@ fn update_direct_strip(
 
 impl Snapshot {
     /// ENOMEM for a size of 0 or no memory.
+    /// True when `pixels` holds a complete frame that has not been bypassed by direct-to-AHB writes.
+    pub(crate) fn has_reusable_frame(&self) -> bool {
+        self.full && !self.direct_ahb_dirty_pixels
+    }
+
     pub fn new(width: u32, height: u32) -> Result<Snapshot> {
         if width == 0 || height == 0 {
             return Err(Errno(libc::ENOMEM));

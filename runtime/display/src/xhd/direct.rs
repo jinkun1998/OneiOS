@@ -153,6 +153,8 @@ pub struct Direct {
     pub hinge: Option<bool>,
     /// New guest frame `(width, height)` captured when `End::Resize` fires.
     pub resized: Option<(u32, u32)>,
+    /// Last snapshot preserved across `End::Hinge` so switching panels while idle re-posts immediately.
+    pub(crate) last_snapshot: Option<super::Snapshot>,
 }
 
 impl Direct {

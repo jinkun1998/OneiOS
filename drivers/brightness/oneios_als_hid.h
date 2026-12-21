@@ -363,6 +363,10 @@ static const uint8_t oneios_devstate_spu_descriptor[] = {
   0x95, 0x01,                             //   Report Count (1)
   0xb1, 0x02,                             //   Feature (Data, Variable, Absolute)
   0xc0,                                   // End Collection
+  0x05, 0x20,                             // Usage Page (Sensor 0x20)
+  0x09, 0x01,                             // Usage (0x01: Sensor; matches IOHIDEventDriver at boot before DriverKit)
+  0xa1, 0x01,                             // Collection (Application)
+  0xc0,                                   // End Collection
 };
 
 static inline void oneios_devstate_spu_report(uint32_t folded, uint32_t seq, uint8_t report[ONEIOS_DEVSTATE_SPU_REPORT_SIZE])

@@ -201,7 +201,9 @@ class OneiOSALSDevice : public IOHIDDevice {
 	}
 	IOReturn sendNow()
 	{
-		uint8_t report[ONEIOS_ALS_SPU_REPORT_SIZE > ONEIOS_ALS_REPORT_SIZE ? ONEIOS_ALS_SPU_REPORT_SIZE : ONEIOS_ALS_REPORT_SIZE];
+		uint8_t report[32];
+		static_assert(sizeof(report) >= ONEIOS_ALS_SPU_REPORT_SIZE && sizeof(report) >= ONEIOS_ALS_REPORT_SIZE
+		    && sizeof(report) >= ONEIOS_DEVSTATE_SPU_REPORT_SIZE, "sensor report buffer too small");
 		size_t size;
 		if (fRole == kRoleProximity) {
 			oneios_prox_spu_report(fMillilux, report);

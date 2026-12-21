@@ -134,9 +134,9 @@ int main(void)
   CHECK(w.input_bits == 8 * (ONEIOS_DEVSTATE_SPU_REPORT_SIZE - 1) && w.feature_bits == 8 * (ONEIOS_DEVSTATE_SPU_FEATURE_SIZE - 1));
   uint8_t ds[ONEIOS_DEVSTATE_SPU_REPORT_SIZE];
   oneios_devstate_spu_report(1, 5, ds);
-  CHECK(ds[0] == ONEIOS_DEVSTATE_SPU_INPUT_ID && (ds[1] | ds[2] << 8) == 0 && (ds[5] | ds[6] << 8) == 5);
+  CHECK(ds[0] == ONEIOS_DEVSTATE_SPU_INPUT_ID && ds[1] == 0 && ds[2] == 5);
   oneios_devstate_spu_report(0, 6, ds);
-  CHECK(ds[0] == ONEIOS_DEVSTATE_SPU_INPUT_ID && (ds[1] | ds[2] << 8) == 2 && (ds[5] | ds[6] << 8) == 6);
+  CHECK(ds[0] == ONEIOS_DEVSTATE_SPU_INPUT_ID && ds[1] == 2 && ds[2] == 6);
 
   printf("drivers: sensor HID descriptors (ALS, SPU ALS, Barometer, Proximity, Hinge, DeviceState) %s\n", failures ? "FAILED" : "ok");
   return failures ? 1 : 0;

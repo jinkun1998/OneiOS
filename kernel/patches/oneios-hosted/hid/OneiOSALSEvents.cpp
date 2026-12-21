@@ -459,11 +459,15 @@ oneios_baro_spu_wrap(IORegistryEntry *driver)
 static void
 dispatchDevState(IOService *self, OSObject *event, IOOptionBits options)
 {
-	if (event && call<uint32_t>(event, kGetType, kDivGetType) == kAccelerometer) {
-		call<void, uint32_t>(event, kSetType, kDivSetType, kVendorDefined);
-		call<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kDivSetInteger, kIsBuiltIn, 1, 0);
-		cacheEventSlot(gDevStateEventLock, gLastDevStateEvent, event);
-		oneios_devstate_spu_events[0] = oneios_devstate_spu_events[0] + 1;
+	if (event) {
+		const uint32_t etype = call<uint32_t>(event, kGetType, kDivGetType);
+		if (etype == kVendorDefined) {
+			call<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kDivSetInteger, kIsBuiltIn, 1, 0);
+			cacheEventSlot(gDevStateEventLock, gLastDevStateEvent, event);
+			oneios_devstate_spu_events[0] = oneios_devstate_spu_events[0] + 1;
+		} else {
+			oneios_devstate_spu_events[1] = oneios_devstate_spu_events[1] + 1;
+		}
 	} else {
 		oneios_devstate_spu_events[1] = oneios_devstate_spu_events[1] + 1;
 	}

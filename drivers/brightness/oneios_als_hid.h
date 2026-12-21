@@ -325,14 +325,15 @@ static inline int32_t oneios_hinge_deg_fixed16(uint32_t angle_mdeg)
 }
 
 // ---- oneios-hinge=1: SPU device-state sensor {0xff0c, 0x0022} ({65292, 34}) -------------------------------------
-// Minimal companion service alongside {0xff0c, 0x0021} so CoreMotion's CLDeviceStateNotifier (SpringBoard, symptomsd)
-// finds a ready built-in SPU device with Report Interval support. Exact Apple DeviceState report payload is not
-// inferred here; we send a simple Accelerometer-shaped state word (0 = closed, 2 = open flat) and observe ioslog.
+// Companion service alongside {0xff0c, 0x0021} so CoreMotion's CLDeviceStateNotifier (SpringBoard, symptomsd)
+// receives a genuine kIOHIDEventTypeVendorDefined (0x1) event with properly initialized usagePage/usage/length/data
+// (avoiding the uninitialized type=255, size=65536 read when mutating an Accelerometer event).
 #define ONEIOS_DEVSTATE_SPU_PAGE         0xff0cu
 #define ONEIOS_DEVSTATE_SPU_USAGE        0x0022u
 #define ONEIOS_DEVSTATE_SPU_INPUT_ID     1u
 #define ONEIOS_DEVSTATE_SPU_FEATURE_ID   2u
-#define ONEIOS_DEVSTATE_SPU_REPORT_SIZE  7u
+#define ONEIOS_DEVSTATE_SPU_DATA_SIZE    16u
+#define ONEIOS_DEVSTATE_SPU_REPORT_SIZE  (1u + ONEIOS_DEVSTATE_SPU_DATA_SIZE)
 #define ONEIOS_DEVSTATE_SPU_FEATURE_SIZE 5u
 
 static const uint8_t oneios_devstate_spu_descriptor[] = {
@@ -340,22 +341,15 @@ static const uint8_t oneios_devstate_spu_descriptor[] = {
   0x09, 0x22,                             // Usage (0x22: device state, 34)
   0xa1, 0x01,                             // Collection (Application)
   0x85, ONEIOS_DEVSTATE_SPU_INPUT_ID,     //   Report ID 1
-  0x05, 0x20,                             //   Usage Page (Sensor)
-  0x09, 0x73,                             //   Usage (Accelerometer 3D)
-  0xa1, 0x00,                             //   Collection (Physical)
-  0x0a, 0x53, 0x04,                       //     Usage (Acceleration Axis X): state (0 closed, 2 open)
-  0x0a, 0x54, 0x04,                       //     Usage (Acceleration Axis Y): reserved
-  0x0a, 0x55, 0x04,                       //     Usage (Acceleration Axis Z): sequence
-  0x15, 0x00,                             //     Logical Minimum (0)
-  0x26, 0xff, 0x7f,                       //     Logical Maximum (32767)
-  0x35, 0x00,                             //     Physical Minimum (0)
-  0x46, 0xff, 0x7f,                       //     Physical Maximum (32767)
-  0x55, 0x00,                             //     Unit Exponent (0)
-  0x75, 0x10,                             //     Report Size (16)
-  0x95, 0x03,                             //     Report Count (3)
-  0x81, 0x02,                             //     Input (Data, Variable, Absolute)
-  0xc0,                                   //   End Collection
+  0x06, 0x0c, 0xff,                       //   Usage Page (Apple vendor motion 0xff0c)
+  0x09, 0x22,                             //   Usage (0x22: device state report)
+  0x15, 0x00,                             //   Logical Minimum (0)
+  0x26, 0xff, 0x00,                       //   Logical Maximum (255)
+  0x75, 0x08,                             //   Report Size (8)
+  0x95, ONEIOS_DEVSTATE_SPU_DATA_SIZE,    //   Report Count (16)
+  0x81, 0x02,                             //   Input (Data, Variable, Absolute)
   0x85, ONEIOS_DEVSTATE_SPU_FEATURE_ID,   //   Report ID 2
+  0x05, 0x20,                             //   Usage Page (Sensor)
   0x0a, 0x0e, 0x03,                       //   Usage (Property: Report Interval), microseconds
   0x17, 0x00, 0x00, 0x00, 0x00,           //   Logical Minimum (0)
   0x27, 0xff, 0xff, 0xff, 0x7f,           //   Logical Maximum (2^31 - 1)
@@ -364,18 +358,17 @@ static const uint8_t oneios_devstate_spu_descriptor[] = {
   0xb1, 0x02,                             //   Feature (Data, Variable, Absolute)
   0xc0,                                   // End Collection
   0x05, 0x20,                             // Usage Page (Sensor 0x20)
-  0x09, 0x01,                             // Usage (0x01: Sensor; matches IOHIDEventDriver at boot before DriverKit)
+  0x09, 0x01,                             // Usage (0x01: Sensor)
   0xa1, 0x01,                             // Collection (Application)
   0xc0,                                   // End Collection
 };
 
 static inline void oneios_devstate_spu_report(uint32_t folded, uint32_t seq, uint8_t report[ONEIOS_DEVSTATE_SPU_REPORT_SIZE])
 {
-  uint32_t x = folded ? 0u : 2u, y = 0u, z = seq & 0x7fffu;
+  for (unsigned i = 0; i < ONEIOS_DEVSTATE_SPU_REPORT_SIZE; i++) report[i] = 0;
   report[0] = ONEIOS_DEVSTATE_SPU_INPUT_ID;
-  report[1] = (uint8_t)x; report[2] = (uint8_t)(x >> 8);
-  report[3] = (uint8_t)y; report[4] = (uint8_t)(y >> 8);
-  report[5] = (uint8_t)z; report[6] = (uint8_t)(z >> 8);
+  report[1] = folded ? 0u : 2u;
+  report[2] = (uint8_t)(seq & 0xffu);
 }
 
 #endif

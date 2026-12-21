@@ -67,7 +67,7 @@ namespace {
 enum { kDispatch = 198, kCopyEvent = 201, kCopyMatchingEvent = 211, kGetType = 18, kSetType = 19, kSetPhase = 21, kGetInteger = 23, kSetInteger = 24, kGetFixed = 25, kSetFixed = 26 };
 enum : uint32_t {
 	kIsBuiltIn = 0x4,
-	kAmbientLight = 12, kAccelerometer = 13, kProximity = 14, kAtmosphericPressure = 31, kHingeAngle = 0x2c,
+	kVendorDefined = 1, kAmbientLight = 12, kAccelerometer = 13, kProximity = 14, kAtmosphericPressure = 31, kHingeAngle = 0x2c,
 	kAccelX = 0xD0000, kAccelY = 0xD0001, kAccelZ = 0xD0002,
 	kLevel = 0xC0000, kChannel0 = 0xC0001, kIlluminance = 0xC000B,
 	kProxMask = 0xE0000, kProxLevel = 0xE0001, kProxNearMask = 0x42, /* LargeBodyContact (0x02) | Receiver (0x40) */
@@ -459,7 +459,9 @@ oneios_baro_spu_wrap(IORegistryEntry *driver)
 static void
 dispatchDevState(IOService *self, OSObject *event, IOOptionBits options)
 {
-	if (event) {
+	if (event && call<uint32_t>(event, kGetType, kDivGetType) == kAccelerometer) {
+		call<void, uint32_t>(event, kSetType, kDivSetType, kVendorDefined);
+		call<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kDivSetInteger, kIsBuiltIn, 1, 0);
 		cacheEventSlot(gDevStateEventLock, gLastDevStateEvent, event);
 		oneios_devstate_spu_events[0] = oneios_devstate_spu_events[0] + 1;
 	} else {

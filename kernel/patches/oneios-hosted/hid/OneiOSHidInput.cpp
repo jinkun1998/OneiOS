@@ -764,11 +764,12 @@ oneios_hid_personalities(void)
 		{"SPU", 0xff00, 0x08},   // the SPU proximity sensor (oneios-prox=1)
 		{"SPU", 0x0020, 0x0031}, // the SPU barometer (oneios-baro=1)
 		{"SPU", 0xff0c, 0x0021}, // the SPU hinge-angle sensor (oneios-hinge=1)
+		{"SPU", 0xff0c, 0x0022}, // the SPU device-state sensor {65292, 34} (oneios-hinge=1)
 		{"SPU", 0x0020, 0x00e4}, // the SPU hinge-angle sensor secondary pair {32, 228} (oneios-hinge=1)
 	};
 	uint32_t driverkit = 0;
 	PE_parse_boot_argn("oneios-hid-driverkit", &driverkit, sizeof(driverkit));
-	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(10);
+	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(12);
 	if (!drivers) {
 		IOLog("oneios-hid: no personalities added: the collection's own order (DriverKit first) decides the event driver\n");
 		return;

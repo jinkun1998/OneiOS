@@ -110,7 +110,11 @@ enum OneiOSSensorRole : unsigned {
 	kRoleProximity = 1,
 	kRoleBarometer = 2,
 	kRoleHinge = 3,
+	kRoleDeviceState = 4,
 };
+
+class OneiOSALSDevice;
+static OneiOSALSDevice *volatile gOneiOSSensors[5];
 
 class OneiOSALSDevice : public IOHIDDevice {
 	OSDeclareDefaultStructors(OneiOSALSDevice)
@@ -173,6 +177,20 @@ class OneiOSALSDevice : public IOHIDDevice {
 		self->fHaveReading = true;
 		self->fReadings = self->fReadings + 1;
 		(void)self->fLoop->runAction(&OneiOSALSDevice::send, self);
+		if (OneiOSALSDevice *ds = gOneiOSSensors[kRoleDeviceState]) {
+			ds->deviceStateReading(folded);
+		}
+	}
+	void deviceStateReading(uint32_t folded)
+	{
+		if (fLoop == nullptr) {
+			return;
+		}
+		fMillilux = folded ? 1u : 0u;
+		fAux = fAux + 1;
+		fHaveReading = true;
+		fReadings = fReadings + 1;
+		(void)fLoop->runAction(&OneiOSALSDevice::send, this);
 	}
 	static IOReturn send(OSObject *owner, void *, void *, void *, void *)
 	{
@@ -192,6 +210,9 @@ class OneiOSALSDevice : public IOHIDDevice {
 		} else if (fRole == kRoleHinge) {
 			oneios_hinge_spu_report(fMillilux, fAux, report);
 			size = ONEIOS_HINGE_SPU_REPORT_SIZE;
+		} else if (fRole == kRoleDeviceState) {
+			oneios_devstate_spu_report(fMillilux, fAux, report);
+			size = ONEIOS_DEVSTATE_SPU_REPORT_SIZE;
 		} else if (fSpu) {
 			oneios_als_spu_report(fMillilux, report);
 			size = ONEIOS_ALS_SPU_REPORT_SIZE;
@@ -219,6 +240,9 @@ class OneiOSALSDevice : public IOHIDDevice {
 			} else if (self->fRole == kRoleHinge) {
 				IOLog("ONEIOS HINGE: wake: cached angle re-posted (ReportInterval 0 -> %u us, %u.%03u deg, %s)\n",
 				    self->fWakeInterval, self->fMillilux / 1000, self->fMillilux % 1000, self->fAux ? "folded" : "open");
+			} else if (self->fRole == kRoleDeviceState) {
+				IOLog("ONEIOS DEVSTATE: wake: cached state re-posted (ReportInterval 0 -> %u us, %s)\n",
+				    self->fWakeInterval, self->fMillilux ? "folded" : "open");
 			} else if (self->fRole == kRoleProximity) {
 				IOLog("ONEIOS PROX: wake: the cached state re-posted (ReportInterval 0 -> %u us, %s)\n",
 				    self->fWakeInterval, self->fMillilux ? "near" : "far");
@@ -264,6 +288,9 @@ class OneiOSALSDevice : public IOHIDDevice {
 				IOLog("ONEIOS HINGE: 60 s: %llu readings from the host, %llu events dispatched, last %u.%03u deg (%s), ReportInterval %u us\n",
 				    readings - self->fReadingsShown, events - self->fEventsShown, self->fMillilux / 1000, self->fMillilux % 1000,
 				    self->fAux ? "folded" : "open", self->fInterval);
+			} else if (self->fRole == kRoleDeviceState) {
+				IOLog("ONEIOS DEVSTATE: 60 s: %llu readings from the host, last %s, ReportInterval %u us\n",
+				    readings - self->fReadingsShown, self->fMillilux ? "folded" : "open", self->fInterval);
 			} else {
 				IOLog("ONEIOS ALS: 60 s: %llu readings from the host, %llu events dispatched, last %u lux, ReportInterval %u us\n",
 				    readings - self->fReadingsShown, self->fSpu ? events - self->fEventsShown : 0ULL, self->fMillilux / 1000,
@@ -294,7 +321,7 @@ public:
 			driver->setProperty("Built-In", true);
 			driver->setProperty("VendorID", (unsigned long long)ONEIOS_ALS_VENDOR_ID, 32);
 			driver->setProperty("Placement", 1ULL, 32);
-		} else if (fRole == kRoleBarometer || fRole == kRoleHinge) {
+		} else if (fRole == kRoleBarometer || fRole == kRoleHinge || fRole == kRoleDeviceState) {
 			driver->setProperty("Built-In", true);
 			driver->setProperty("VendorID", (unsigned long long)ONEIOS_ALS_VENDOR_ID, 32);
 		} else {
@@ -310,7 +337,8 @@ public:
 	{
 		return OSString::withCString(fRole == kRoleProximity ? "OneiOS proximity sensor"
 		    : fRole == kRoleBarometer ? "OneiOS barometer"
-		    : fRole == kRoleHinge ? "OneiOS hinge angle" : "OneiOS ambient light sensor");
+		    : fRole == kRoleHinge ? "OneiOS hinge angle"
+		    : fRole == kRoleDeviceState ? "OneiOS device state" : "OneiOS ambient light sensor");
 	}
 	IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override
 	{
@@ -323,6 +351,8 @@ public:
 			*out = IOBufferMemoryDescriptor::withBytes(oneios_baro_spu_descriptor, sizeof(oneios_baro_spu_descriptor), kIODirectionNone);
 		} else if (fRole == kRoleHinge) {
 			*out = IOBufferMemoryDescriptor::withBytes(oneios_hinge_spu_descriptor, sizeof(oneios_hinge_spu_descriptor), kIODirectionNone);
+		} else if (fRole == kRoleDeviceState) {
+			*out = IOBufferMemoryDescriptor::withBytes(oneios_devstate_spu_descriptor, sizeof(oneios_devstate_spu_descriptor), kIODirectionNone);
 		} else {
 			*out = fSpu ? IOBufferMemoryDescriptor::withBytes(oneios_als_spu_descriptor, sizeof(oneios_als_spu_descriptor), kIODirectionNone)
 			    : IOBufferMemoryDescriptor::withBytes(oneios_als_descriptor, sizeof(oneios_als_descriptor), kIODirectionNone);
@@ -373,7 +403,7 @@ public:
 		if (fRole == kRoleProximity) {
 			setProperty("Placement", 1ULL, 32); /* top: backboardd ignores a proximity service without Placement=1 */
 			setProperty("HIDDefaultBehavior", true);
-		} else if (fRole == kRoleBarometer || fRole == kRoleHinge) {
+		} else if (fRole == kRoleBarometer || fRole == kRoleHinge || fRole == kRoleDeviceState) {
 			setProperty("HIDDefaultBehavior", true);
 		} else if (fSpu) {
 			oneios_als_spu_properties(this);
@@ -417,6 +447,15 @@ public:
 				fHaveReading = true;
 			}
 			IOLog("ONEIOS HINGE: SPU hinge-angle service (0xff0c/0x21) published: Transport SPU, Built-In, VendorID 0x5ac (oneios-hinge=1)\n");
+		} else if (fRole == kRoleDeviceState) {
+			uint32_t mdeg = 180000u, folded = 0;
+			if (oneios_hinge_read(&mdeg, &folded)) {
+				fMillilux = folded ? 1u : 0u;
+			} else {
+				fMillilux = 0u;
+			}
+			fHaveReading = true;
+			IOLog("ONEIOS DEVSTATE: SPU device-state service (0xff0c/0x22) published: Transport SPU, Built-In, VendorID 0x5ac (oneios-hinge=1)\n");
 		} else {
 			oneios_als_listen(&OneiOSALSDevice::reading, this);
 			uint32_t now;
@@ -440,6 +479,8 @@ public:
 			oneios_pressure_listen(nullptr, nullptr);
 		} else if (fRole == kRoleHinge) {
 			oneios_hinge_listen(nullptr, nullptr);
+		} else if (fRole == kRoleDeviceState) {
+			/* mirrored by kRoleHinge */
 		} else {
 			oneios_als_listen(nullptr, nullptr);
 		}
@@ -462,18 +503,17 @@ public:
 OSDefineMetaClassAndStructors(OneiOSALSDevice, IOHIDDevice)
 
 /* The sensor devices of this boot (they live for the kernel's life), indexed by OneiOSSensorRole. */
-static OneiOSALSDevice *volatile gOneiOSSensors[4];
 
 extern "C" IOService *
 oneios_sensor_device(unsigned role)
 {
-	return role < 4 ? gOneiOSSensors[role] : nullptr;
+	return role < 5 ? gOneiOSSensors[role] : nullptr;
 }
 
 extern "C" void
 oneios_sensor_spu_wrapped(unsigned role, IORegistryEntry *driver)
 {
-	OneiOSALSDevice *device = role < 4 ? gOneiOSSensors[role] : nullptr;
+	OneiOSALSDevice *device = role < 5 ? gOneiOSSensors[role] : nullptr;
 	if (device != nullptr && driver != nullptr) {
 		device->wrapped(driver);
 	}
@@ -525,6 +565,7 @@ oneios_als_device_start(void)
 		start_sensor_role(resources, kRoleBarometer, true, "ONEIOS BARO");
 	}
 	if (hinge != 0) {
+		start_sensor_role(resources, kRoleDeviceState, true, "ONEIOS DEVSTATE");
 		start_sensor_role(resources, kRoleHinge, true, "ONEIOS HINGE");
 	}
 }

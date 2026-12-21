@@ -126,6 +126,18 @@ int main(void)
   CHECK(w.usage_first == (ONEIOS_HINGE_SPU_PAGE << 16 | ONEIOS_HINGE_SPU_USAGE));
   CHECK(has(&w, 0x2000e4) && !has(&w, 0xff0c0003));
 
-  printf("drivers: sensor HID descriptors (ALS, SPU ALS, Barometer, Proximity) %s\n", failures ? "FAILED" : "ok");
+  // SPU device state (oneios-hinge=1): {0xff0c, 0x22} ({65292, 34}) + Report Interval feature.
+  w = walk(oneios_devstate_spu_descriptor, sizeof oneios_devstate_spu_descriptor);
+  CHECK(!w.overrun && w.depth == 0 && w.ids == 2);
+  CHECK(w.usage_first == (ONEIOS_DEVSTATE_SPU_PAGE << 16 | ONEIOS_DEVSTATE_SPU_USAGE));
+  CHECK(has(&w, 0x20030e) && !has(&w, 0xff0c0003) && w.inputs == 1 && w.features == 1);
+  CHECK(w.input_bits == 8 * (ONEIOS_DEVSTATE_SPU_REPORT_SIZE - 1) && w.feature_bits == 8 * (ONEIOS_DEVSTATE_SPU_FEATURE_SIZE - 1));
+  uint8_t ds[ONEIOS_DEVSTATE_SPU_REPORT_SIZE];
+  oneios_devstate_spu_report(1, 5, ds);
+  CHECK(ds[0] == ONEIOS_DEVSTATE_SPU_INPUT_ID && (ds[1] | ds[2] << 8) == 0 && (ds[5] | ds[6] << 8) == 5);
+  oneios_devstate_spu_report(0, 6, ds);
+  CHECK(ds[0] == ONEIOS_DEVSTATE_SPU_INPUT_ID && (ds[1] | ds[2] << 8) == 2 && (ds[5] | ds[6] << 8) == 6);
+
+  printf("drivers: sensor HID descriptors (ALS, SPU ALS, Barometer, Proximity, Hinge, DeviceState) %s\n", failures ? "FAILED" : "ok");
   return failures ? 1 : 0;
 }

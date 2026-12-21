@@ -68,7 +68,7 @@ enum : uint32_t {
 	kLevel = 0xC0000, kChannel0 = 0xC0001, kIlluminance = 0xC000B,
 	kProxMask = 0xE0000, kProxLevel = 0xE0001, kProxNearMask = 0x42, /* LargeBodyContact (0x02) | Receiver (0x40) */
 	kPressureLevel = 0x1F0000, kPressureSequence = 0x1F0001,
-	kHingePhaseChanged = 2,
+	kHingePhaseEnded = 4,
 	kHingeMinAngle = 0x2C0001, kHingeMaxAngle = 0x2C0002, kHingeVelocity = 0x2C0003, kHingeState = 0x2C0004,
 };
 
@@ -374,7 +374,7 @@ dispatchHinge(IOService *self, OSObject *event, IOOptionBits options)
 		const uint32_t state = whole(event, kAccelZ);
 		const int32_t deg16 = oneios_hinge_deg_fixed16(mdeg);
 		call<void, uint32_t>(event, kSetType, kDivSetType, kHingeAngle);
-		call<void, uint16_t>(event, kSetPhase, kDivSetPhase, (uint16_t)kHingePhaseChanged);
+		call<void, uint16_t>(event, kSetPhase, kDivSetPhase, (uint16_t)kHingePhaseEnded);
 		call<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kDivSetInteger, kIsBuiltIn, 1, 0);
 		call<void, uint32_t, int32_t, IOOptionBits>(event, kSetFixed, kDivSetFixed, kHingeMinAngle, deg16, 0);
 		call<void, uint32_t, int32_t, IOOptionBits>(event, kSetFixed, kDivSetFixed, kHingeMaxAngle, deg16, 0);

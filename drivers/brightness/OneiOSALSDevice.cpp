@@ -45,6 +45,7 @@ extern volatile uint64_t oneios_als_spu_events[2];
 extern volatile uint64_t oneios_prox_spu_events[2];
 extern volatile uint64_t oneios_baro_spu_events[2];
 extern volatile uint64_t oneios_hinge_spu_events[2];
+extern volatile uint64_t oneios_hinge_spu_copies[4];
 // OneiOSBacklight.cpp's proximity, barometer, and hinge callbacks (OB_CH_BRIGHT).
 typedef void (*oneios_prox_handler)(void *context, uint32_t near, uint32_t raw);
 typedef void (*oneios_pressure_handler)(void *context, uint32_t pascals);
@@ -271,6 +272,16 @@ class OneiOSALSDevice : public IOHIDDevice {
 		}
 		self->fReadingsShown = readings;
 		self->fEventsShown = events;
+		if (self->fRole == kRoleHinge) {
+			static uint64_t copiesShown[4];
+			if (memcmp((const void *)oneios_hinge_spu_copies, copiesShown, sizeof(copiesShown)) != 0) {
+				for (int i = 0; i < 4; i++) {
+					copiesShown[i] = oneios_hinge_spu_copies[i];
+				}
+				IOLog("ONEIOS HINGE: HID server calls so far: copyEvent %llu (%llu answered from the cache), copyMatchingEvent %llu (%llu answered)\n",
+				    copiesShown[0], copiesShown[1], copiesShown[2], copiesShown[3]);
+			}
+		}
 	}
 public:
 	void setRole(OneiOSSensorRole role) { fRole = role; }

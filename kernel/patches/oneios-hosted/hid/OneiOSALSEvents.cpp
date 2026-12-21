@@ -48,6 +48,9 @@ volatile uint64_t oneios_baro_spu_events[2];
 volatile uint32_t oneios_baro_spu_last_pa;
 volatile uint32_t oneios_hinge_spu_install[3];
 volatile uint64_t oneios_hinge_spu_events[2];
+// Hinge copyEvent / copyMatchingEvent calls the HID server made: [0] copyEvent, [1] copyEvent answered from the cache,
+// [2] copyMatchingEvent, [3] copyMatchingEvent answered from the cache (the 60 s ONEIOS HINGE line).
+volatile uint64_t oneios_hinge_spu_copies[4];
 volatile uint32_t oneios_hinge_spu_last_mdeg;
 const uint16_t *oneios_hid_driver_slots(unsigned *count) __attribute__((weak));
 int oneios_als_spu_wrap(IORegistryEntry *driver);
@@ -394,10 +397,14 @@ static OSObject *
 copyHingeEvent(IOService *self, uint32_t type, OSObject *matching, IOOptionBits options)
 {
 	OSObject *ev = retainLastHingeEvent();
-	static bool logged = false;
-	if (!logged) {
-		logged = true;
-		IOLog("ONEIOS HINGE: copyEvent type=0x%x cached=%u\n", type, ev != nullptr);
+	static uint32_t logged = 0;
+	oneios_hinge_spu_copies[0] = oneios_hinge_spu_copies[0] + 1;
+	if (ev) {
+		oneios_hinge_spu_copies[1] = oneios_hinge_spu_copies[1] + 1;
+	}
+	if (logged < 8) {
+		logged++;
+		IOLog("ONEIOS HINGE: copyEvent type=0x%x cached=%u options=0x%x\n", type, ev != nullptr, (unsigned)options);
 	}
 	if (ev) {
 		return ev;
@@ -412,7 +419,9 @@ copyHingeEvent(IOService *self, uint32_t type, OSObject *matching, IOOptionBits 
 static OSObject *
 copyHingeMatchingEvent(IOService *self, OSDictionary *matching)
 {
+	oneios_hinge_spu_copies[2] = oneios_hinge_spu_copies[2] + 1;
 	if (OSObject *ev = retainLastHingeEvent()) {
+		oneios_hinge_spu_copies[3] = oneios_hinge_spu_copies[3] + 1;
 		return ev;
 	}
 #if __has_feature(ptrauth_calls)

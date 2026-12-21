@@ -1050,6 +1050,10 @@ impl Session {
             const HINGE_FIXUPS: &[&str] = &[
                 // locationd CLAngleNotifier::isSupported() (`tbnz x0, #0x27, +0x14` -> `b +0x14`)
                 "locationd,136fb18,a00038b7,05000014",
+                // locationd CLDeviceStateRelay creator (0x100ebca40): return immediately (`pacibsppc` -> `ret`)
+                // so locationd does not publish its virtual [Crane] {65292, 33} service that replaces our
+                // physical SPU ONEIOS HINGE sensor with hardcoded 0 deg / Closed.
+                "locationd,ebca40,fea7c1da,c0035fd6",
                 // CoreMotion CMAngleManager availability (`tbnz x0, #0x27, +0x14` -> `b +0x14`)
                 "dyld_shared_cache_arm64e_x1.09,745eae8,a00038b7,05000014",
                 // CoreMotion CMDeviceStateManager availability (`tbnz w0, #0xd, +0x14` -> `b +0x14`)

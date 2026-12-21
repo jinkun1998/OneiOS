@@ -52,11 +52,15 @@ volatile uint64_t oneios_hinge_spu_events[2];
 // [2] copyMatchingEvent, [3] copyMatchingEvent answered from the cache (the 60 s ONEIOS HINGE line).
 volatile uint64_t oneios_hinge_spu_copies[4];
 volatile uint32_t oneios_hinge_spu_last_mdeg;
+volatile uint32_t oneios_devstate_spu_install[3];
+volatile uint64_t oneios_devstate_spu_events[2];
+volatile uint64_t oneios_devstate_spu_copies[4];
 const uint16_t *oneios_hid_driver_slots(unsigned *count) __attribute__((weak));
 int oneios_als_spu_wrap(IORegistryEntry *driver);
 int oneios_prox_spu_wrap(IORegistryEntry *driver);
 int oneios_baro_spu_wrap(IORegistryEntry *driver);
 int oneios_hinge_spu_wrap(IORegistryEntry *driver);
+int oneios_devstate_spu_wrap(IORegistryEntry *driver);
 }
 
 namespace {
@@ -78,36 +82,50 @@ typedef OSObject *(*CopyMatchingFn)(IOService *, OSDictionary *);
 
 static IOSimpleLock *gHingeEventLock;
 static OSObject *gLastHingeEvent;
+static IOSimpleLock *gDevStateEventLock;
+static OSObject *gLastDevStateEvent;
 
 static void
-cacheHingeEvent(OSObject *event)
+cacheEventSlot(IOSimpleLock *lock, OSObject *&slot, OSObject *event)
 {
-	if (!event || !gHingeEventLock) {
+	if (!event || !lock) {
 		return;
 	}
 	event->retain();
-	IOSimpleLockLock(gHingeEventLock);
-	OSObject *prev = gLastHingeEvent;
-	gLastHingeEvent = event;
-	IOSimpleLockUnlock(gHingeEventLock);
+	IOSimpleLockLock(lock);
+	OSObject *prev = slot;
+	slot = event;
+	IOSimpleLockUnlock(lock);
 	if (prev) {
 		prev->release();
 	}
 }
 
 static OSObject *
-retainLastHingeEvent(void)
+retainEventSlot(IOSimpleLock *lock, OSObject *slot)
 {
-	if (!gHingeEventLock) {
+	if (!lock) {
 		return nullptr;
 	}
-	IOSimpleLockLock(gHingeEventLock);
-	OSObject *ev = gLastHingeEvent;
+	IOSimpleLockLock(lock);
+	OSObject *ev = slot;
 	if (ev) {
 		ev->retain();
 	}
-	IOSimpleLockUnlock(gHingeEventLock);
+	IOSimpleLockUnlock(lock);
 	return ev;
+}
+
+static void
+cacheHingeEvent(OSObject *event)
+{
+	cacheEventSlot(gHingeEventLock, gLastHingeEvent, event);
+}
+
+static OSObject *
+retainLastHingeEvent(void)
+{
+	return retainEventSlot(gHingeEventLock, gLastHingeEvent);
 }
 
 #if __has_feature(ptrauth_calls)
@@ -124,9 +142,9 @@ static_assert(__builtin_ptrauth_string_discriminator("_ZN10IOHIDEvent15getIntege
 static_assert(__builtin_ptrauth_string_discriminator("_ZN10IOHIDEvent15setIntegerValueEjij") == kDivSetInteger, "setIntegerValue's discriminator");
 static_assert(__builtin_ptrauth_string_discriminator("_ZN10IOHIDEvent13getFixedValueEjj") == kDivGetFixed, "getFixedValue's discriminator");
 static_assert(__builtin_ptrauth_string_discriminator("_ZN10IOHIDEvent13setFixedValueEjij") == kDivSetFixed, "setFixedValue's discriminator");
-static DispatchFn originalAlsDispatch, originalProxDispatch, originalBaroDispatch, originalHingeDispatch;
-static CopyEventFn originalHingeCopyEvent;
-static CopyMatchingFn originalHingeCopyMatchingEvent;
+static DispatchFn originalAlsDispatch, originalProxDispatch, originalBaroDispatch, originalHingeDispatch, originalDevStateDispatch;
+static CopyEventFn originalHingeCopyEvent, originalDevStateCopyEvent;
+static CopyMatchingFn originalHingeCopyMatchingEvent, originalDevStateCopyMatchingEvent;
 static void **
 vtableOf(void *object)
 {
@@ -144,8 +162,9 @@ call(void *object, unsigned slot, uint16_t diversity, A... args)
 }
 #else
 enum : uint16_t { kDivDispatch = 0, kDivCopyEvent = 0, kDivCopyMatchingEvent = 0, kDivGetType = 0, kDivSetType = 0, kDivSetPhase = 0, kDivGetInteger = 0, kDivSetInteger = 0, kDivGetFixed = 0, kDivSetFixed = 0 };
-static uintptr_t originalAlsDispatch, originalProxDispatch, originalBaroDispatch, originalHingeDispatch;
+static uintptr_t originalAlsDispatch, originalProxDispatch, originalBaroDispatch, originalHingeDispatch, originalDevStateDispatch;
 static uintptr_t originalHingeCopyEvent, originalHingeCopyMatchingEvent;
+static uintptr_t originalDevStateCopyEvent, originalDevStateCopyMatchingEvent;
 template <typename R, typename... A>
 static R
 call(void *object, unsigned slot, uint16_t, A... args)
@@ -437,6 +456,65 @@ oneios_baro_spu_wrap(IORegistryEntry *driver)
 	return wrapDriver(driver, &dispatchBaro, &originalBaroDispatch, oneios_baro_spu_install);
 }
 
+static void
+dispatchDevState(IOService *self, OSObject *event, IOOptionBits options)
+{
+	if (event) {
+		cacheEventSlot(gDevStateEventLock, gLastDevStateEvent, event);
+		oneios_devstate_spu_events[0] = oneios_devstate_spu_events[0] + 1;
+	} else {
+		oneios_devstate_spu_events[1] = oneios_devstate_spu_events[1] + 1;
+	}
+#if __has_feature(ptrauth_calls)
+	originalDevStateDispatch(self, event, options);
+#else
+	reinterpret_cast<DispatchFn>(originalDevStateDispatch)(self, event, options);
+#endif
+}
+
+static OSObject *
+copyDevStateEvent(IOService *self, uint32_t type, OSObject *matching, IOOptionBits options)
+{
+	OSObject *ev = retainEventSlot(gDevStateEventLock, gLastDevStateEvent);
+	static uint32_t logged = 0;
+	oneios_devstate_spu_copies[0] = oneios_devstate_spu_copies[0] + 1;
+	const bool typeMatch = ev && call<uint32_t>(ev, kGetType, kDivGetType) == type;
+	if (typeMatch) {
+		oneios_devstate_spu_copies[1] = oneios_devstate_spu_copies[1] + 1;
+	}
+	if (logged < 8) {
+		logged++;
+		IOLog("ONEIOS DEVSTATE: copyEvent type=0x%x cached=%u match=%u options=0x%x\n", type, ev != nullptr,
+		    typeMatch ? 1u : 0u, (unsigned)options);
+	}
+	if (typeMatch) {
+		return ev;
+	}
+	if (ev) {
+		ev->release();
+	}
+#if __has_feature(ptrauth_calls)
+	return originalDevStateCopyEvent ? originalDevStateCopyEvent(self, type, matching, options) : nullptr;
+#else
+	return originalDevStateCopyEvent ? reinterpret_cast<CopyEventFn>(originalDevStateCopyEvent)(self, type, matching, options) : nullptr;
+#endif
+}
+
+static OSObject *
+copyDevStateMatchingEvent(IOService *self, OSDictionary *matching)
+{
+	oneios_devstate_spu_copies[2] = oneios_devstate_spu_copies[2] + 1;
+	if (OSObject *ev = retainEventSlot(gDevStateEventLock, gLastDevStateEvent)) {
+		oneios_devstate_spu_copies[3] = oneios_devstate_spu_copies[3] + 1;
+		return ev;
+	}
+#if __has_feature(ptrauth_calls)
+	return originalDevStateCopyMatchingEvent ? originalDevStateCopyMatchingEvent(self, matching) : nullptr;
+#else
+	return originalDevStateCopyMatchingEvent ? reinterpret_cast<CopyMatchingFn>(originalDevStateCopyMatchingEvent)(self, matching) : nullptr;
+#endif
+}
+
 extern "C" int
 oneios_hinge_spu_wrap(IORegistryEntry *driver)
 {
@@ -445,4 +523,14 @@ oneios_hinge_spu_wrap(IORegistryEntry *driver)
 	}
 	return wrapDriver(driver, &dispatchHinge, &originalHingeDispatch, oneios_hinge_spu_install,
 	    &copyHingeEvent, &originalHingeCopyEvent, &copyHingeMatchingEvent, &originalHingeCopyMatchingEvent);
+}
+
+extern "C" int
+oneios_devstate_spu_wrap(IORegistryEntry *driver)
+{
+	if (!gDevStateEventLock) {
+		gDevStateEventLock = IOSimpleLockAlloc();
+	}
+	return wrapDriver(driver, &dispatchDevState, &originalDevStateDispatch, oneios_devstate_spu_install,
+	    &copyDevStateEvent, &originalDevStateCopyEvent, &copyDevStateMatchingEvent, &originalDevStateCopyMatchingEvent);
 }

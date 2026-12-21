@@ -89,6 +89,7 @@ int oneios_als_spu_wrap(IORegistryEntry *driver);
 int oneios_prox_spu_wrap(IORegistryEntry *driver);
 int oneios_baro_spu_wrap(IORegistryEntry *driver);
 int oneios_hinge_spu_wrap(IORegistryEntry *driver);
+int oneios_devstate_spu_wrap(IORegistryEntry *driver);
 void oneios_als_spu_wrapped(IORegistryEntry *driver);
 void oneios_sensor_spu_wrapped(unsigned role, IORegistryEntry *driver);
 IOService *oneios_sensor_device(unsigned role);
@@ -96,6 +97,7 @@ extern volatile uint32_t oneios_als_spu_install[3];
 extern volatile uint32_t oneios_prox_spu_install[3];
 extern volatile uint32_t oneios_baro_spu_install[3];
 extern volatile uint32_t oneios_hinge_spu_install[3];
+extern volatile uint32_t oneios_devstate_spu_install[3];
 
 // DroidVMVirtioInput.c's counters: devices found and started, events, frames, finger sets published.
 extern volatile uint32_t droidvm_input_found, droidvm_input_started;
@@ -636,7 +638,8 @@ watchLightSensor(void)
 	IOService *prox = oneios_prox ? oneios_sensor_device(1) : nullptr;
 	IOService *baro = oneios_baro ? oneios_sensor_device(2) : nullptr;
 	IOService *hinge = oneios_hinge ? oneios_sensor_device(3) : nullptr;
-	if (!als && !prox && !baro && !hinge) {
+	IOService *devstate = oneios_hinge ? oneios_sensor_device(4) : nullptr;
+	if (!als && !prox && !baro && !hinge && !devstate) {
 		return;
 	}
 	struct SensorWatch {
@@ -649,11 +652,12 @@ watchLightSensor(void)
 		IORegistryEntry *tried;
 		int (*wrapFn)(IORegistryEntry *);
 		volatile uint32_t *install;
-	} watches[4] = {
+	} watches[5] = {
 		{0, als, "ONEIOS ALS", "ambient light events", oneios_als_spu != 0, false, nullptr, oneios_als_spu_wrap, oneios_als_spu_install},
 		{1, prox, "ONEIOS PROX", "proximity events", oneios_prox != 0, false, nullptr, oneios_prox_spu_wrap, oneios_prox_spu_install},
 		{2, baro, "ONEIOS BARO", "atmospheric pressure events", oneios_baro != 0, false, nullptr, oneios_baro_spu_wrap, oneios_baro_spu_install},
 		{3, hinge, "ONEIOS HINGE", "hinge angle events", oneios_hinge != 0, false, nullptr, oneios_hinge_spu_wrap, oneios_hinge_spu_install},
+		{4, devstate, "ONEIOS DEVSTATE", "device state events", oneios_hinge != 0, false, nullptr, oneios_devstate_spu_wrap, oneios_devstate_spu_install},
 	};
 	char last[512] = "", now[512];
 	uint32_t waitedMs = 0;

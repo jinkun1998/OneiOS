@@ -46,6 +46,8 @@ extern volatile uint64_t oneios_prox_spu_events[2];
 extern volatile uint64_t oneios_baro_spu_events[2];
 extern volatile uint64_t oneios_hinge_spu_events[2];
 extern volatile uint64_t oneios_hinge_spu_copies[4];
+extern volatile uint64_t oneios_devstate_spu_events[2];
+extern volatile uint64_t oneios_devstate_spu_copies[4];
 // OneiOSBacklight.cpp's proximity, barometer, and hinge callbacks (OB_CH_BRIGHT).
 typedef void (*oneios_prox_handler)(void *context, uint32_t near, uint32_t raw);
 typedef void (*oneios_pressure_handler)(void *context, uint32_t pascals);
@@ -289,8 +291,9 @@ class OneiOSALSDevice : public IOHIDDevice {
 				    readings - self->fReadingsShown, events - self->fEventsShown, self->fMillilux / 1000, self->fMillilux % 1000,
 				    self->fAux ? "folded" : "open", self->fInterval);
 			} else if (self->fRole == kRoleDeviceState) {
-				IOLog("ONEIOS DEVSTATE: 60 s: %llu readings from the host, last %s, ReportInterval %u us\n",
-				    readings - self->fReadingsShown, self->fMillilux ? "folded" : "open", self->fInterval);
+				IOLog("ONEIOS DEVSTATE: 60 s: %llu readings from the host, %llu events dispatched, last %s, ReportInterval %u us\n",
+				    readings - self->fReadingsShown, oneios_devstate_spu_events[0] - self->fEventsShown,
+				    self->fMillilux ? "folded" : "open", self->fInterval);
 			} else {
 				IOLog("ONEIOS ALS: 60 s: %llu readings from the host, %llu events dispatched, last %u lux, ReportInterval %u us\n",
 				    readings - self->fReadingsShown, self->fSpu ? events - self->fEventsShown : 0ULL, self->fMillilux / 1000,
@@ -307,6 +310,15 @@ class OneiOSALSDevice : public IOHIDDevice {
 				}
 				IOLog("ONEIOS HINGE: HID server calls so far: copyEvent %llu (%llu answered from the cache), copyMatchingEvent %llu (%llu answered)\n",
 				    copiesShown[0], copiesShown[1], copiesShown[2], copiesShown[3]);
+			}
+		} else if (self->fRole == kRoleDeviceState) {
+			static uint64_t dsCopiesShown[4];
+			if (memcmp((const void *)oneios_devstate_spu_copies, dsCopiesShown, sizeof(dsCopiesShown)) != 0) {
+				for (int i = 0; i < 4; i++) {
+					dsCopiesShown[i] = oneios_devstate_spu_copies[i];
+				}
+				IOLog("ONEIOS DEVSTATE: HID server calls so far: copyEvent %llu (%llu answered from the cache), copyMatchingEvent %llu (%llu answered)\n",
+				    dsCopiesShown[0], dsCopiesShown[1], dsCopiesShown[2], dsCopiesShown[3]);
 			}
 		}
 	}

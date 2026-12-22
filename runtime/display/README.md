@@ -85,10 +85,12 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   letterbox backgrounds before the first hinge, so a transition allocates no display buffer: it hides the old
   background, shows the new one, changes the frame layer's stack, and applies one SurfaceControl transaction. The
   transition elapsed time and zero-allocation proof are logged. `End::Hinge` also preserves the last complete
-  `Snapshot` on `Direct` (when direct-to-AHB has not bypassed `Snapshot::pixels`) and immediately marks it dirty on
-  the next `run()` so switching panels while the guest is idle re-posts the last frame instead of leaving a black
-  screen. Verified on Galaxy Z Fold4 Boot 202 in both directions
-  with frames continuing after each move; the preallocation path passed the `oneios-display` host tests on Parallels.
+  `Snapshot` on `Direct` (in direct-to-AHB mode, where per-frame writes bypass `Snapshot::pixels`, `End::Hinge`
+  materializes the last valid `PendingFrame` from guest RAM into `Snapshot` once on transition, adding zero per-frame
+  cost) and immediately marks it dirty on the next `run()` so switching panels while the guest is idle re-posts the
+  last frame instead of leaving a black screen. Verified on Galaxy Z Fold4 Boot 202 in both directions
+  with frames continuing after each move; the preallocation and direct-to-AHB idle re-post paths passed the
+  `oneios-display` host tests on Parallels.
 - **Chunked direct guest RAM sharing (`XHDC` / `XHDB`).** When guest RAM is backed by fixed `4 MiB` `/dev/dma_heap/system`
   chunks rather than one contiguous `memfd`, `xnuhost` (`display::set_ram_chunks`) sends `Kind::MemoryChunks` (`XHDC`)
   with the slot table FD, followed by `Kind::MemoryBatch` (`XHDB`) messages carrying up to `MAX_FDS = 32` contiguous

@@ -392,7 +392,14 @@ fn run_with_direct_ahb(
     let frames = {
         let mut s = pipe.lock();
         if end == End::Hinge {
-            direct.last_snapshot = s.snapshot.take();
+            if let Some(mut snap) = s.snapshot.take() {
+                if !snap.has_reusable_frame() {
+                    if let Some(last) = direct.last_direct_frame {
+                        let _ = snap.update_from(direct, last);
+                    }
+                }
+                direct.last_snapshot = Some(snap);
+            }
         }
         s.frames
     };
@@ -535,6 +542,8 @@ fn read_loop(
         if let Some((sw, sh)) = direct.pending_size() {
             if sw != f.width || sh != f.height {
                 direct.resized = Some((sw, sh));
+                direct.last_direct_frame = None;
+                direct.last_snapshot = None;
                 eprintln!("oneios-display: guest frame resized {}x{} -> {}x{}", f.width, f.height, sw, sh);
                 answer(fd, direct, DONE_UNCHANGED);
                 break End::Resize;
@@ -558,6 +567,9 @@ fn read_loop(
                 let (buffers_seen, forgotten) = (s.buffers_seen, s.forgotten);
                 s.stats.report(f.height, buffers_seen, forgotten);
                 drop(s);
+                if flags == 0 || flags == DONE_UNCHANGED {
+                    direct.last_direct_frame = Some(p);
+                }
                 answer(fd, direct, flags);
                 if flags == 0 {
                     direct_frames += 1;
@@ -1778,6 +1790,7 @@ mod tests {
             let win = TestWin::new(usize::MAX);
             let ahb = TestAhb::new(vec![BUFFER_RGBX_8888]);
             let p = present::Present::new(win, ahb.clone(), FORMAT_BGRX, None);
+            g.queue_first_direct_frame(&pattern(1, g.bytes));
             let end = std::thread::scope(|s| {
                 let poster = s.spawn(|| {
                     let mut d = Direct::new();
@@ -1794,9 +1807,7 @@ mod tests {
                         false,
                     )
                 });
-                g.write_frame_and_send(1, &pattern(1, g.bytes));
-                assert_eq!(g.wait_done(1), 0);
-                ahb.wait_posts(1);
+                g.finish_first_direct_frame(&ahb);
                 g.send_stale_frame(2, 6);
                 assert_eq!(g.wait_done(2), DONE_UNCHANGED);
                 let next_px = pattern(6, g.bytes);
@@ -1867,6 +1878,7 @@ mod tests {
         let win1 = TestWin::new(usize::MAX);
         let ahb1 = TestAhb::new(vec![BUFFER_RGBX_8888]);
         let p1 = present::Present::new(win1, ahb1.clone(), FORMAT_BGRX, None);
+        g.queue_first_direct_frame(&px);
         let end1 = std::thread::scope(|s| {
             let poster = s.spawn(|| {
                 run_with_direct_ahb(
@@ -1882,9 +1894,7 @@ mod tests {
                     false,
                 )
             });
-            g.write_frame_and_send(1, &px);
-            assert_eq!(g.wait_done(1), 0);
-            ahb1.wait_posts(1);
+            g.finish_first_direct_frame(&ahb1);
             assert_eq!(ahb1.st().posts[0].bytes, swapped(&px));
             Message::new(Kind::Hinge, 1, 0, 0, 0).send(g.x.as_fd(), &[], 0).unwrap();
             poster.join().unwrap()
@@ -1914,6 +1924,77 @@ mod tests {
             ahb2.wait_posts(1);
             assert_eq!(ahb2.st().posts.len(), 1);
             assert_eq!(ahb2.st().posts[0].bytes, swapped(&px));
+            drop(g);
+            poster.join().unwrap()
+        });
+        assert_eq!(end2, End::Closed);
+    }
+
+    #[test]
+    fn hinge_switch_reposts_last_direct_ahb_frame_when_idle() {
+        let (mut g, helper, frame) = spawn_guest();
+        let px1 = pattern(11, g.bytes);
+        let px2 = pattern(23, g.bytes);
+        let mut d = Direct::new();
+
+        // First panel posts frame 1 (populates Snapshot) then frame 2 through direct-to-AHB (bypasses Snapshot::pixels).
+        let win1 = TestWin::new(usize::MAX);
+        let ahb1 = TestAhb::new(vec![BUFFER_RGBX_8888]);
+        let p1 = present::Present::new(win1, ahb1.clone(), FORMAT_BGRX, None);
+        g.queue_first_direct_frame(&px1);
+        let end1 = std::thread::scope(|s| {
+            let poster = s.spawn(|| {
+                run_with_direct_ahb(
+                    helper.as_fd(),
+                    &frame,
+                    &mut d,
+                    &p1,
+                    BUFFER_BGRA_8888,
+                    DATASPACE_SRGB,
+                    None,
+                    None,
+                    &|| false,
+                    true,
+                )
+            });
+            g.finish_first_direct_frame(&ahb1);
+            assert_eq!(ahb1.st().posts[0].bytes, swapped(&px1));
+
+            g.write_frame_and_send(2, &px2);
+            assert_eq!(g.wait_done(2), 0);
+            ahb1.wait_posts(2);
+            assert!(p1.direct_ahb_ready());
+            assert_eq!(ahb1.st().posts[1].bytes, swapped(&px2));
+
+            Message::new(Kind::Hinge, 1, 0, 0, 0).send(g.x.as_fd(), &[], 0).unwrap();
+            poster.join().unwrap()
+        });
+        assert_eq!(end1, End::Hinge);
+        assert!(d.last_direct_frame.is_some());
+        assert!(d.last_snapshot.as_ref().is_some_and(|s| s.has_reusable_frame()));
+
+        // Second panel starts with no new guest frame: it immediately re-posts frame 2 materialized from guest RAM.
+        let win2 = TestWin::new(usize::MAX);
+        let ahb2 = TestAhb::new(vec![BUFFER_RGBX_8888]);
+        let p2 = present::Present::new(win2, ahb2.clone(), FORMAT_BGRX, None);
+        let end2 = std::thread::scope(|s| {
+            let poster = s.spawn(|| {
+                run_with_direct_ahb(
+                    helper.as_fd(),
+                    &frame,
+                    &mut d,
+                    &p2,
+                    BUFFER_BGRA_8888,
+                    DATASPACE_SRGB,
+                    None,
+                    None,
+                    &|| false,
+                    true,
+                )
+            });
+            ahb2.wait_posts(1);
+            assert_eq!(ahb2.st().posts.len(), 1);
+            assert_eq!(ahb2.st().posts[0].bytes, swapped(&px2));
             drop(g);
             poster.join().unwrap()
         });

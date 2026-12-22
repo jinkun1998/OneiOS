@@ -155,6 +155,8 @@ pub struct Direct {
     pub resized: Option<(u32, u32)>,
     /// Last snapshot preserved across `End::Hinge` so switching panels while idle re-posts immediately.
     pub(crate) last_snapshot: Option<super::Snapshot>,
+    /// Last direct frame confirmed valid (`0` or `DONE_UNCHANGED`) so direct-to-AHB can materialize it on `End::Hinge`.
+    pub(crate) last_direct_frame: Option<PendingFrame>,
 }
 
 impl Direct {
@@ -188,6 +190,7 @@ impl Direct {
         let Some(ram_map) = map_readonly_checked(fds[0].as_fd(), ram_bytes) else { return };
         let Some(table) = map_readonly_checked(fds[1].as_fd(), table_bytes) else { return };
         self.pending_chunks = None;
+        self.last_direct_frame = None;
         self.memory = Some(Memory { ram: ram_map, table, slots, slot_bytes, _fds: fds });
     }
 
@@ -214,6 +217,7 @@ impl Direct {
         let Some(table_fd) = fds.into_iter().next() else { return };
         let Some(table) = map_readonly_checked(table_fd.as_fd(), table_bytes) else { return };
         let Ok(ram) = Map::reserve_readonly(total_bytes) else { return };
+        self.last_direct_frame = None;
         self.pending_chunks = Some(PendingChunks {
             ram,
             table,
@@ -264,6 +268,7 @@ impl Direct {
                 p.chunk_size >> 20,
                 p.total_bytes >> 20
             );
+            self.last_direct_frame = None;
             self.memory = Some(Memory {
                 ram: p.ram,
                 table: p.table,
@@ -292,7 +297,12 @@ impl Direct {
 
     /// The rows of the pending frame's slot.
     pub(crate) fn walk(&self) -> Result<Walk<'_>> {
-        let (Some(mem), Some(p)) = (&self.memory, self.pending) else { return Err(Errno(libc::EINVAL)) };
+        self.walk_frame(self.pending.ok_or(Errno(libc::EINVAL))?)
+    }
+
+    /// The rows of a specific previously offered frame's slot (returns `ESTALE` if the ring slot was reused).
+    pub(crate) fn walk_frame(&self, p: PendingFrame) -> Result<Walk<'_>> {
+        let Some(mem) = &self.memory else { return Err(Errno(libc::EINVAL)) };
         if p.slot >= mem.slots {
             return Err(Errno(libc::EINVAL));
         }

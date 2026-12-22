@@ -570,12 +570,19 @@ impl Snapshot {
     /// rectangle of changed tiles (empty: the snapshot already holds the frame) and any error from Direct slot reads.
     /// Rows completed before a fault are in the snapshot; the incomplete row is ignored.
     pub fn update(&mut self, d: &Direct) -> (Rect, Result<()>) {
+        let Some(p) = d.pending else { return (Rect::EMPTY, Err(Errno(libc::EINVAL))) };
+        self.update_from(d, p)
+    }
+
+    /// Same as [`Self::update`], reading a specific [`super::direct::PendingFrame`] slot (used on `End::Hinge` to
+    /// materialize the last direct-to-AHB frame from guest RAM without copying it on every frame).
+    pub(crate) fn update_from(&mut self, d: &Direct, p: super::direct::PendingFrame) -> (Rect, Result<()>) {
         if self.direct_ahb_dirty_pixels {
             self.hash.fill(0);
             self.full = false;
             self.direct_ahb_dirty_pixels = false;
         }
-        let mut k = match d.walk() {
+        let mut k = match d.walk_frame(p) {
             Ok(k) => k,
             Err(e) => return (Rect::EMPTY, Err(e)),
         };

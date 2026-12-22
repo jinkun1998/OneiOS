@@ -74,8 +74,6 @@ enum : uint32_t {
 	kPressureLevel = 0x1F0000, kPressureSequence = 0x1F0001,
 	kHingePhaseEnded = 4,
 	kHingeMinAngle = 0x2C0001, kHingeMaxAngle = 0x2C0002, kHingeVelocity = 0x2C0003, kHingeState = 0x2C0004,
-	kVendorDefinedUsagePage = 0x10000, kVendorDefinedUsage = 0x10001,
-	kVendorDefinedVersion = 0x10002, kVendorDefinedDataLength = 0x10003,
 };
 
 typedef void (*DispatchFn)(IOService *, OSObject *, IOOptionBits);
@@ -465,13 +463,16 @@ dispatchDevState(IOService *self, OSObject *event, IOOptionBits options)
 		const uint32_t etype = call<uint32_t>(event, kGetType, kDivGetType);
 		if (etype == kAccelerometer || etype == kVendorDefined) {
 			if (etype == kAccelerometer) {
+				// IOHIDAccelerometerEventData and IOHIDVendorDefinedEventData share offsets +0x10/+0x14/+0x18:
+				// write usagePage/usage (+0x10), version (+0x14), and length (+0x18 = 0, safe) BEFORE setType(1).
+				// Confirmed on Fold4: kAccelZ = seq<<16 appeared verbatim as CLDeviceStateNotifier size (65536 / 131072).
+				const int32_t pageUsage = (int32_t)((0x0022u << 16) | 0xff0cu);
+				call<void, uint32_t, int32_t, IOOptionBits>(event, kSetFixed, kDivSetFixed, kAccelX, pageUsage, 0);
+				call<void, uint32_t, int32_t, IOOptionBits>(event, kSetFixed, kDivSetFixed, kAccelY, 1, 0);
+				call<void, uint32_t, int32_t, IOOptionBits>(event, kSetFixed, kDivSetFixed, kAccelZ, 0, 0);
 				call<void, uint32_t>(event, kSetType, kDivSetType, kVendorDefined);
 			}
 			call<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kDivSetInteger, kIsBuiltIn, 1, 0);
-			call<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kDivSetInteger, kVendorDefinedUsagePage, 0xff0c, 0);
-			call<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kDivSetInteger, kVendorDefinedUsage, 0x22, 0);
-			call<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kDivSetInteger, kVendorDefinedVersion, 1, 0);
-			call<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kDivSetInteger, kVendorDefinedDataLength, 0, 0);
 			cacheEventSlot(gDevStateEventLock, gLastDevStateEvent, event);
 			oneios_devstate_spu_events[0] = oneios_devstate_spu_events[0] + 1;
 		} else {

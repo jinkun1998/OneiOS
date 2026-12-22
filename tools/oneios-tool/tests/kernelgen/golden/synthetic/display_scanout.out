@@ -16,14 +16,31 @@ uint64_t scanoutBpp(const Resource &r) { return r.format == OneiOSHalf ? 8 : 4; 
 // (before anchor 2)
         struct { Header h; uint32_t id, format, width, height; } cmd = {{0x101, 0, 0, 0, 0, {}}, r.id, scanoutFormat(r), uint32_t(stride / scanoutBpp(r)), height};
 // (before anchor 3)
+        if (activeResourceFor[r.scanout ? 1 : 0] != r.id) {
+            struct { Header h; Rect rect; uint32_t scanout, id, width, height, format, padding, strides[4], offsets[4]; }
                 scanout = {{0x10d, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, r.scanout, r.id, r.width, r.height, scanoutFormat(r), 0, {uint32_t(r.stride)}, {}};
             status = DroidVMVirtioGpu::post(&scanout, sizeof scanout, nullptr, 0, sizeof(Header), true, &posted->tickets[posted->count]);
+            if (status) return status;
+            posted->count++;
+            activeResourceFor[r.scanout ? 1 : 0] = r.id;
+        }
 // (before anchor 4)
+    if (activeResourceFor[r.scanout ? 1 : 0] != r.id) {
+        if (droidvm_virtio_display_blob) {
+            struct { Header h; Rect rect; uint32_t scanout, id, width, height, format, padding, strides[4], offsets[4]; }
                 scanout = {{0x10d, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, r.scanout, r.id, r.width, r.height, scanoutFormat(r), 0, {uint32_t(r.stride)}, {}};
             status = send(scanout);
+        } else {
+            struct { Header h; Rect rect; uint32_t scanout, id; } scanout = {{0x103, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, 0, r.id};
+            status = send(scanout);
+        }
+        if (status) return status;
+        activeResourceFor[r.scanout ? 1 : 0] = r.id;
+    }
 // (before anchor 5)
     for (auto &r : resources) if (r.memory == frame.memory && r.usable && r.id && r.stride == frame.stride &&
         r.width == frame.width && r.height == frame.height && r.format == frame.format && r.scanout == frame.scanout) { r.used = ++useClock; return &r; }
+        for (auto &r : resources) if (r.id != activeResourceFor[0] && r.id != activeResourceFor[1] && (!oldest || r.used < oldest->used)) oldest = &r;
 // (before anchor 6)
     slot->format = frame.format;
     slot->scanout = frame.scanout;
@@ -42,8 +59,17 @@ extern "C" bool oneios_virtio_gpu_offer_format(void *display, IOMemoryDescriptor
 static bool oneiosOffer(void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height, uint32_t format) {
 // (before anchor 8)
 Frame pending, pending1;
-        Frame frame = pending1.memory ? pending1 : pending;
-        if (pending1.memory) pending1 = {}; else pending = {};
+uint32_t activeResourceFor[2];
+uint32_t lastScanout = 1;
+        Frame frame = {};
+        if (pending.memory && pending1.memory) {
+            if (lastScanout == 0) { frame = pending1; pending1 = {}; lastScanout = 1; }
+            else { frame = pending; pending = {}; lastScanout = 0; }
+        } else if (pending1.memory) {
+            frame = pending1; pending1 = {}; lastScanout = 1;
+        } else if (pending.memory) {
+            frame = pending; pending = {}; lastScanout = 0;
+        }
     const uint32_t sc = (oneios_secondary_display && display == oneios_secondary_display) ? 1u : 0u;
     Frame &slot = sc ? pending1 : pending;
     bool accepted = !slot.memory;

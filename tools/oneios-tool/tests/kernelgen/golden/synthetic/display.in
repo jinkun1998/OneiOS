@@ -12,5 +12,8 @@ native_legacy_display_static_init();native_gop_presenter_static_init();native_le
 // (before anchor 5)
     if(accepted)native_legacy_swap_stage(0);
 // (before anchor 6)
+static bool offeredToVirtioDisplay;
     offeredToVirtioDisplay=format==1 && droidvm_virtio_gpu_offer(display,memory,stride,width,height);
+    if(offeredToVirtioDisplay)return true;
+extern "C" bool native_legacy_gpu_retires_on_offer(void *) {return offeredToVirtioDisplay && droidvm_virtio_retire_on_offer;}
 // (the end)

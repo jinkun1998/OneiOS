@@ -8,20 +8,38 @@ struct Frame { IOService *display; IOMemoryDescriptor *memory; uint64_t stride; 
 // (before anchor 2)
         struct { Header h; uint32_t id, format, width, height; } cmd = {{0x101, 0, 0, 0, 0, {}}, r.id, 2, uint32_t(stride / 4), height};
 // (before anchor 3)
+        if (activeResource != r.id) {
+            struct { Header h; Rect rect; uint32_t scanout, id, width, height, format, padding, strides[4], offsets[4]; }
                 scanout = {{0x10d, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, 0, r.id, r.width, r.height, 2, 0, {uint32_t(r.stride)}, {}};
             status = DroidVMVirtioGpu::post(&scanout, sizeof scanout, nullptr, 0, sizeof(Header), true, &posted->tickets[posted->count]);
+            if (status) return status;
+            posted->count++;
+            activeResource = r.id;
+        }
 // (before anchor 4)
+    if (activeResource != r.id) {
+        if (droidvm_virtio_display_blob) {
+            struct { Header h; Rect rect; uint32_t scanout, id, width, height, format, padding, strides[4], offsets[4]; }
                 scanout = {{0x10d, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, 0, r.id, r.width, r.height, 2, 0, {uint32_t(r.stride)}, {}};
             status = send(scanout);
+        } else {
+            struct { Header h; Rect rect; uint32_t scanout, id; } scanout = {{0x103, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, 0, r.id};
+            status = send(scanout);
+        }
+        if (status) return status;
+        activeResource = r.id;
+    }
 // (before anchor 5)
     for (auto &r : resources) if (r.memory == frame.memory && r.usable && r.id && r.stride == frame.stride &&
         r.width == frame.width && r.height == frame.height) { r.used = ++useClock; return &r; }
+        for (auto &r : resources) if (r.id != activeResource && (!oldest || r.used < oldest->used)) oldest = &r;
 // (before anchor 6)
     IOReturn status = create(*slot, frame.memory, frame.stride, frame.width, frame.height, true);
 // (before anchor 7)
 extern "C" bool droidvm_virtio_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height) {
 // (before anchor 8)
 Frame pending;
+uint32_t activeResource;
         Frame frame = pending; pending = {};
     bool accepted = !pending.memory;
         pending = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid};

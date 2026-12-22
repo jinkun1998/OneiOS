@@ -1,6 +1,7 @@
 // A made-up source for the edit list "display": every anchor once, between lines of its own.
 // (before anchor 0)
 #include "DroidVMVirtioGpu.h"
+extern "C" IOService *oneios_secondary_display;
 extern "C" bool oneios_display_parent_bound(void);
 extern "C" void oneios_display_parent_slide(void);
 extern "C" void oneios_display_client_seen(IOReturn,int,uint32_t,IOUserClient *);
@@ -23,6 +24,13 @@ native_legacy_display_static_init();native_gop_presenter_static_init();oneios_di
     if(accepted)native_legacy_swap_stage(0);
     oneios_display_swap_seen(accepted,reason,surface);
 // (before anchor 6)
-    offeredToVirtioDisplay=(format==1 || (format==2 && oneios_display_wide())) &&
+static bool offeredToVirtioDisplay[2];
+    const unsigned oneiosIdx=(oneios_secondary_display && display==oneios_secondary_display)?1u:0u;
+    offeredToVirtioDisplay[oneiosIdx]=(format==1 || (format==2 && oneios_display_wide())) &&
         oneios_virtio_gpu_offer_format(display,memory,stride,width,height,format);
+    if(offeredToVirtioDisplay[oneiosIdx])return true;
+extern "C" bool native_legacy_gpu_retires_on_offer(void *display) {
+    const unsigned oneiosIdx=(oneios_secondary_display && display==oneios_secondary_display)?1u:0u;
+    return offeredToVirtioDisplay[oneiosIdx] && droidvm_virtio_retire_on_offer;
+}
 // (the end)

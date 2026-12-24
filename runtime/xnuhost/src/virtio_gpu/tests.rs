@@ -2606,7 +2606,7 @@ fn dual_scanout_routing_and_never_black_fallback() {
     // Preferred never flushed (0) -> fallback presents so screen is never black.
     assert!(Gpu::should_present_dual_scanout(true, false, 1_000_000_000, 1_000_000_000, 0));
     assert!(Gpu::should_present_dual_scanout(false, true, 1_000_000_000, 0, 1_000_000_000));
-    // Preferred stale (>= 500 ms) -> fallback presents.
-    assert!(Gpu::should_present_dual_scanout(true, false, 1_000_000_000, 1_000_000_000, 1_000_000_000 - stale));
-    assert!(Gpu::should_present_dual_scanout(false, true, 1_000_000_000, 1_000_000_000 - stale, 1_000_000_000));
+    // Preferred already flushed -> keep preferred even if idle >= 500 ms (no fallback thrashing).
+    assert!(!Gpu::should_present_dual_scanout(true, false, 1_000_000_000, 1_000_000_000, 1_000_000_000 - stale));
+    assert!(!Gpu::should_present_dual_scanout(false, true, 1_000_000_000, 1_000_000_000 - stale, 1_000_000_000));
 }

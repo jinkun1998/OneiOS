@@ -1446,12 +1446,10 @@ impl Gpu {
         status
     }
 
-    const DUAL_SCANOUT_STALE_NS: u64 = 500_000_000;
-
     pub(crate) fn should_present_dual_scanout(
         is_primary: bool,
         want_primary: bool,
-        now_ns: u64,
+        _now_ns: u64,
         last_primary_ns: u64,
         last_secondary_ns: u64,
     ) -> bool {
@@ -1459,7 +1457,7 @@ impl Gpu {
             return true;
         }
         let preferred_last = if want_primary { last_primary_ns } else { last_secondary_ns };
-        preferred_last == 0 || now_ns.saturating_sub(preferred_last) >= Self::DUAL_SCANOUT_STALE_NS
+        preferred_last == 0
     }
 
     /// RESOURCE_FLUSH of a blob: when it is the scanout (SET_SCANOUT_BLOB), its rows go from the guest's pages to the

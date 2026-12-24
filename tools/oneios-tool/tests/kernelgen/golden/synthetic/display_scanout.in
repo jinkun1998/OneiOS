@@ -45,4 +45,6 @@ uint32_t activeResource;
         pending = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid};
 // (before anchor 9)
         if (!pending.memory && !bootDirty) {
+// (before anchor 10)
+void worker(void *, wait_result_t) {
 // (the end)

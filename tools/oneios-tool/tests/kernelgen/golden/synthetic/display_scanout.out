@@ -77,4 +77,8 @@ uint32_t lastScanout = 1;
                 format == 2 ? OneiOSHalf : 0, sc};
 // (before anchor 9)
         if (!pending.memory && !pending1.memory && !bootDirty && !inFlight) {
+// (before anchor 10)
+extern "C" void thread_set_thread_name(thread_t, const char *);
+void worker(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "virtio-display");
 // (the end)

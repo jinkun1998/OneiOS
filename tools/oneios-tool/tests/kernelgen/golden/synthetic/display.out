@@ -18,7 +18,9 @@ native_legacy_display_static_init();native_gop_presenter_static_init();oneios_di
     native_legacy_client_status=status;native_legacy_client_object=(uintptr_t)client;
     oneios_display_client_seen(status,native_legacy_client_pid,native_legacy_client_type,client);
 // (before anchor 4)
-    if(kind<2)droidvm_virtio_gpu_boot_dirty();
+    const bool oneiosSecondaryFrame=(kind&0x100u)!=0;
+    kind&=~0x100u;
+    if(kind<2 && !oneiosSecondaryFrame)droidvm_virtio_gpu_boot_dirty();
     oneios_display_frame_seen(kind,maxx,maxy);
 // (before anchor 5)
     if(accepted)native_legacy_swap_stage(0);

@@ -772,3 +772,6 @@
 # 0138 (2026-12-20): dump user backtrace via sheng_dump_user_backtrace on non-zero sheng-exit of SpringBoard,
 # backboardd, or chronod. README.md, "0138".
 0138-sheng-exit-ubt.patch
+# 0139 (2026-12-22): record unslid kernel LR (and up to 6 fp frames when not TH_RUN) for continuation-less
+# kernel_task threads in oneios-perf so hot/spinning kthreads report their caller instead of #ID@0x0. README.md, "0139".
+0139-kernel-task-lr.patch

@@ -65,7 +65,7 @@ grep -qF 'arg("oneios-dont-care", BOOL, "0", Some("1"))' runtime/switches/src/li
 # H-3: DRM/KMS swap & concurrency fixes (complete_on_post=0, !inFlight guard, flip seq tags, EBUSY backoff, queue gen, telemetry).
 grep -qF 'uint32_t complete_on_post = 0;' kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp \
   || fail "OneiOSDisplay.cpp must default complete_on_post = 0"
-grep -qF 'if (!pending.memory && !bootDirty && !inFlight)' tools/oneios-tool/crates/oneios-kernel/src/staged/display.rs \
+grep -qE 'if \(!pending\.memory && (!pending1\.memory && )?!bootDirty && !inFlight\)' tools/oneios-tool/crates/oneios-kernel/src/staged/display.rs \
   || fail "staged/display.rs must guard IOLockSleep with && !inFlight"
 for sym in 'fn next_flip_seq(' 'fn accept_flip_event(' 'const BUSY_RETRY_MS:' 'fn is_current(' 'crate::frame_path::answered('; do
   grep -qF "$sym" runtime/xnuhost/src/display.rs \

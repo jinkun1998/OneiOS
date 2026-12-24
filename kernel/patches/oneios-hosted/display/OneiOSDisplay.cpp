@@ -23,12 +23,15 @@
 //
 // The surface factory and allocation are Droid-VM's LegacyDisplaySupport27.cpp (build-droidvm-legacy-display.py,
 // BSD-2-Clause-Patent).
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOWorkLoop.h>
+#include <kern/thread.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSDictionary.h>
@@ -85,6 +88,18 @@ static void oneios_display_power_on(void);
 static void oneios_display_properties(IOService *display);
 static void oneios_display_probe_secondary(void);
 
+extern "C" void thread_set_thread_name(thread_t, const char *);
+
+static void oneios_display_name_workloop(IOService *display, const char *name)
+{
+    IOWorkLoop *wl = display ? display->getWorkLoop() : nullptr;
+    if (!wl || !name) return;
+    wl->runAction([](OSObject *, void *a0, void *, void *, void *) -> IOReturn {
+        thread_set_thread_name(current_thread(), static_cast<const char *>(a0));
+        return kIOReturnSuccess;
+    }, display, const_cast<char *>(name));
+}
+
 extern "C" IOService *oneios_secondary_display = nullptr;
 static bool oneios_probing_secondary = false;
 static bool oneios_has_dual_display = false;
@@ -95,6 +110,7 @@ extern "C" bool oneios_display_is_main(const void *display, bool primary)
     return primary && oneios_secondary_display && display == oneios_secondary_display;
 }
 static PE_Video oneios_secondary_video = {};
+static IOBufferMemoryDescriptor *oneios_secondary_boot_buf = nullptr;
 
 extern "C" int oneios_display_console(PE_Video *video)
 {
@@ -304,6 +320,7 @@ void native_legacy_display_late_probe(void)
             }
         }
         oneios_display_properties(display);
+        oneios_display_name_workloop(display, "display0-wl");
         oneios_display_probe_secondary();
     }
 }
@@ -345,10 +362,34 @@ static void oneios_display_probe_secondary(void)
     oneios_secondary_video.v_rowBytes = static_cast<unsigned long>(w) * 4;
     oneios_secondary_video.v_display = 1;
 
+    const uint64_t bytes = static_cast<uint64_t>(oneios_secondary_video.v_rowBytes) * h;
+    const uint64_t allocBytes = (bytes + 16383ULL) & ~16383ULL;
+    IOBufferMemoryDescriptor *bootBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous),
+        allocBytes,
+        0x0000ffffffffc000ULL);
+    if (!bootBuf || bootBuf->prepare() != kIOReturnSuccess) {
+        IOLog("oneios-display: secondary display1 skipped (no contiguous boot buffer of %llu bytes)\n", allocBytes);
+        OSSafeReleaseNULL(bootBuf);
+        return;
+    }
+    bzero(bootBuf->getBytesNoCopy(), allocBytes);
+    IOByteCount segLen = 0;
+    const addr64_t pa = bootBuf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    if (!pa || (pa & 16383ULL) || segLen < bytes) {
+        IOLog("oneios-display: secondary display1 skipped (bad boot buffer pa=%#llx len=%llu need=%llu)\n",
+              static_cast<uint64_t>(pa), static_cast<uint64_t>(segLen), bytes);
+        bootBuf->complete();
+        bootBuf->release();
+        return;
+    }
+    oneios_secondary_video.v_baseAddr = pa;
+
     IOService *display1 = native_legacy_display_allocate();
     IOService *nub1 = new IOService;
     IOService *parent = IOService::getResourceService();
-    IODeviceMemory *mem = IODeviceMemory::withRange(oneios_secondary_video.v_baseAddr, oneios_secondary_video.v_rowBytes * h);
+    IODeviceMemory *mem = IODeviceMemory::withRange(oneios_secondary_video.v_baseAddr, bytes);
     OSArray *ranges = OSArray::withCapacity(1);
     IORegistryEntry *dtParent = nullptr;
     bool nubAttached = false, nubStarted = false, dtAttached = false, probed = false, attached = false, started = false;
@@ -420,7 +461,10 @@ static void oneios_display_probe_secondary(void)
                 oneios_display_properties(display1);
                 display1->setPowerState(1, display1);
                 display1->registerService();
-                IOLog("oneios-display: secondary display1 %ux%u started and registered on scanout 1\n", w, h);
+                oneios_display_name_workloop(display1, "display1-wl");
+                oneios_secondary_boot_buf = bootBuf;
+                IOLog("oneios-display: secondary display1 %ux%u started and registered on scanout 1 (boot %#llx, %llu bytes)\n",
+                      w, h, static_cast<uint64_t>(pa), bytes);
             } else {
                 oneios_secondary_display = nullptr;
             }
@@ -442,6 +486,8 @@ static void oneios_display_probe_secondary(void)
         if (nubStarted) nub1->stop(parent);
         if (nubAttached) nub1->detach(parent);
         OSSafeReleaseNULL(nub1);
+        bootBuf->complete();
+        OSSafeReleaseNULL(bootBuf);
     }
     OSSafeReleaseNULL(dtParent);
 }

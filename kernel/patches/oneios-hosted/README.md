@@ -3395,3 +3395,13 @@ Calls `sheng_dump_user_backtrace(p->p_name)` (XNU's `copyin`-based user frame-po
 `sheng-exit:` exits of `SpringBoard`, `backboardd`, or `chronod` under `XNU_HOSTED && __arm64__`.
 Lasting diagnostic for catching Swift `_assertionFailure` / `SIGTRAP` callers directly from guest memory
 when host `process_vm_readv` cannot read the exiting task's stack page.
+
+### 0139 (`0139-kernel-task-lr.patch`, 2026-12-22)
+
+Extends `hosted_perf_kernel_threads` (0051) in `osfmk/arm64/hosted/hosted_user.c` to inspect
+`thread_get_kernel_state(th)` (guarded by `th != current_thread() && th->kernel_stack != 0 && cont == 0`) for
+continuation-less `kernel_task` threads. Unnamed threads now print `#ID@lr:0x<unslid>` instead of `#ID@0x0`, and
+when the hottest thread exceeds 50% of a vCPU over the window with `cont == 0`, logs
+`oneios-perf:   hot kthread #ID (name) state=0x... lr=0x... frames: ...` (up to 6 frame-pointer return addresses
+when not `TH_RUN`). Lasting diagnostic for identifying spinning kernel threads alongside display workloop/worker
+thread naming (`display0-wl`, `display1-wl`, `virtio-display`).

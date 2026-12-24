@@ -1,0 +1,72 @@
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1218,7 +1218,10 @@ hosted_perf_kernel_threads(uint64_t wall_us)
+ {
+ 	struct {
+ 		uint64_t id, ticks, cont;
++		uint64_t lr, frames[6];
++		uint32_t state;
++		unsigned nframes;
+ 		char     name[24];
+ 	} top[8];
+ 	char line[640];
+ 	unsigned used = 0, threads = 0;
+@@ -1245,6 +1248,30 @@ hosted_perf_kernel_threads(uint64_t wall_us)
+ 			top[k].id = id;
+ 			top[k].ticks = ticks;
+ 			top[k].cont = (uint64_t)VM_KERNEL_UNSLIDE((vm_offset_t)th->continuation);
++			top[k].lr = 0;
++			top[k].state = (uint32_t)th->state;
++			top[k].nframes = 0;
++			/* 0139: capture unslid LR (and up to 6 fp frames when not running) for continuation-less kthreads. */
++			if (th != current_thread() && th->kernel_stack != 0 && top[k].cont == 0) {
++				thread_kernel_state_t ks = thread_get_kernel_state(th);
++				if (ks != NULL) {
++					uint64_t lr = (uint64_t)ptrauth_strip((void *)ks->machine.ss.lr, ptrauth_key_return_address);
++					top[k].lr = lr ? (uint64_t)VM_KERNEL_UNSLIDE((vm_offset_t)lr) : 0;
++					if (!(th->state & TH_RUN)) {
++						uint64_t fp = ks->machine.ss.fp;
++						while (top[k].nframes < 6 && fp >= th->kernel_stack &&
++						    fp < th->kernel_stack + KERNEL_STACK_SIZE - 16 && (fp & 7) == 0) {
++							uint64_t *pair = (uint64_t *)(uintptr_t)fp;
++							uint64_t ret = (uint64_t)ptrauth_strip((void *)pair[1], ptrauth_key_return_address);
++							top[k].frames[top[k].nframes++] = ret ? (uint64_t)VM_KERNEL_UNSLIDE((vm_offset_t)ret) : 0;
++							if (pair[0] <= fp) {
++								break;
++							}
++							fp = pair[0];
++						}
++					}
++				}
++			}
+ 			strlcpy(top[k].name, name, sizeof(top[k].name));
+ 		}
+ 	}
+@@ -1253,13 +1280,26 @@ hosted_perf_kernel_threads(uint64_t wall_us)
+ 	    threads, hosted_perf_us(total), hosted_perf_us(total) * 100 / (wall_us ? wall_us : 1));
+ 	for (unsigned k = 0; k < 8 && top[k].ticks != 0 && used < sizeof(line) - 60; k++) {
+ 		if (top[k].name[0]) {
+ 			used += (unsigned)snprintf(line + used, sizeof(line) - used, " %s %llu", top[k].name, hosted_perf_us(top[k].ticks));
++		} else if (top[k].cont == 0 && top[k].lr != 0) {
++			used += (unsigned)snprintf(line + used, sizeof(line) - used, " #%llu@lr:0x%llx %llu", top[k].id, top[k].lr,
++			    hosted_perf_us(top[k].ticks));
+ 		} else {
+ 			used += (unsigned)snprintf(line + used, sizeof(line) - used, " #%llu@0x%llx %llu", top[k].id, top[k].cont,
+ 			    hosted_perf_us(top[k].ticks));
+ 		}
+ 	}
+ 	printf("oneios-perf:   %s us\n", line);
++	if (top[0].ticks != 0 && hosted_perf_us(top[0].ticks) > wall_us / 2 && top[0].cont == 0) {
++		char fline[256];
++		unsigned fused = 0;
++		fline[0] = 0;
++		for (unsigned i = 0; i < top[0].nframes && fused < sizeof(fline) - 20; i++) {
++			fused += (unsigned)snprintf(fline + fused, sizeof(fline) - fused, " 0x%llx", top[0].frames[i]);
++		}
++		printf("oneios-perf:   hot kthread #%llu (%s) state=0x%x lr=0x%llx frames:%s\n",
++		    top[0].id, top[0].name[0] ? top[0].name : "?", top[0].state, top[0].lr, fline);
++	}
+ }
+ 
+ /* 0080: the processes of the period by the kernel's time on their traps (oneios-top), and the shared region's line */

@@ -23,7 +23,9 @@ pub const DISPLAY: &[(&str, &str)] = &[
      concat!("    native_legacy_client_status=status;native_legacy_client_object=(uintptr_t)client;\n",
              "    oneios_display_client_seen(status,native_legacy_client_pid,native_legacy_client_type,client);\n")),
     ("    if(kind<2)droidvm_virtio_gpu_boot_dirty();\n",
-     concat!("    if(kind<2)droidvm_virtio_gpu_boot_dirty();\n",
+     concat!("    const bool oneiosSecondaryFrame=(kind&0x100u)!=0;\n",
+             "    kind&=~0x100u;\n",
+             "    if(kind<2 && !oneiosSecondaryFrame)droidvm_virtio_gpu_boot_dirty();\n",
              "    oneios_display_frame_seen(kind,maxx,maxy);\n")),
     ("    if(accepted)native_legacy_swap_stage(0);\n",
      concat!("    if(accepted)native_legacy_swap_stage(0);\n",
@@ -161,6 +163,10 @@ pub const SCANOUT: &[(&str, &str)] = &[
     // loop never runs to retire the swap until another frame is offered. Loop back immediately to land() when inFlight.
     ("        if (!pending.memory && !bootDirty) {\n",
      "        if (!pending.memory && !pending1.memory && !bootDirty && !inFlight) {\n"),
+    ("void worker(void *, wait_result_t) {\n",
+     concat!("extern \"C\" void thread_set_thread_name(thread_t, const char *);\n",
+             "void worker(void *, wait_result_t) {\n",
+             "    thread_set_thread_name(current_thread(), \"virtio-display\");\n")),
 ];
 
 /// NativeMobileDisplay's NativeLegacyDisplay.cpp (2026-11-25, fix/s24-fps-heat-camera; default fixed restored
@@ -173,7 +179,12 @@ pub const LEGACY: &[(&str, &str)] = &[
     ("extern \"C\" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);\n",
      concat!("extern \"C\" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);\n",
              "extern \"C\" int oneios_display_console_for(const void *display, PE_Video *video);\n",
-             "extern \"C\" bool oneios_display_is_main(const void *display, bool primary);\n")),
+             "extern \"C\" bool oneios_display_is_main(const void *display, bool primary);\n",
+             "extern \"C\" IOService *oneios_secondary_display;\n")),
+    ("native_legacy_frame_observed(1,0,0,0,0,0);",
+     "native_legacy_frame_observed((oneios_secondary_display && this==oneios_secondary_display)?0x101u:1u,0,0,0,0,0);"),
+    ("native_legacy_frame_observed(0,scan[0],scan[1],scan[2],scan[3],scan[4]);",
+     "native_legacy_frame_observed((oneios_secondary_display && this==oneios_secondary_display)?0x100u:0u,scan[0],scan[1],scan[2],scan[3],scan[4]);"),
     ("bool isMainDisplay() override {return primary;}",
      "bool isMainDisplay() override {return oneios_display_is_main(this, primary);}"),
     ("if(!source || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress()",
